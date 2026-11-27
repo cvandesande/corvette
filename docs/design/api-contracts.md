@@ -694,7 +694,7 @@ where `code` is a stable machine value to branch on and `message` describes the 
   answering for a camera that does not exist, that the caller's role may not see, or that
   has no recorded footage overlapping the requested range, or the still route answering
   for a camera that does not exist or that the caller's role may not see.
-- `config_unavailable` (`503`): the cameras, activity, range-link, still, status, objects or detection status route
+- `config_unavailable` (`503`): the activity, range-link, still, status, objects or detection status route
   has no usable Frigate configuration.
 - `database_unavailable` (`503`): the activity or range-link route could not read Frigate's
   database. The underlying error is logged, not returned.
@@ -717,15 +717,16 @@ where `code` is a stable machine value to branch on and `message` describes the 
   returned.
 - `unhealthy` (`503`): the health route found failing parts; `message` names each one.
 
-The detection configuration routes answer six more codes, in their problem-details
+The detection configuration routes answer these further codes, in their problem-details
 bodies:
 
 - `forbidden` (`403`): a `PUT` from a role that may not write.
 - `stale_revision` (`412`): `If-Match` does not match the current revision.
 - `revision_required` (`428`): a `PUT` arrived without `If-Match`.
 - `invalid_config` (`422`): the submitted value failed validation.
-- `source_not_allowed` (`422`): a camera in the submitted body carries a `source` table; stream
-  details arrive only by editing the file, and the refusal never echoes a value.
+- `{key}_not_allowed` (`422`): the submitted body carries a file-only key — `access`,
+  `media`, `display`, `order`, or a camera `source` table — and the code names the key;
+  those settings arrive only by editing the file, and the refusal never echoes a value.
 - `apply_incomplete` (`500`): the file write failed and nothing changed.
 
 `GET /corvette/api/v1/health` answers `200` `{"database":"ok","config":"ok"}` when both
@@ -734,10 +735,12 @@ opens Frigate's SQLite database strictly read-only — the service never writes 
 consists of one short read proving a Frigate table is queryable.
 
 `GET /corvette/api/v1/cameras` answers `200` `{"cameras":[...]}`, one entry per camera the
-caller's role may see, cameras that are off included, in dashboard order: `ui.order`, then
-camera name. Each entry carries `name`, `display_name`, `order`, `detect_width`,
-`detect_height` and `enabled` (`true` when the camera is switched on, `false` when it is
-switched off by choice); for a consumer, an entry that lacks `enabled` reads as `true`.
+caller's role may see, cameras that are off included, in dashboard order: the camera
+file's `order` for each camera, camera name for equal values. Each entry carries `name`,
+`display_name`, `order`, `detect_width`, `detect_height` and `enabled` (`true` when the
+camera is switched on, `false` when it is switched off by choice); `display_name` is the
+camera file's `display`, the name shown for the camera; for a consumer, an entry that
+lacks `enabled` reads as `true`.
 The list is filtered by role, so a role limited to one camera receives only that camera's
 entry; Frigate's `/api/config` returns every camera to every user, which is the reason
 the route exists. The role rule: a role absent from the configured `auth.roles` —
@@ -746,9 +749,7 @@ and a configuration with no `auth.roles` at all grants nothing; a role with an e
 camera list sees every camera that exists; otherwise the role sees exactly the listed
 cameras that exist — off cameras kept — and a listed name that no camera has is dropped.
 **Current backing**: `enabled` is the camera's runtime `enabled` flag in the backing's
-configuration copy, the flag the backing's enable/disable command sets. The route
-answers `503` `config_unavailable` when no Frigate configuration copy younger than 10 s
-can be served.
+configuration copy, the flag the backing's enable/disable command sets.
 
 `GET /corvette/api/v1/activity?after=&before=&cameras=&include=` answers the reviews and
 motion of a time range for the cameras the caller's role may see:
@@ -1620,9 +1621,10 @@ connection or an unset socket stops the switch from landing. Switching a camera 
 on restarts it from the plan the process started with, so a switch never mixes with a
 configuration change made while cameras run.
 
-The camera list `GET /corvette/api/v1/cameras` reports each camera's `enabled`
-flag from that same runtime state: the API server reads the detection service's
-status answer, and a camera whose state is `off` there shows `enabled: false`.
+The camera list `GET /corvette/api/v1/cameras` reports each camera's effective
+`enabled` state: the boot value the camera file holds, with this route's runtime
+switch on top. The API server reads the detection service's status answer, and a
+camera whose state is `off` there shows `enabled: false`.
 The status is the flag's only carrier to the list: a camera the status does not
 name keeps the value the configuration file holds; without a detection socket
 the list shows those configuration values, and an unreadable status shows
@@ -1642,8 +1644,10 @@ the list shows those configuration values, and an unreadable status shows
   written and nothing was applied; the body carries the current configuration value in
   `config` and the current revision in `revision`.
 - `422` `invalid_config` — the value failed validation; the error body below.
-- `422` `source_not_allowed` — a camera in the body carries a `source` table; answered before
-  validation, nothing was written, and the body echoes no submitted value.
+- `422` `{key}_not_allowed` — the body carries a file-only key: `access`, `media`,
+  `display`, `order`, or a camera's `source` table; the code names the key
+  (`source_not_allowed` for `source`); answered before validation, nothing was written,
+  and the body echoes no submitted value.
 - `428` `revision_required` — `PUT` arrived without `If-Match`, answered after
   validation in the apply order below.
 - `503` `detection_unavailable` — the detection service could not be reached over its
@@ -1789,16 +1793,19 @@ editor (docs-sourced; the one-camera-change-restarts-the-system pain is its issu
 restart-on-camera-change model by decision (2026-11-20), at the detection service's own
 restart.
 
-No response ever carries a stream address or a credential. The configuration format has
-no field for one and none is ever added, in the file or in any API or MCP result
-(issue 32). A camera entry names its source by the camera name alone — the base of the
-restream provider's stream name `<name>_sub` — so a
-configuration that is correct never contains a place an address or password could sit,
-and the read response, the validate body and every tool result share that one shape.
+No response ever carries a stream address or a credential. The served configuration
+view has no field that could hold one and none is ever added to it, in any API or MCP
+result (issue 32): the stream's `host`, `path`, `username` and inline `password` live in
+the camera file only, which no route serves, and no route, log line, error message or
+contract response carries a password or a stream address. A camera entry names its
+source by the camera name alone — the base of the restream provider's stream name
+`<name>_sub` — and the read response, the validate body and every tool result share
+that one shape.
 The detection service dials the sub-stream `rtsp://<restream-address>/<name>_sub` with
 the camera's `name`; the address comes from the service flag `--restream-address
-HOST:PORT`. Where stream addresses live — the delivery layer's own configuration — is
-outside this contract.
+HOST:PORT`. An enabled camera now carries its own `source`, so the restream address
+applies only to a disabled camera's plan. Where stream addresses live — the delivery
+layer's own configuration — is outside this contract.
 
 ## The MCP server administers the detection configuration
 
