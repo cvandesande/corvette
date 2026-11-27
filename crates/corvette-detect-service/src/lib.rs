@@ -464,6 +464,18 @@ fn prepare(
         "config-loaded",
         format!("path={} revision={revision}", options.config.display()),
     );
+    if let Ok(meta) = fs::metadata(&options.config)
+        && corvette_detect::mode_readable_beyond_owner(meta.mode())
+    {
+        log_event(
+            "service",
+            "config-readable",
+            format!(
+                "path={} is accessible to group or others",
+                options.config.display()
+            ),
+        );
+    }
     let plans = match plan_all(&config, options.restream_address.as_deref(), secret_lookup) {
         Ok(plans) => plans,
         Err(reason) => {

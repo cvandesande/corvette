@@ -1,6 +1,10 @@
 use std::cell::RefCell;
 
-use corvette_detect::{StreamAddressError, StreamKind, StreamSource, resolve_stream_url};
+use corvette_detect::{
+    StreamAddressError, StreamKind, StreamSource, mode_readable_beyond_owner, resolve_stream_url,
+};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 
 fn source(username: &str, secret_env: Option<&str>) -> StreamSource {
     StreamSource {
@@ -214,10 +218,114 @@ fn the_refusal_names_camera_kind_and_key() {
             camera: "front".to_owned(),
             kind: StreamKind::Main,
             key: "secret_env",
-            rule: "variable is not set",
+            rule: "variable is not set".to_owned(),
         },
         error
     );
     assert_no_secret(&error.to_string());
     assert_no_secret(&format!("{error:?}"));
+}
+
+fn secret_file_path(tag: &str, bytes: &[u8]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("csrc-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join(format!("secret-{tag}"));
+    std::fs::write(&path, bytes).expect("write secret");
+    path
+}
+
+fn file_stream(path: &Path) -> StreamSource {
+    StreamSource {
+        secret_file: Some(path.display().to_string()),
+        ..source("admin", None)
+    }
+}
+
+fn dials_inline(canary_at_end: &str) -> String {
+    format!("rtsp://admin:{CANARY_ENCODED}{canary_at_end}@cam.example:554/live")
+}
+
+#[test]
+fn inline_password_dials_and_stays_out_of_debug() {
+    let stream = StreamSource {
+        password: Some(CANARY.to_owned()),
+        ..source("admin", None)
+    };
+    let address =
+        resolve_stream_url("front", StreamKind::Main, &stream, |_| None).expect("inline dials");
+    assert_eq!(dials_inline(""), address);
+    assert_no_secret(&format!("{stream:?}"));
+    assert_no_secret(&format!("{stream:#?}"));
+}
+
+#[test]
+fn secret_file_dials_with_one_trailing_newline_trimmed() {
+    let one = secret_file_path("one", format!("{CANARY}\n").as_bytes());
+    let address = resolve_stream_url("front", StreamKind::Main, &file_stream(&one), |_| None)
+        .expect("one newline dials");
+    assert_eq!(dials_inline(""), address);
+    let two = secret_file_path("two", format!("{CANARY}\n\n").as_bytes());
+    let address = resolve_stream_url("front", StreamKind::Main, &file_stream(&two), |_| None)
+        .expect("two newlines keep one");
+    assert_eq!(dials_inline("%0A"), address);
+}
+
+#[test]
+fn absent_secret_file_refuses_naming_camera_stream_and_key() {
+    let missing = std::env::temp_dir().join(format!("csrc-absent-{}", std::process::id()));
+    let error = resolve_stream_url("front", StreamKind::Main, &file_stream(&missing), |_| None)
+        .expect_err("absent file refuses");
+    let shown = error.to_string();
+    assert!(shown.contains("camera front"), "{shown}");
+    assert!(shown.contains("source main"), "{shown}");
+    assert!(shown.contains("secret_file"), "{shown}");
+    assert!(shown.contains(&missing.display().to_string()), "{shown}");
+    assert_no_secret(&shown);
+    assert_no_secret(&format!("{error:?}"));
+}
+
+#[test]
+fn unreadable_secret_file_refuses_without_its_content() {
+    let path = secret_file_path("mode0", CANARY.as_bytes());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let error = resolve_stream_url("front", StreamKind::Main, &file_stream(&path), |_| None)
+        .expect_err("unreadable file refuses");
+    assert!(error.to_string().contains("secret_file"));
+    assert_no_secret(&error.to_string());
+    assert_no_secret(&format!("{error:?}"));
+}
+
+#[test]
+fn empty_secret_file_refuses() {
+    let path = secret_file_path("empty", b"\n");
+    let error = resolve_stream_url("front", StreamKind::Main, &file_stream(&path), |_| None)
+        .expect_err("empty trimmed secret refuses");
+    assert!(error.to_string().contains("secret_file"));
+    assert!(error.to_string().contains("is empty"));
+}
+
+#[test]
+fn group_or_world_readable_modes_warn_and_owner_only_modes_do_not() {
+    let rows = [
+        (0o600_u32, false),
+        (0o640, true),
+        (0o604, true),
+        (0o060, true),
+    ];
+    for (mode, warns) in rows {
+        assert_eq!(warns, mode_readable_beyond_owner(mode), "mode {mode:o}");
+    }
+    for (mode, warns) in [(0o640_u32, true), (0o600, false)] {
+        let path = secret_file_path(&format!("perm{mode:o}"), b"x");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        let observed = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(
+            warns,
+            mode_readable_beyond_owner(observed),
+            "real mode {mode:o}"
+        );
+    }
 }

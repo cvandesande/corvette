@@ -101,6 +101,37 @@ fn camera_with_source(main: Option<StreamSource>, sub: Option<StreamSource>) -> 
     }
 }
 
+#[test]
+fn the_resolved_dial_never_prints_its_secret() {
+    let dir = temp_dir("secret-debug");
+    let on_disk = dir.join("secret");
+    fs::write(&on_disk, CANARY).expect("write secret");
+    let forms = [
+        StreamSource {
+            username: "u".to_owned(),
+            password: Some(CANARY.to_owned()),
+            ..plain_stream("cam.example", "/live")
+        },
+        StreamSource {
+            username: "u".to_owned(),
+            secret_env: Some("CAM_SECRET".to_owned()),
+            ..plain_stream("cam.example", "/live")
+        },
+        StreamSource {
+            username: "u".to_owned(),
+            secret_file: Some(on_disk.display().to_string()),
+            ..plain_stream("cam.example", "/live")
+        },
+    ];
+    for form in &forms {
+        let camera = camera_with_source(Some(form.clone()), None);
+        let address = stream_address(&camera, "", &|_| Some(CANARY.to_owned())).expect("the dial");
+        let shown = format!("{address:?}");
+        assert!(shown.contains("redacted"), "the address debug redacts");
+        assert!(!shown.contains(CANARY), "canary in {shown}");
+    }
+}
+
 fn dialed_url(
     plan: &CameraPlan,
     camera: &CameraConfig,

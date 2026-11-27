@@ -63,7 +63,7 @@ impl fmt::Debug for StreamAddress {
 /// Picks one camera's stream and assembles its address: the source `sub` when present, else the source `main`, else the `rtsp://{restream_address}/{name}_sub` restream form.
 ///
 /// # Errors
-/// An unset or empty `secret_env` variable is refused with text naming camera and key and never a secret value.
+/// A stream secret that cannot be answered is refused with text naming camera, stream and key and never a secret value.
 pub fn stream_address(
     camera: &CameraConfig,
     restream_address: &str,

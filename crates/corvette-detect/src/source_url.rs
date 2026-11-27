@@ -1,6 +1,7 @@
-//! Assembles one camera stream's `rtsp` address from its source table and a secret lookup.
+//! Assembles one camera stream's `rtsp` address from its source table and its named secret.
 
 use std::fmt;
+use std::path::Path;
 
 use crate::config::StreamSource;
 
@@ -34,15 +35,15 @@ pub struct StreamAddressError {
     pub camera: String,
     pub kind: StreamKind,
     pub key: &'static str,
-    pub rule: &'static str,
+    pub rule: String,
 }
 
 impl StreamAddressError {
-    fn secret_refusal(camera: &str, kind: StreamKind, rule: &'static str) -> Self {
+    fn secret_refusal(camera: &str, kind: StreamKind, key: &'static str, rule: String) -> Self {
         Self {
             camera: camera.to_owned(),
             kind,
-            key: "secret_env",
+            key,
             rule,
         }
     }
@@ -61,7 +62,7 @@ impl fmt::Display for StreamAddressError {
 impl std::error::Error for StreamAddressError {}
 
 /// # Errors
-/// `StreamAddressError` when `secret_env` names a variable the lookup cannot answer.
+/// `StreamAddressError` when the stream names a secret that cannot be answered.
 pub fn resolve_stream_url(
     camera: &str,
     kind: StreamKind,
@@ -73,11 +74,11 @@ pub fn resolve_stream_url(
     let has_username = !stream.username.is_empty();
     if has_username || password.is_some() {
         if has_username {
-            address.push_str(&percent_encode(&stream.username));
+            address.push_str(&percent_encode(stream.username.as_bytes()));
         }
         if let Some(secret) = &password {
             address.push(':');
-            address.push_str(&percent_encode(secret));
+            address.push_str(&percent_encode(secret.as_bytes()));
         }
         address.push('@');
     }
@@ -88,35 +89,67 @@ pub fn resolve_stream_url(
     Ok(address)
 }
 
+/// True when the mode bits make the file accessible to group or others.
+#[must_use]
+pub const fn mode_readable_beyond_owner(mode_bits: u32) -> bool {
+    mode_bits & 0o077 != 0
+}
+
 fn resolve_secret(
     stream: &StreamSource,
     camera: &str,
     kind: StreamKind,
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<Option<String>, StreamAddressError> {
-    let Some(variable) = &stream.secret_env else {
-        return Ok(None);
-    };
-    let Some(secret) = lookup(variable) else {
-        return Err(StreamAddressError::secret_refusal(
-            camera,
-            kind,
-            "variable is not set",
-        ));
-    };
-    if secret.is_empty() {
-        return Err(StreamAddressError::secret_refusal(
-            camera,
-            kind,
-            "variable is empty",
-        ));
+    if let Some(password) = &stream.password {
+        return Ok(Some(password.clone()));
     }
-    Ok(Some(secret))
+    if let Some(variable) = &stream.secret_env {
+        let secret = lookup(variable).ok_or_else(|| {
+            StreamAddressError::secret_refusal(
+                camera,
+                kind,
+                "secret_env",
+                "variable is not set".to_owned(),
+            )
+        })?;
+        if secret.is_empty() {
+            return Err(StreamAddressError::secret_refusal(
+                camera,
+                kind,
+                "secret_env",
+                "variable is empty".to_owned(),
+            ));
+        }
+        return Ok(Some(secret));
+    }
+    if let Some(reference) = &stream.secret_file {
+        let secret = read_secret_file(reference).map_err(|rule| {
+            StreamAddressError::secret_refusal(camera, kind, "secret_file", rule)
+        })?;
+        return Ok(Some(secret));
+    }
+    Ok(None)
 }
 
-fn percent_encode(text: &str) -> String {
-    let mut encoded = String::with_capacity(text.len());
-    for byte in text.as_bytes() {
+fn read_secret_file(reference: &str) -> Result<String, String> {
+    let path = Path::new(reference);
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
+    let trimmed = bytes
+        .strip_suffix(b"\n".as_slice())
+        .unwrap_or(bytes.as_slice());
+    let secret = String::from_utf8(trimmed.to_vec())
+        .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
+    if secret.is_empty() {
+        return Err(format!("{} is empty", path.display()));
+    }
+    Ok(secret)
+}
+
+fn percent_encode(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len());
+    for byte in bytes {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
                 encoded.push(char::from(*byte));

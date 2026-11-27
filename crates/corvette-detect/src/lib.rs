@@ -89,7 +89,9 @@ pub use service_socket::{
 };
 pub use shared_link::{LinkTimings, SharedInfer, SharedLink};
 pub use source::{FrameSource, STREAM_QUEUE_CAPACITY, SourceError};
-pub use source_url::{StreamAddressError, StreamKind, resolve_stream_url};
+pub use source_url::{
+    StreamAddressError, StreamKind, mode_readable_beyond_owner, resolve_stream_url,
+};
 pub use supervised::{Status, Supervised};
 pub use track_events::{
     EventFeed, EventStream, TRACK_EVENTS_ACCEPT_BACKOFF, TRACK_EVENTS_MAX_SUBSCRIBERS,
