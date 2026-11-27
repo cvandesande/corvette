@@ -1437,3 +1437,65 @@ fn a_dropped_stop_sender_keeps_the_library_call_serving() {
     assert_eq!(try_get(&socket, STATUS).map(|found| found.0), Some(200));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dial_only_starts_the_service_without_spawning_a_worker_child() {
+    let dir = temp_dir("dial-only");
+    write_labels(&dir);
+    let config_text = format!(
+        "worker_socket = \"{w}\"\nlabels = \"{l}\"\ndeadline_ms = 5000\n\n[[cameras]]\nname = \"front\"\nenabled = false\nwidth = 640\nheight = 480\nfps = 5\n",
+        w = dir.join("worker.sock").display(),
+        l = dir.join("labels.txt").display(),
+    );
+    fs::write(dir.join("config.toml"), config_text).unwrap();
+    let ffmpeg = executable(&dir, "fake-ffmpeg", "#!/bin/sh\nexec sleep 5\n");
+    let socket = dir.join("service.sock");
+    let ipc_socket = dir.join("ipc").join("ipc.sock");
+    let args: Vec<std::ffi::OsString> = [
+        "--config".to_owned(),
+        dir.join("config.toml").display().to_string(),
+        "--socket".to_owned(),
+        socket.display().to_string(),
+        "--ipc-socket".to_owned(),
+        ipc_socket.display().to_string(),
+        "--ffmpeg".to_owned(),
+        ffmpeg.display().to_string(),
+        "--restream-address".to_owned(),
+        "127.0.0.1:8554".to_owned(),
+        "--dial-only".to_owned(),
+        "--stop-timeout-ms".to_owned(),
+        "2000".to_owned(),
+    ]
+    .iter()
+    .map(std::ffi::OsString::from)
+    .collect();
+    let (trigger, stop) = tokio::sync::watch::channel(false);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let runner = std::thread::spawn(move || {
+        let code = run_until(&args, None, None, |_name| None, stop);
+        let _ = done_tx.send(code);
+    });
+    let _guard = StopGuard {
+        trigger: trigger.clone(),
+        runner: Some(runner),
+    };
+    wait_until("the service socket", || socket.exists());
+    // No --worker launch is possible beside --dial-only (the parser refuses it), so serving here already proves no worker was spawned.
+    let (served, _) =
+        try_get(&socket, STATUS).expect("the status socket answers while dial-only serves");
+    assert_eq!(served, 200);
+    trigger.send(true).unwrap();
+    let code = done_rx
+        .recv_timeout(Duration::from_secs(7))
+        .expect("the library call returned after the handle");
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(
+        !socket.exists(),
+        "the stop drain unlinked the status socket"
+    );
+    assert!(
+        !ipc_socket.exists(),
+        "the stop drain unlinked the ipc socket"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

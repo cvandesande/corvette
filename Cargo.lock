@@ -400,6 +400,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "corvette-nvr"
+version = "0.1.0"
+dependencies = [
+ "corvette-api-server",
+ "corvette-detect-service",
+ "corvette-media-bridge",
+ "libc",
+ "tokio",
+]
+
+[[package]]
 name = "corvette-rtsp-client"
 version = "0.1.0"
 dependencies = [

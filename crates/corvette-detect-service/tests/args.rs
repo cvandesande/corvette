@@ -54,11 +54,12 @@ fn full_command_line_parses_with_defaults() {
     assert_eq!(opts.socket.to_str(), Some("/s.sock"));
     assert_eq!(opts.ffmpeg.to_str(), Some("/bin/ffmpeg"));
     assert_eq!(opts.restream_address.as_deref(), Some("cam:8554"));
-    assert_eq!(opts.worker.program.to_str(), Some("/bin/worker"));
-    assert_eq!(opts.worker.param.to_str(), Some("/w.param"));
-    assert_eq!(opts.worker.bin.to_str(), Some("/w.bin"));
-    assert_eq!(opts.worker.max_deadline_ms, 5000);
-    assert_eq!(opts.worker.device, None);
+    let worker = opts.worker.expect("a worker launch");
+    assert_eq!(worker.program.to_str(), Some("/bin/worker"));
+    assert_eq!(worker.param.to_str(), Some("/w.param"));
+    assert_eq!(worker.bin.to_str(), Some("/w.bin"));
+    assert_eq!(worker.max_deadline_ms, 5000);
+    assert_eq!(worker.device, None);
     assert_eq!(opts.frame_timeout, Duration::from_secs(10));
 }
 
@@ -78,7 +79,10 @@ fn optional_flags_are_kept() {
         ),
         None,
     );
-    assert_eq!(opts.worker.device.as_deref(), Some("gpu:0"));
+    assert_eq!(
+        opts.worker.expect("a worker launch").device.as_deref(),
+        Some("gpu:0")
+    );
     assert_eq!(opts.frame_timeout, Duration::from_millis(250));
 }
 
@@ -531,4 +535,75 @@ fn relative_ipc_socket_environment_names_it_as_usage_error() {
 fn absolute_socket_environment_is_accepted() {
     let opts = options(&base(), Some("/env.sock"));
     assert_eq!(opts.socket, PathBuf::from("/env.sock"));
+}
+
+#[test]
+fn dial_only_without_worker_flags_leaves_no_launch() {
+    let opts = options(
+        &[
+            "--config",
+            "/c.toml",
+            "--socket",
+            "/s.sock",
+            "--ffmpeg",
+            "/bin/ffmpeg",
+            "--restream-address",
+            "cam:8554",
+            "--dial-only",
+        ],
+        None,
+    );
+    assert!(opts.dial_only, "the flag is reported back");
+    assert!(opts.worker.is_none(), "no worker launch without the flags");
+}
+
+#[test]
+fn worker_launch_flags_with_dial_only_are_refused() {
+    assert_eq!(
+        refused(&with(&base(), &["--socket", "/s.sock", "--dial-only"])),
+        "worker launch flags are not allowed with --dial-only"
+    );
+}
+
+#[test]
+fn worker_device_with_dial_only_is_refused() {
+    assert_eq!(
+        refused(&[
+            "--config",
+            "/c.toml",
+            "--socket",
+            "/s.sock",
+            "--ffmpeg",
+            "/bin/ffmpeg",
+            "--dial-only",
+            "--worker-device",
+            "gpu:0",
+        ]),
+        "worker launch flags are not allowed with --dial-only"
+    );
+}
+
+#[test]
+fn dial_only_given_twice_is_usage_error() {
+    assert_eq!(
+        refused(&[
+            "--config",
+            "/c.toml",
+            "--socket",
+            "/s.sock",
+            "--ffmpeg",
+            "/bin/ffmpeg",
+            "--dial-only",
+            "--dial-only",
+        ]),
+        "flag --dial-only given twice"
+    );
+}
+
+#[test]
+fn dial_only_with_probe_is_usage_error() {
+    assert_eq!(
+        refused(&["--probe", "--dial-only"]),
+        "flag --dial-only is not allowed with --probe"
+    );
 }

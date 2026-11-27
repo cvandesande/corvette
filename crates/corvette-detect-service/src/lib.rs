@@ -29,9 +29,11 @@ usage: corvette-detect-service --config PATH --ffmpeg PROGRAM
            --worker-max-deadline-ms N
            [--socket PATH] [--ipc-socket PATH] [--track-events-socket PATH]
            [--restream-address HOST:PORT] [--worker-device VALUE]
-           [--frame-timeout-ms N] [--stop-timeout-ms N]
+           [--frame-timeout-ms N] [--stop-timeout-ms N] [--dial-only]
        corvette-detect-service --probe [--socket PATH]
        --ipc-socket defaults to /run/corvette-detect/ipc/ipc.sock
+       --dial-only dials the existing worker socket and never spawns a worker;
+           it then needs no --worker, --worker-param, --worker-bin or --worker-max-deadline-ms
        corvette-detect-service --help
        --restream-address is required when any camera has no source table
 exit codes:
@@ -71,9 +73,10 @@ pub struct Options {
     pub track_events_socket: Option<PathBuf>,
     pub ffmpeg: PathBuf,
     pub restream_address: Option<String>,
-    pub worker: WorkerLaunch,
+    pub worker: Option<WorkerLaunch>,
     pub frame_timeout: Duration,
     pub stop_timeout: Duration,
+    pub dial_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +103,7 @@ struct FlagSlots {
     worker_device: Option<String>,
     frame_timeout_ms: Option<u64>,
     stop_timeout_ms: Option<u64>,
+    dial_only: bool,
 }
 
 impl FlagSlots {
@@ -114,6 +118,7 @@ impl FlagSlots {
             self.ffmpeg.as_ref().map(|_| "ffmpeg"),
             self.restream_address.as_ref().map(|_| "restream-address"),
             self.worker.as_ref().map(|_| "worker"),
+            self.dial_only.then_some("dial-only"),
             self.worker_param.as_ref().map(|_| "worker-param"),
             self.worker_bin.as_ref().map(|_| "worker-bin"),
             self.worker_max_deadline_ms
@@ -152,6 +157,14 @@ pub fn parse(
                     return Err("flag --probe given twice".to_string());
                 }
                 saw_probe = true;
+                index += 1;
+                continue;
+            }
+            "--dial-only" => {
+                if slots.dial_only {
+                    return Err("flag --dial-only given twice".to_string());
+                }
+                slots.dial_only = true;
                 index += 1;
                 continue;
             }
@@ -231,14 +244,26 @@ fn serve_options(
         track_events_socket: slots.track_events_socket,
         ffmpeg: take_path(slots.ffmpeg, "ffmpeg")?,
         restream_address: slots.restream_address,
-        worker: WorkerLaunch {
-            program: take_path(slots.worker, "worker")?,
-            param: take_path(slots.worker_param, "worker-param")?,
-            bin: take_path(slots.worker_bin, "worker-bin")?,
-            max_deadline_ms: slots
-                .worker_max_deadline_ms
-                .ok_or("missing required flag --worker-max-deadline-ms")?,
-            device: slots.worker_device,
+        worker: if slots.dial_only {
+            if slots.worker.is_some()
+                || slots.worker_param.is_some()
+                || slots.worker_bin.is_some()
+                || slots.worker_max_deadline_ms.is_some()
+                || slots.worker_device.is_some()
+            {
+                return Err("worker launch flags are not allowed with --dial-only".to_string());
+            }
+            None
+        } else {
+            Some(WorkerLaunch {
+                program: take_path(slots.worker, "worker")?,
+                param: take_path(slots.worker_param, "worker-param")?,
+                bin: take_path(slots.worker_bin, "worker-bin")?,
+                max_deadline_ms: slots
+                    .worker_max_deadline_ms
+                    .ok_or("missing required flag --worker-max-deadline-ms")?,
+                device: slots.worker_device,
+            })
         },
         frame_timeout: Duration::from_millis(
             slots.frame_timeout_ms.unwrap_or(DEFAULT_FRAME_TIMEOUT_MS),
@@ -246,6 +271,7 @@ fn serve_options(
         stop_timeout: Duration::from_millis(
             slots.stop_timeout_ms.unwrap_or(DEFAULT_STOP_TIMEOUT_MS),
         ),
+        dial_only: slots.dial_only,
     })
 }
 
@@ -475,25 +501,29 @@ fn serve_with_stop(
         },
         StopRequest::Handle(receiver) => StopWatcher::Handle(receiver.clone()),
     };
-    let worker = Supervised::spawn(
-        "worker".to_owned(),
-        DEFAULT_POLICY,
-        worker_command(&options.worker, &config.worker_socket),
-        |_child| {},
-    );
+    let worker = options.worker.as_ref().map(|launch| {
+        Supervised::spawn(
+            "worker".to_owned(),
+            DEFAULT_POLICY,
+            worker_command(launch, &config.worker_socket),
+            |_child| {},
+        )
+    });
     let link = SharedLink::new(WorkerLink::new(
         config.worker_socket.clone(),
         config.deadline,
         DEFAULT_POLICY,
     ));
     let startups = camera_startups(config, options, plans, &link);
-    let state = Arc::new(
-        ServiceState::new(Vec::new())
-            .with_cameras(startups)
-            .with_worker(worker.subscribe())
-            .with_config_path(options.config.clone())
-            .with_stop_timeout(options.stop_timeout),
-    );
+    let state = ServiceState::new(Vec::new())
+        .with_cameras(startups)
+        .with_config_path(options.config.clone())
+        .with_stop_timeout(options.stop_timeout);
+    let state = match &worker {
+        Some(handle) => state.with_worker(handle.subscribe()),
+        None => state,
+    };
+    let state = Arc::new(state);
     if start_enabled(&state, config, options.stop_timeout).is_err() {
         return ExitCode::from(EXIT_STARTUP);
     }

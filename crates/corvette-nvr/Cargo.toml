@@ -1,0 +1,19 @@
+[package]
+name = "corvette-nvr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "One process running the API server, the media bridge and the detection service to one ordered drain"
+
+[dependencies]
+corvette-api-server = { path = "../corvette-api-server" }
+corvette-detect-service = { path = "../corvette-detect-service" }
+corvette-media-bridge = { path = "../corvette-media-bridge" }
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+libc = "0.2.189" # sending SIGTERM to the process under test
+
+[lints]
+workspace = true

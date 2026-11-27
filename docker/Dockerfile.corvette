@@ -40,7 +40,8 @@ RUN cargo build --release --locked \
         --bin corvette-api-server \
         --bin corvette-media-bridge \
         --bin corvette-detect-service \
-        --bin corvette-detect-worker
+        --bin corvette-detect-worker \
+        --bin corvette-nvr
 
 FROM rust-builder AS tools-build
 RUN cargo build --release --locked --bin corvette-detect-tools
@@ -61,6 +62,7 @@ COPY --from=rust-builder /src/target/release/corvette-api-server /usr/local/bin/
 COPY --from=rust-builder /src/target/release/corvette-media-bridge /usr/local/bin/corvette-media-bridge
 COPY --from=rust-builder /src/target/release/corvette-detect-service /usr/local/bin/corvette-detect-service
 COPY --from=rust-builder /src/target/release/corvette-detect-worker /usr/local/bin/corvette-detect-worker
+COPY --from=rust-builder /src/target/release/corvette-nvr /usr/local/bin/corvette-nvr
 # No run path to libncnn.so.1 is baked in, so LD_LIBRARY_PATH is how the loader finds it (docker/Dockerfile.detect); CMD [] drops the base image's bash default so a container without a command: fails in the runtime instead of opening a shell (docker/Dockerfile.detect-worker layout check).
 ENV LD_LIBRARY_PATH=/opt/ncnn/lib
 USER 65532:65532
