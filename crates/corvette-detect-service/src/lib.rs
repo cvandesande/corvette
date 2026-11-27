@@ -21,6 +21,7 @@ use corvette_detect::{
 use tokio::process::Command;
 use tokio::runtime::Runtime;
 use tokio::signal::unix::{Signal, SignalKind};
+use tokio::sync::watch;
 
 const USAGE: &str = "\
 usage: corvette-detect-service --config PATH --ffmpeg PROGRAM
@@ -383,20 +384,52 @@ pub fn run(
     env_ipc_socket: Option<&OsStr>,
     secret_lookup: impl Fn(&str) -> Option<String>,
 ) -> ExitCode {
+    let (options, config, plans) = match prepare(args, env_socket, env_ipc_socket, &secret_lookup) {
+        Err(code) => return code,
+        Ok(ready) => ready,
+    };
+    serve_with_stop(&options, &config, plans, &StopRequest::Signals)
+}
+
+/// Runs the same startup, drain and exit codes as [`run`], stopping when `stop` flips to true instead of on a signal, on a current-thread runtime built on the caller's thread.
+#[must_use]
+pub fn run_until(
+    args: &[OsString],
+    env_socket: Option<&OsStr>,
+    env_ipc_socket: Option<&OsStr>,
+    secret_lookup: impl Fn(&str) -> Option<String>,
+    stop: watch::Receiver<bool>,
+) -> ExitCode {
+    let (options, config, plans) = match prepare(args, env_socket, env_ipc_socket, &secret_lookup) {
+        Err(code) => return code,
+        Ok(ready) => ready,
+    };
+    serve_with_stop(&options, &config, plans, &StopRequest::Handle(stop))
+}
+
+type Prepared = (Box<Options>, Config, Vec<(CameraPlan, StreamAddress)>);
+
+/// Parse, config read and camera plans; the `Err` arm carries the exit code for an immediate return: usage error, help, probe or startup failure.
+fn prepare(
+    args: &[OsString],
+    env_socket: Option<&OsStr>,
+    env_ipc_socket: Option<&OsStr>,
+    secret_lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Prepared, ExitCode> {
     let options = match parse(args, env_socket, env_ipc_socket) {
-        Err(message) => return usage_error(&message),
+        Err(message) => return Err(usage_error(&message)),
         Ok(Invocation::Help) => {
             let _ = std::io::stdout().write_all(USAGE.as_bytes());
-            return ExitCode::SUCCESS;
+            return Err(ExitCode::SUCCESS);
         }
-        Ok(Invocation::Probe { socket }) => return run_probe(&socket),
+        Ok(Invocation::Probe { socket }) => return Err(run_probe(&socket)),
         Ok(Invocation::Serve(options)) => options,
     };
     let (config, bytes) = match read_config(&options.config) {
         Ok(loaded) => loaded,
         Err(reason) => {
             log_event("service", "config-failed", &reason);
-            return ExitCode::from(EXIT_STARTUP);
+            return Err(ExitCode::from(EXIT_STARTUP));
         }
     };
     let revision = revision(&bytes);
@@ -405,13 +438,22 @@ pub fn run(
         "config-loaded",
         format!("path={} revision={revision}", options.config.display()),
     );
-    let plans = match plan_all(&config, options.restream_address.as_deref(), &secret_lookup) {
+    let plans = match plan_all(&config, options.restream_address.as_deref(), secret_lookup) {
         Ok(plans) => plans,
         Err(reason) => {
             log_event("service", "camera-plan-failed", reason);
-            return ExitCode::from(EXIT_STARTUP);
+            return Err(ExitCode::from(EXIT_STARTUP));
         }
     };
+    Ok((options, config, plans))
+}
+
+fn serve_with_stop(
+    options: &Options,
+    config: &Config,
+    plans: Vec<(CameraPlan, StreamAddress)>,
+    stop: &StopRequest,
+) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -423,12 +465,15 @@ pub fn run(
         }
     };
     let entered = runtime.enter();
-    let (mut terminate, mut interrupt) = match install_signals() {
-        Ok(streams) => streams,
-        Err(reason) => {
-            log_event("service", "signal-failed", reason);
-            return ExitCode::from(EXIT_STARTUP);
-        }
+    let watcher = match stop {
+        StopRequest::Signals => match install_signals() {
+            Ok((terminate, interrupt)) => StopWatcher::Signals(terminate, interrupt),
+            Err(reason) => {
+                log_event("service", "signal-failed", reason);
+                return ExitCode::from(EXIT_STARTUP);
+            }
+        },
+        StopRequest::Handle(receiver) => StopWatcher::Handle(receiver.clone()),
     };
     let worker = Supervised::spawn(
         "worker".to_owned(),
@@ -441,7 +486,7 @@ pub fn run(
         config.deadline,
         DEFAULT_POLICY,
     ));
-    let startups = camera_startups(&config, &options, plans, &link);
+    let startups = camera_startups(config, options, plans, &link);
     let state = Arc::new(
         ServiceState::new(Vec::new())
             .with_cameras(startups)
@@ -449,23 +494,18 @@ pub fn run(
             .with_config_path(options.config.clone())
             .with_stop_timeout(options.stop_timeout),
     );
-    if start_enabled(&state, &config, options.stop_timeout).is_err() {
+    if start_enabled(&state, config, options.stop_timeout).is_err() {
         return ExitCode::from(EXIT_STARTUP);
     }
     let toggles = state.toggles();
-    let listener = match bind_all(&runtime, &options, &state, &toggles) {
+    let listener = match bind_all(&runtime, options, &state, &toggles) {
         Ok(listener) => listener,
         Err((event, reason)) => {
             log_event("service", event, reason);
             return ExitCode::from(EXIT_STARTUP);
         }
     };
-    match runtime.block_on(serve_or_signal(
-        listener,
-        state,
-        &mut terminate,
-        &mut interrupt,
-    )) {
+    match runtime.block_on(serve_or_stop(listener, state, watcher)) {
         Ended::Served(Ok(())) => ExitCode::SUCCESS,
         Ended::Served(Err(error)) => {
             log_event("service", "serve-ended", error);
@@ -473,7 +513,7 @@ pub fn run(
         }
         Ended::Signaled(name) => {
             log_event("service", "shutdown-signal", format!("signal={name}"));
-            remove_all_sockets(&options);
+            remove_all_sockets(options);
             runtime.block_on(toggles.close(options.stop_timeout));
             // The worker guard's drop kills its child, so the runtime must outlive the guard.
             drop(entered);
@@ -531,17 +571,40 @@ enum Ended {
     Signaled(&'static str),
 }
 
-/// Ends when `serve` returns or a first `SIGTERM` or `SIGINT` arrives; a signal branch dropping the serve future also drops the listener.
-async fn serve_or_signal(
+enum StopRequest {
+    Signals,
+    Handle(watch::Receiver<bool>),
+}
+
+enum StopWatcher {
+    Signals(Signal, Signal),
+    Handle(watch::Receiver<bool>),
+}
+
+/// Ends when `serve` returns or the stop source fires: a first `SIGTERM`, a first `SIGINT`, or a handle flip; the stop branch dropping the serve future also drops the listener.
+async fn serve_or_stop(
     listener: tokio::net::UnixListener,
     state: Arc<ServiceState>,
-    terminate: &mut Signal,
-    interrupt: &mut Signal,
+    watcher: StopWatcher,
 ) -> Ended {
-    tokio::select! {
-        served = serve(listener, state, None, None) => Ended::Served(served),
-        Some(()) = terminate.recv() => Ended::Signaled("SIGTERM"),
-        Some(()) = interrupt.recv() => Ended::Signaled("SIGINT"),
+    match watcher {
+        StopWatcher::Signals(mut terminate, mut interrupt) => tokio::select! {
+            served = serve(listener, state, None, None) => Ended::Served(served),
+            Some(()) = terminate.recv() => Ended::Signaled("SIGTERM"),
+            Some(()) = interrupt.recv() => Ended::Signaled("SIGINT"),
+        },
+        StopWatcher::Handle(mut receiver) => tokio::select! {
+            served = serve(listener, state, None, None) => Ended::Served(served),
+            () = wait_for_handle(&mut receiver) => Ended::Signaled("stop-handle"),
+        },
+    }
+}
+
+async fn wait_for_handle(receiver: &mut watch::Receiver<bool>) {
+    while !*receiver.borrow() {
+        if receiver.changed().await.is_err() {
+            std::future::pending::<()>().await; // sender gone: no stop can arrive; keep serving
+        }
     }
 }
 

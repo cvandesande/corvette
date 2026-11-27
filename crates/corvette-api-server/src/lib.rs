@@ -228,6 +228,7 @@ impl ApiServer {
         &self.socket_path
     }
 
+    /// Serves connections on the bound socket until `shutdown` resolves, then drops the listener and unlinks the socket path.
     pub async fn serve_until(self, shutdown: impl Future<Output = ()> + Send) {
         let Self {
             listener,
@@ -271,21 +272,6 @@ impl ApiServer {
         }
         drop(listener);
         let _ = std::fs::remove_file(&socket_path);
-    }
-}
-
-pub async fn shutdown_signal() {
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(mut terminate) => {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = terminate.recv() => {}
-            }
-        }
-        Err(_) => {
-            // No SIGTERM on this platform: stop on Ctrl-C alone.
-            let _ = tokio::signal::ctrl_c().await;
-        }
     }
 }
 

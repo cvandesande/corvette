@@ -1,9 +1,10 @@
+use corvette_detect_service::run_until;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ fn write_labels(dir: &Path) {
 
 fn write_config(dir: &Path) {
     let text = format!(
-        "worker_socket = \"{w}\"\nlabels = \"{l}\"\ndeadline_ms = 5000\n\n[[cameras]]\nname = \"front\"\nwidth = 640\nheight = 480\nfps = 5\n",
+        "worker_socket = \"{w}\"\nlabels = \"{l}\"\ndeadline_ms = 5000\n\n[[cameras]]\nname = \"front\"\nwidth = 640\nheight = 480\nfps = 5\n\n[cameras.source.main]\nhost = \"127.0.0.1\"\n",
         w = dir.join("worker.sock").display(),
         l = dir.join("labels.txt").display(),
     );
@@ -683,23 +684,27 @@ fn a_source_camera_starts_without_the_restream_flag_and_dials_its_sub_stream() {
 }
 
 #[test]
-fn a_camera_without_a_source_and_no_restream_flag_refuses_startup() {
-    let dir = temp_dir("no-restream");
+fn an_enabled_camera_without_a_source_refuses_startup() {
+    let dir = temp_dir("no-source");
     write_labels(&dir);
-    write_config(&dir);
+    // Deliberately no source table: the loader refuses an enabled camera without one.
+    fs::write(
+        dir.join("config.toml"),
+        format!(
+            "worker_socket = \"{w}\"\nlabels = \"{l}\"\ndeadline_ms = 5000\n\n[[cameras]]\nname = \"front\"\nwidth = 640\nheight = 480\nfps = 5\n",
+            w = dir.join("worker.sock").display(),
+            l = dir.join("labels.txt").display(),
+        ),
+    )
+    .unwrap();
     let worker = executable(&dir, "fake-worker", "#!/bin/sh\nexit 0\n");
     let mut command = service_command_without_restream(&dir, &worker, Path::new("/bin/true"));
     command.stderr(Stdio::piped());
     let output = command.output().unwrap();
     assert_eq!(output.status.code(), Some(3));
     let shown = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert!(shown.contains("camera-plan-failed"), "{shown}");
-    assert!(
-        shown.contains(
-            "camera=front: --restream-address is required for a camera without a source table"
-        ),
-        "{shown}"
-    );
+    assert!(shown.contains("config-failed"), "{shown}");
+    assert!(shown.contains("camera front: source: missing"), "{shown}");
     assert!(!dir.join("service.sock").exists());
 }
 
@@ -1228,4 +1233,207 @@ fn the_seventeenth_events_stream_gets_503_and_a_closed_write_half_frees_its_slot
         thread::sleep(Duration::from_millis(50));
     }
     assert!(freed, "the closed stream's slot was never freed");
+}
+
+struct StopGuard {
+    trigger: tokio::sync::watch::Sender<bool>,
+    runner: Option<thread::JoinHandle<()>>,
+}
+
+// Covers a failed assertion before the trigger: the library call's own drain stops the worker and cameras.
+// The join is bounded so a regression that ignores the handle fails the test instead of hanging the run.
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        let _ = self.trigger.send(true);
+        let Some(runner) = self.runner.take() else {
+            return;
+        };
+        let end = Instant::now() + Duration::from_secs(2);
+        while !runner.is_finished() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if runner.is_finished() {
+            let _ = runner.join();
+        }
+    }
+}
+
+#[test]
+fn a_stop_handle_ends_the_library_call_and_unlinks_both_sockets() {
+    let dir = temp_dir("stop-handle");
+    write_labels(&dir);
+    // No camera started: the stop being proven here is the handle, not a camera drain.
+    let config_text = format!(
+        "worker_socket = \"{w}\"\nlabels = \"{l}\"\ndeadline_ms = 5000\n\n[[cameras]]\nname = \"front\"\nenabled = false\nwidth = 640\nheight = 480\nfps = 5\n",
+        w = dir.join("worker.sock").display(),
+        l = dir.join("labels.txt").display(),
+    );
+    fs::write(dir.join("config.toml"), config_text).unwrap();
+    let worker = executable(&dir, "fake-worker", "#!/bin/sh\nexit 0\n");
+    let ffmpeg = executable(&dir, "fake-ffmpeg", "#!/bin/sh\nexec sleep 5\n");
+    let socket = dir.join("service.sock");
+    let ipc_socket = dir.join("ipc").join("ipc.sock");
+    let args: Vec<std::ffi::OsString> = [
+        "--config".to_owned(),
+        dir.join("config.toml").display().to_string(),
+        "--socket".to_owned(),
+        socket.display().to_string(),
+        "--ipc-socket".to_owned(),
+        ipc_socket.display().to_string(),
+        "--ffmpeg".to_owned(),
+        ffmpeg.display().to_string(),
+        "--restream-address".to_owned(),
+        "127.0.0.1:8554".to_owned(),
+        "--worker".to_owned(),
+        worker.display().to_string(),
+        "--worker-param".to_owned(),
+        dir.join("param").display().to_string(),
+        "--worker-bin".to_owned(),
+        dir.join("bin").display().to_string(),
+        "--worker-max-deadline-ms".to_owned(),
+        "5000".to_owned(),
+        "--stop-timeout-ms".to_owned(),
+        "2000".to_owned(),
+    ]
+    .iter()
+    .map(std::ffi::OsString::from)
+    .collect();
+    let (trigger, stop) = tokio::sync::watch::channel(false);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let runner = std::thread::spawn(move || {
+        let code = run_until(&args, None, None, |_name| None, stop);
+        let _ = done_tx.send(code);
+    });
+    let _guard = StopGuard {
+        trigger: trigger.clone(),
+        runner: Some(runner),
+    };
+    wait_until("the service socket", || socket.exists());
+    trigger.send(true).unwrap();
+    let code = done_rx
+        .recv_timeout(Duration::from_secs(7))
+        .expect("the library call returned after the handle");
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(
+        !socket.exists(),
+        "the stop drain unlinked the status socket"
+    );
+    assert!(
+        !ipc_socket.exists(),
+        "the stop drain unlinked the ipc socket"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn stop_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, Vec<std::ffi::OsString>) {
+    let dir = temp_dir(tag);
+    write_labels(&dir);
+    let config_text = format!(
+        "worker_socket = \"{w}\"\nlabels = \"{l}\"\ndeadline_ms = 5000\n\n[[cameras]]\nname = \"front\"\nenabled = false\nwidth = 640\nheight = 480\nfps = 5\n",
+        w = dir.join("worker.sock").display(),
+        l = dir.join("labels.txt").display(),
+    );
+    fs::write(dir.join("config.toml"), config_text).unwrap();
+    let worker = executable(&dir, "fake-worker", "#!/bin/sh\nexit 0\n");
+    let ffmpeg = executable(&dir, "fake-ffmpeg", "#!/bin/sh\nexec sleep 5\n");
+    let socket = dir.join("service.sock");
+    let ipc_socket = dir.join("ipc").join("ipc.sock");
+    let args: Vec<std::ffi::OsString> = [
+        "--config".to_owned(),
+        dir.join("config.toml").display().to_string(),
+        "--socket".to_owned(),
+        socket.display().to_string(),
+        "--ipc-socket".to_owned(),
+        ipc_socket.display().to_string(),
+        "--ffmpeg".to_owned(),
+        ffmpeg.display().to_string(),
+        "--restream-address".to_owned(),
+        "127.0.0.1:8554".to_owned(),
+        "--worker".to_owned(),
+        worker.display().to_string(),
+        "--worker-param".to_owned(),
+        dir.join("param").display().to_string(),
+        "--worker-bin".to_owned(),
+        dir.join("bin").display().to_string(),
+        "--worker-max-deadline-ms".to_owned(),
+        "5000".to_owned(),
+        "--stop-timeout-ms".to_owned(),
+        "2000".to_owned(),
+    ]
+    .iter()
+    .map(std::ffi::OsString::from)
+    .collect();
+    (dir, socket, ipc_socket, args)
+}
+
+#[test]
+fn a_disabled_camera_without_a_source_still_refuses_without_the_restream_flag() {
+    let dir = temp_dir("no-restream-disabled");
+    write_labels(&dir);
+    // The loader lets a disabled camera omit its source, so the refusal here is the plan stage's.
+    let config_text = format!(
+        "worker_socket = \"{w}\"\nlabels = \"{l}\"\ndeadline_ms = 5000\n\n[[cameras]]\nname = \"front\"\nenabled = false\nwidth = 640\nheight = 480\nfps = 5\n",
+        w = dir.join("worker.sock").display(),
+        l = dir.join("labels.txt").display(),
+    );
+    fs::write(dir.join("config.toml"), config_text).unwrap();
+    let worker = executable(&dir, "fake-worker", "#!/bin/sh\nexit 0\n");
+    let mut command = service_command_without_restream(&dir, &worker, Path::new("/bin/true"));
+    command.stderr(Stdio::piped());
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let shown = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(shown.contains("camera-plan-failed"), "{shown}");
+    assert!(
+        shown.contains(
+            "camera=front: --restream-address is required for a camera without a source table"
+        ),
+        "{shown}"
+    );
+    assert!(!dir.join("service.sock").exists());
+}
+
+#[test]
+fn a_stop_handle_already_triggered_ends_the_library_call_at_once() {
+    let (dir, socket, ipc_socket, args) = stop_fixture("stop-armed");
+    let (trigger, stop) = tokio::sync::watch::channel(false);
+    trigger.send(true).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let runner = std::thread::spawn(move || {
+        let code = run_until(&args, None, None, |_name| None, stop);
+        let _ = done_tx.send(code);
+    });
+    let code = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the library call returned with the handle already triggered");
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(
+        !socket.exists(),
+        "the armed stop drain unlinked the status socket"
+    );
+    assert!(
+        !ipc_socket.exists(),
+        "the armed stop drain unlinked the ipc socket"
+    );
+    let _ = runner.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_dropped_stop_sender_keeps_the_library_call_serving() {
+    let (dir, socket, _ipc_socket, args) = stop_fixture("stop-gone");
+    let (trigger, stop) = tokio::sync::watch::channel(false);
+    drop(trigger);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let code = run_until(&args, None, None, |_name| None, stop);
+        let _ = done_tx.send(code);
+    });
+    wait_until("the service socket", || socket.exists());
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(3)).is_err(),
+        "a dropped stop sender must not end the serve loop"
+    );
+    assert_eq!(try_get(&socket, STATUS).map(|found| found.0), Some(200));
+    let _ = fs::remove_dir_all(&dir);
 }

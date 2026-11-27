@@ -10,7 +10,7 @@ use corvette_api_server::config::{
 use corvette_api_server::database::{DB_PATH_ENV, DEFAULT_DB_PATH};
 use corvette_api_server::detection::DETECTION_SOCKET_ENV;
 use corvette_api_server::recordings::{DEFAULT_INDEX_PATH, INDEX_PATH_ENV};
-use corvette_api_server::{ApiServer, CONNECTION_TIMEOUT, SOCKET_PATH_ENV, shutdown_signal};
+use corvette_api_server::{ApiServer, CONNECTION_TIMEOUT, SOCKET_PATH_ENV};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -62,4 +62,19 @@ async fn main() -> std::process::ExitCode {
 
     server.serve_until(shutdown_signal()).await;
     std::process::ExitCode::SUCCESS
+}
+
+async fn shutdown_signal() {
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut terminate) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+        }
+        Err(_) => {
+            // No SIGTERM on this platform: stop on Ctrl-C alone.
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
 }
