@@ -26,11 +26,14 @@ name = "front"
 width = 640
 height = 480
 fps = 5
+
+[cameras.source.main]
+host = "cam.test"
 "#;
 
 const PROPOSED_SAME: &str = r#"{"worker_socket":"/run/detect.sock","labels":"/run/labels.txt","deadline_ms":5000,"cameras":[{"name":"front","width":640,"height":480,"fps":5,"confirm_threshold":0.7}]}"#;
 
-const COMMENTED: &str = "# kept-top\nworker_socket = \"/run/detect.sock\"\nlabels = \"/run/labels.txt\"\ndeadline_ms = 5000\n\n[[cameras]]\n# kept-camera\nname = \"front\"\nwidth = 640\nheight = 480\nfps = 5\n";
+const COMMENTED: &str = "# kept-top\nworker_socket = \"/run/detect.sock\"\nlabels = \"/run/labels.txt\"\ndeadline_ms = 5000\n\n[[cameras]]\n# kept-camera\nname = \"front\"\nwidth = 640\nheight = 480\nfps = 5\n\n[cameras.source.main]\nhost = \"cam.test\"\n";
 
 fn put_request(body: &[u8], user: Option<&str>, if_match: Option<&str>) -> Vec<u8> {
     let user_line = user.map_or_else(String::new, |user| format!("Remote-User: {user}\r\n"));
@@ -887,13 +890,12 @@ async fn apply_of_a_body_carrying_a_source_is_refused_and_writes_nothing() {
 
 #[tokio::test]
 async fn get_config_never_serves_a_source_the_saved_file_carries() {
-    let saved = format!("{SAVED}\n[cameras.source.main]\nhost = \"cam.example\"\n");
-    let path = saved_file("get_source", &saved);
+    let path = saved_file("get_source", SAVED);
     let socket = start("get_source", Some(path));
     let response = request(&socket, &get(CONFIG_PATH)).await;
     assert_eq!(status_code(&response), 200);
     let value: Value = serde_json::from_str(body(&response)).expect("json body");
     assert!(value["cameras"][0].get("source").is_none());
-    assert!(!body(&response).contains("cam.example"));
+    assert!(!body(&response).contains("cam.test"));
     assert!(!body(&response).contains("source"));
 }

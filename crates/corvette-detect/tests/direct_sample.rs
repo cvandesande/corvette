@@ -60,6 +60,8 @@ fn plan_for(sample: &Config) -> (PathBuf, CameraPlan) {
         worker_socket: PathBuf::from("/no/such/dir/direct.sock"),
         labels: dir.join("labels.txt"),
         deadline: sample.deadline,
+        access: None,
+        media: None,
         cameras: sample.cameras.clone(),
     };
     let plan = CameraPlan::new(&plan_config, &sample.cameras[0]).expect("the plan");
@@ -182,8 +184,8 @@ fn the_sample_cameras_match_the_window_sample_detect_fields() {
 fn broken_copies_of_the_sample_refuse_naming_camera_and_key_and_hide_no_value() {
     let rows = [
         (
-            FIXTURE.replace("secret_env", "secret_file"),
-            "camera front: source main: secret_file: unknown key",
+            FIXTURE.replace("secret_env", "token"),
+            "camera front: source main: token: unknown key",
         ),
         (
             FIXTURE.replace(&format!("host = \"{HOST}\"\n"), ""),

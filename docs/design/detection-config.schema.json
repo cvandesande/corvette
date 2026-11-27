@@ -10,7 +10,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["host"],
-      "description": "One direct stream address with its secret reference; no credential value sits in the file.",
+      "description": "One direct stream address and at most one credential: inline password, secret_env, or secret_file.",
       "properties": {
         "host": {
           "type": "string",
@@ -34,9 +34,17 @@
           "type": "string",
           "description": "Stream username, plain in the file."
         },
+        "password": {
+          "type": "string",
+          "description": "Inline stream password; a file holding one stays mode 0600."
+        },
         "secret_env": {
           "type": "string",
           "description": "Name of the environment variable holding the stream password."
+        },
+        "secret_file": {
+          "type": "string",
+          "description": "Path of a file holding the stream password."
         }
       }
     }
@@ -57,6 +65,43 @@
       "default": 10000,
       "description": "Per-request worker timeout in milliseconds."
     },
+    "access": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["roles"],
+      "description": "Who may see which cameras.",
+      "properties": {
+        "roles": {
+          "type": "object",
+          "description": "Role name to camera names: an absent role sees nothing, an empty list sees everything.",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "media": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The media process binds.",
+      "properties": {
+        "rtsp_bind": {
+          "type": "string",
+          "description": "RTSP server socket address, for example 0.0.0.0:8554."
+        },
+        "fmp4_ws_bind": {
+          "type": "string",
+          "description": "fMP4 WebSocket socket address, for example 127.0.0.1:8890."
+        },
+        "hls_bind": {
+          "type": "string",
+          "description": "HLS socket address, for example 127.0.0.1:8891."
+        }
+      }
+    },
     "cameras": {
       "type": "array",
       "minItems": 1,
@@ -68,7 +113,15 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "Unique camera name."
+            "description": "Unique camera slug: lower-case letters, digits, - and _, first a letter or digit, 1 to 64 characters."
+          },
+          "display": {
+            "type": "string",
+            "description": "Friendly name the UI shows; defaults to the camera name."
+          },
+          "order": {
+            "type": "integer",
+            "description": "Dashboard sort key, lowest first, default 0, name tie-break."
           },
           "width": {
             "type": "integer",
@@ -141,7 +194,7 @@
             "type": "object",
             "additionalProperties": false,
             "anyOf": [{ "required": ["main"] }, { "required": ["sub"] }],
-            "description": "Direct camera streams, at least one of main or sub; absent means the camera is dialed through the restream.",
+            "description": "Direct camera streams, at least one of main or sub; required while the camera is enabled.",
             "properties": {
               "main": { "$ref": "#/$defs/stream" },
               "sub": { "$ref": "#/$defs/stream" }

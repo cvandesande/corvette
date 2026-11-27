@@ -126,6 +126,8 @@ fn worker_holding(dir: &Path) {
 fn camera_config(name: &str) -> corvette_detect::CameraConfig {
     corvette_detect::CameraConfig {
         name: name.to_owned(),
+        display: name.to_owned(),
+        order: 0,
         width: 160,
         height: 120,
         fps: 10,
@@ -143,6 +145,8 @@ fn loaded_config(dir: &Path) -> Config {
         worker_socket: dir.join("worker.sock"),
         labels,
         deadline: Duration::from_secs(5),
+        access: None,
+        media: None,
         cameras: vec![],
     }
 }

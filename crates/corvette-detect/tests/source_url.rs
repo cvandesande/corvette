@@ -8,7 +8,9 @@ fn source(username: &str, secret_env: Option<&str>) -> StreamSource {
         port: 554,
         path: "/live".to_owned(),
         username: username.to_owned(),
+        password: None,
         secret_env: secret_env.map(str::to_owned),
+        secret_file: None,
     }
 }
 
@@ -39,7 +41,9 @@ fn stream(row: &Row) -> StreamSource {
         port: row.port,
         path: row.path.to_owned(),
         username: row.username.to_owned(),
+        password: None,
         secret_env: row.secret_env.map(str::to_owned),
+        secret_file: None,
     }
 }
 

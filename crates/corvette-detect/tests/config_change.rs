@@ -17,6 +17,7 @@ name = "front"
 width = 640
 height = 480
 fps = 5
+enabled = false
 confirm_threshold = 0.7
 [cameras.area]
 name = "door"
@@ -29,6 +30,7 @@ name = "yard"
 width = 704
 height = 576
 fps = 10
+enabled = false
 "#;
 
 const BACK: &str = r#"
@@ -37,6 +39,7 @@ name = "back"
 width = 800
 height = 600
 fps = 8
+enabled = false
 "#;
 
 fn base() -> String {

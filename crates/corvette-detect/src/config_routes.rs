@@ -486,7 +486,7 @@ mod apply_unit_tests {
     use super::*;
 
     const TARGET: &str = "/corvette/api/v1/detection/config";
-    const FILE: &str = "worker_socket = \"/run/detect.sock\"\nlabels = \"/run/labels.txt\"\ndeadline_ms = 5000\n\n[[cameras]]\nname = \"front\"\nwidth = 640\nheight = 480\nfps = 5\n";
+    const FILE: &str = "worker_socket = \"/run/detect.sock\"\nlabels = \"/run/labels.txt\"\ndeadline_ms = 5000\n\n[[cameras]]\nname = \"front\"\nwidth = 640\nheight = 480\nfps = 5\n\n[cameras.source.main]\nhost = \"cam.test\"\n";
     const GOOD: &str = r#"{"worker_socket":"/run/detect.sock","labels":"/run/labels.txt","deadline_ms":5000,"cameras":[{"name":"front","width":640,"height":480,"fps":5,"confirm_threshold":0.7}]}"#;
 
     fn state_with_saved(test: &str) -> (ServiceState, PathBuf) {

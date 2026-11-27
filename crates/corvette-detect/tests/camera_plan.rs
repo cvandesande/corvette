@@ -31,6 +31,8 @@ fn config(labels: &Path) -> Config {
         worker_socket: PathBuf::from("/no/such/dir/plan-worker.sock"),
         labels: labels.to_path_buf(),
         deadline: Duration::from_secs(5),
+        access: None,
+        media: None,
         cameras: vec![front_camera()],
     }
 }
@@ -38,6 +40,8 @@ fn config(labels: &Path) -> Config {
 fn front_camera() -> CameraConfig {
     CameraConfig {
         name: "front".to_owned(),
+        display: "front".to_owned(),
+        order: 0,
         width: 640,
         height: 480,
         fps: 10,
@@ -72,7 +76,9 @@ fn plain_stream(host: &str, path: &str) -> StreamSource {
         port: 554,
         path: path.to_owned(),
         username: String::new(),
+        password: None,
         secret_env: None,
+        secret_file: None,
     }
 }
 
@@ -82,7 +88,9 @@ fn secret_stream(host: &str, path: &str, variable: &str) -> StreamSource {
         port: 554,
         path: path.to_owned(),
         username: "u".to_owned(),
+        password: None,
         secret_env: Some(variable.to_owned()),
+        secret_file: None,
     }
 }
 
@@ -205,6 +213,8 @@ fn an_area_point_outside_the_pixel_range_is_an_area_error() {
     let dir = temp_dir("bad-area");
     let camera = CameraConfig {
         name: "front".to_owned(),
+        display: "front".to_owned(),
+        order: 0,
         width: 640,
         height: 480,
         fps: 10,
@@ -230,6 +240,8 @@ fn a_frame_too_narrow_for_the_motion_shape_is_a_stage_error() {
     // Width 2 at height 1600: the motion frame scales the width to zero and the region stage refuses.
     let camera = CameraConfig {
         name: "tall".to_owned(),
+        display: "tall".to_owned(),
+        order: 0,
         width: 2,
         height: 1600,
         fps: 10,

@@ -2,12 +2,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use corvette_detect::{
-    AREA_KEYS, CAMERA_KEYS, CONFIG_KEYS, CONFIRM_MAX, CONFIRM_MIN_EXCLUSIVE, Config,
+    ACCESS_KEYS, AREA_KEYS, CAMERA_KEYS, CONFIG_KEYS, CONFIRM_MAX, CONFIRM_MIN_EXCLUSIVE, Config,
     DEFAULT_CONFIRM_THRESHOLD, DEFAULT_PAD_PIXELS, DEFAULT_STREAM_PATH, DEFAULT_STREAM_PORT,
     MAX_DEADLINE_MS, MAX_EDGE, MAX_FPS, MAX_PAD_PIXELS, MAX_POLYGON_COORD, MAX_STREAM_PORT,
-    MIN_CAMERAS, MIN_DEADLINE_MS, MIN_EDGE, MIN_FPS, MIN_POLYGON_COORD, MIN_POLYGON_POINTS,
-    MIN_STREAM_PORT, POINT_COORDINATES, REQUIRED_AREA_KEYS, REQUIRED_CAMERA_KEYS,
-    REQUIRED_CONFIG_KEYS, REQUIRED_STREAM_KEYS, SOURCE_KEYS, STREAM_KEYS,
+    MEDIA_KEYS, MIN_CAMERAS, MIN_DEADLINE_MS, MIN_EDGE, MIN_FPS, MIN_POLYGON_COORD,
+    MIN_POLYGON_POINTS, MIN_STREAM_PORT, POINT_COORDINATES, REQUIRED_ACCESS_KEYS,
+    REQUIRED_AREA_KEYS, REQUIRED_CAMERA_KEYS, REQUIRED_CONFIG_KEYS, REQUIRED_STREAM_KEYS,
+    SOURCE_KEYS, STREAM_KEYS,
 };
 use toml_edit::DocumentMut;
 
@@ -23,6 +24,7 @@ width = 704
 height = 576
 # detect rate
 fps = 5 # five frames a second
+enabled = false
 confirm_threshold = 0.7
 
 [cameras.area]
@@ -36,6 +38,7 @@ name = "front"
 width = 640
 height = 480
 fps = 2
+enabled = false
 "#;
 
 const MINIMAL_AREA: &str = r#"worker_socket = "/s"
@@ -46,6 +49,7 @@ name = "a"
 width = 640
 height = 480
 fps = 5
+enabled = false
 
 [cameras.area]
 name = "zone"
@@ -60,7 +64,10 @@ labels = "l.txt"
 deadline_ms = 100
 [[cameras]]
 name = "a"
-{fields}"#
+{fields}
+[cameras.source.main]
+host = "cam.test"
+"#
     )
 }
 
@@ -78,7 +85,10 @@ fps = 5
 [cameras.area]
 name = "zone"
 polygon = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]
-{area_extra}"#
+{area_extra}
+[cameras.source.main]
+host = "cam.test"
+"#
     )
 }
 
@@ -96,6 +106,9 @@ fps = 5
 [cameras.area]
 name = "zone"
 polygon = {polygon}
+
+[cameras.source.main]
+host = "cam.test"
 "#
     )
 }
@@ -110,6 +123,7 @@ name = "a"
 width = 640
 height = 480
 fps = 5
+enabled = false
 "#
     )
 }
@@ -409,13 +423,17 @@ fn camera_name_with_unallowed_character_is_refused() {
         r#"name = "a b""#,
         r#"name = "é""#,
         r#"name = "a.b""#,
+        r#"name = "Front""#,
+        r#"name = "-x""#,
+        r#"name = "_x""#,
+        &format!(r#"name = "{}""#, "x".repeat(65)),
     ];
     for replacement in cases {
         let text = MINIMAL_AREA.replace("name = \"a\"", replacement);
         let shown = Config::from_toml(&text).expect_err("refused").to_string();
         assert_eq!(
             shown,
-            "cameras[0].name: name may hold only letters, digits, _ and -"
+            "cameras[0].name: expected a slug: lower-case letters, digits, - and _, first a letter or digit, 1 to 64 characters"
         );
         assert!(
             !shown.contains('"'),
@@ -430,7 +448,7 @@ fn camera_name_with_unallowed_character_is_refused() {
 
 #[test]
 fn camera_name_with_allowed_characters_loads() {
-    for name in ["front", "back_2", "cam-3", "A1"] {
+    for name in ["front", "back_2", "cam-3", "a1", &"x".repeat(64)] {
         let text = MINIMAL_AREA.replace("name = \"a\"", &format!("name = \"{name}\""));
         Config::from_toml(&text).unwrap_or_else(|error| panic!("name {name}: {error}"));
     }
@@ -672,6 +690,17 @@ fn schema_agrees_with_the_source_and_stream_keys() {
         stream["properties"]["path"]["default"].as_str(),
         Some(DEFAULT_STREAM_PATH)
     );
+    let access = &schema["properties"]["access"];
+    assert_eq!(
+        schema_names(access["properties"].as_object().expect("access properties")),
+        sorted(ACCESS_KEYS)
+    );
+    assert_eq!(schema_strings(&access["required"]), REQUIRED_ACCESS_KEYS);
+    let media = &schema["properties"]["media"];
+    assert_eq!(
+        schema_names(media["properties"].as_object().expect("media properties")),
+        sorted(MEDIA_KEYS)
+    );
 }
 
 const TWO_AREAS: &str = r#"[[cameras]]
@@ -716,6 +745,8 @@ fn to_value_saturates_a_deadline_to_u64_max_milliseconds() {
         worker_socket: PathBuf::from("/s"),
         labels: PathBuf::from("l.txt"),
         deadline: Duration::MAX,
+        access: None,
+        media: None,
         cameras: Vec::new(),
     };
     assert_eq!(huge.to_value()["deadline_ms"].as_u64(), Some(u64::MAX));
@@ -980,11 +1011,11 @@ fn source_refusals_name_the_camera_key_and_rule_and_never_a_credential() {
         ),
         (
             with_canary("password"),
-            "camera front: source main: password: unknown key",
+            "camera front: source main: expected at most one of password, secret_env, secret_file, found password, secret_env",
         ),
         (
             with_canary("secret_file"),
-            "camera front: source main: secret_file: unknown key",
+            "camera front: source main: expected at most one of password, secret_env, secret_file, found secret_env, secret_file",
         ),
     ];
     for (streams, want) in cases {
@@ -1076,4 +1107,290 @@ fn an_enabled_flag_that_is_not_a_boolean_is_refused() {
     ))
     .expect_err("refused");
     assert!(format!("{error:?}").contains("enabled"), "{error:?}");
+}
+
+#[test]
+fn a_stream_takes_at_most_one_credential_and_refusals_never_quote_it() {
+    let inline = format!("password = \"{SECRET_CANARY}\"");
+    let file = format!("secret_file = \"{SECRET_CANARY}\"");
+    let env = "secret_env = \"CAM_SECRET\"";
+    for credential in [&inline, env, &file] {
+        let streams = MAIN_FULL.replace("secret_env = \"CAM_SECRET\"", credential);
+        Config::from_toml(&camera_source(&streams))
+            .unwrap_or_else(|error| panic!("one credential in a stream: {error}"));
+    }
+    let both = [
+        (format!("{inline}\n{env}"), "password, secret_env"),
+        (format!("{file}\n{env}"), "secret_env, secret_file"),
+        (format!("{inline}\n{file}"), "password, secret_file"),
+        (
+            format!("{inline}\n{file}\n{env}"),
+            "password, secret_env, secret_file",
+        ),
+    ];
+    for (credential, found) in both {
+        let streams = MAIN_FULL.replace(env, &credential);
+        let refusal = Config::from_toml(&camera_source(&streams)).expect_err("refused");
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "camera front: source main: expected at most one of password, secret_env, secret_file, found {found}"
+            )
+        );
+        assert!(
+            !refusal.to_string().contains(SECRET_CANARY),
+            "the refusal echoed the credential: {refusal}"
+        );
+    }
+}
+
+#[test]
+fn an_inline_password_and_a_secret_file_path_load_as_given() {
+    let inline = MAIN_FULL.replace(
+        "secret_env = \"CAM_SECRET\"",
+        &format!("password = \"{SECRET_CANARY}\""),
+    );
+    let config = Config::from_toml(&camera_source(&inline)).expect("inline loads");
+    let main = config.cameras[0]
+        .source
+        .as_ref()
+        .expect("source")
+        .main
+        .as_ref()
+        .expect("main");
+    assert_eq!(main.password.as_deref(), Some(SECRET_CANARY));
+    assert_eq!(main.secret_env, None);
+    let path = MAIN_FULL.replace(
+        "secret_env = \"CAM_SECRET\"",
+        "secret_file = \"/run/secrets/cam_front\"",
+    );
+    let config = Config::from_toml(&camera_source(&path)).expect("file reference loads");
+    let main = config.cameras[0]
+        .source
+        .as_ref()
+        .expect("source")
+        .main
+        .as_ref()
+        .expect("main");
+    assert_eq!(main.secret_file.as_deref(), Some("/run/secrets/cam_front"));
+    assert_eq!(main.password, None);
+}
+
+#[test]
+fn an_enabled_camera_without_a_source_is_refused_by_name() {
+    let old = "worker_socket = \"/s\"\nlabels = \"l.txt\"\ndeadline_ms = 100\n[[cameras]]\nname = \"front\"\nwidth = 640\nheight = 480\nfps = 5\n";
+    let disabled = format!("{old}enabled = false\n");
+    Config::from_toml(&disabled).expect("a disabled camera needs no source");
+    let enabled = format!("{old}enabled = true\n");
+    let refusal = Config::from_toml(&enabled).expect_err("refused");
+    assert_eq!(refusal.to_string(), "camera front: source: missing");
+    let refusal = Config::from_toml(old).expect_err("absent enabled is enabled");
+    assert_eq!(refusal.to_string(), "camera front: source: missing");
+    let with_source = format!("{old}[cameras.source.main]\nhost = \"cam.test\"\n");
+    Config::from_toml(&with_source).expect("an enabled camera with a source loads");
+}
+
+#[test]
+fn display_defaults_to_the_name_and_order_defaults_to_zero() {
+    let config = Config::from_toml(MINIMAL_AREA).expect("loads");
+    assert_eq!(config.cameras[0].display, "a");
+    assert_eq!(config.cameras[0].order, 0);
+    let set = MINIMAL_AREA.replace(
+        "name = \"a\"",
+        "name = \"a\"\ndisplay = \"Front door\"\norder = 3",
+    );
+    let config = Config::from_toml(&set).expect("loads");
+    assert_eq!(config.cameras[0].display, "Front door");
+    assert_eq!(config.cameras[0].order, 3);
+    for (field, want) in [
+        (
+            "order = \"first\"",
+            "cameras[0].order: expected an integer, found a string",
+        ),
+        (
+            "display = 7",
+            "cameras[0].display: expected a string, found an integer",
+        ),
+    ] {
+        let text = MINIMAL_AREA.replace("fps = 5\n", &format!("fps = 5\n{field}\n"));
+        let refusal = Config::from_toml(&text).expect_err("refused");
+        assert_eq!(refusal.to_string(), want);
+    }
+}
+
+#[test]
+fn access_holds_a_roles_table_stored_verbatim() {
+    let good = MINIMAL_AREA.replace(
+        "deadline_ms = 100",
+        "deadline_ms = 100\n[access]\nroles = { admin = [], viewer = [\"a\"] }",
+    );
+    let config = Config::from_toml(&good).expect("access loads");
+    assert_eq!(
+        config.access.expect("access stored").roles,
+        serde_json::json!({"admin": [], "viewer": ["a"]})
+    );
+    for (table, want) in [
+        ("[access]\nextra = 1\n", "access.extra: unknown key"),
+        ("[access]\n", "access.roles: missing"),
+        (
+            "[access]\nroles = 1\n",
+            "access.roles: expected a table, found an integer",
+        ),
+        (
+            "[access]\nroles = { admin = 1 }\n",
+            "access.roles.admin: expected an array of camera names",
+        ),
+        (
+            "[access]\nroles = { admin = [1] }\n",
+            "access.roles.admin: expected an array of camera names",
+        ),
+    ] {
+        let text =
+            MINIMAL_AREA.replace("deadline_ms = 100", &format!("deadline_ms = 100\n{table}"));
+        let refusal = Config::from_toml(&text).expect_err("refused");
+        assert_eq!(refusal.to_string(), want);
+    }
+}
+
+#[test]
+fn media_holds_three_optional_socket_address_binds() {
+    let full = "[media]\nrtsp_bind = \"0.0.0.0:8554\"\nfmp4_ws_bind = \"127.0.0.1:8890\"\nhls_bind = \"[::1]:8891\"\n";
+    let text = MINIMAL_AREA.replace("deadline_ms = 100", &format!("deadline_ms = 100\n{full}"));
+    let config = Config::from_toml(&text).expect("all three binds load");
+    let media = config.media.expect("media stored");
+    assert_eq!(
+        media.rtsp_bind,
+        Some("0.0.0.0:8554".parse().expect("parses"))
+    );
+    assert_eq!(
+        media.fmp4_ws_bind,
+        Some("127.0.0.1:8890".parse().expect("parses"))
+    );
+    assert_eq!(media.hls_bind, Some("[::1]:8891".parse().expect("parses")));
+    let one = MINIMAL_AREA.replace(
+        "deadline_ms = 100",
+        "deadline_ms = 100\n[media]\nhls_bind = \"127.0.0.1:8891\"\n",
+    );
+    let partial = Config::from_toml(&one).expect("one bind of three is enough");
+    let media = partial.media.expect("media stored");
+    assert_eq!(
+        media.hls_bind,
+        Some("127.0.0.1:8891".parse().expect("parses"))
+    );
+    assert_eq!(media.rtsp_bind, None);
+    for (table, want) in [
+        (
+            "[media]\nrtsp_bind = \"cam:8554\"\n",
+            "media.rtsp_bind: expected a socket address such as 0.0.0.0:8554",
+        ),
+        (
+            "[media]\nrtsp_bind = 8554\n",
+            "media.rtsp_bind: expected a socket address string, found an integer",
+        ),
+        ("[media]\nextra = 1\n", "media.extra: unknown key"),
+    ] {
+        let text =
+            MINIMAL_AREA.replace("deadline_ms = 100", &format!("deadline_ms = 100\n{table}"));
+        let refusal = Config::from_toml(&text).expect_err("refused");
+        assert_eq!(refusal.to_string(), want);
+    }
+}
+
+fn a_reserved_camera_tls_key_is_refused(key: &str) {
+    let streams = MAIN_FULL.replace(
+        "host = \"cam.example\"",
+        &format!("host = \"cam.example\"\n{key} = \"x\""),
+    );
+    let refusal = Config::from_toml(&camera_source(&streams)).expect_err("refused");
+    assert_eq!(
+        refusal.to_string(),
+        format!("camera front: source main: {key}: reserved for camera TLS in a later release")
+    );
+}
+
+#[test]
+fn tls_fingerprint_is_reserved_for_a_later_release() {
+    a_reserved_camera_tls_key_is_refused("tls_fingerprint");
+}
+
+#[test]
+fn tls_ca_file_is_reserved_for_a_later_release() {
+    a_reserved_camera_tls_key_is_refused("tls_ca_file");
+}
+
+#[test]
+fn tls_verify_is_reserved_for_a_later_release() {
+    a_reserved_camera_tls_key_is_refused("tls_verify");
+}
+
+#[test]
+fn each_enabled_sourceless_camera_gets_its_own_named_violation() {
+    let value = serde_json::json!({
+        "worker_socket": "/s",
+        "labels": "l.txt",
+        "deadline_ms": 100,
+        "cameras": [
+            {"name": "front", "width": 640, "height": 480, "fps": 5},
+            {"name": "yard", "width": 640, "height": 480, "fps": 5, "enabled": false},
+            {"name": "back", "width": 640, "height": 480, "fps": 5},
+        ],
+    });
+    let violations = Config::validate_file_all(&value).expect_err("refused");
+    let listed: Vec<(&str, &str)> = violations
+        .iter()
+        .map(|violation| (violation.path.as_str(), violation.rule.as_str()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("camera front: source", "missing"),
+            ("camera back: source", "missing"),
+        ]
+    );
+}
+
+#[test]
+fn a_wrong_type_credential_key_refuses_without_carrying_its_value() {
+    let value = serde_json::json!({
+        "worker_socket": "/s",
+        "labels": "l.txt",
+        "deadline_ms": 100,
+        "cameras": [{
+            "name": "front", "width": 640, "height": 480, "fps": 5,
+            "source": {"main": {"host": "cam.example", "password": [SECRET_CANARY]}},
+        }],
+    });
+    let violations = Config::validate_all(&value).expect_err("refused");
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0].path, "camera front: source main: password");
+    assert_eq!(violations[0].rule, "expected a string, found an array");
+    assert_eq!(violations[0].found, None);
+    assert!(
+        !format!("{violations:?}").contains(SECRET_CANARY),
+        "the violation carried the value: {violations:?}"
+    );
+}
+
+#[test]
+fn a_debug_dump_never_prints_an_inline_password() {
+    let streams = MAIN_FULL.replace(
+        "secret_env = \"CAM_SECRET\"",
+        &format!("password = \"{SECRET_CANARY}\""),
+    );
+    let config = Config::from_toml(&camera_source(&streams)).expect("loads");
+    assert!(
+        !format!("{config:?}").contains(SECRET_CANARY),
+        "a debug line echoed the password"
+    );
+    assert!(
+        !format!("{config:#?}").contains(SECRET_CANARY),
+        "an alternate-shape debug line echoed the password"
+    );
+}
+
+#[test]
+fn an_empty_camera_name_is_refused() {
+    let text = MINIMAL_AREA.replace("name = \"a\"", "name = \"\"");
+    let refusal = Config::from_toml(&text).expect_err("refused");
+    assert_eq!(refusal.to_string(), "cameras[0].name: empty");
 }

@@ -2,6 +2,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -27,10 +28,22 @@ pub const POINT_COORDINATES: usize = 2;
 pub const MIN_POLYGON_COORD: f64 = 0.0;
 pub const MAX_POLYGON_COORD: f64 = 1.0;
 
-pub const CONFIG_KEYS: &[&str] = &["worker_socket", "labels", "deadline_ms", "cameras"];
+pub const CONFIG_KEYS: &[&str] = &[
+    "worker_socket",
+    "labels",
+    "deadline_ms",
+    "access",
+    "media",
+    "cameras",
+];
 pub const REQUIRED_CONFIG_KEYS: &[&str] = &["worker_socket", "labels", "deadline_ms", "cameras"];
+pub const ACCESS_KEYS: &[&str] = &["roles"];
+pub const REQUIRED_ACCESS_KEYS: &[&str] = &["roles"];
+pub const MEDIA_KEYS: &[&str] = &["rtsp_bind", "fmp4_ws_bind", "hls_bind"];
 pub const CAMERA_KEYS: &[&str] = &[
     "name",
+    "display",
+    "order",
     "width",
     "height",
     "fps",
@@ -43,8 +56,20 @@ pub const REQUIRED_CAMERA_KEYS: &[&str] = &["name", "width", "height", "fps"];
 pub const AREA_KEYS: &[&str] = &["name", "polygon", "pad_pixels"];
 pub const REQUIRED_AREA_KEYS: &[&str] = &["name", "polygon"];
 pub const SOURCE_KEYS: &[&str] = &["main", "sub"];
-pub const STREAM_KEYS: &[&str] = &["host", "port", "path", "username", "secret_env"];
+pub const STREAM_KEYS: &[&str] = &[
+    "host",
+    "port",
+    "path",
+    "username",
+    "password",
+    "secret_env",
+    "secret_file",
+];
 pub const REQUIRED_STREAM_KEYS: &[&str] = &["host"];
+pub const RESERVED_STREAM_KEYS: &[&str] = &["tls_fingerprint", "tls_ca_file", "tls_verify"];
+pub const CREDENTIAL_KEYS: &[&str] = &["password", "secret_env", "secret_file"];
+pub const MIN_CAMERA_NAME: usize = 1;
+pub const MAX_CAMERA_NAME: usize = 64;
 pub const MIN_STREAM_PORT: u32 = 1;
 pub const MAX_STREAM_PORT: u32 = 65535;
 pub const DEFAULT_STREAM_PORT: u32 = 554;
@@ -55,12 +80,30 @@ pub struct Config {
     pub worker_socket: PathBuf,
     pub labels: PathBuf,
     pub deadline: Duration,
+    pub access: Option<AccessConfig>,
+    pub media: Option<MediaConfig>,
     pub cameras: Vec<CameraConfig>,
+}
+
+/// The `[access]` table: the role-to-camera-name table, stored verbatim.
+#[derive(Clone, Debug)]
+pub struct AccessConfig {
+    pub roles: Value,
+}
+
+/// The `[media]` table: the three process binds, each optional.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaConfig {
+    pub rtsp_bind: Option<SocketAddr>,
+    pub fmp4_ws_bind: Option<SocketAddr>,
+    pub hls_bind: Option<SocketAddr>,
 }
 
 #[derive(Clone, Debug)]
 pub struct CameraConfig {
     pub name: String,
+    pub display: String,
+    pub order: i64,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -76,13 +119,30 @@ pub struct CameraSource {
     pub sub: Option<StreamSource>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct StreamSource {
     pub host: String,
     pub port: u32,
     pub path: String,
     pub username: String,
+    pub password: Option<String>,
     pub secret_env: Option<String>,
+    pub secret_file: Option<String>,
+}
+
+// Hand-written so a debug line never carries an inline password.
+impl fmt::Debug for StreamSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamSource")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("path", &self.path)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("secret_env", &self.secret_env)
+            .field("secret_file", &self.secret_file)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,32 +180,46 @@ impl Violation {
 }
 
 impl Config {
-    /// Reads TOML text, converts it to a `serde_json::Value`, and validates that value.
+    /// Reads TOML text and validates it as a file: every `validate_all` rule plus the
+    /// source rule — the file is the only place a stream is written.
     /// # Errors
-    /// `ConfigError` if the text does not parse or any rule below is violated.
+    /// `ConfigError` if the text does not parse or any rule is violated.
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
         let doc = text
             .parse::<toml_edit::DocumentMut>()
             .map_err(|error| syntax_error(text, &error))?;
         let value = convert_item(doc.as_item(), "")?;
-        Self::from_value(&value)
+        Self::validate_file_all(&value).map_err(first_error)
     }
 
     /// Validates a value from any source; every rule of the format lives here.
     /// # Errors
     /// `ConfigError` naming the path of the first rule violation.
     pub fn from_value(value: &Value) -> Result<Self, ConfigError> {
-        let violations = match Self::validate_all(value) {
-            Ok(config) => return Ok(config),
-            Err(violations) => violations,
-        };
-        let Some(first) = violations.first() else {
-            unreachable!("validate_all fails only with at least one violation");
-        };
-        Err(ConfigError::Field {
-            path: first.path.clone(),
-            rule: first.rule.clone(),
-        })
+        Self::validate_all(value).map_err(first_error)
+    }
+
+    /// Like `validate_all` plus the file-only source rule: one violation naming each
+    /// enabled camera that has no `source`.
+    /// # Errors
+    /// Every violation; `validate_all`'s order, then the source rule's per camera.
+    pub fn validate_file_all(value: &Value) -> Result<Self, Vec<Violation>> {
+        let config = Self::validate_all(value)?;
+        let missing: Vec<Violation> = config
+            .cameras
+            .iter()
+            .filter(|camera| camera.enabled && camera.source.is_none())
+            .map(|camera| {
+                Violation::new(
+                    format!("camera {}: source", camera.name),
+                    "missing".to_owned(),
+                )
+            })
+            .collect();
+        if missing.is_empty() {
+            return Ok(config);
+        }
+        Err(missing)
     }
 
     /// Validates every rule in one pass and collects each violation in document order.
@@ -174,6 +248,12 @@ impl Config {
             &mut out,
         )
         .map(|millis| Duration::from_millis(u64::from(millis)));
+        let access = root.get("access").map_or(Some(None), |access| {
+            Some(access_at(access, "access", &mut out))
+        });
+        let media = root
+            .get("media")
+            .map_or(Some(None), |media| Some(media_at(media, "media", &mut out)));
         let cameras = match root.get("cameras") {
             Some(Value::Array(list)) => {
                 if list.len() < MIN_CAMERAS {
@@ -206,17 +286,24 @@ impl Config {
                 }
             }
         }
-        match (worker_socket, labels, deadline) {
-            (Some(worker_socket), Some(labels), Some(deadline)) if out.is_empty() => Ok(Self {
-                worker_socket,
-                labels,
-                deadline,
-                cameras: cameras_ok,
-            }),
+        match (worker_socket, labels, deadline, access, media) {
+            (Some(worker_socket), Some(labels), Some(deadline), Some(access), Some(media))
+                if out.is_empty() =>
+            {
+                Ok(Self {
+                    worker_socket,
+                    labels,
+                    deadline,
+                    access,
+                    media,
+                    cameras: cameras_ok,
+                })
+            }
             _ => Err(out),
         }
     }
 
+    /// The detection view: union-only keys and stream sources stay out of served bodies.
     #[must_use]
     pub fn to_value(&self) -> Value {
         let mut root = Map::new();
@@ -352,22 +439,30 @@ fn camera_at(
         });
         name = None;
     }
-    // The name reaches every log line as unit="<name>" without escaping, so a quote or
-    // newline in it could forge a line; only plain characters are accepted.
-    if let Some(found) = name.clone().filter(|name| {
-        !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    }) {
+    // The name reaches every log line as unit="<name>", URLs and secret file names,
+    // so only a slug is accepted: typeable, link-safe, and never quote-forging.
+    if let Some(found) = name.clone().filter(|name| !camera_name_is_slug(name)) {
         out.push(Violation {
             found: Some(Value::String(found)),
             ..Violation::new(
                 dotted(base, "name"),
-                "name may hold only letters, digits, _ and -".to_owned(),
+                format!(
+                    "expected a slug: lower-case letters, digits, - and _, first a letter or digit, {MIN_CAMERA_NAME} to {MAX_CAMERA_NAME} characters"
+                ),
             )
         });
         name = None;
     }
+    let display = match object.get("display") {
+        None => name.clone(),
+        Some(_) => text_at(object, at, "display", out).map(str::to_owned),
+    };
+    let order = object.get("order").map_or(Some(0), |value| {
+        value.as_i64().or_else(|| {
+            out.push(wrong_type_at(at.key("order"), "an integer", value));
+            None
+        })
+    });
     let width = integer_at(object, at, "width", MIN_EDGE, MAX_EDGE, None, out);
     let height = integer_at(object, at, "height", MIN_EDGE, MAX_EDGE, None, out);
     let fps = integer_at(object, at, "fps", MIN_FPS, MAX_FPS, None, out);
@@ -402,6 +497,8 @@ fn camera_at(
     }
     Some(CameraConfig {
         name: name?,
+        display: display?,
+        order: order?,
         width: width?,
         height: height?,
         fps: fps?,
@@ -409,6 +506,72 @@ fn camera_at(
         confirm_threshold: confirm_threshold?,
         area: area?,
         source: source?,
+    })
+}
+
+fn camera_name_is_slug(name: &str) -> bool {
+    (MIN_CAMERA_NAME..=MAX_CAMERA_NAME).contains(&name.chars().count())
+        && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+fn access_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<AccessConfig> {
+    let object = object_at(value, base, out)?;
+    let at = Locator { base, link: dotted };
+    reject_unknown(object, at, ACCESS_KEYS, out);
+    require_present(object, at, REQUIRED_ACCESS_KEYS, out);
+    let roles = object.get("roles")?;
+    let roles_path = dotted(base, "roles");
+    let roles_object = object_at(roles, &roles_path, out)?;
+    for (role, cameras) in roles_object {
+        let name_list = cameras
+            .as_array()
+            .is_some_and(|list| list.iter().all(Value::is_string));
+        if !name_list {
+            out.push(Violation::new(
+                dotted(&roles_path, role),
+                "expected an array of camera names".to_owned(),
+            ));
+        }
+    }
+    Some(AccessConfig {
+        roles: roles.clone(),
+    })
+}
+
+fn media_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<MediaConfig> {
+    let object = object_at(value, base, out)?;
+    let at = Locator { base, link: dotted };
+    reject_unknown(object, at, MEDIA_KEYS, out);
+    let rtsp_bind = bind_at(object, at, "rtsp_bind", out);
+    let fmp4_ws_bind = bind_at(object, at, "fmp4_ws_bind", out);
+    let hls_bind = bind_at(object, at, "hls_bind", out);
+    Some(MediaConfig {
+        rtsp_bind,
+        fmp4_ws_bind,
+        hls_bind,
+    })
+}
+
+fn bind_at(
+    object: &Map<String, Value>,
+    at: Locator<'_>,
+    key: &str,
+    out: &mut Vec<Violation>,
+) -> Option<SocketAddr> {
+    let found = object.get(key)?;
+    let Some(text) = found.as_str() else {
+        out.push(wrong_type_at(at.key(key), "a socket address string", found));
+        return None;
+    };
+    text.parse::<SocketAddr>().ok().or_else(|| {
+        out.push(Violation::new(
+            at.key(key),
+            "expected a socket address such as 0.0.0.0:8554".to_owned(),
+        ));
+        None
     })
 }
 
@@ -469,8 +632,33 @@ fn stream_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<Stre
         base,
         link: colonic,
     };
-    reject_unknown(object, at, STREAM_KEYS, out);
+    let mut known = STREAM_KEYS.to_vec();
+    known.extend_from_slice(RESERVED_STREAM_KEYS);
+    reject_unknown(object, at, &known, out);
+    for key in RESERVED_STREAM_KEYS {
+        if object.contains_key(*key) {
+            out.push(Violation::new(
+                at.key(key),
+                "reserved for camera TLS in a later release".to_owned(),
+            ));
+        }
+    }
     require_present(object, at, REQUIRED_STREAM_KEYS, out);
+    let chosen: Vec<&str> = CREDENTIAL_KEYS
+        .iter()
+        .copied()
+        .filter(|key| object.contains_key(*key))
+        .collect();
+    if chosen.len() > 1 {
+        out.push(Violation::new(
+            base.to_owned(),
+            format!(
+                "expected at most one of {}, found {}",
+                CREDENTIAL_KEYS.join(", "),
+                chosen.join(", ")
+            ),
+        ));
+    }
     let mut host = text_at(object, at, "host", out).map(str::to_owned);
     if host.as_deref() == Some("") {
         out.push(Violation {
@@ -510,16 +698,34 @@ fn stream_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<Stre
         None => Some(String::new()),
         Some(_) => text_at(object, at, "username", out).map(str::to_owned),
     };
-    let secret_env = match object.get("secret_env") {
-        None => Some(None),
-        Some(_) => text_at(object, at, "secret_env", out).map(|env| Some(env.to_owned())),
-    };
+    let password = credential_at(object, at, "password", out);
+    let secret_env = credential_at(object, at, "secret_env", out);
+    let secret_file = credential_at(object, at, "secret_file", out);
     Some(StreamSource {
         host: host?,
         port: port?,
         path: path?,
         username: username?,
-        secret_env: secret_env?,
+        password,
+        secret_env,
+        secret_file,
+    })
+}
+
+/// Reads an optional credential key; a wrong type is refused without carrying the value.
+fn credential_at(
+    object: &Map<String, Value>,
+    at: Locator<'_>,
+    key: &str,
+    out: &mut Vec<Violation>,
+) -> Option<String> {
+    let found = object.get(key)?;
+    found.as_str().map(str::to_owned).or_else(|| {
+        out.push(Violation::new(
+            at.key(key),
+            format!("expected a string, found {}", kind(found)),
+        ));
+        None
     })
 }
 
@@ -869,4 +1075,14 @@ fn kind(value: &Value) -> &'static str {
 
 const fn field_error(path: String, rule: String) -> ConfigError {
     ConfigError::Field { path, rule }
+}
+
+fn first_error(violations: Vec<Violation>) -> ConfigError {
+    let Some(first) = violations.into_iter().next() else {
+        unreachable!("a violation list is never empty");
+    };
+    ConfigError::Field {
+        path: first.path,
+        rule: first.rule,
+    }
 }

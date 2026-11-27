@@ -12,6 +12,7 @@ width = 704
 height = 576
 # detect rate
 fps = 5 # five frames a second
+enabled = false
 confirm_threshold = 0.7
 
 [cameras.area]
@@ -25,6 +26,9 @@ name = "front"
 width = 640
 height = 480
 fps = 2
+
+[cameras.source.main]
+host = "cam.test"
 "#;
 
 const COMMENTED: &str = r#"# Detection settings for the house, edited by hand.
@@ -41,6 +45,7 @@ height = 576
 fps = 5 # five frames a second
 # confirm level
 confirm_threshold = 0.7
+enabled = false
 
 [cameras.area]
 name = "Back-Detection-Area"
@@ -53,6 +58,9 @@ name = "front"
 width = 640
 height = 480
 fps = 2
+
+[cameras.source.main]
+host = "cam.test"
 "#;
 
 const NO_DEFAULTS: &str = r#"worker_socket = "/s"
@@ -67,6 +75,9 @@ fps = 5
 [cameras.area]
 name = "zone"
 polygon = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]
+
+[cameras.source.main]
+host = "cam.test"
 "#;
 
 const KEY_ORDER: &str = r#"worker_socket = "/s"
@@ -74,6 +85,7 @@ labels = "l.txt"
 deadline_ms = 100
 [[cameras]]
 fps = 5
+enabled = false
 # above name
 name = "a"
 height = 480
@@ -82,7 +94,12 @@ width = 640
 
 #[test]
 fn fresh_render_round_trips_to_the_same_value() {
-    let config = Config::from_toml(TWO_CAMERAS).expect("loads");
+    let mut config = Config::from_toml(TWO_CAMERAS).expect("loads");
+    // A fresh render cannot write stream sources; disabled cameras keep the reload file-legal.
+    config
+        .cameras
+        .iter_mut()
+        .for_each(|camera| camera.enabled = false);
     let out = render(None, &config).expect("renders");
     let again = Config::from_toml(&out).expect("reloads");
     assert_eq!(again.to_value(), config.to_value());
