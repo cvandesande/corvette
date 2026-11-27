@@ -92,6 +92,130 @@ height = 480
 width = 640
 "#;
 
+const FILE_ONLY_TABLES: &str = r#"# house file, edited by hand
+worker_socket = "/s"
+labels = "l.txt"
+deadline_ms = 100
+
+[access]
+roles = { admin = [] }
+
+# the front door camera
+[[cameras]]
+name = "front"
+width = 640
+height = 480
+fps = 5
+
+[cameras.source.main]
+host = "front.test"
+password = "sekret-front"
+
+# the back yard camera
+[[cameras]]
+name = "back"
+width = 704
+height = 576
+fps = 5
+enabled = false
+
+[cameras.area]
+name = "Back-Detection-Area"
+polygon = [[0.04, 0.43], [0.53, 0.25], [0.85, 0.38]]
+
+[cameras.source]
+[cameras.source.main]
+host = "back.test"
+[cameras.source.sub]
+host = "back-sub.test"
+
+[media]
+hls_bind = "0.0.0.0:8891"
+"#;
+
+#[test]
+fn reordering_keeps_each_camera_source_area_comment_and_credential() {
+    let mut config = Config::from_toml(FILE_ONLY_TABLES).expect("loads");
+    config.cameras.swap(0, 1);
+    let out = render(Some(FILE_ONLY_TABLES), &config).expect("renders");
+    assert!(
+        out.contains("password = \"sekret-front\""),
+        "inline password rewritten:\n{out}"
+    );
+    for comment in [
+        "# house file, edited by hand",
+        "# the front door camera",
+        "# the back yard camera",
+    ] {
+        assert!(out.contains(comment), "comment lost: {comment}\n{out}");
+    }
+    assert!(out.contains("[access]"), "access table lost:\n{out}");
+    assert!(out.contains("[media]"), "media table lost:\n{out}");
+    let reloaded = Config::from_toml(&out).expect("reloads");
+    assert_eq!(reloaded.to_value(), config.to_value());
+    let by_name = |name: &str| {
+        reloaded
+            .cameras
+            .iter()
+            .find(|camera| camera.name == name)
+            .expect("camera present")
+    };
+    let front = by_name("front");
+    assert_eq!(
+        front
+            .source
+            .as_ref()
+            .expect("front source")
+            .main
+            .as_ref()
+            .expect("main source")
+            .host,
+        "front.test"
+    );
+    assert_eq!(
+        front
+            .source
+            .as_ref()
+            .expect("front source")
+            .main
+            .as_ref()
+            .expect("main source")
+            .password
+            .as_deref(),
+        Some("sekret-front")
+    );
+    let back = by_name("back");
+    assert_eq!(
+        back.source
+            .as_ref()
+            .expect("back source")
+            .main
+            .as_ref()
+            .expect("main source")
+            .host,
+        "back.test"
+    );
+    assert_eq!(
+        back.source
+            .as_ref()
+            .expect("back source")
+            .sub
+            .as_ref()
+            .expect("sub source")
+            .host,
+        "back-sub.test"
+    );
+    assert_eq!(
+        back.area.as_ref().expect("back area").name,
+        "Back-Detection-Area"
+    );
+    let rerendered = render(Some(&out), &config).expect("renders again");
+    assert_eq!(
+        rerendered, out,
+        "rendering is not a fixed point:\n{out}\n{rerendered}"
+    );
+}
+
 #[test]
 fn fresh_render_round_trips_to_the_same_value() {
     let mut config = Config::from_toml(TWO_CAMERAS).expect("loads");
@@ -285,5 +409,109 @@ fn unparseable_existing_text_returns_a_syntax_error() {
     assert!(
         matches!(error, ConfigError::Syntax { .. }),
         "not a syntax error: {error}"
+    );
+}
+
+const ROOT_AFTER_CAMERA: &str = r#"worker_socket = "/s"
+labels = "l.txt"
+deadline_ms = 100
+
+[media]
+hls_bind = "0.0.0.0:8891"
+
+# the front door camera
+[[cameras]]
+name = "front"
+width = 640
+height = 480
+fps = 5
+
+[cameras.source.main]
+host = "front.test"
+
+[access]
+roles = { admin = [] }
+"#;
+
+#[test]
+fn root_tables_render_ahead_of_the_camera_blocks_and_the_render_is_a_fixed_point() {
+    let config = Config::from_toml(ROOT_AFTER_CAMERA).expect("loads");
+    let out = render(Some(ROOT_AFTER_CAMERA), &config).expect("renders");
+    let access = out.find("[access]").expect("access present");
+    let media = out.find("[media]").expect("media present");
+    let cameras = out.find("[[cameras]]").expect("cameras present");
+    assert!(
+        access < media && media < cameras,
+        "root tables not ahead of the camera blocks:\n{out}"
+    );
+    assert_eq!(
+        Config::from_toml(&out).expect("reloads").to_value(),
+        config.to_value()
+    );
+    let again = render(Some(&out), &config).expect("renders again");
+    assert_eq!(
+        again, out,
+        "rendering is not a fixed point:\n{out}\n{again}"
+    );
+}
+
+#[test]
+fn adding_a_camera_keeps_every_inline_password_byte_exact() {
+    let mut config = Config::from_toml(FILE_ONLY_TABLES).expect("loads");
+    let mut side = config.cameras[0].clone();
+    side.name = "side".to_owned();
+    side.enabled = false;
+    side.source = None;
+    config.cameras.push(side);
+    let out = render(Some(FILE_ONLY_TABLES), &config).expect("renders");
+    for verbatim in ["password = \"sekret-front\"", "host = \"back.test\""] {
+        assert!(out.contains(verbatim), "value rewritten: {verbatim}\n{out}");
+    }
+    let reloaded = Config::from_toml(&out).expect("reloads");
+    let front = reloaded
+        .cameras
+        .iter()
+        .find(|camera| camera.name == "front")
+        .expect("front present");
+    assert_eq!(
+        front
+            .source
+            .as_ref()
+            .expect("front source")
+            .main
+            .as_ref()
+            .expect("main source")
+            .password
+            .as_deref(),
+        Some("sekret-front")
+    );
+}
+
+#[test]
+fn removing_a_camera_keeps_the_survivor_password_byte_exact() {
+    let mut config = Config::from_toml(FILE_ONLY_TABLES).expect("loads");
+    config.cameras.remove(1);
+    let out = render(Some(FILE_ONLY_TABLES), &config).expect("renders");
+    assert!(
+        out.contains("password = \"sekret-front\""),
+        "survivor password rewritten:\n{out}"
+    );
+    assert!(
+        !out.contains("sekret-back"),
+        "removed camera survived:\n{out}"
+    );
+    let reloaded = Config::from_toml(&out).expect("reloads");
+    assert_eq!(reloaded.cameras.len(), 1);
+    assert_eq!(
+        reloaded.cameras[0]
+            .source
+            .as_ref()
+            .expect("front source")
+            .main
+            .as_ref()
+            .expect("main source")
+            .password
+            .as_deref(),
+        Some("sekret-front")
     );
 }

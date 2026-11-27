@@ -9,6 +9,8 @@ use crate::config::{
 };
 use crate::replay_segment::Area;
 
+const SLOTS_PER_CAMERA: usize = 5;
+
 /// Renders the new text of the saved configuration file: `existing` is the saved TOML text,
 /// `None` a first write; a value equal to what the document holds keeps its formatting.
 /// # Errors
@@ -22,6 +24,7 @@ pub fn render(existing: Option<&str>, config: &Config) -> Result<String, ConfigE
     };
     write_root_fields(&mut doc, config);
     write_cameras(&mut doc, config);
+    place_root_tables(&mut doc);
     order_document(&mut doc);
     let text = doc.to_string();
     Ok(format!("{}\n", text.trim_end()))
@@ -68,12 +71,21 @@ fn write_cameras(doc: &mut DocumentMut, config: &Config) {
         write_camera(&mut table, camera);
         rebuilt.push(table);
     }
-    // The encoder sorts sub-tables by position; stride the positions so each area follows its camera.
+    // The encoder sorts every table on one global position; five slots per camera put each sub-table under its header.
     for (index, table) in rebuilt.iter_mut().enumerate() {
-        let slot = index.saturating_mul(2);
-        table.set_position(isize::try_from(slot).ok());
+        let base = index.saturating_mul(SLOTS_PER_CAMERA);
+        table.set_position(isize::try_from(base).ok());
         if let Some(area) = table.get_mut("area").and_then(Item::as_table_mut) {
-            area.set_position(isize::try_from(slot.saturating_add(1)).ok());
+            area.set_position(isize::try_from(base.saturating_add(1)).ok());
+        }
+        if let Some(source) = table.get_mut("source").and_then(Item::as_table_mut) {
+            source.set_position(isize::try_from(base.saturating_add(2)).ok());
+            for (offset, stream) in ["main", "sub"].into_iter().enumerate() {
+                let slot = base.saturating_add(3).saturating_add(offset);
+                if let Some(stream) = source.get_mut(stream).and_then(Item::as_table_mut) {
+                    stream.set_position(isize::try_from(slot).ok());
+                }
+            }
         }
     }
     if let Some(slot) = doc.get_mut("cameras") {
@@ -158,6 +170,15 @@ fn fill_area(area_table: &mut Table, area: &Area) {
         &Value::from(u64::from(area.pad_pixels)),
         Some(&Value::from(u64::from(DEFAULT_PAD_PIXELS))),
     );
+}
+
+// Parsed tables keep their file position; fixed slots keep the root tables ahead of the camera blocks.
+fn place_root_tables(doc: &mut DocumentMut) {
+    for (name, slot) in [("access", -2), ("media", -1)] {
+        if let Some(table) = doc.get_mut(name).and_then(Item::as_table_mut) {
+            table.set_position(Some(slot));
+        }
+    }
 }
 
 fn order_document(doc: &mut DocumentMut) {

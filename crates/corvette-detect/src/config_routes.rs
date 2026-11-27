@@ -18,7 +18,19 @@ use crate::service_socket::ServiceState;
 // The contract's body bound, sized for a hand-authored multi-camera file, so an oversized body is refused before it is read.
 const MAX_BODY_BYTES: usize = 262_144;
 // A rejected address value can itself carry credentials (an rtsp URL does), so `found` is dropped on these paths.
-const ADDRESS_FIELDS: [&str; 4] = ["worker_socket", "stream", "url", "address"];
+const ADDRESS_FIELDS: [&str; 11] = [
+    "worker_socket",
+    "stream",
+    "url",
+    "address",
+    "host",
+    "path",
+    "username",
+    "password",
+    "main",
+    "sub",
+    "source",
+];
 
 impl ServiceState {
     /// Answers `GET config`: the saved file re-read at request time, normalized, tagged with its revision.
@@ -64,7 +76,7 @@ impl ServiceState {
             Ok(value) => value,
             Err(answer) => return answer,
         };
-        if let Some(refusal) = source_refusal_answer(target, &value) {
+        if let Some(refusal) = file_only_refusal_answer(target, &value) {
             return refusal;
         }
         let proposed = match Config::validate_all(&value) {
@@ -112,7 +124,7 @@ impl ServiceState {
         else {
             return unauthorized(target);
         };
-        if let Some(refusal) = source_refusal_answer(target, &value) {
+        if let Some(refusal) = file_only_refusal_answer(target, &value) {
             return refusal;
         }
         let proposed = match Config::validate_all(&value) {
@@ -163,6 +175,10 @@ impl ServiceState {
                 return apply_incomplete(target);
             }
         };
+        // The rendered whole file must load, source rule included: a refused apply writes nothing, naming each camera.
+        if let Err(violations) = Config::validate_file_text(&rendered) {
+            return invalid_config(target, &violations);
+        }
         let new_revision = if rendered.as_bytes() == copy.bytes.as_slice() {
             current.clone()
         } else {
@@ -236,18 +252,27 @@ pub fn remote_user_is_auditable(user: &str) -> bool {
             .all(|byte| (0x20..0x7f).contains(&byte) && byte != b'"')
 }
 
-/// Refuses a body whose cameras carry a `source` table: the route view has no
-/// stream keys, so stream details can only arrive by editing the file.
-fn source_refusal_answer(target: &str, value: &Value) -> Option<String> {
-    let carries = value
+/// Refuses a body carrying a file-only key — `access`, `media`, `display`, `order`
+/// or `source`: the route view has none of them, so they arrive only by editing the file.
+fn file_only_refusal_answer(target: &str, value: &Value) -> Option<String> {
+    let root_key = ["access", "media"]
+        .into_iter()
+        .find(|key| value.get(*key).is_some());
+    let camera_key = value
         .get("cameras")
         .and_then(Value::as_array)
-        .is_some_and(|cameras| cameras.iter().any(|camera| camera.get("source").is_some()));
-    carries.then(|| {
+        .and_then(|cameras| {
+            cameras.iter().find_map(|camera| {
+                ["display", "order", "source"]
+                    .into_iter()
+                    .find(|key| camera.get(*key).is_some())
+            })
+        });
+    root_key.or(camera_key).map(|key| {
         problem(
             422,
-            "source_not_allowed",
-            "a camera source table is not accepted on this route",
+            &format!("{key}_not_allowed"),
+            &format!("`{key}` is not accepted on this route"),
             target,
             None,
         )
@@ -397,8 +422,15 @@ fn violation_entry(violation: &Violation) -> Value {
 }
 
 fn holds_address_value(found: &Value, path: &str) -> bool {
-    let last = path.rsplit('.').next().unwrap_or(path);
-    let field = last.split('[').next().unwrap_or(last);
+    // Loader paths mix separators: dotted for the route view, `camera front: source main:`
+    // for stream keys, and indexes in brackets; the key is the last token either way.
+    let field = path
+        .rsplit(['.', ':', ' '])
+        .find(|token| !token.is_empty())
+        .unwrap_or(path)
+        .split('[')
+        .next()
+        .unwrap_or(path);
     let could_hold_address = found.is_string() || found.is_object() || found.is_array();
     could_hold_address && ADDRESS_FIELDS.contains(&field)
 }
@@ -556,6 +588,50 @@ mod apply_unit_tests {
             !line.contains("sekret9"),
             "the audit line echoed a value: {line}"
         );
+    }
+
+    #[test]
+    fn a_found_value_on_an_address_or_credential_path_never_reaches_an_error() {
+        for path in [
+            "worker_socket",
+            "stream",
+            "url",
+            "address",
+            "camera front: source main: host",
+            "camera front: source main: path",
+            "camera front: source main: username",
+            "camera front: source main: password",
+            "camera front: source main",
+            "camera front: source sub",
+            "camera front: source",
+            "cameras[0].host",
+            "stream[2]",
+        ] {
+            let violation = Violation {
+                path: path.to_owned(),
+                rule: "expected a string".to_owned(),
+                found: Some(Value::String("rtsp://user:sekret9canary@cam".to_owned())),
+                allowed: None,
+            };
+            let answer = invalid_config(TARGET, std::slice::from_ref(&violation));
+            assert!(
+                !answer.contains("sekret9canary"),
+                "leaked through path {path:?}: {answer}"
+            );
+            assert!(answer.contains("\"rule\":\"expected a string\""));
+        }
+    }
+
+    #[test]
+    fn a_found_value_on_an_ordinary_path_is_kept() {
+        let violation = Violation {
+            path: "cameras[0].width".to_owned(),
+            rule: "expected an integer".to_owned(),
+            found: Some(Value::String("wide".to_owned())),
+            allowed: None,
+        };
+        let answer = invalid_config(TARGET, std::slice::from_ref(&violation));
+        assert!(answer.contains("\"found\":\"wide\""), "{answer}");
     }
 
     #[test]

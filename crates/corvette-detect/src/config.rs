@@ -199,6 +199,17 @@ impl Config {
         Self::validate_all(value).map_err(first_error)
     }
 
+    /// # Errors
+    /// Every violation, or one naming a parse failure; this collects them all, where `from_toml` returns the first.
+    pub fn validate_file_text(text: &str) -> Result<(), Vec<Violation>> {
+        let doc = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|error| vec![violation_of(syntax_error(text, &error))])?;
+        let value = convert_item(doc.as_item(), "").map_err(|error| vec![violation_of(error)])?;
+        Self::validate_file_all(&value)?;
+        Ok(())
+    }
+
     /// Like `validate_all` plus the file-only source rule: one violation naming each
     /// enabled camera that has no `source`.
     /// # Errors
@@ -1075,6 +1086,23 @@ fn kind(value: &Value) -> &'static str {
 
 const fn field_error(path: String, rule: String) -> ConfigError {
     ConfigError::Field { path, rule }
+}
+
+fn violation_of(error: ConfigError) -> Violation {
+    let (path, rule) = match error {
+        ConfigError::Field { path, rule } => (path, rule),
+        ConfigError::Syntax {
+            message,
+            line,
+            column,
+        } => (format!("toml line {line} column {column}"), message),
+    };
+    Violation {
+        path,
+        rule,
+        found: None,
+        allowed: None,
+    }
 }
 
 fn first_error(violations: Vec<Violation>) -> ConfigError {

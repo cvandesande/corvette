@@ -888,6 +888,199 @@ async fn apply_of_a_body_carrying_a_source_is_refused_and_writes_nothing() {
     );
 }
 
+const FULL_FILE: &str = r#"worker_socket = "/run/detect.sock"
+labels = "/run/labels.txt"
+deadline_ms = 5000
+
+[access]
+roles = { admin = [] }
+
+[media]
+hls_bind = "0.0.0.0:8891"
+
+[[cameras]]
+name = "front"
+display = "Front Porch"
+order = 3
+width = 640
+height = 480
+fps = 5
+
+[cameras.source.main]
+host = "cam.test"
+password = "sekret9canary"
+"#;
+
+const DISABLED_WITHOUT_SOURCE: &str = r#"worker_socket = "/run/detect.sock"
+labels = "/run/labels.txt"
+deadline_ms = 5000
+
+[[cameras]]
+name = "front"
+width = 640
+height = 480
+fps = 5
+enabled = false
+"#;
+
+fn body_with_root_key(key: &str, value: Value) -> String {
+    let mut body: Value = serde_json::from_str(PROPOSED_SAME).expect("proposed body");
+    body[key] = value;
+    body.to_string()
+}
+
+fn body_with_camera_key(key: &str, value: Value) -> String {
+    let mut body: Value = serde_json::from_str(PROPOSED_SAME).expect("proposed body");
+    body["cameras"][0][key] = value;
+    body.to_string()
+}
+
+#[tokio::test]
+async fn a_body_carrying_a_file_only_key_is_refused_on_both_routes_and_writes_nothing() {
+    let path = saved_file("file_only", SAVED);
+    let socket = start("file_only", Some(path.clone()));
+    let current = revision(&std::fs::read(&path).expect("read"));
+    let cases: [(&str, String); 5] = [
+        (
+            "access",
+            body_with_root_key("access", json!({"roles": {"admin": []}})),
+        ),
+        (
+            "media",
+            body_with_root_key("media", json!({"rtsp_bind": "0.0.0.0:8554"})),
+        ),
+        (
+            "display",
+            body_with_camera_key("display", json!("Front Porch")),
+        ),
+        ("order", body_with_camera_key("order", json!(1))),
+        (
+            "source",
+            body_with_camera_key(
+                "source",
+                json!({"main": {"host": "cam.example", "password": "sekret9canary"}}),
+            ),
+        ),
+    ];
+    for (key, payload) in cases {
+        let validated = request(&socket, &post(VALIDATE_PATH, payload.as_bytes())).await;
+        assert_eq!(status_code(&validated), 422, "validate {key}: {validated}");
+        assert_eq!(problem(&validated)["code"], format!("{key}_not_allowed"));
+        assert!(
+            problem(&validated)["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains(key)),
+            "the refusal does not name {key}: {}",
+            problem(&validated)["detail"]
+        );
+        assert!(!body(&validated).contains("sekret9canary"));
+        let applied = request(
+            &socket,
+            &put_request(
+                payload.as_bytes(),
+                Some("operator"),
+                Some(&format!("\"{current}\"")),
+            ),
+        )
+        .await;
+        assert_eq!(status_code(&applied), 422, "apply {key}: {applied}");
+        assert_eq!(problem(&applied)["code"], format!("{key}_not_allowed"));
+        assert!(!body(&applied).contains("sekret9canary"));
+        assert_eq!(
+            std::fs::read(&path).expect("read after"),
+            SAVED.as_bytes(),
+            "a body carrying {key} changed the file"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_read_body_serves_none_of_the_file_only_keys_or_a_source_value() {
+    let path = saved_file("read_file_only", FULL_FILE);
+    let socket = start("read_file_only", Some(path));
+    let response = request(&socket, &get(CONFIG_PATH)).await;
+    assert_eq!(status_code(&response), 200);
+    let value: Value = serde_json::from_str(body(&response)).expect("json body");
+    assert!(value.get("access").is_none());
+    assert!(value.get("media").is_none());
+    let camera = &value["cameras"][0];
+    assert!(camera.get("display").is_none());
+    assert!(camera.get("order").is_none());
+    assert!(camera.get("source").is_none());
+    assert!(!body(&response).contains("sekret9canary"));
+    assert!(!body(&response).contains("cam.test"));
+}
+
+#[tokio::test]
+async fn apply_of_a_body_enabling_a_source_less_camera_names_it_and_writes_nothing() {
+    let path = saved_file("enable_no_source", DISABLED_WITHOUT_SOURCE);
+    let socket = start("enable_no_source", Some(path.clone()));
+    let current = revision(&std::fs::read(&path).expect("read"));
+    let response = request(
+        &socket,
+        &put_request(
+            PROPOSED_SAME.as_bytes(),
+            Some("operator"),
+            Some(&format!("\"{current}\"")),
+        ),
+    )
+    .await;
+    assert_eq!(status_code(&response), 422, "{response}");
+    let problem = problem(&response);
+    assert_eq!(problem["code"], "invalid_config");
+    let errors = problem["errors"].as_array().expect("errors present");
+    assert!(
+        errors
+            .iter()
+            .any(|entry| entry["path"] == "camera front: source" && entry["rule"] == "missing"),
+        "the refusal does not name the camera: {errors:?}"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("read after"),
+        DISABLED_WITHOUT_SOURCE.as_bytes(),
+        "the refused apply changed the file"
+    );
+}
+
+#[tokio::test]
+async fn apply_of_a_body_adding_a_source_less_camera_names_it_and_writes_nothing() {
+    let path = saved_file("add_no_source", SAVED);
+    let socket = start("add_no_source", Some(path.clone()));
+    let current = revision(&std::fs::read(&path).expect("read"));
+    let mut body: Value = serde_json::from_str(PROPOSED_SAME).expect("proposed body");
+    let mut extra = body["cameras"][0].clone();
+    extra["name"] = json!("side");
+    body["cameras"]
+        .as_array_mut()
+        .expect("cameras array")
+        .push(extra);
+    let response = request(
+        &socket,
+        &put_request(
+            body.to_string().as_bytes(),
+            Some("operator"),
+            Some(&format!("\"{current}\"")),
+        ),
+    )
+    .await;
+    assert_eq!(status_code(&response), 422, "{response}");
+    let errors = problem(&response)["errors"]
+        .as_array()
+        .expect("errors present")
+        .clone();
+    assert!(
+        errors
+            .iter()
+            .any(|entry| entry["path"] == "camera side: source" && entry["rule"] == "missing"),
+        "the refusal does not name the new camera: {errors:?}"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("read after"),
+        SAVED.as_bytes(),
+        "the refused apply changed the file"
+    );
+}
+
 #[tokio::test]
 async fn get_config_never_serves_a_source_the_saved_file_carries() {
     let path = saved_file("get_source", SAVED);
