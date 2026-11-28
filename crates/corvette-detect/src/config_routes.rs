@@ -645,6 +645,7 @@ mod apply_unit_tests {
             "mqtt.port",
             "mqtt.event_qos",
             "mqtt.stats_interval",
+            "mqtt.max_snapshot_bytes",
             "mqtt.commands",
             "mqtt.enabled",
             "mqtt.client_id",

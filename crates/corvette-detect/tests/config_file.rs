@@ -573,6 +573,46 @@ fn applying_a_camera_edit_keeps_mqtt_and_its_tls_table_byte_exact() {
     );
 }
 
+const MQTT_SNAPSHOT_FILE: &str = r#"worker_socket = "/s"
+labels = "l.txt"
+deadline_ms = 100
+
+[mqtt]
+enabled = true
+host = "broker.test"
+max_snapshot_bytes = 2097152
+
+[[cameras]]
+name = "front"
+width = 640
+height = 480
+fps = 5
+
+[cameras.source.main]
+host = "cam.test"
+"#;
+
+#[test]
+fn applying_a_camera_edit_keeps_max_snapshot_bytes_byte_exact() {
+    let mut config = Config::from_toml(MQTT_SNAPSHOT_FILE).expect("loads");
+    config.cameras[0].fps = 4;
+    let out = render(Some(MQTT_SNAPSHOT_FILE), &config).expect("renders");
+    assert!(
+        out.contains("max_snapshot_bytes = 2097152"),
+        "key rewritten:\n{out}"
+    );
+    let reloaded = Config::from_toml(&out).expect("reloads");
+    assert_eq!(
+        reloaded.mqtt.expect("mqtt reloads").max_snapshot_bytes,
+        2_097_152
+    );
+    let rerendered = render(Some(&out), &config).expect("renders again");
+    assert_eq!(
+        rerendered, out,
+        "render is not a fixed point:\n{out}\n{rerendered}"
+    );
+}
+
 const MQTT_FIRST_FILE: &str = r#"worker_socket = "/s"
 labels = "l.txt"
 deadline_ms = 100

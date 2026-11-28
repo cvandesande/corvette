@@ -171,6 +171,13 @@
           "default": 0,
           "description": "QoS for event messages."
         },
+        "max_snapshot_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 16777216,
+          "default": 1048576,
+          "description": "Largest snapshot in bytes the MQTT service publishes; a larger snapshot is skipped."
+        },
         "tls": {
           "type": "object",
           "additionalProperties": false,

@@ -55,6 +55,7 @@ pub const MQTT_KEYS: &[&str] = &[
     "discovery_prefix",
     "stats_interval",
     "event_qos",
+    "max_snapshot_bytes",
     "tls",
 ];
 pub const MQTT_TLS_KEYS: &[&str] = &["ca_file", "client_cert", "client_key"];
@@ -101,6 +102,9 @@ pub const DEFAULT_MQTT_DISCOVERY_PREFIX: &str = "homeassistant";
 pub const MIN_MQTT_STATS_INTERVAL: u32 = 1;
 pub const DEFAULT_MQTT_STATS_INTERVAL: u32 = 60;
 pub const DEFAULT_MQTT_EVENT_QOS: u8 = 0;
+pub const MIN_MQTT_MAX_SNAPSHOT_BYTES: u32 = 1024;
+pub const MAX_MQTT_MAX_SNAPSHOT_BYTES: u32 = 16_777_216;
+pub const DEFAULT_MQTT_MAX_SNAPSHOT_BYTES: u32 = 1_048_576;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -143,6 +147,7 @@ pub struct MqttConfig {
     pub discovery_prefix: String,
     pub stats_interval: u32,
     pub event_qos: u8,
+    pub max_snapshot_bytes: u32,
     pub tls: Option<MqttTls>,
 }
 
@@ -179,6 +184,7 @@ impl fmt::Debug for MqttConfig {
             .field("discovery_prefix", &self.discovery_prefix)
             .field("stats_interval", &self.stats_interval)
             .field("event_qos", &self.event_qos)
+            .field("max_snapshot_bytes", &self.max_snapshot_bytes)
             .field("tls", &self.tls)
             .finish()
     }
@@ -737,6 +743,15 @@ fn mqtt_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<MqttCo
             ));
             None
         });
+    let max_snapshot_bytes = integer_at(
+        object,
+        at,
+        "max_snapshot_bytes",
+        MIN_MQTT_MAX_SNAPSHOT_BYTES,
+        MAX_MQTT_MAX_SNAPSHOT_BYTES,
+        Some(DEFAULT_MQTT_MAX_SNAPSHOT_BYTES),
+        out,
+    );
     let tls = object.get("tls").map_or(Some(None), |tls| {
         Some(mqtt_tls_at(tls, &dotted(base, "tls"), out))
     });
@@ -754,6 +769,7 @@ fn mqtt_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<MqttCo
         discovery_prefix: discovery_prefix?,
         stats_interval: stats_interval?,
         event_qos: event_qos?,
+        max_snapshot_bytes: max_snapshot_bytes?,
         tls: tls?,
     })
 }

@@ -53,6 +53,7 @@ fn settings_for(broker: &FakeBroker, cameras: Vec<CameraInfo>, commands: bool) -
         client_id: "corvette".to_string(),
         commands,
         stats_interval: Duration::from_hours(1),
+        max_snapshot_bytes: 1_048_576,
         broker: Settings {
             broker_addr: broker.addr(),
             ..Default::default()

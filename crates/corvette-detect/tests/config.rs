@@ -3,12 +3,14 @@ use std::time::Duration;
 
 use corvette_detect::{
     ACCESS_KEYS, AREA_KEYS, CAMERA_KEYS, CONFIG_KEYS, CONFIRM_MAX, CONFIRM_MIN_EXCLUSIVE, Config,
-    DEFAULT_CONFIRM_THRESHOLD, DEFAULT_MQTT_PORT, DEFAULT_PAD_PIXELS, DEFAULT_STREAM_PATH,
-    DEFAULT_STREAM_PORT, MAX_DEADLINE_MS, MAX_EDGE, MAX_FPS, MAX_MQTT_PORT, MAX_PAD_PIXELS,
-    MAX_POLYGON_COORD, MAX_STREAM_PORT, MEDIA_KEYS, MIN_CAMERAS, MIN_DEADLINE_MS, MIN_EDGE,
-    MIN_FPS, MIN_MQTT_PORT, MIN_POLYGON_COORD, MIN_POLYGON_POINTS, MIN_STREAM_PORT, MQTT_KEYS,
-    MQTT_TLS_KEYS, POINT_COORDINATES, REQUIRED_ACCESS_KEYS, REQUIRED_AREA_KEYS,
-    REQUIRED_CAMERA_KEYS, REQUIRED_CONFIG_KEYS, REQUIRED_STREAM_KEYS, SOURCE_KEYS, STREAM_KEYS,
+    DEFAULT_CONFIRM_THRESHOLD, DEFAULT_MQTT_MAX_SNAPSHOT_BYTES, DEFAULT_MQTT_PORT,
+    DEFAULT_PAD_PIXELS, DEFAULT_STREAM_PATH, DEFAULT_STREAM_PORT, MAX_DEADLINE_MS, MAX_EDGE,
+    MAX_FPS, MAX_MQTT_MAX_SNAPSHOT_BYTES, MAX_MQTT_PORT, MAX_PAD_PIXELS, MAX_POLYGON_COORD,
+    MAX_STREAM_PORT, MEDIA_KEYS, MIN_CAMERAS, MIN_DEADLINE_MS, MIN_EDGE, MIN_FPS,
+    MIN_MQTT_MAX_SNAPSHOT_BYTES, MIN_MQTT_PORT, MIN_POLYGON_COORD, MIN_POLYGON_POINTS,
+    MIN_STREAM_PORT, MQTT_KEYS, MQTT_TLS_KEYS, POINT_COORDINATES, REQUIRED_ACCESS_KEYS,
+    REQUIRED_AREA_KEYS, REQUIRED_CAMERA_KEYS, REQUIRED_CONFIG_KEYS, REQUIRED_STREAM_KEYS,
+    SOURCE_KEYS, STREAM_KEYS,
 };
 use toml_edit::DocumentMut;
 
@@ -1478,6 +1480,20 @@ fn mqtt_full_table_loads_with_its_tls_pair() {
 }
 
 #[test]
+fn max_snapshot_bytes_defaults_and_accepts_its_bounds() {
+    let config = Config::from_toml(&mqtt_file("[mqtt]\n")).expect("loads");
+    assert_eq!(
+        config.mqtt.expect("stored").max_snapshot_bytes,
+        DEFAULT_MQTT_MAX_SNAPSHOT_BYTES
+    );
+    for value in [MIN_MQTT_MAX_SNAPSHOT_BYTES, MAX_MQTT_MAX_SNAPSHOT_BYTES] {
+        let table = format!("[mqtt]\nmax_snapshot_bytes = {value}\n");
+        let loaded = Config::from_toml(&mqtt_file(&table)).expect("in range loads");
+        assert_eq!(loaded.mqtt.expect("stored").max_snapshot_bytes, value);
+    }
+}
+
+#[test]
 fn mqtt_refusals_name_the_key_once_and_never_a_value() {
     let canary_fill = format!(
         "enabled = true\nhost = \"{MQTT_CANARY_HOST}\"\nusername = \"ops\"\npassword = \"{SECRET_CANARY}\"\n"
@@ -1566,6 +1582,44 @@ fn mqtt_refusals_name_the_key_once_and_never_a_value() {
         assert!(
             !dumped.contains(SECRET_CANARY) && !dumped.contains(MQTT_CANARY_HOST),
             "a refusal carried a value: {dumped}"
+        );
+    }
+}
+
+#[test]
+fn max_snapshot_bytes_refusals_name_the_key_and_never_echo_a_string() {
+    let rows: [(&str, &str); 6] = [
+        (
+            "[mqtt]\nmax_snapshot_bytes = 0\n",
+            "mqtt.max_snapshot_bytes: 0 is below 1024",
+        ),
+        (
+            "[mqtt]\nmax_snapshot_bytes = 1023\n",
+            "mqtt.max_snapshot_bytes: 1023 is below 1024",
+        ),
+        (
+            "[mqtt]\nmax_snapshot_bytes = -5\n",
+            "mqtt.max_snapshot_bytes: -5 is below 1024",
+        ),
+        (
+            "[mqtt]\nmax_snapshot_bytes = 16777217\n",
+            "mqtt.max_snapshot_bytes: 16777217 is above 16777216",
+        ),
+        (
+            "[mqtt]\nmax_snapshot_bytes = \"sekret9snapfound\"\n",
+            "mqtt.max_snapshot_bytes: expected an integer, found a string",
+        ),
+        (
+            "[mqtt]\nmax_snapshot_bytes = 1048576.5\n",
+            "mqtt.max_snapshot_bytes: expected an integer, found a float",
+        ),
+    ];
+    for (table, want) in rows {
+        let refusal = Config::from_toml(&mqtt_file(table)).expect_err("refused");
+        assert_eq!(refusal.to_string(), want);
+        assert!(
+            !refusal.to_string().contains("sekret9snapfound"),
+            "the refusal echoed the string: {refusal}"
         );
     }
 }

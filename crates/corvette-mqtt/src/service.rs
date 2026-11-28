@@ -74,6 +74,7 @@ pub struct ServiceSettings {
     pub client_id: String,
     pub commands: bool,
     pub stats_interval: Duration,
+    pub max_snapshot_bytes: usize,
     pub broker: client::Settings,
     pub cameras: Vec<CameraInfo>,
 }

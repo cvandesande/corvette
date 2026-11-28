@@ -58,6 +58,7 @@ pub fn settings(
         client_id: mqtt.client_id.clone(),
         commands: mqtt.commands,
         stats_interval: Duration::from_secs(u64::from(mqtt.stats_interval)),
+        max_snapshot_bytes: usize::try_from(mqtt.max_snapshot_bytes).unwrap_or(usize::MAX),
         broker,
         cameras,
     }))
@@ -231,7 +232,7 @@ mod tests {
     #[test]
     fn the_file_fills_broker_login_prefixes_and_cameras() {
         let built = config(
-            "[mqtt]\nenabled = true\nhost = \"broker\"\nport = 5883\nusername = \"corvette\"\npassword = \"inline\"\nstats_interval = 7\n\n",
+            "[mqtt]\nenabled = true\nhost = \"broker\"\nport = 5883\nusername = \"corvette\"\npassword = \"inline\"\nstats_interval = 7\nmax_snapshot_bytes = 12345\n\n",
         );
         let settings = settings(&built, &no_secret)
             .unwrap()
@@ -243,6 +244,7 @@ mod tests {
         assert_eq!(settings.prefix, "corvette");
         assert_eq!(settings.discovery_prefix, "homeassistant");
         assert_eq!(settings.stats_interval, std::time::Duration::from_secs(7));
+        assert_eq!(settings.max_snapshot_bytes, 12345);
         assert!(!settings.commands);
         let camera = &settings.cameras[0];
         assert_eq!(camera.name, "front");
