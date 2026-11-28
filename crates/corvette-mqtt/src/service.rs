@@ -27,6 +27,7 @@ const ONLINE: &[u8] = b"online";
 const OFFLINE: &[u8] = b"offline";
 const ON: &[u8] = b"ON";
 const OFF: &[u8] = b"OFF";
+const JPEG_START: [u8; 2] = [0xFF, 0xD8]; // JPEG start-of-image marker
 
 /// One camera row; `enabled` is the state the toggle starts from.
 #[derive(Debug, Clone)]
@@ -64,6 +65,8 @@ pub trait CameraControl: Send + Sync {
 pub enum StateUpdate {
     Enabled { camera: String, enabled: bool },
     Occupancy { camera: String, occupied: bool },
+    Event { camera: String, payload: Vec<u8> },
+    Snapshot { camera: String, jpeg: Vec<u8> },
 }
 
 /// The task owns `client_id`, `last_will` and `subscriptions`; the rest of `broker` passes through.
@@ -75,6 +78,7 @@ pub struct ServiceSettings {
     pub commands: bool,
     pub stats_interval: Duration,
     pub max_snapshot_bytes: usize,
+    pub event_qos: u8,
     pub broker: client::Settings,
     pub cameras: Vec<CameraInfo>,
 }
@@ -86,6 +90,9 @@ pub struct ServiceCounters {
     pub unknown_updates: u64,
     pub failed_controls: u64,
     pub dropped_commands: u64,
+    pub skipped_snapshots: u64,
+    pub invalid_snapshots: u64,
+    pub dropped_events: u64,
 }
 
 #[derive(Debug, Default)]
@@ -96,6 +103,9 @@ struct Counters {
     unknown_updates: AtomicU64,
     failed_controls: AtomicU64,
     dropped_commands: AtomicU64,
+    skipped_snapshots: AtomicU64,
+    invalid_snapshots: AtomicU64,
+    dropped_events: AtomicU64,
 }
 
 impl Counters {
@@ -123,6 +133,18 @@ impl Counters {
         self.dropped_commands.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn skipped_snapshots(&self) {
+        self.skipped_snapshots.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn invalid_snapshots(&self) {
+        self.invalid_snapshots.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn dropped_events(&self) {
+        self.dropped_events.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> ServiceCounters {
         ServiceCounters {
             ignored_retained: self.ignored_retained.load(Ordering::Relaxed),
@@ -130,6 +152,9 @@ impl Counters {
             unknown_updates: self.unknown_updates.load(Ordering::Relaxed),
             failed_controls: self.failed_controls.load(Ordering::Relaxed),
             dropped_commands: self.dropped_commands.load(Ordering::Relaxed),
+            skipped_snapshots: self.skipped_snapshots.load(Ordering::Relaxed),
+            invalid_snapshots: self.invalid_snapshots.load(Ordering::Relaxed),
+            dropped_events: self.dropped_events.load(Ordering::Relaxed),
         }
     }
 }
@@ -262,6 +287,7 @@ impl Service {
             client: client.handle.clone(),
             counters: Arc::clone(&counters),
             states,
+            snapshots: HashMap::new(),
             set_topics,
             status_topic,
             availability_topic: availability_topic.clone(),
@@ -291,6 +317,7 @@ struct Context {
     client: client::Handle,
     counters: Arc<Counters>,
     states: HashMap<String, CameraState>,
+    snapshots: HashMap<String, Vec<u8>>,
     set_topics: HashMap<String, String>,
     status_topic: String,
     availability_topic: String,
@@ -325,6 +352,16 @@ impl Context {
             let payload = if occupied { ON } else { OFF };
             self.publish(&topic, payload, QoS::AtLeastOnce, true);
         }
+        // A broker restart without persistence loses the retained pictures.
+        for camera in &self.settings.cameras {
+            let topic = self.snapshot_topic(&camera.name);
+            if let Some(jpeg) = self.snapshots.get(&camera.name) {
+                self.publish(&topic, jpeg, QoS::AtMostOnce, true);
+            } else if !camera.enabled {
+                // A starts-disabled camera owns no picture; the empty payload clears a stale one.
+                self.publish(&topic, &[], QoS::AtMostOnce, true);
+            }
+        }
     }
 
     fn publish_enabled(&self, camera: &str) {
@@ -341,11 +378,42 @@ impl Context {
         self.publish(&topic, payload, QoS::AtLeastOnce, true);
     }
 
+    fn event_topic(&self, camera: &str) -> String {
+        format!("{}/{}/event", self.settings.prefix, camera)
+    }
+
+    fn snapshot_topic(&self, camera: &str) -> String {
+        format!("{}/{}/snapshot", self.settings.prefix, camera)
+    }
+
+    fn publish_snapshot(&self, camera: &str, jpeg: &[u8]) {
+        let topic = self.snapshot_topic(camera);
+        self.publish(&topic, jpeg, QoS::AtMostOnce, true);
+    }
+
+    fn publish_event(&self, camera: &str, payload: &[u8]) {
+        self.counters.published();
+        let topic = self.event_topic(camera);
+        let qos = if self.settings.event_qos == 1 {
+            QoS::AtLeastOnce
+        } else {
+            QoS::AtMostOnce
+        };
+        let queued = self.client.publish(&topic, payload.to_vec(), qos, false);
+        if queued == client::PublishResult::Dropped {
+            self.counters.dropped_events();
+        }
+    }
+
     fn publish_stats(&self) {
         let payload = format!(
-            "{{\"published\":{},\"dropped\":{}}}",
+            "{{\"published\":{},\"dropped\":{},\"skipped_snapshots\":{},\
+             \"invalid_snapshots\":{},\"dropped_events\":{}}}",
             self.counters.published.load(Ordering::Relaxed),
-            self.client.dropped()
+            self.client.dropped(),
+            self.counters.skipped_snapshots.load(Ordering::Relaxed),
+            self.counters.invalid_snapshots.load(Ordering::Relaxed),
+            self.counters.dropped_events.load(Ordering::Relaxed),
         );
         self.publish(&self.stats_topic, payload.as_bytes(), QoS::AtMostOnce, true);
     }
@@ -402,6 +470,12 @@ impl Context {
                 };
                 state.enabled = enabled;
                 self.publish_enabled(&camera);
+                if !enabled {
+                    self.snapshots.remove(&camera);
+                    // A retained empty payload clears the broker's copy.
+                    let topic = self.snapshot_topic(&camera);
+                    self.publish(&topic, &[], QoS::AtMostOnce, true);
+                }
             }
             StateUpdate::Occupancy { camera, occupied } => {
                 let Some(state) = self.states.get_mut(&camera) else {
@@ -410,6 +484,29 @@ impl Context {
                 };
                 state.occupied = occupied;
                 self.publish_occupancy(&camera);
+            }
+            StateUpdate::Event { camera, payload } => {
+                if !self.states.contains_key(&camera) {
+                    self.counters.unknown_updates();
+                    return;
+                }
+                self.publish_event(&camera, &payload);
+            }
+            StateUpdate::Snapshot { camera, jpeg } => {
+                if !self.states.contains_key(&camera) {
+                    self.counters.unknown_updates();
+                    return;
+                }
+                if jpeg.len() > self.settings.max_snapshot_bytes {
+                    self.counters.skipped_snapshots();
+                    return;
+                }
+                if !jpeg.starts_with(&JPEG_START) {
+                    self.counters.invalid_snapshots();
+                    return;
+                }
+                self.publish_snapshot(&camera, &jpeg);
+                self.snapshots.insert(camera, jpeg);
             }
         }
     }

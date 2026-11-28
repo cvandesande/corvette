@@ -59,6 +59,7 @@ pub fn settings(
         commands: mqtt.commands,
         stats_interval: Duration::from_secs(u64::from(mqtt.stats_interval)),
         max_snapshot_bytes: usize::try_from(mqtt.max_snapshot_bytes).unwrap_or(usize::MAX),
+        event_qos: mqtt.event_qos,
         broker,
         cameras,
     }))
@@ -232,7 +233,7 @@ mod tests {
     #[test]
     fn the_file_fills_broker_login_prefixes_and_cameras() {
         let built = config(
-            "[mqtt]\nenabled = true\nhost = \"broker\"\nport = 5883\nusername = \"corvette\"\npassword = \"inline\"\nstats_interval = 7\nmax_snapshot_bytes = 12345\n\n",
+            "[mqtt]\nenabled = true\nhost = \"broker\"\nport = 5883\nusername = \"corvette\"\npassword = \"inline\"\nstats_interval = 7\nmax_snapshot_bytes = 12345\nevent_qos = 1\n\n",
         );
         let settings = settings(&built, &no_secret)
             .unwrap()
@@ -245,6 +246,7 @@ mod tests {
         assert_eq!(settings.discovery_prefix, "homeassistant");
         assert_eq!(settings.stats_interval, std::time::Duration::from_secs(7));
         assert_eq!(settings.max_snapshot_bytes, 12345);
+        assert_eq!(settings.event_qos, 1);
         assert!(!settings.commands);
         let camera = &settings.cameras[0];
         assert_eq!(camera.name, "front");
@@ -262,6 +264,10 @@ mod tests {
         .unwrap()
         .expect("enabled");
         assert_eq!(resolved.broker.password.as_deref(), Some("from-env"));
+        assert_eq!(
+            resolved.event_qos, 0,
+            "a table without event_qos keeps the default 0"
+        );
         let refusal = settings(&built, &no_secret).expect_err("an unset variable refuses");
         assert!(refusal.contains("secret_env"), "{refusal}");
         assert!(

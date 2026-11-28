@@ -1976,8 +1976,9 @@ file has no trailing blank line.
 ## MQTT and Home Assistant (issue 33)
 
 The NVR process runs one MQTT service while the camera file's `[mqtt]` table sets
-`enabled = true` (built, decided 2026-11-27). It publishes each camera's runtime state so
-Home Assistant shows native Discovery entities, and with `commands = true` it applies
+`enabled = true` (built, decided 2026-11-27). It publishes each camera's runtime state,
+review events and latest snapshot so Home Assistant shows native Discovery entities, and
+with `commands = true` it applies
 inbound toggle commands back to the cameras. Recording, live media and configuration are
 served through HTTP contracts under `/corvette/api/v1/`.
 
@@ -1999,8 +2000,8 @@ number or a boolean, never text.
 | `commands` | `false` | inbound command subscription, separate from publishing |
 | `discovery_prefix` | `homeassistant` | Home Assistant Discovery prefix |
 | `stats_interval` | `60` | seconds between stats publishes |
-| `event_qos` | `0` | QoS for event messages, 0 or 1; takes effect with event publishing |
-| `max_snapshot_bytes` | `1048576` | largest snapshot in bytes the service publishes, valid 1024-16777216; takes effect with snapshot publishing |
+| `event_qos` | `0` | QoS for event messages, 0 or 1; event messages follow `event_qos`; snapshots use QoS 0 |
+| `max_snapshot_bytes` | `1048576` | largest snapshot in bytes the service publishes, valid 1024-16777216 |
 | `[mqtt.tls]`: `ca_file`, `client_cert`, `client_key` | none | parsed by the file reader; the service start refuses any `[mqtt.tls]` table — the message names the table and no path — until the TLS client lands (`crates/corvette-nvr/src/mqtt_source.rs:27`) |
 
 `commands = true` without a username runs and logs a loud startup warning: anyone reaching
@@ -2018,13 +2019,17 @@ keeps the last value for late subscribers.
 | `<prefix>/<camera>/enabled/set` | in | `ON`/`OFF` at QoS 1, subscribed only when `commands` is on; a retained command PUBLISH is ignored and counted; any
 payload other than ON/OFF, and a command past a full queue, is dropped and counted |
 | `<prefix>/<camera>/occupancy` | out | retained `ON`/`OFF` at QoS 1, `ON` while the camera holds any tracked object |
-| `<prefix>/stats` | out | retained `{"published":N,"dropped":M}` at QoS 0 every `stats_interval` seconds |
+| `<prefix>/<camera>/event` | out | not retained, published at the QoS `event_qos` selects: the review event JSON built by the NVR and published as received, carrying `event_type`, `type`, `id`, `camera`, `start`, `end`, `labels` and `zones` |
+| `<prefix>/<camera>/snapshot` | out | retained raw JPEG at QoS 0 — a newer picture supersedes — the camera's latest accepted picture; a publish above `max_snapshot_bytes` is skipped and counted in `skipped_snapshots`, a payload that does not begin with the JPEG start-of-image bytes is skipped and counted in `invalid_snapshots`; the runtime toggle landing on OFF publishes a retained empty payload, which clears the broker's copy so a disabled camera leaves no picture behind, and a camera that starts disabled gets that same clear at first connect so no stale picture outlives a restart |
+| `<prefix>/stats` | out | retained `{"published":N,"dropped":M,"skipped_snapshots":S,"invalid_snapshots":I,"dropped_events":E}` at QoS 0 every `stats_interval` seconds; `dropped_events` counts event publishes the client discarded because its publish queue was full |
 | `<discovery_prefix>/status` (default `homeassistant/status`) | in | `online`/`offline` from Home Assistant, subscribed at QoS 0 whenever MQTT is on |
 
 Every subscription names an exact topic; the service uses no wildcard subscriptions. On
 `<discovery_prefix>/status` `online` it republishes the full birth set after a random 0-5 s
-delay, coalesced to at most one republish per 30 s. Each connect republishes the birth set:
-availability, the discovery configs, every camera's enabled state and occupancy.
+delay, coalesced to at most one republish per 30 s. Each connect and each birth republish
+republishes the birth set: availability, the discovery configs, every camera's enabled state
+and occupancy, and every camera's last accepted snapshot — a broker restarted without
+persistence regains its retained pictures from the service's copy.
 
 An accepted command lands on the detection toggle audited under the user name `mqtt`; when
 the toggle fails, the service republishes that camera's current state so the broker carries
@@ -2045,13 +2050,11 @@ Configs publish retained at
 
 ### Not yet published
 
-All four per-camera configs publish at birth and create their entities; the state behind
-two of them, and the NVR sensor config, arrive with the recording-and-events sources:
+All four per-camera configs publish at birth and create their entities; the NVR sensor
+config and the removed-camera cleanup arrive with the recording-and-events sources:
 
-- Event messages on `<prefix>/<camera>/event`, fed by the review producer.
-- Snapshot images on `<prefix>/<camera>/snapshot`, fed by the still source.
-- The NVR drop-counter `sensor` over `<prefix>/stats`: the topic carries `published` and
-  `dropped` today; the sensor config joins the same sources.
+- The NVR drop-counter `sensor` over `<prefix>/stats`: the sensor config joins the same
+  sources.
 - Clearing a removed camera's configs: at startup, a retained empty payload on each config
   topic of a camera present on the broker but gone from the file.
 
