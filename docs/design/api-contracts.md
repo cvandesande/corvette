@@ -1972,3 +1972,108 @@ Frame times derive from the segment name and the frame index, so two
 runs over the same segment produce byte-identical files. Keys appear in the order shown,
 numbers use the shortest decimal form that round-trips, lines end with a single `\n`, and the
 file has no trailing blank line.
+
+## MQTT and Home Assistant (issue 33)
+
+The NVR process runs one MQTT service while the camera file's `[mqtt]` table sets
+`enabled = true` (built, decided 2026-11-27). It publishes each camera's runtime state so
+Home Assistant shows native Discovery entities, and with `commands = true` it applies
+inbound toggle commands back to the cameras. Recording, live media and configuration are
+served through HTTP contracts under `/corvette/api/v1/`.
+
+### Configuration
+
+The table is read once at startup with the rest of the camera file (`crates/corvette-detect/src/config.rs`).
+Unknown keys are refused; a refusal names the key and shows a found value only when it is a
+number or a boolean, never text.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | with the table absent or false: no connection, no topics, nothing listening |
+| `host` | — | broker address; required when enabled |
+| `port` | `1883` | broker port, valid 1-65535 |
+| `prefix` | `corvette` | root of every Corvette state, availability, stats and command topic |
+| `client_id` | `corvette` | stable id, so broker ACLs can name it |
+| `username` | none | optional |
+| `password` / `secret_env` / `secret_file` | none | at most one of the three, the same three forms camera passwords use; a password form requires `username` |
+| `commands` | `false` | inbound command subscription, separate from publishing |
+| `discovery_prefix` | `homeassistant` | Home Assistant Discovery prefix |
+| `stats_interval` | `60` | seconds between stats publishes |
+| `event_qos` | `0` | QoS for event messages, 0 or 1; takes effect with event publishing |
+| `[mqtt.tls]`: `ca_file`, `client_cert`, `client_key` | none | parsed by the file reader; the service start refuses any `[mqtt.tls]` table — the message names the table and no path — until the TLS client lands (`crates/corvette-nvr/src/mqtt_source.rs:27`) |
+
+`commands = true` without a username runs and logs a loud startup warning: anyone reaching
+the broker could switch cameras off.
+
+### Topics
+
+All published topics except the discovery configs sit under `prefix` (default `corvette`); "retained" means the broker
+keeps the last value for late subscribers.
+
+| Topic | Direction | Payload |
+|---|---|---|
+| `<prefix>/available` | out | retained `online` at QoS 1 after each connect; the last will is retained `offline` at QoS 1, so a graceful stop publishes it and a crash leaves the broker to deliver it |
+| `<prefix>/<camera>/enabled/state` | out | retained `ON`/`OFF` at QoS 1, the runtime toggle |
+| `<prefix>/<camera>/enabled/set` | in | `ON`/`OFF` at QoS 1, subscribed only when `commands` is on; a retained command PUBLISH is ignored and counted; any
+payload other than ON/OFF, and a command past a full queue, is dropped and counted |
+| `<prefix>/<camera>/occupancy` | out | retained `ON`/`OFF` at QoS 1, `ON` while the camera holds any tracked object |
+| `<prefix>/stats` | out | retained `{"published":N,"dropped":M}` at QoS 0 every `stats_interval` seconds |
+| `<discovery_prefix>/status` (default `homeassistant/status`) | in | `online`/`offline` from Home Assistant, subscribed at QoS 0 whenever MQTT is on |
+
+Every subscription names an exact topic; the service uses no wildcard subscriptions. On
+`<discovery_prefix>/status` `online` it republishes the full birth set after a random 0-5 s
+delay, coalesced to at most one republish per 30 s. Each connect republishes the birth set:
+availability, the discovery configs, every camera's enabled state and occupancy.
+
+An accepted command lands on the detection toggle audited under the user name `mqtt`; when
+the toggle fails, the service republishes that camera's current state so the broker carries
+the truth over the command.
+
+### Discovery entities
+
+Configs publish retained at
+`<discovery_prefix>/<component>/<camera>/<object_id>/config`, each with `unique_id`
+`corvette:<camera>:<kind>` and a `device` per camera (identifier: the camera name), plus
+`availability_topic: <prefix>/available`. Per camera:
+
+- `switch/<camera>/enabled` — the state and set topics above with `ON`/`OFF` payloads; with
+  `commands` off the config omits `command_topic`, which leaves the switch read-only.
+- `binary_sensor/<camera>/occupancy` — `device_class: occupancy` over `<prefix>/<camera>/occupancy`.
+- `event/<camera>/event` — `event_types: ["alert","detection"]` over `<prefix>/<camera>/event`.
+- `image/<camera>/snapshot` — raw JPEG over `<prefix>/<camera>/snapshot`.
+
+### Not yet published
+
+All four per-camera configs publish at birth and create their entities; the state behind
+two of them, and the NVR sensor config, arrive with the recording-and-events sources:
+
+- Event messages on `<prefix>/<camera>/event`, fed by the review producer.
+- Snapshot images on `<prefix>/<camera>/snapshot`, fed by the still source.
+- The NVR drop-counter `sensor` over `<prefix>/stats`: the topic carries `published` and
+  `dropped` today; the sensor config joins the same sources.
+- Clearing a removed camera's configs: at startup, a retained empty payload on each config
+  topic of a camera present on the broker but gone from the file.
+
+### Frigate topic mapping
+
+Frigate's topics at the deployed revision, mapped to Corvette counterparts:
+
+| Frigate topic | Corvette counterpart |
+|---|---|
+| `<prefix>/available` | `<prefix>/available`, same online/offline shape |
+| `<cam>/enabled/set` and `<cam>/enabled/state` | `<prefix>/<cam>/enabled/set` and `.../state` |
+| every other `<cam>/<kind>/set` and `/state` pair (`frigate/comms/mqtt.py:213-237`) | none: those are restart-required configuration in Corvette; one runtime switch covers the privacy need |
+| `<cam>/motion`, `<cam>/<label>/active`, `<cam>/all/active`, zone counts | none: current activity rides the occupancy topic and the event payload; totals live in the HTTP API |
+| `<prefix>/events` | `<prefix>/<cam>/event` — per camera, because each camera's HA event entity needs its own state topic |
+| `<prefix>/reviews` | none: severity `alert` is already the `event_type` on the same topic |
+| `<cam>/<label>` running counts | none: the class rides every event payload and no consumer needs a counter today |
+| `<cam>/<label>/snapshot` | `<prefix>/<cam>/snapshot` — one image topic per camera; the event names the class |
+
+### Broker finding (live probe, 2026-11-28)
+
+On the dev broker the `corvette` account receives nothing on `#` wildcard subscriptions:
+a retained message arrives on an exact subscription and never on `prefix/#`, while
+exact-topic subscriptions deliver and report retain flags correctly. The service
+subscribes exact topics only, so product paths are unaffected, and tooling that trusts
+wildcards should not assume delivery. Home Assistant uses its own broker account. The
+broker software and the cause behind the wildcard behaviour are UNVERIFIED.

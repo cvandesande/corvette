@@ -1,0 +1,26 @@
+# Create the credential files and cameras.toml first; README.md has the commands.
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.0.20
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto-passwd:/mosquitto/passwd
+      - mosquitto-data:/mosquitto/data
+
+  corvette-nvr:
+    profiles: ["nvr"]
+    image: corvette:local
+    command: ["/usr/local/bin/corvette-nvr", "--socket", "/run/corvette-detect/status.sock", "--config", "/etc/corvette/cameras.toml"]
+    environment:
+      - CORVETTE_API_SOCKET=/run/corvette-detect/api.sock
+    volumes:
+      - ./cameras.toml:/etc/corvette/cameras.toml:ro
+      - ./secrets/mqtt-password:/run/secrets/mqtt-password:ro
+    depends_on: [mosquitto]
+    tmpfs: ["/run/corvette-detect"]
+
+volumes:
+  mosquitto-passwd:
+  mosquitto-data:

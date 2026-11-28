@@ -78,13 +78,16 @@ start repairs the unfinished piece.
 
 The camera and detection config file lives on the detection container's config volume: the API
 server relays the apply route over the shared detection socket, the detection service owns and writes
-it, and camera changes take effect on restart. Alert push to Home Assistant over MQTT is planned.
+it, and camera changes take effect on restart. The MQTT service in the NVR process publishes
+availability, each camera's enabled toggle and occupancy to Home Assistant as native Discovery
+entities, and with commands = true applies the switch's commands; event and snapshot publishing
+join with their sources, and TLS broker links with the TLS client.
 
 ```mermaid
 flowchart LR
     cams["Cameras"]
     browser["Browser"]
-    ha["Home Assistant / MQTT<br/>(planned)"]
+    ha["Home Assistant / MQTT"]
     nginx["nginx<br/>(today in the Frigate container)"]
     cfg[("config volume")]
     subgraph serving["Serving container"]
