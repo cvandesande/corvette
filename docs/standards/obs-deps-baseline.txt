@@ -42,6 +42,7 @@ corvette-detect-tools
 corvette-detect-worker
 corvette-media-bridge
 corvette-motion
+corvette-mqtt
 corvette-ncnn
 corvette-nvr
 corvette-rtsp-client
