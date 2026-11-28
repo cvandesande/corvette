@@ -4,6 +4,7 @@
 pub mod api_source;
 pub mod bridge_source;
 pub mod mqtt_source;
+pub mod review_publisher;
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -68,6 +69,7 @@ pub async fn run(
     let (api_stop, api_stop_rx) = watch::channel(false);
     let (bridge_trigger, bridge_stop) = shutdown::Shutdown::channel();
     let (detect_stop, detect_stop_rx) = watch::channel(false);
+    let backing_addr = components.api.backing_addr().to_owned();
     let mut api_task = tokio::spawn(components.api.serve_until(wait_flag(api_stop_rx)));
     let bridge = corvette_media_bridge::start_with_recording(
         components.bridge_config,
@@ -83,7 +85,12 @@ pub async fn run(
         detect_stop_rx,
     );
     let detect_handle = detect_ready_rx.await.ok();
-    let mqtt = start_mqtt(components.mqtt, detect_handle.as_ref());
+    let mqtt = start_mqtt(
+        components.mqtt,
+        detect_handle.as_ref(),
+        components.review_transitions,
+        &backing_addr,
+    );
 
     let mut ended_first: Option<&'static str> = None;
     tokio::select! {
@@ -188,11 +195,15 @@ struct MqttRun {
     service: corvette_mqtt::service::ServiceHandle,
     feed: Option<tokio::task::JoinHandle<()>>,
     enabled: tokio::task::JoinHandle<()>,
+    review: Option<review_publisher::ReviewPublisher>,
 }
 
 impl MqttRun {
-    /// Publishes offline within 2 s and ends the feed tasks; the drain calls this before the detection handle is dropped.
+    /// Joins the review publisher, publishes offline within 2 s and ends the feed tasks; the drain calls this before the detection handle is dropped.
     async fn stop(self) {
+        if let Some(review) = self.review {
+            review.stop().await;
+        }
         self.service.stop().await;
         if let Some(feed) = self.feed {
             feed.abort();
@@ -204,6 +215,8 @@ impl MqttRun {
 fn start_mqtt(
     settings: Option<corvette_mqtt::service::ServiceSettings>,
     handle: Option<&corvette_detect_service::DetectionHandle>,
+    reviews: Option<corvette_media_bridge::review_transitions::ReviewReceiver>,
+    backing_addr: &str,
 ) -> Option<MqttRun> {
     let mut settings = settings?;
     let Some(handle) = handle else {
@@ -220,10 +233,13 @@ fn start_mqtt(
     ));
     let (updates_tx, updates_rx) = tokio::sync::mpsc::channel(STATE_UPDATES_QUEUE);
     let feed = mqtt_source::spawn_track_feed(handle, updates_tx.clone());
+    let review =
+        reviews.map(|receiver| review_publisher::spawn(receiver, updates_tx.clone(), backing_addr));
     let enabled = mqtt_source::spawn_enabled_feed(handle, updates_tx);
     Some(MqttRun {
         service: corvette_mqtt::service::Service::start(settings, control, updates_rx),
         feed,
         enabled,
+        review,
     })
 }

@@ -1976,11 +1976,12 @@ file has no trailing blank line.
 ## MQTT and Home Assistant (issue 33)
 
 The NVR process runs one MQTT service while the camera file's `[mqtt]` table sets
-`enabled = true` (built, decided 2026-11-27). It publishes each camera's runtime state,
-review events and latest snapshot so Home Assistant shows native Discovery entities, and
-with `commands = true` it applies
-inbound toggle commands back to the cameras. Recording, live media and configuration are
-served through HTTP contracts under `/corvette/api/v1/`.
+`enabled = true` (built, decided 2026-11-27). The service publishes each camera's runtime
+state; a review publisher in the same process publishes review events and their snapshots
+as review rows change, so Home Assistant shows native Discovery entities. With
+`commands = true` the service applies inbound toggle commands back to the cameras.
+Recording, live media and configuration are served through HTTP contracts under
+`/corvette/api/v1/`.
 
 ### Configuration
 
@@ -2034,6 +2035,31 @@ persistence regains its retained pictures from the service's copy.
 An accepted command lands on the detection toggle audited under the user name `mqtt`; when
 the toggle fails, the service republishes that camera's current state so the broker carries
 the truth over the command.
+
+### Review events and snapshots
+
+The review publisher builds each `<prefix>/<camera>/event` payload as the review index
+commits:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `event_type` | string | the review's severity, `alert` or `detection` |
+| `type` | string | `new`, `update` or `end` |
+| `id` | number | the review's id |
+| `camera` | string | the camera name |
+| `start` | number | seconds since the epoch, the same conversion the events route states (`1.5` for 1500 ms) |
+| `end` | number or `null` | seconds since the epoch once the review closes; `null` while it is open |
+| `labels` | string array | the object labels overlapping the review window |
+| `zones` | string array | the zone names overlapping the review window |
+
+A snapshot publish precedes the event that triggered it — a new review, or an update that
+raises the severity to `alert` — so a consumer that reads the image when the event arrives
+finds it in the retained slot already. One still per camera is in flight at a time: the
+fetch asks the still backing at the still route's default height, bounded to 2 s overall,
+and a further trigger for the same camera while one is running skips its fetch and counts
+the skip. A failed or timed-out fetch still publishes the event and counts the failure; the
+fetch-failure log line appears at most once per 30 s and names no address. With the backing
+address empty, snapshots are skipped and counted once.
 
 ### Discovery entities
 

@@ -6,8 +6,7 @@ pub const DEFAULT_HEIGHT: u32 = 270;
 
 pub const MAX_HEIGHT: u32 = 576;
 
-// The largest picture measured on the current backing is 122138 bytes.
-pub const MAX_IMAGE_BYTES: usize = 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = 1024 * 1024; // the largest picture measured on the current backing is 122138 bytes.
 
 pub(crate) fn camera_segment(path: &str) -> Option<&str> {
     let prefix = format!("{}cameras/", crate::API_PREFIX);
@@ -34,7 +33,10 @@ pub(crate) fn parse_height(query: &str) -> Result<u32, String> {
     }
 }
 
-pub(crate) async fn fetch_still(addr: &str, camera: &str, height: u32) -> Result<Vec<u8>, String> {
+/// Fetches the backing's current JPEG for `camera` at `height`; a failure names the cause, never a credential.
+///
+/// # Errors
+pub async fn fetch_still(addr: &str, camera: &str, height: u32) -> Result<Vec<u8>, String> {
     let path = format!(
         "/api/{}/latest.jpg?height={height}",
         crate::activity::percent_encode_segment(camera)

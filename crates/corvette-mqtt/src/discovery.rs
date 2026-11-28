@@ -10,7 +10,8 @@ pub(crate) struct Config {
 }
 
 /// Quotes and escapes one string for embedding in a JSON document.
-pub(crate) fn escape(value: &str) -> String {
+#[must_use]
+pub fn escape(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -114,9 +115,10 @@ mod tests {
     use super::escape;
 
     #[test]
-    fn escaper_quotes_solidus_and_escapes_control_characters() {
+    fn escaper_escapes_quotes_backslash_and_control_characters_and_keeps_solidus() {
         let cases = [
             ("plain", "plain"),
+            ("a/b", "a/b"),
             ("say \"hi\"", "say \\\"hi\\\""),
             ("back\\slash", "back\\\\slash"),
             ("tab\tsep", "tab\\tsep"),

@@ -205,6 +205,12 @@ impl ApiServer {
         self
     }
 
+    /// The backing's host and port the still and status routes fetch from.
+    #[must_use]
+    pub fn backing_addr(&self) -> &str {
+        self.config.backing_addr()
+    }
+
     #[must_use]
     pub fn with_detection_socket(mut self, path: PathBuf) -> Self {
         self.detection.socket = Some(path);

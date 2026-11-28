@@ -114,7 +114,9 @@ impl ConfigSource {
             .find(|entry| entry.name == name))
     }
 
-    pub(crate) fn backing_addr(&self) -> &str {
+    /// The backing's host and port: where the still and status routes fetch live facts.
+    #[must_use]
+    pub fn backing_addr(&self) -> &str {
         &self.addr
     }
 
