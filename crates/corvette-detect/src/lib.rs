@@ -90,7 +90,8 @@ pub use service_socket::{
 pub use shared_link::{LinkTimings, SharedInfer, SharedLink};
 pub use source::{FrameSource, STREAM_QUEUE_CAPACITY, SourceError};
 pub use source_url::{
-    StreamAddressError, StreamKind, mode_readable_beyond_owner, resolve_stream_url,
+    StreamAddressError, StreamKind, mode_readable_beyond_owner, resolve_stream_credentials,
+    resolve_stream_url,
 };
 pub use supervised::{Status, Supervised};
 pub use track_events::{

@@ -403,10 +403,13 @@ dependencies = [
 name = "corvette-nvr"
 version = "0.1.0"
 dependencies = [
+ "corvette-api",
  "corvette-api-server",
+ "corvette-detect",
  "corvette-detect-service",
  "corvette-media-bridge",
  "libc",
+ "serde_json",
  "tokio",
 ]
 

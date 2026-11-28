@@ -21,6 +21,44 @@ struct FrigateAuth {
 }
 
 impl FrigateConfig {
+    /// The same config assembled from plain data instead of a fetched answer:
+    /// `roles` maps role names to camera-name lists in `auth.roles`' shape, and
+    /// an empty `roles` means what an absent `auth` means, that no role sees anything.
+    #[must_use]
+    pub fn from_camera_entries(
+        cameras: impl IntoIterator<Item = CameraEntry>,
+        roles: BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        Self {
+            cameras: cameras
+                .into_iter()
+                .map(|entry| {
+                    let CameraEntry {
+                        name,
+                        display_name,
+                        order,
+                        detect_width,
+                        detect_height,
+                        enabled,
+                    } = entry;
+                    (
+                        name,
+                        FrigateCamera {
+                            enabled,
+                            friendly_name: Some(display_name),
+                            ui: FrigateCameraUi { order },
+                            detect: FrigateDetect {
+                                width: detect_width,
+                                height: detect_height,
+                            },
+                        },
+                    )
+                })
+                .collect(),
+            auth: FrigateAuth { roles },
+        }
+    }
+
     /// Enabled cameras in their configured dashboard order.
     #[must_use]
     pub fn enabled_camera_entries(self) -> Vec<CameraEntry> {

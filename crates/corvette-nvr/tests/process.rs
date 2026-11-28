@@ -31,18 +31,10 @@ fn write_detect_config(dir: &Path) {
     fs::write(
         dir.join("config.toml"),
         format!(
-            "worker_socket = \"{w}\"\nlabels = \"{l}\"\ndeadline_ms = 5000\n\n[[cameras]]\nname = \"front\"\nenabled = false\nwidth = 640\nheight = 480\nfps = 5\n",
+            "worker_socket = \"{w}\"\nlabels = \"{l}\"\ndeadline_ms = 5000\n\n[media]\nrtsp_bind = \"127.0.0.1:0\"\nfmp4_ws_bind = \"127.0.0.1:0\"\nhls_bind = \"127.0.0.1:0\"\n\n[[cameras]]\nname = \"front\"\nenabled = false\nwidth = 640\nheight = 480\nfps = 5\n",
             w = dir.join("worker.sock").display(),
             l = dir.join("labels.txt").display(),
         ),
-    )
-    .unwrap();
-}
-
-fn write_bridge_json(dir: &Path) {
-    fs::write(
-        dir.join("bridge.json"),
-        "{\"rtsp_bind_addr\":\"127.0.0.1:0\",\"fmp4_ws_bind_addr\":\"127.0.0.1:0\",\"hls_bind_addr\":\"127.0.0.1:0\",\"cameras\":[]}",
     )
     .unwrap();
 }
@@ -86,10 +78,6 @@ fn spawn_nvr(dir: &Path, extra_args: &[&str], drain_hold_ms: Option<u64>) -> Chi
     let mut command = Command::new(BIN);
     command
         .env(corvette_api_server::SOCKET_PATH_ENV, dir.join("api.sock"))
-        .env(
-            corvette_media_bridge::config::CONFIG_PATH_ENV_VAR,
-            dir.join("bridge.json"),
-        )
         .env_remove(corvette_media_bridge::record_config::CAMERA_TOML_PATH_ENV_VAR)
         .env_remove("CORVETTE_DETECTION_SOCKET")
         .env_remove("CORVETTE_IPC_SOCKET")
@@ -131,7 +119,6 @@ impl Harness {
     fn start(tag: &str, drain_hold_ms: Option<u64>) -> Self {
         let dir = temp_dir(tag);
         write_detect_config(&dir);
-        write_bridge_json(&dir);
         let stub = Command::new(env!("CARGO_BIN_EXE_stub-worker"))
             .arg(dir.join("worker.sock"))
             .stdin(Stdio::null())
@@ -227,7 +214,6 @@ fn a_second_stop_signal_during_the_drain_exits_with_code_one() {
 fn the_binary_forces_dial_only_so_no_worker_child_starts_without_the_flag() {
     let dir = temp_dir("no-worker-flag");
     write_detect_config(&dir);
-    write_bridge_json(&dir);
     let marker = dir.join("worker-ran");
     let worker = executable(
         &dir,
@@ -278,13 +264,16 @@ impl ProcessGuard {
 
 #[test]
 fn a_failed_bridge_start_leaves_no_stale_api_socket() {
-    // rtsp_bind_addr is an unroutable test-net address, so the bridge fails to bind after the api socket was claimed.
+    // rtsp_bind is an unroutable test-net address, so the bridge fails to bind after the api socket was claimed.
     let dir = temp_dir("bstart");
     write_detect_config(&dir);
-    write_bridge_json(&dir);
+    let toml = fs::read_to_string(dir.join("config.toml")).unwrap();
     fs::write(
-        dir.join("bridge.json"),
-        "{\"rtsp_bind_addr\":\"192.0.2.1:9554\",\"fmp4_ws_bind_addr\":\"127.0.0.1:0\",\"hls_bind_addr\":\"127.0.0.1:0\",\"cameras\":[]}",
+        dir.join("config.toml"),
+        toml.replace(
+            "rtsp_bind = \"127.0.0.1:0\"",
+            "rtsp_bind = \"192.0.2.1:9554\"",
+        ),
     )
     .unwrap();
     let mut guard = ProcessGuard {
@@ -298,6 +287,155 @@ fn a_failed_bridge_start_leaves_no_stale_api_socket() {
     assert!(
         !dir.join("api.sock").exists(),
         "the startup failure unlinks the api socket it created"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Writes the camera file with kernel-chosen [media] ports; returns the HLS port to probe.
+fn write_registered_config(dir: &Path) -> u16 {
+    fs::write(dir.join("labels.txt"), "0 person\n").unwrap();
+    let rtsp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let fmp4_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hls_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let rtsp_port = rtsp_listener.local_addr().unwrap().port();
+    let fmp4_port = fmp4_listener.local_addr().unwrap().port();
+    let hls_port = hls_listener.local_addr().unwrap().port();
+    drop([rtsp_listener, fmp4_listener, hls_listener]);
+    fs::write(
+        dir.join("config.toml"),
+        format!(
+            "worker_socket = \"{w}\"\nlabels = \"{l}\"\ndeadline_ms = 5000\n\n[media]\nrtsp_bind = \"127.0.0.1:{rtsp_port}\"\nfmp4_ws_bind = \"127.0.0.1:{fmp4_port}\"\nhls_bind = \"127.0.0.1:{hls_port}\"\n\n[[cameras]]\nname = \"front\"\nenabled = false\nwidth = 640\nheight = 480\nfps = 5\nsource = {{ main = {{ host = \"127.0.0.1\", port = 1 }}, sub = {{ host = \"127.0.0.1\", port = 1 }} }}\n",
+            w = dir.join("worker.sock").display(),
+            l = dir.join("labels.txt").display(),
+        ),
+    )
+    .unwrap();
+    hls_port
+}
+
+fn hls_get(hls_port: u16, path: &str) -> String {
+    use std::io::{Read, Write};
+    // The disallowed TcpStream::connect is banned for the RTSP session crate's
+    // tokio tasks; this sync test process uses the timed variant, no bypass.
+    let hls_addr = std::net::SocketAddr::from(([127, 0, 0, 1], hls_port));
+    for _ in 0..100 {
+        if let Ok(mut stream) =
+            std::net::TcpStream::connect_timeout(&hls_addr, Duration::from_millis(500))
+        {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let request = format!("GET {path} HTTP/1.0\r\nHost: test\r\nConnection: close\r\n\r\n");
+            if stream.write_all(request.as_bytes()).is_ok() {
+                let mut text = String::new();
+                let _ = stream.read_to_string(&mut text);
+                return text;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the HLS server never answered on port {hls_port}");
+}
+
+#[test]
+fn the_bridge_serves_the_camera_and_sub_registrations_from_the_file() {
+    let dir = temp_dir("register");
+    let hls_port = write_registered_config(&dir);
+    let stub = Command::new(env!("CARGO_BIN_EXE_stub-worker"))
+        .arg(dir.join("worker.sock"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the stub worker starts");
+    let _stub = ProcessGuard { child: Some(stub) };
+    let mut guard = ProcessGuard {
+        child: Some(spawn_nvr(&dir, &["--dial-only"], None)),
+    };
+    wait_file(
+        guard.child.as_mut().expect("the nvr is held"),
+        &dir.join("api.sock"),
+    );
+    assert!(
+        hls_get(hls_port, "/front/playlist.m3u8").contains("#EXTM3U"),
+        "main registered as front"
+    );
+    assert!(
+        hls_get(hls_port, "/front_sub/playlist.m3u8").contains("#EXTM3U"),
+        "sub registered as front_sub"
+    );
+    assert!(
+        hls_get(hls_port, "/nothing/playlist.m3u8").contains("404"),
+        "an unlisted name serves nothing"
+    );
+    let pid = guard.child.as_ref().expect("the nvr is held").id();
+    // SAFETY: the pid belongs to the child process this test spawned and owns.
+    let sent = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(sent, 0, "sending the stop signal");
+    let status = guard.wait_exit_child(Duration::from_secs(30));
+    assert!(
+        status.success(),
+        "the drain after the registered start exits zero: {status}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_missing_config_flag_refuses_naming_the_flag() {
+    let dir = temp_dir("noconfig");
+    write_detect_config(&dir);
+    let mut args = base_args(&dir);
+    args.remove(0);
+    args.remove(0);
+    let output = Command::new(BIN)
+        .env(corvette_api_server::SOCKET_PATH_ENV, dir.join("api.sock"))
+        .env_remove(corvette_media_bridge::record_config::CAMERA_TOML_PATH_ENV_VAR)
+        .env_remove("CORVETTE_DETECTION_SOCKET")
+        .env_remove("CORVETTE_IPC_SOCKET")
+        .args(&args)
+        .output()
+        .expect("the nvr runs");
+    assert!(
+        !output.status.success(),
+        "a missing --config refuses startup"
+    );
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        shown.contains("--config"),
+        "the refusal names the flag: {shown}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_invalid_camera_file_refuses_without_quoting_a_line() {
+    let dir = temp_dir("badfile");
+    fs::write(dir.join("config.toml"), "not valid toml = =\n").unwrap();
+    let output = Command::new(BIN)
+        .env(corvette_api_server::SOCKET_PATH_ENV, dir.join("api.sock"))
+        .env_remove(corvette_media_bridge::record_config::CAMERA_TOML_PATH_ENV_VAR)
+        .env_remove("CORVETTE_DETECTION_SOCKET")
+        .env_remove("CORVETTE_IPC_SOCKET")
+        .args(base_args(&dir))
+        .arg("--dial-only")
+        .output()
+        .expect("the nvr runs");
+    assert!(!output.status.success(), "an invalid camera file refuses");
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(shown.contains("invalid TOML"), "{shown}");
+    assert!(
+        !shown.contains("not valid toml"),
+        "no file line is quoted: {shown}"
+    );
+    assert!(
+        shown.contains(&dir.join("config.toml").display().to_string()),
+        "the refusal names the path: {shown}"
     );
     let _ = fs::remove_dir_all(&dir);
 }

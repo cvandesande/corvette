@@ -1,12 +1,10 @@
-//! Entrypoint: loads each component's own configuration, owns the process's one signal handler, and hands everything to the library wiring.
+//! Entrypoint: reads the camera file once, owns the process's one signal handler, and hands every component's configuration to the library wiring.
 #![forbid(unsafe_code)]
 
 use corvette_api_server::activity::{
     ACTIVITY_BACKING_ENV, ActivityBacking, DEFAULT_MEDIA_ROOT, MEDIA_ROOT_ENV,
 };
-use corvette_api_server::config::{
-    CONFIG_ADDR_ENV, ConfigSource, DEFAULT_CACHE_TTL, DEFAULT_CONFIG_ADDR,
-};
+use corvette_api_server::config::{CONFIG_ADDR_ENV, ConfigSource, DEFAULT_CONFIG_ADDR};
 use corvette_api_server::database::{DB_PATH_ENV, DEFAULT_DB_PATH};
 use corvette_api_server::detection::DETECTION_SOCKET_ENV;
 use corvette_api_server::recordings::{DEFAULT_INDEX_PATH, INDEX_PATH_ENV};
@@ -26,33 +24,45 @@ async fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let env_socket = std::env::var_os("CORVETTE_DETECTION_SOCKET");
     let env_ipc_socket = std::env::var_os("CORVETTE_IPC_SOCKET");
-    if !matches!(
-        corvette_detect_service::parse(&args, env_socket.as_deref(), env_ipc_socket.as_deref()),
-        Ok(Invocation::Serve(_))
+    let camera_path = match corvette_detect_service::parse(
+        &args,
+        env_socket.as_deref(),
+        env_ipc_socket.as_deref(),
     ) {
-        return corvette_detect_service::run(
-            &args,
-            env_socket.as_deref(),
-            env_ipc_socket.as_deref(),
-            secret_lookup,
-        );
-    }
+        Ok(Invocation::Serve(options)) => options.config.clone(),
+        Ok(Invocation::Help | Invocation::Probe { .. }) | Err(_) => {
+            return corvette_detect_service::run(
+                &args,
+                env_socket.as_deref(),
+                env_ipc_socket.as_deref(),
+                secret_lookup,
+            );
+        }
+    };
+    let camera_file = match load_camera_file(&camera_path) {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("corvette-nvr: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     // The one signal handler goes up before any socket exists: a stop during startup still drains.
     let (first_stop_tx, first_stop_rx) = watch::channel(false);
     if let Err(err) = watch_stop_signals(first_stop_tx) {
         eprintln!("corvette-nvr: cannot watch stop signals: {err}");
         return ExitCode::FAILURE;
     }
-    let Some(api) = api_server() else {
+    let Some(api) = api_server(&camera_file) else {
         return ExitCode::FAILURE;
     };
-    let bridge_config = match corvette_media_bridge::config::load_from_env() {
-        Ok(config) => config,
-        Err(err) => {
-            eprintln!("corvette-nvr: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let bridge_config =
+        match corvette_nvr::bridge_source::bridge_config(&camera_file, &secret_lookup) {
+            Ok(config) => config,
+            Err(err) => {
+                eprintln!("corvette-nvr: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
     let Ok(recording) = record_setup() else {
         return ExitCode::FAILURE;
     };
@@ -86,7 +96,23 @@ fn secret_lookup(name: &str) -> Option<String> {
     std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
 }
 
-fn api_server() -> Option<ApiServer> {
+/// Reads the camera file once with the loader's message; a parse failure becomes the
+/// path plus a rule, so no startup refusal quotes a line of the file.
+fn load_camera_file(path: &Path) -> Result<corvette_detect::Config, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| format!("{} is not valid UTF-8: {error}", path.display()))?;
+    corvette_detect::Config::from_toml(text).map_err(|error| match error {
+        corvette_detect::ConfigError::Syntax { .. } => {
+            format!("{}: invalid TOML", path.display())
+        }
+        corvette_detect::ConfigError::Field { .. } => {
+            format!("{}: {error}", path.display())
+        }
+    })
+}
+
+fn api_server(camera_file: &corvette_detect::Config) -> Option<ApiServer> {
     let Ok(socket_path) = std::env::var(SOCKET_PATH_ENV) else {
         eprintln!(
             "corvette-nvr: {SOCKET_PATH_ENV} is not set; it must name the Unix socket to listen on"
@@ -108,7 +134,8 @@ fn api_server() -> Option<ApiServer> {
                 return None;
             }
         };
-    let config = Arc::new(ConfigSource::new(config_addr, DEFAULT_CACHE_TTL));
+    let api_config = corvette_nvr::api_source::from_camera_file(camera_file);
+    let config = Arc::new(ConfigSource::with_config(api_config, config_addr));
     let server = match ApiServer::bind(
         Path::new(&socket_path),
         CONNECTION_TIMEOUT,

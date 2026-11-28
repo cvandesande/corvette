@@ -35,11 +35,19 @@ struct CachedConfig {
 }
 
 #[derive(Debug)]
+enum Source {
+    Fetched {
+        ttl: Duration,
+        /// Held across a fetch, so concurrent stale requests share one fetch.
+        cache: tokio::sync::Mutex<Option<CachedConfig>>,
+    },
+    Static(FrigateConfig),
+}
+
+#[derive(Debug)]
 pub struct ConfigSource {
     addr: String,
-    ttl: Duration,
-    /// Held across a fetch, so concurrent stale requests share one fetch.
-    cache: tokio::sync::Mutex<Option<CachedConfig>>,
+    source: Source,
 }
 
 impl ConfigSource {
@@ -47,8 +55,19 @@ impl ConfigSource {
     pub fn new(addr: String, ttl: Duration) -> Self {
         Self {
             addr,
-            ttl,
-            cache: tokio::sync::Mutex::new(None),
+            source: Source::Fetched {
+                ttl,
+                cache: tokio::sync::Mutex::new(None),
+            },
+        }
+    }
+
+    /// Answers from `config` already built, never from the network; `backing_addr` still serves the routes that ask the backing for live facts.
+    #[must_use]
+    pub const fn with_config(config: FrigateConfig, backing_addr: String) -> Self {
+        Self {
+            addr: backing_addr,
+            source: Source::Static(config),
         }
     }
 
@@ -127,26 +146,37 @@ impl ConfigSource {
     }
 
     async fn config(&self) -> Result<FrigateConfig, ConfigFetchError> {
-        let mut cache = self.cache.lock().await;
-        if let Some(cached) = cache.as_ref()
-            && cached.fetched_at.elapsed() < self.ttl
-        {
-            return Ok(cached.config.clone());
+        match &self.source {
+            Source::Static(config) => Ok(config.clone()),
+            Source::Fetched { ttl, cache } => fetch_cached(&self.addr, *ttl, cache).await,
         }
-        let config = match fetch(&self.addr).await {
-            Ok(config) => config,
-            Err(err) => {
-                log_event("config", "fetch-error", &err);
-                return Err(err);
-            }
-        };
-        *cache = Some(CachedConfig {
-            config: config.clone(),
-            fetched_at: Instant::now(),
-        });
-        drop(cache);
-        Ok(config)
     }
+}
+
+async fn fetch_cached(
+    addr: &str,
+    ttl: Duration,
+    cache: &tokio::sync::Mutex<Option<CachedConfig>>,
+) -> Result<FrigateConfig, ConfigFetchError> {
+    let mut cache = cache.lock().await;
+    if let Some(cached) = cache.as_ref()
+        && cached.fetched_at.elapsed() < ttl
+    {
+        return Ok(cached.config.clone());
+    }
+    let config = match fetch(addr).await {
+        Ok(config) => config,
+        Err(err) => {
+            log_event("config", "fetch-error", &err);
+            return Err(err);
+        }
+    };
+    *cache = Some(CachedConfig {
+        config: config.clone(),
+        fetched_at: Instant::now(),
+    });
+    drop(cache);
+    Ok(config)
 }
 
 async fn fetch(addr: &str) -> Result<FrigateConfig, ConfigFetchError> {
@@ -266,4 +296,19 @@ fn parse_response(response: &[u8]) -> Result<Vec<u8>, ConfigFetchError> {
         )));
     }
     Ok(body.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_static_source_is_available_without_a_backing_server() {
+        let config = FrigateConfig::from_camera_entries([], std::collections::BTreeMap::new());
+        let source = ConfigSource::with_config(config, "127.0.0.1:1".to_owned());
+        source
+            .available()
+            .await
+            .expect("a static config answers with nothing behind it");
+    }
 }

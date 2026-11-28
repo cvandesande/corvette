@@ -1,6 +1,9 @@
 //! One process running the API server, the media bridge and the detection service under one ordered drain.
 #![forbid(unsafe_code)]
 
+pub mod api_source;
+pub mod bridge_source;
+
 use std::ffi::OsString;
 use std::future::Future;
 use std::process::ExitCode;
@@ -11,7 +14,6 @@ use corvette_media_bridge::shutdown::BridgeExit;
 use corvette_media_bridge::{config, record_role, shutdown};
 use tokio::sync::watch;
 
-#[derive(Debug)]
 pub struct Components {
     pub api: ApiServer,
     pub bridge_config: config::Config,
@@ -19,6 +21,12 @@ pub struct Components {
     pub detect_args: Vec<OsString>,
     pub detect_env_socket: Option<OsString>,
     pub detect_env_ipc_socket: Option<OsString>,
+}
+
+impl std::fmt::Debug for Components {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Components").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]

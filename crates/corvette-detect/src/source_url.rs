@@ -89,6 +89,21 @@ pub fn resolve_stream_url(
     Ok(address)
 }
 
+/// Resolves a stream's credential pair `(username, password)`, each `None` when the stream gives none.
+///
+/// # Errors
+/// `StreamAddressError` when the stream names a secret that cannot be answered.
+pub fn resolve_stream_credentials(
+    camera: &str,
+    kind: StreamKind,
+    stream: &StreamSource,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<(Option<String>, Option<String>), StreamAddressError> {
+    let password = resolve_secret(stream, camera, kind, env)?;
+    let username = (!stream.username.is_empty()).then(|| stream.username.clone());
+    Ok((username, password))
+}
+
 /// True when the mode bits make the file accessible to group or others.
 #[must_use]
 pub const fn mode_readable_beyond_owner(mode_bits: u32) -> bool {
@@ -99,7 +114,7 @@ fn resolve_secret(
     stream: &StreamSource,
     camera: &str,
     kind: StreamKind,
-    lookup: &impl Fn(&str) -> Option<String>,
+    lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<String>, StreamAddressError> {
     if let Some(password) = &stream.password {
         return Ok(Some(password.clone()));
@@ -162,4 +177,122 @@ fn percent_encode(bytes: &[u8]) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StreamAddressError, StreamKind, resolve_stream_credentials};
+    use crate::config::StreamSource;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const CANARY: &str = "p@ss:wor/d 1";
+    const VARIABLE: &str = "CAM_FRONT_SECRET";
+
+    fn source(secret_env: Option<&str>) -> StreamSource {
+        StreamSource {
+            host: "cam.example".to_owned(),
+            port: 554,
+            path: "/live".to_owned(),
+            username: String::new(),
+            password: None,
+            secret_env: secret_env.map(str::to_owned),
+            secret_file: None,
+        }
+    }
+
+    fn credentials(
+        stream: &StreamSource,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<(Option<String>, Option<String>), StreamAddressError> {
+        resolve_stream_credentials("front", StreamKind::Sub, stream, &lookup)
+    }
+
+    fn secret_file(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rsc-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(format!("secret-{tag}"));
+        std::fs::write(&path, bytes).expect("write secret");
+        path
+    }
+
+    #[test]
+    fn inline_form_returns_the_username_and_password_as_given() {
+        let stream = StreamSource {
+            username: "admin".to_owned(),
+            password: Some(CANARY.to_owned()),
+            ..source(None)
+        };
+        assert_eq!(
+            credentials(&stream, |_| None).expect("inline resolves"),
+            (Some("admin".to_owned()), Some(CANARY.to_owned()))
+        );
+    }
+
+    #[test]
+    fn env_form_resolves_through_the_lookup_and_refuses_without_it() {
+        let stream = source(Some(VARIABLE));
+        let resolved = credentials(&stream, |name| {
+            (name == VARIABLE).then(|| CANARY.to_owned())
+        });
+        assert_eq!(
+            resolved.expect("variable resolves"),
+            (None, Some(CANARY.to_owned()))
+        );
+        let error = credentials(&stream, |_| None).expect_err("unset variable refuses");
+        assert!(error.to_string().contains("camera front: source sub"));
+        assert!(!error.to_string().contains(CANARY));
+        assert!(!format!("{error:?}").contains(CANARY));
+    }
+
+    #[test]
+    fn file_form_returns_the_content_with_one_trailing_newline_trimmed() {
+        let path = secret_file("trim", format!("{CANARY}\n").as_bytes());
+        let stream = StreamSource {
+            secret_file: Some(path.display().to_string()),
+            ..source(None)
+        };
+        assert_eq!(
+            credentials(&stream, |_| None).expect("file resolves"),
+            (None, Some(CANARY.to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_stream_without_credentials_resolves_to_none_and_keeps_a_given_username() {
+        assert_eq!(
+            credentials(&source(None), |_| None).expect("no credential resolves"),
+            (None, None)
+        );
+        let stream = StreamSource {
+            username: "admin".to_owned(),
+            ..source(None)
+        };
+        assert_eq!(
+            credentials(&stream, |_| None).expect("username resolves"),
+            (Some("admin".to_owned()), None)
+        );
+    }
+
+    #[test]
+    fn a_refused_secret_never_prints_its_value() {
+        let path = secret_file("leak", CANARY.as_bytes());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let stream = StreamSource {
+            secret_file: Some(path.display().to_string()),
+            ..source(None)
+        };
+        let error = credentials(&stream, |_| None).expect_err("unreadable file refuses");
+        assert!(
+            !error.to_string().contains(CANARY),
+            "Display leaks the value"
+        );
+        assert!(
+            !format!("{error:?}").contains(CANARY),
+            "Debug leaks the value"
+        );
+        assert!(
+            !format!("{stream:?}").contains(CANARY),
+            "stream Debug leaks the value"
+        );
+    }
 }
