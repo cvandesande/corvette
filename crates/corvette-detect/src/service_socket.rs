@@ -11,7 +11,7 @@ use tokio::sync::watch;
 
 use crate::camera_runner::CameraHandle;
 use crate::enabled::{
-    CameraSlot, DEFAULT_TOGGLE_JOIN_TIMEOUT, SlotState, ToggleService, slot_state,
+    CameraSlot, DEFAULT_TOGGLE_JOIN_TIMEOUT, EnabledOutcome, SlotState, ToggleService, slot_state,
 };
 use crate::object_stage::{CameraObjects, FrameObjects};
 use crate::service_bodies::{ObjectsAnswer, WorkerReport, objects_answer, off_entry, status_entry};
@@ -28,6 +28,8 @@ const CAMERAS_PREFIX: &str = "/corvette/api/v1/cameras/";
 const OBJECTS_SUFFIX: &str = "/objects";
 const ENABLED_SUFFIX: &str = "/enabled";
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Toggles a state-topic listener may miss before it resynchronises from `enabled_snapshot`.
+const ENABLED_BROADCAST_QUEUE: usize = 64;
 
 #[derive(Clone, Debug)]
 pub enum CameraEntry {
@@ -40,6 +42,7 @@ pub struct ServiceState {
     pub(crate) cameras: Arc<Mutex<Vec<Arc<CameraSlot>>>>,
     pub(crate) closing: Arc<AtomicBool>,
     pub(crate) stop_timeout: Duration,
+    pub(crate) enabled_tx: tokio::sync::broadcast::Sender<EnabledOutcome>,
     worker: Option<watch::Receiver<Status>>,
     config_path: Option<PathBuf>,
     apply_lock: Arc<Mutex<()>>,
@@ -69,6 +72,7 @@ impl ServiceState {
             )),
             closing: Arc::new(AtomicBool::new(false)),
             stop_timeout: DEFAULT_TOGGLE_JOIN_TIMEOUT,
+            enabled_tx: tokio::sync::broadcast::channel(ENABLED_BROADCAST_QUEUE).0,
             worker: None,
             config_path: None,
             apply_lock: Arc::new(Mutex::new(())),

@@ -7,5 +7,5 @@ pub mod discovery;
 pub mod packet;
 pub mod service;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fake-broker"))]
 pub mod fake_broker;

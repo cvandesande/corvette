@@ -3,6 +3,7 @@
 
 pub mod api_source;
 pub mod bridge_source;
+pub mod mqtt_source;
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -21,6 +22,7 @@ pub struct Components {
     pub detect_args: Vec<OsString>,
     pub detect_env_socket: Option<OsString>,
     pub detect_env_ipc_socket: Option<OsString>,
+    pub mqtt: Option<corvette_mqtt::service::ServiceSettings>,
 }
 
 impl std::fmt::Debug for Components {
@@ -28,6 +30,8 @@ impl std::fmt::Debug for Components {
         f.debug_struct("Components").finish_non_exhaustive()
     }
 }
+
+const STATE_UPDATES_QUEUE: usize = 256;
 
 #[derive(Debug)]
 pub struct Outcome {
@@ -52,7 +56,7 @@ pub async fn wait_flag(mut flag: watch::Receiver<bool>) {
     }
 }
 
-/// Starts the three components and serves until `first_stop` resolves or one of the three ends on its own.
+/// Starts the three components, plus the MQTT service when `mqtt` is given, and serves until `first_stop` resolves or one of the three ends on its own.
 ///
 /// # Errors
 /// A bridge listener failed to bind, reported before any component is serving.
@@ -71,25 +75,14 @@ pub async fn run(
     )
     .await?;
     let mut bridge_task = tokio::spawn(bridge);
-    let (done_tx, mut done_rx) = tokio::sync::mpsc::channel(1);
-    let (detect_ready_tx, detect_ready_rx) = tokio::sync::oneshot::channel();
-    let detect_args = components.detect_args;
-    let detect_env_socket = components.detect_env_socket;
-    let detect_env_ipc_socket = components.detect_env_ipc_socket;
-    std::thread::spawn(move || {
-        let secret_lookup =
-            |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
-        let code = corvette_detect_service::run_until_with_ready(
-            &detect_args,
-            detect_env_socket.as_deref(),
-            detect_env_ipc_socket.as_deref(),
-            secret_lookup,
-            detect_stop_rx,
-            Some(detect_ready_tx),
-        );
-        let _ = done_tx.blocking_send(code);
-    });
-    let _detect_handle = detect_ready_rx.await.ok();
+    let (mut done_rx, detect_ready_rx) = spawn_detection(
+        components.detect_args,
+        components.detect_env_socket,
+        components.detect_env_ipc_socket,
+        detect_stop_rx,
+    );
+    let detect_handle = detect_ready_rx.await.ok();
+    let mqtt = start_mqtt(components.mqtt, detect_handle.as_ref());
 
     let mut ended_first: Option<&'static str> = None;
     tokio::select! {
@@ -131,6 +124,9 @@ pub async fn run(
             clean = false;
         }
     }
+    if let Some(mqtt) = mqtt {
+        mqtt.stop().await;
+    }
     let hold_ms = std::env::var("CORVETTE_NVR_DRAIN_HOLD_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -156,5 +152,77 @@ pub async fn run(
         } else {
             ExitCode::FAILURE
         },
+    })
+}
+
+/// Runs the detection service on its own thread; the thread ends when `run_until_with_ready` returns after the stop.
+fn spawn_detection(
+    detect_args: Vec<OsString>,
+    detect_env_socket: Option<OsString>,
+    detect_env_ipc_socket: Option<OsString>,
+    detect_stop_rx: watch::Receiver<bool>,
+) -> (
+    tokio::sync::mpsc::Receiver<ExitCode>,
+    tokio::sync::oneshot::Receiver<corvette_detect_service::DetectionHandle>,
+) {
+    let (done_tx, done_rx) = tokio::sync::mpsc::channel(1);
+    let (detect_ready_tx, detect_ready_rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let secret_lookup =
+            |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+        let code = corvette_detect_service::run_until_with_ready(
+            &detect_args,
+            detect_env_socket.as_deref(),
+            detect_env_ipc_socket.as_deref(),
+            secret_lookup,
+            detect_stop_rx,
+            Some(detect_ready_tx),
+        );
+        let _ = done_tx.blocking_send(code);
+    });
+    (done_rx, detect_ready_rx)
+}
+
+struct MqttRun {
+    service: corvette_mqtt::service::ServiceHandle,
+    feed: Option<tokio::task::JoinHandle<()>>,
+    enabled: tokio::task::JoinHandle<()>,
+}
+
+impl MqttRun {
+    /// Publishes offline within 2 s and ends the feed tasks; the drain calls this before the detection handle is dropped.
+    async fn stop(self) {
+        self.service.stop().await;
+        if let Some(feed) = self.feed {
+            feed.abort();
+        }
+        self.enabled.abort();
+    }
+}
+
+fn start_mqtt(
+    settings: Option<corvette_mqtt::service::ServiceSettings>,
+    handle: Option<&corvette_detect_service::DetectionHandle>,
+) -> Option<MqttRun> {
+    let mut settings = settings?;
+    let Some(handle) = handle else {
+        eprintln!("corvette-nvr: detection did not come up, so the mqtt service did not start");
+        return None;
+    };
+    let live = handle.enabled_snapshot();
+    for camera in &mut settings.cameras {
+        camera.enabled = live.iter().any(|(name, on)| *name == camera.name && *on);
+    }
+    let control = std::sync::Arc::new(mqtt_source::DetectionToggle::new(
+        handle.clone(),
+        tokio::runtime::Handle::current(),
+    ));
+    let (updates_tx, updates_rx) = tokio::sync::mpsc::channel(STATE_UPDATES_QUEUE);
+    let feed = mqtt_source::spawn_track_feed(handle, updates_tx.clone());
+    let enabled = mqtt_source::spawn_enabled_feed(handle, updates_tx);
+    Some(MqttRun {
+        service: corvette_mqtt::service::Service::start(settings, control, updates_rx),
+        feed,
+        enabled,
     })
 }

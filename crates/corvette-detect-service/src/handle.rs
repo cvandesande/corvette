@@ -37,6 +37,11 @@ impl DetectionHandle {
     }
 
     #[must_use]
+    pub fn subscribe_enabled(&self) -> tokio::sync::broadcast::Receiver<EnabledOutcome> {
+        self.toggles.subscribe_enabled()
+    }
+
+    #[must_use]
     pub fn subscribe_tracks(&self) -> Option<EventStream> {
         if self.stopped.load(Ordering::SeqCst) {
             return None;

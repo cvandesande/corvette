@@ -176,6 +176,7 @@ pub struct ToggleService {
     cameras: Arc<Mutex<Vec<Arc<CameraSlot>>>>,
     closing: Arc<AtomicBool>,
     stop_timeout: Duration,
+    enabled_tx: tokio::sync::broadcast::Sender<EnabledOutcome>,
 }
 
 impl std::fmt::Debug for ToggleService {
@@ -218,7 +219,7 @@ impl ToggleService {
         self.closing.store(true, Ordering::SeqCst);
     }
 
-    /// Toggles one camera on or off in process: the same validation, audit line and persisted state as the HTTP route answers. A camera already in the asked state answers that state without touching its threads.
+    /// Toggles one camera on or off in process: the same validation, audit line and persisted state as the HTTP route answers. A camera already in the asked state answers that state without touching its threads. Each completed change goes to [`ToggleService::subscribe_enabled`] listeners.
     ///
     /// # Errors
     /// `UnknownCamera` for a name no slot holds, `Stopping` once the service is closing, `StartFailed` for a camera without a source or whose start refused.
@@ -240,11 +241,21 @@ impl ToggleService {
                 enabled,
             });
         }
-        if enabled {
+        let outcome = if enabled {
             self.toggle_on(&slot, camera, user).await
         } else {
             self.toggle_off(&slot, camera, user).await
+        };
+        if let Ok(done) = &outcome {
+            let _unwatched = self.enabled_tx.send(done.clone());
         }
+        outcome
+    }
+
+    /// A receiver of every completed toggle; a receiver that falls behind loses events and must resynchronise from [`ToggleService::enabled_snapshot`].
+    #[must_use]
+    pub fn subscribe_enabled(&self) -> tokio::sync::broadcast::Receiver<EnabledOutcome> {
+        self.enabled_tx.subscribe()
     }
 
     /// The current enabled state of every camera, in configured order.
@@ -405,6 +416,7 @@ impl ServiceState {
             cameras: Arc::clone(&self.cameras),
             closing: Arc::clone(&self.closing),
             stop_timeout: self.stop_timeout,
+            enabled_tx: self.enabled_tx.clone(),
         }
     }
 

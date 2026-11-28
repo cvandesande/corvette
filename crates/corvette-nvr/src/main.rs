@@ -46,6 +46,22 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let mqtt = match corvette_nvr::mqtt_source::settings(&camera_file, &secret_lookup) {
+        Ok(mqtt) => mqtt,
+        Err(reason) => {
+            eprintln!("corvette-nvr: {reason}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if camera_file
+        .mqtt
+        .as_ref()
+        .is_some_and(|mqtt| mqtt.enabled && mqtt.commands_without_login())
+    {
+        eprintln!(
+            "corvette-nvr: [mqtt] commands are on without a username: anyone reaching the broker can switch cameras off"
+        );
+    }
     // The one signal handler goes up before any socket exists: a stop during startup still drains.
     let (first_stop_tx, first_stop_rx) = watch::channel(false);
     if let Err(err) = watch_stop_signals(first_stop_tx) {
@@ -76,6 +92,7 @@ async fn main() -> ExitCode {
             detect_args: corvette_nvr::force_dial_only(args),
             detect_env_socket: env_socket,
             detect_env_ipc_socket: env_ipc_socket,
+            mqtt,
         },
         corvette_nvr::wait_flag(first_stop_rx),
     )

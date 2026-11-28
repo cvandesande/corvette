@@ -417,6 +417,7 @@ dependencies = [
  "corvette-detect",
  "corvette-detect-service",
  "corvette-media-bridge",
+ "corvette-mqtt",
  "libc",
  "serde_json",
  "tokio",
