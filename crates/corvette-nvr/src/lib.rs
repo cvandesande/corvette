@@ -72,21 +72,24 @@ pub async fn run(
     .await?;
     let mut bridge_task = tokio::spawn(bridge);
     let (done_tx, mut done_rx) = tokio::sync::mpsc::channel(1);
+    let (detect_ready_tx, detect_ready_rx) = tokio::sync::oneshot::channel();
     let detect_args = components.detect_args;
     let detect_env_socket = components.detect_env_socket;
     let detect_env_ipc_socket = components.detect_env_ipc_socket;
     std::thread::spawn(move || {
         let secret_lookup =
             |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
-        let code = corvette_detect_service::run_until(
+        let code = corvette_detect_service::run_until_with_ready(
             &detect_args,
             detect_env_socket.as_deref(),
             detect_env_ipc_socket.as_deref(),
             secret_lookup,
             detect_stop_rx,
+            Some(detect_ready_tx),
         );
         let _ = done_tx.blocking_send(code);
     });
+    let _detect_handle = detect_ready_rx.await.ok();
 
     let mut ended_first: Option<&'static str> = None;
     tokio::select! {

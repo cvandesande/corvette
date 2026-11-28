@@ -132,6 +132,18 @@ impl Subscriber {
             notified.await;
         }
     }
+
+    fn close(&self) {
+        {
+            let mut state = self.lock_queue();
+            if state.closed {
+                return;
+            }
+            state.closed = true;
+        }
+        self.wake.notify_one();
+        self.closing.notify_one();
+    }
 }
 
 /// One HTTP event stream: the queue registered by [`EventFeed::admit_stream`], drained until the queue closes and freed by [`EventFeed::release_stream`].
@@ -225,7 +237,9 @@ impl EventFeed {
             .retain(|kept| kept.id != subscriber.id);
     }
 
-    pub(crate) fn admit_stream(&self) -> Option<EventStream> {
+    /// Subscribes an in-process consumer to this feed's track lines; `None` when the feed's queue bound is reached, free one with [`EventFeed::release_stream`]. [`EventFeed::close_all`] never closes a queue admitted after it: in-process consumers use `DetectionHandle::subscribe_tracks`.
+    #[must_use]
+    pub fn admit_stream(&self) -> Option<EventStream> {
         let subscriber = {
             let mut streams = self
                 .streams
@@ -241,11 +255,26 @@ impl EventFeed {
         Some(EventStream { subscriber })
     }
 
-    pub(crate) fn release_stream(&self, stream: &EventStream) {
+    pub fn release_stream(&self, stream: &EventStream) {
         self.streams
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|kept| kept.id != stream.subscriber.id);
+    }
+
+    /// Closes every subscriber queue on both transports: each open `next_line` ends with `None`, each `closed()` completes, and later pushes reach no subscriber.
+    pub fn close_all(&self) {
+        close_all_in(&self.sockets);
+        close_all_in(&self.streams);
+    }
+}
+
+fn close_all_in(subscribers: &Subscribers) {
+    let held = subscribers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for subscriber in held.iter() {
+        subscriber.close();
     }
 }
 

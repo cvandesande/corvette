@@ -18,10 +18,16 @@ use corvette_detect::{
     DEFAULT_POLICY, EventFeed, ServiceState, SharedLink, StreamAddress, Supervised, ToggleService,
     WorkerLink, revision, serve, serve_track_events, stream_address,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::process::Command;
 use tokio::runtime::Runtime;
 use tokio::signal::unix::{Signal, SignalKind};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
+
+mod handle;
+
+pub use corvette_detect::{EnabledOutcome, EventStream, ToggleError};
+pub use handle::DetectionHandle;
 
 const USAGE: &str = "\
 usage: corvette-detect-service --config PATH --ffmpeg PROGRAM
@@ -414,7 +420,7 @@ pub fn run(
         Err(code) => return code,
         Ok(ready) => ready,
     };
-    serve_with_stop(&options, &config, plans, &StopRequest::Signals)
+    serve_with_stop(&options, &config, plans, &StopRequest::Signals, None)
 }
 
 /// Runs the same startup, drain and exit codes as [`run`], stopping when `stop` flips to true instead of on a signal, on a current-thread runtime built on the caller's thread.
@@ -426,11 +432,24 @@ pub fn run_until(
     secret_lookup: impl Fn(&str) -> Option<String>,
     stop: watch::Receiver<bool>,
 ) -> ExitCode {
+    run_until_with_ready(args, env_socket, env_ipc_socket, secret_lookup, stop, None)
+}
+
+/// Runs as [`run_until`]; when `ready` is given it receives a [`DetectionHandle`] once the sockets are bound, or is dropped when startup fails.
+#[must_use]
+pub fn run_until_with_ready(
+    args: &[OsString],
+    env_socket: Option<&OsStr>,
+    env_ipc_socket: Option<&OsStr>,
+    secret_lookup: impl Fn(&str) -> Option<String>,
+    stop: watch::Receiver<bool>,
+    ready: Option<oneshot::Sender<DetectionHandle>>,
+) -> ExitCode {
     let (options, config, plans) = match prepare(args, env_socket, env_ipc_socket, &secret_lookup) {
         Err(code) => return code,
-        Ok(ready) => ready,
+        Ok(prepared) => prepared,
     };
-    serve_with_stop(&options, &config, plans, &StopRequest::Handle(stop))
+    serve_with_stop(&options, &config, plans, &StopRequest::Handle(stop), ready)
 }
 
 type Prepared = (Box<Options>, Config, Vec<(CameraPlan, StreamAddress)>);
@@ -491,6 +510,7 @@ fn serve_with_stop(
     config: &Config,
     plans: Vec<(CameraPlan, StreamAddress)>,
     stop: &StopRequest,
+    ready: Option<oneshot::Sender<DetectionHandle>>,
 ) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -540,14 +560,33 @@ fn serve_with_stop(
         return ExitCode::from(EXIT_STARTUP);
     }
     let toggles = state.toggles();
-    let listener = match bind_all(&runtime, options, &state, &toggles) {
+    let feed = Arc::new(EventFeed::new());
+    feed.spawn_publishers(state.camera_object_receivers());
+    let stopped = Arc::new(AtomicBool::new(false));
+    let listener = match bind_all(&runtime, options, &state, &toggles, &feed) {
         Ok(listener) => listener,
         Err((event, reason)) => {
             log_event("service", event, reason);
             return ExitCode::from(EXIT_STARTUP);
         }
     };
-    match runtime.block_on(serve_or_stop(listener, state, watcher)) {
+    let guard = ready.map(|ready| {
+        let guard = ServeShutdownGuard {
+            toggles: toggles.clone(),
+            feed: Arc::clone(&feed),
+            stopped: Arc::clone(&stopped),
+        };
+        let handle = DetectionHandle {
+            toggles: toggles.clone(),
+            feed: Arc::clone(&feed),
+            stopped: Arc::clone(&stopped),
+        };
+        let _ = ready.send(handle);
+        guard
+    });
+    let ended = runtime.block_on(serve_or_stop(listener, state, watcher));
+    drop(guard);
+    match ended {
         Ended::Served(Ok(())) => ExitCode::SUCCESS,
         Ended::Served(Err(error)) => {
             log_event("service", "serve-ended", error);
@@ -564,6 +603,21 @@ fn serve_with_stop(
             log_event("service", "shutdown-complete", "exit=0");
             ExitCode::SUCCESS
         }
+    }
+}
+
+/// Ends the handle's view of the service on every exit from the serve block, also when a panic unwind passes through: the stopped flag first so handle calls answer `Stopping` or `None`, then the toggle closing flag so a racing toggle cannot start camera threads, then the feed so open subscriptions end.
+struct ServeShutdownGuard {
+    toggles: ToggleService,
+    feed: Arc<EventFeed>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Drop for ServeShutdownGuard {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.toggles.mark_closing();
+        self.feed.close_all();
     }
 }
 
@@ -781,12 +835,11 @@ fn bind_all(
     options: &Options,
     state: &Arc<ServiceState>,
     toggles: &ToggleService,
+    feed: &Arc<EventFeed>,
 ) -> Result<tokio::net::UnixListener, (&'static str, String)> {
-    let feed = Arc::new(EventFeed::new());
-    feed.spawn_publishers(state.camera_object_receivers());
-    start_ipc(runtime, options, state, &feed, toggles)?;
+    start_ipc(runtime, options, state, feed, toggles)?;
     let listener = bind_socket(&options.socket)?;
-    start_track_events(runtime, options, &feed)?;
+    start_track_events(runtime, options, feed)?;
     Ok(listener)
 }
 
@@ -994,4 +1047,34 @@ fn usage_error(message: &str) -> ExitCode {
     let _ = writeln!(std::io::stderr(), "corvette-detect-service: {message}");
     let _ = std::io::stderr().write_all(USAGE.as_bytes());
     ExitCode::from(EXIT_USAGE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ServeShutdownGuard;
+    use corvette_detect::{EventFeed, ServiceState};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn the_serve_guard_on_drop_ends_handle_calls_and_open_streams() {
+        let feed = Arc::new(EventFeed::new());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stream = feed.admit_stream().expect("a free queue");
+        let guard = ServeShutdownGuard {
+            toggles: ServiceState::new(Vec::new()).toggles(),
+            feed: Arc::clone(&feed),
+            stopped: Arc::clone(&stopped),
+        };
+        assert!(!stopped.load(Ordering::SeqCst));
+        drop(guard);
+        assert!(
+            stopped.load(Ordering::SeqCst),
+            "handle calls end with the guard"
+        );
+        assert!(
+            stream.next_line().await.is_none(),
+            "the open queue closes with the guard"
+        );
+    }
 }

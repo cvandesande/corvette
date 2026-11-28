@@ -145,11 +145,37 @@ pub struct CameraStartup {
     pub enabled: bool,
 }
 
+/// A completed in-process toggle: the camera name and the enabled state the service now holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnabledOutcome {
+    pub camera: String,
+    pub enabled: bool,
+}
+
+/// A refused in-process toggle. `StartFailed` covers a camera without a source and a camera whose threads refused to start, matching the `start_failed` answer the route gives for both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToggleError {
+    UnknownCamera,
+    Stopping,
+    StartFailed,
+}
+
+impl std::fmt::Display for ToggleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownCamera => write!(f, "camera is not a configured camera"),
+            Self::Stopping => write!(f, "the service is stopping"),
+            Self::StartFailed => write!(f, "the camera could not be started"),
+        }
+    }
+}
+
 /// A cloneable handle to the camera toggle state, held by the ipc listener and by shutdown.
 #[derive(Clone)]
 pub struct ToggleService {
     cameras: Arc<Mutex<Vec<Arc<CameraSlot>>>>,
     closing: Arc<AtomicBool>,
+    stop_timeout: Duration,
 }
 
 impl std::fmt::Debug for ToggleService {
@@ -186,6 +212,167 @@ impl ToggleService {
         drop(held);
         log_event("service", "cameras-stopped", format!("count={count}"));
     }
+
+    /// Refuses new toggles without stopping any camera: a toggle racing the end answers `Stopping`; [`ToggleService::close`] still stops and joins everything.
+    pub fn mark_closing(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+    }
+
+    /// Toggles one camera on or off in process: the same validation, audit line and persisted state as the HTTP route answers. A camera already in the asked state answers that state without touching its threads.
+    ///
+    /// # Errors
+    /// `UnknownCamera` for a name no slot holds, `Stopping` once the service is closing, `StartFailed` for a camera without a source or whose start refused.
+    pub async fn set_enabled(
+        &self,
+        camera: &str,
+        enabled: bool,
+        user: &str,
+    ) -> Result<EnabledOutcome, ToggleError> {
+        let slot = self.slot_for(camera).ok_or(ToggleError::UnknownCamera)?;
+        let _toggle = slot.toggle.lock().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(ToggleError::Stopping);
+        }
+        let live = matches!(slot_state(&slot).entry, CameraEntry::Live(_));
+        if live == enabled {
+            return Ok(EnabledOutcome {
+                camera: camera.to_owned(),
+                enabled,
+            });
+        }
+        if enabled {
+            self.toggle_on(&slot, camera, user).await
+        } else {
+            self.toggle_off(&slot, camera, user).await
+        }
+    }
+
+    /// The current enabled state of every camera, in configured order.
+    #[must_use]
+    pub fn enabled_snapshot(&self) -> Vec<(String, bool)> {
+        cameras_locked(&self.cameras)
+            .iter()
+            .map(|slot| {
+                let live = matches!(slot_state(slot).entry, CameraEntry::Live(_));
+                (slot.name.clone(), live)
+            })
+            .collect()
+    }
+
+    fn slot_for(&self, name: &str) -> Option<Arc<CameraSlot>> {
+        cameras_locked(&self.cameras)
+            .iter()
+            .find(|slot| slot.name == name)
+            .cloned()
+    }
+
+    async fn toggle_off(
+        &self,
+        slot: &Arc<CameraSlot>,
+        camera: &str,
+        user: &str,
+    ) -> Result<EnabledOutcome, ToggleError> {
+        let Some(threads) = take_threads(slot) else {
+            unreachable!("camera={camera} is live without threads")
+        };
+        let budget = self.stop_timeout;
+        let timed_out = match spawn_blocking(move || {
+            threads.stop();
+            (threads.wait_ends(budget), threads)
+        })
+        .await
+        {
+            Ok((report, threads)) => {
+                let timed_out =
+                    report.runner == ThreadEnd::TimedOut || report.producer == ThreadEnd::TimedOut;
+                if timed_out {
+                    slot.stopping.store(true, Ordering::SeqCst);
+                    let finished = Arc::clone(slot);
+                    let channels = slot.channels.clone();
+                    let name = camera.to_owned();
+                    let closing = Arc::clone(&self.closing);
+                    // A runtime drop waits for blocking tasks, so this wait stops when shutdown starts and the camera stays recorded as stopping.
+                    tokio::task::spawn_blocking(move || {
+                        while !closing.load(Ordering::SeqCst) {
+                            let report = threads.wait_ends(LATE_STOP_POLL);
+                            if report.runner == ThreadEnd::TimedOut
+                                || report.producer == ThreadEnd::TimedOut
+                            {
+                                continue;
+                            }
+                            report_camera(&name, report);
+                            if let Some(channels) = channels {
+                                channels.mark_stopped();
+                            }
+                            finished.stopping.store(false, Ordering::SeqCst);
+                            return;
+                        }
+                    });
+                }
+                timed_out
+            }
+            Err(error) => {
+                log_event("service", "toggle-stop-task-failed", error);
+                false
+            }
+        };
+        if !timed_out && let Some(channels) = &slot.channels {
+            channels.mark_stopped();
+        }
+        audit_toggle(user, camera, false);
+        Ok(EnabledOutcome {
+            camera: camera.to_owned(),
+            enabled: false,
+        })
+    }
+
+    async fn toggle_on(
+        &self,
+        slot: &Arc<CameraSlot>,
+        camera: &str,
+        user: &str,
+    ) -> Result<EnabledOutcome, ToggleError> {
+        if slot.stopping.load(Ordering::SeqCst) {
+            return Err(ToggleError::Stopping);
+        }
+        let Some(recipe) = slot.recipe.clone() else {
+            log_event(
+                "service",
+                "toggle-state-broken",
+                format!("camera={camera} has no restart recipe"),
+            );
+            return Err(ToggleError::StartFailed);
+        };
+        let Some(channels) = slot.channels.clone() else {
+            return Err(ToggleError::StartFailed);
+        };
+        let start_channels = channels.clone();
+        match spawn_blocking(move || recipe.start(&start_channels)).await {
+            Err(error) => {
+                log_event("service", "toggle-start-task-failed", error);
+                Err(ToggleError::StartFailed)
+            }
+            Ok(Err(failure)) => {
+                log_event(
+                    "service",
+                    "camera-start-failed",
+                    format!("camera={camera} {failure}"),
+                );
+                Err(ToggleError::StartFailed)
+            }
+            Ok(Ok(threads)) => {
+                let mut state = slot_state(slot);
+                state.threads = Some(threads);
+                state.entry = CameraEntry::Live(channels.handle());
+                drop(state);
+                audit_toggle(user, camera, true);
+                Ok(EnabledOutcome {
+                    camera: camera.to_owned(),
+                    enabled: true,
+                })
+            }
+        }
+    }
 }
 
 impl ServiceState {
@@ -217,6 +404,7 @@ impl ServiceState {
         ToggleService {
             cameras: Arc::clone(&self.cameras),
             closing: Arc::clone(&self.closing),
+            stop_timeout: self.stop_timeout,
         }
     }
 
@@ -290,21 +478,11 @@ impl ServiceState {
         else {
             return unauthorized(target);
         };
-        let Some(slot) = self.slot_for(camera) else {
-            return not_found();
-        };
-        let _toggle = slot.toggle.lock().await;
-        if self.closing.load(Ordering::SeqCst) {
-            return reason_answer(503, "stopping");
-        }
-        let live = matches!(slot_state(&slot).entry, CameraEntry::Live(_));
-        if live == enabled {
-            return toggle_answer(camera, enabled);
-        }
-        if enabled {
-            self.toggle_on(&slot, camera, user).await
-        } else {
-            self.toggle_off(&slot, camera, user).await
+        match self.toggles().set_enabled(camera, enabled, user).await {
+            Ok(outcome) => toggle_answer(&outcome.camera, outcome.enabled),
+            Err(ToggleError::UnknownCamera) => not_found(),
+            Err(ToggleError::Stopping) => reason_answer(503, "stopping"),
+            Err(ToggleError::StartFailed) => reason_answer(503, "start_failed"),
         }
     }
 
@@ -317,98 +495,6 @@ impl ServiceState {
 
     pub(crate) fn cameras_locked(&self) -> MutexGuard<'_, Vec<Arc<CameraSlot>>> {
         cameras_locked(&self.cameras)
-    }
-
-    async fn toggle_off(&self, slot: &Arc<CameraSlot>, camera: &str, user: &str) -> String {
-        let Some(threads) = take_threads(slot) else {
-            unreachable!("camera={camera} is live without threads")
-        };
-        let budget = self.stop_timeout;
-        let timed_out = match spawn_blocking(move || {
-            threads.stop();
-            (threads.wait_ends(budget), threads)
-        })
-        .await
-        {
-            Ok((report, threads)) => {
-                let timed_out =
-                    report.runner == ThreadEnd::TimedOut || report.producer == ThreadEnd::TimedOut;
-                if timed_out {
-                    slot.stopping.store(true, Ordering::SeqCst);
-                    let finished = Arc::clone(slot);
-                    let channels = slot.channels.clone();
-                    let name = camera.to_owned();
-                    let closing = Arc::clone(&self.closing);
-                    // A runtime drop waits for blocking tasks, so this wait stops when shutdown starts and the camera stays recorded as stopping.
-                    tokio::task::spawn_blocking(move || {
-                        while !closing.load(Ordering::SeqCst) {
-                            let report = threads.wait_ends(LATE_STOP_POLL);
-                            if report.runner == ThreadEnd::TimedOut
-                                || report.producer == ThreadEnd::TimedOut
-                            {
-                                continue;
-                            }
-                            report_camera(&name, report);
-                            if let Some(channels) = channels {
-                                channels.mark_stopped();
-                            }
-                            finished.stopping.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                    });
-                }
-                timed_out
-            }
-            Err(error) => {
-                log_event("service", "toggle-stop-task-failed", error);
-                false
-            }
-        };
-        if !timed_out && let Some(channels) = &slot.channels {
-            channels.mark_stopped();
-        }
-        audit_toggle(user, camera, false);
-        toggle_answer(camera, false)
-    }
-
-    async fn toggle_on(&self, slot: &Arc<CameraSlot>, camera: &str, user: &str) -> String {
-        if slot.stopping.load(Ordering::SeqCst) {
-            return reason_answer(503, "stopping");
-        }
-        let Some(recipe) = slot.recipe.clone() else {
-            log_event(
-                "service",
-                "toggle-state-broken",
-                format!("camera={camera} has no restart recipe"),
-            );
-            return reason_answer(503, "start_failed");
-        };
-        let Some(channels) = slot.channels.clone() else {
-            return reason_answer(503, "start_failed");
-        };
-        let start_channels = channels.clone();
-        match spawn_blocking(move || recipe.start(&start_channels)).await {
-            Err(error) => {
-                log_event("service", "toggle-start-task-failed", error);
-                reason_answer(503, "start_failed")
-            }
-            Ok(Err(failure)) => {
-                log_event(
-                    "service",
-                    "camera-start-failed",
-                    format!("camera={camera} {failure}"),
-                );
-                reason_answer(503, "start_failed")
-            }
-            Ok(Ok(threads)) => {
-                let mut state = slot_state(slot);
-                state.threads = Some(threads);
-                state.entry = CameraEntry::Live(channels.handle());
-                drop(state);
-                audit_toggle(user, camera, true);
-                toggle_answer(camera, true)
-            }
-        }
     }
 }
 
@@ -497,4 +583,300 @@ fn audit_toggle(user: &str, camera: &str, enabled: bool) {
         "camera-toggled",
         format!("user=\"{user}\" camera={camera} enabled={enabled}"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CameraRecipe, CameraSlot, CameraStartup, EnabledOutcome, ServiceState, SlotState,
+        ToggleError, ToggleService,
+    };
+    use crate::DEFAULT_POLICY;
+    use crate::camera_plan::stream_address;
+    use crate::camera_thread::{CameraChannels, CameraThreadSettings};
+    use crate::config::{CameraConfig, Config};
+    use crate::service_socket::CameraEntry;
+    use crate::shared_link::SharedLink;
+    use crate::worker_link::WorkerLink;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "corvette-enabled-call-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn stub_ffmpeg(dir: &Path) -> PathBuf {
+        let path = dir.join("stub-ffmpeg");
+        fs::write(&path, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn camera_config(name: &str) -> CameraConfig {
+        CameraConfig {
+            name: name.to_owned(),
+            display: name.to_owned(),
+            order: 0,
+            width: 160,
+            height: 120,
+            fps: 10,
+            enabled: true,
+            confirm_threshold: 0.7,
+            area: None,
+            source: None,
+        }
+    }
+
+    fn loaded_config(dir: &Path) -> Config {
+        let labels = dir.join("labels.txt");
+        fs::write(&labels, "0 person\n").unwrap();
+        Config {
+            worker_socket: dir.join("worker.sock"),
+            labels,
+            deadline: Duration::from_secs(5),
+            access: None,
+            media: None,
+            cameras: vec![],
+        }
+    }
+
+    struct Cameras(Arc<ServiceState>);
+
+    // Covers a failed assertion: every started camera is stopped and joined on the way out.
+    impl Drop for Cameras {
+        fn drop(&mut self) {
+            self.0.stop_started(Duration::from_secs(5));
+        }
+    }
+
+    fn scenario(tag: &str, live: bool) -> (PathBuf, Cameras, Arc<ServiceState>) {
+        let dir = temp_dir(tag);
+        let ffmpeg = stub_ffmpeg(&dir);
+        let startup = CameraStartup {
+            name: "front".to_owned(),
+            channels: CameraChannels::new(),
+            recipe: CameraRecipe::new(
+                loaded_config(&dir),
+                camera_config("front"),
+                ffmpeg,
+                stream_address(&camera_config("front"), "restream.invalid", &|_| None).unwrap(),
+                SharedLink::new(WorkerLink::new(
+                    dir.join("worker.sock"),
+                    Duration::from_secs(5),
+                    DEFAULT_POLICY,
+                )),
+                CameraThreadSettings {
+                    frame_timeout: Duration::from_millis(500),
+                    backoff: DEFAULT_POLICY,
+                },
+            ),
+            enabled: true,
+        };
+        let state = Arc::new(
+            ServiceState::new(Vec::new())
+                .with_cameras(vec![startup])
+                .with_stop_timeout(Duration::from_secs(5)),
+        );
+        state.cameras_locked().push(Arc::new(CameraSlot {
+            name: "plain".to_owned(),
+            channels: None,
+            recipe: None,
+            toggle: tokio::sync::Mutex::new(()),
+            stopping: AtomicBool::new(false),
+            state: std::sync::Mutex::new(SlotState {
+                entry: CameraEntry::Off,
+                threads: None,
+            }),
+        }));
+        let guard = Cameras(Arc::clone(&state));
+        if live {
+            state.start_camera("front").expect("the stub camera starts");
+        }
+        (dir, guard, state)
+    }
+
+    fn audit_lines(user: &str) -> Vec<String> {
+        let marker = format!("user=\"{user}\"");
+        crate::TEST_LOG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|line| line.contains("event=camera-toggled") && line.contains(&marker))
+            .cloned()
+            .collect()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Want {
+        Ok(bool),
+        Unknown,
+        StartFailed,
+    }
+
+    struct Row {
+        name: &'static str,
+        camera: &'static str,
+        enabled: bool,
+        live: bool,
+        want: Want,
+        status: u16,
+        body: &'static str,
+        audits: bool,
+    }
+
+    const ROWS: [Row; 5] = [
+        Row {
+            name: "on",
+            camera: "front",
+            enabled: true,
+            live: false,
+            want: Want::Ok(true),
+            status: 200,
+            body: r#"{"camera":"front","enabled":true}"#,
+            audits: true,
+        },
+        Row {
+            name: "off",
+            camera: "front",
+            enabled: false,
+            live: true,
+            want: Want::Ok(false),
+            status: 200,
+            body: r#"{"camera":"front","enabled":false}"#,
+            audits: true,
+        },
+        Row {
+            name: "unknown",
+            camera: "garage",
+            enabled: false,
+            live: false,
+            want: Want::Unknown,
+            status: 404,
+            body: r#"{"reason":"not_found"}"#,
+            audits: false,
+        },
+        Row {
+            name: "nosource-on",
+            camera: "plain",
+            enabled: true,
+            live: false,
+            want: Want::StartFailed,
+            status: 503,
+            body: r#"{"reason":"start_failed"}"#,
+            audits: false,
+        },
+        Row {
+            name: "nosource-off",
+            camera: "plain",
+            enabled: false,
+            live: false,
+            want: Want::Ok(false),
+            status: 200,
+            body: r#"{"camera":"plain","enabled":false}"#,
+            audits: false,
+        },
+    ];
+
+    #[tokio::test]
+    async fn the_toggle_call_and_the_http_route_share_outcomes_validation_and_audit_user() {
+        for row in ROWS {
+            let call_user = format!("call-user-{}", row.name);
+            let route_user = format!("route-user-{}", row.name);
+            let body = format!("{{\"enabled\":{}}}", row.enabled);
+            let target = format!("/corvette/api/v1/cameras/{}/enabled", row.camera);
+            let head =
+                format!("POST {target} HTTP/1.1\r\nRemote-User: {route_user}\r\n").into_bytes();
+
+            let (_dir_call, _guard_call, state_call) =
+                scenario(&format!("{}-call", row.name), row.live);
+            let toggles: ToggleService = state_call.toggles();
+            let call = toggles
+                .set_enabled(row.camera, row.enabled, &call_user)
+                .await;
+            match (row.want, call) {
+                (Want::Ok(wanted), Ok(EnabledOutcome { camera, enabled })) => {
+                    assert_eq!(
+                        (camera.as_str(), enabled),
+                        (row.camera, wanted),
+                        "row {}",
+                        row.name
+                    );
+                }
+                (Want::Unknown, Err(ToggleError::UnknownCamera))
+                | (Want::StartFailed, Err(ToggleError::StartFailed)) => {}
+                (want, got) => panic!("row {}: wanted {want:?}, got {got:?}", row.name),
+            }
+
+            let (_dir_route, _guard_route, state_route) =
+                scenario(&format!("{}-route", row.name), row.live);
+            let answer = state_route
+                .enabled_answer(&target, row.camera, &head, body.as_bytes())
+                .await;
+            let (head_part, answer_body) =
+                answer.split_once("\r\n\r\n").expect("a head and a body");
+            assert!(
+                head_part.starts_with(&format!("HTTP/1.1 {}", row.status)),
+                "row {}: {head_part}",
+                row.name
+            );
+            assert_eq!(answer_body, row.body, "row {}", row.name);
+
+            let call_lines = audit_lines(&call_user);
+            let route_lines = audit_lines(&route_user);
+            if row.audits {
+                for (user, lines) in [(&call_user, &call_lines), (&route_user, &route_lines)] {
+                    assert_eq!(
+                        lines.len(),
+                        1,
+                        "row {name} user {user}: {lines:?}",
+                        name = row.name
+                    );
+                    let expected = format!(
+                        "user=\"{user}\" camera={} enabled={}",
+                        row.camera, row.enabled
+                    );
+                    assert!(
+                        lines[0].contains(&expected),
+                        "row {}: {}",
+                        row.name,
+                        lines[0]
+                    );
+                }
+            } else {
+                assert!(
+                    call_lines.is_empty() && route_lines.is_empty(),
+                    "row {}",
+                    row.name
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mark_closing_answers_stopping_for_toggles_and_keeps_the_camera_running() {
+        let (_dir, _guard, state) = scenario("mark-closing", true);
+        let toggles = state.toggles();
+        toggles.mark_closing();
+        let outcome = toggles.set_enabled("front", false, "closing-user").await;
+        assert!(
+            matches!(outcome, Err(ToggleError::Stopping)),
+            "got {outcome:?}"
+        );
+        assert!(
+            toggles
+                .enabled_snapshot()
+                .contains(&("front".to_owned(), true)),
+            "the flag refuses new toggles and changes no camera state"
+        );
+    }
 }

@@ -64,8 +64,8 @@ pub use config_file::render;
 pub use config_routes::{header, remote_user_is_auditable, unauthorized};
 pub use config_schema::{SCHEMA_ID, SCHEMA_JSON};
 pub use enabled::{
-    CameraRecipe, CameraSlot, CameraStartup, DEFAULT_TOGGLE_JOIN_TIMEOUT, RestartFailure,
-    SlotState, ToggleService, slot_state,
+    CameraRecipe, CameraSlot, CameraStartup, DEFAULT_TOGGLE_JOIN_TIMEOUT, EnabledOutcome,
+    RestartFailure, SlotState, ToggleError, ToggleService, slot_state,
 };
 pub use engine::{EngineError, LabelError, Labels, WorkerClient};
 pub use ffmpeg::{Decode, FrameSpec, Input, MAX_FRAME_BYTES, SpecError, decode_command};

@@ -343,6 +343,7 @@ name = "corvette-detect-service"
 version = "0.1.0"
 dependencies = [
  "corvette-detect",
+ "corvette-detect-proto",
  "tokio",
 ]
 
