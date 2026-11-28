@@ -6,6 +6,7 @@ use crate::index::{self, Index, IndexError, IndexWrite, PIECE_CHANNEL_CAPACITY, 
 use crate::record_config::{RecordConfig, Review};
 use crate::recorder::{PieceRecorder, RecorderSettings};
 use crate::recovery::{self, RecoveryError};
+use crate::review_transitions::{self, ReviewReceiver};
 use crate::supervise::{self, Supervised, log_event};
 use corvette_rtsp_client::client::Client;
 use corvette_rtsp_client::depacketize::Frame as ClientFrame;
@@ -13,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
+use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
@@ -75,6 +77,7 @@ pub struct RecordingRuntime {
     piece_seconds: HashMap<String, u32>,
     review: HashMap<String, Review>,
     open_events: i64,
+    review_transitions: Mutex<Option<ReviewReceiver>>,
 }
 
 impl RecordingRuntime {
@@ -183,6 +186,15 @@ impl RecordingRuntime {
     pub fn into_writer(self) -> JoinHandle<Index> {
         self.writer
     }
+
+    /// Takes the receiver of committed review-row transitions, once per runtime; a second call and a runtime whose writer got no sink both give `None`.
+    #[must_use]
+    pub fn take_review_transition_receiver(&self) -> Option<ReviewReceiver> {
+        self.review_transitions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
 }
 
 /// Runs one record pass for `name` on a freshly built recorder, up to a closed feed or a stop signal.
@@ -269,6 +281,8 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         .open_event_count()
         .map_err(|source| RecordSetupError::Index { source })?;
     let seqs = index.allocator();
+    let (review_sink, review_transitions) = review_transitions::review_channel();
+    index.attach_review_sink(review_sink);
     let (rows, writer) = index::spawn_writer_with_expiry(
         index,
         PIECE_CHANNEL_CAPACITY,
@@ -290,6 +304,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         piece_seconds: cameras.into_iter().collect(),
         review,
         open_events,
+        review_transitions: Mutex::new(Some(review_transitions)),
     }))
 }
 

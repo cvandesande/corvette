@@ -83,11 +83,15 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
+    let review_transitions = recording
+        .as_ref()
+        .and_then(|runtime| runtime.take_review_transition_receiver());
     let outcome = corvette_nvr::run(
         corvette_nvr::Components {
             api,
             bridge_config,
             bridge_recording: recording,
+            review_transitions,
             // The worker lives in its own container: the NVR binary owns the flag, not the operator.
             detect_args: corvette_nvr::force_dial_only(args),
             detect_env_socket: env_socket,

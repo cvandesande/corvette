@@ -85,6 +85,7 @@ fn components(dir: &Path) -> Components {
             cameras: Vec::<CameraSpec>::new(),
         },
         bridge_recording: None,
+        review_transitions: None,
         detect_args,
         detect_env_socket: None,
         detect_env_ipc_socket: None,

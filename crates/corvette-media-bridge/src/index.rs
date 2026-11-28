@@ -1,6 +1,7 @@
 //! The recording index: the sole `SQLite` writer, the per-camera sequence counter, and the range queries playback asks.
 
 use crate::record_config::MAX_PIECE_SPAN_MS;
+use crate::review_transitions::{self, ReviewChange, ReviewSink, ReviewTransition};
 use crate::reviews;
 use crate::supervise::log_event;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -276,13 +277,13 @@ fn insert_review(
     camera: &str,
     severity: &str,
     at_ms: i64,
-) -> Result<(), IndexError> {
+) -> Result<i64, IndexError> {
     conn.execute(
         "INSERT INTO reviews (camera, severity, start_ts, last_activity_ts) VALUES (?1, ?2, ?3, ?3)",
         params![camera, severity, at_ms],
     )
-    .map(|_| ())
-    .map_err(|source| query("review open", camera, source))
+    .map_err(|source| query("review open", camera, source))?;
+    Ok(conn.last_insert_rowid())
 }
 
 fn piece_seconds_key(camera: &str) -> String {
@@ -384,9 +385,20 @@ impl SeqAllocator {
     }
 }
 
+/// The `(labels, zones, window end)` an open review last handed to the sink; an Update is sent when severity upgrades or any part differs.
+#[derive(PartialEq, Eq)]
+struct ReviewWindowSummary {
+    labels: Vec<String>,
+    zones: Vec<String>,
+    window_end: i64,
+}
+
 pub struct Index {
     conn: Connection,
     last_seq: Arc<Mutex<HashMap<String, u64>>>,
+    review_sink: Option<ReviewSink>,
+    // Last summary handed to the sink per open review id, so a refresh that changes nothing sends nothing.
+    review_window_labels: HashMap<i64, ReviewWindowSummary>,
 }
 
 impl std::fmt::Debug for Index {
@@ -457,7 +469,124 @@ impl Index {
         Ok(Self {
             conn,
             last_seq: Arc::new(Mutex::new(last_seq)),
+            review_sink: None,
+            review_window_labels: HashMap::new(),
         })
+    }
+
+    /// Gives this index a sink for review-row transitions; with no sink the writer's behaviour is unchanged.
+    pub fn attach_review_sink(&mut self, sink: ReviewSink) {
+        self.review_sink = Some(sink);
+    }
+
+    fn review_overlaps(
+        &self,
+        camera: &str,
+        start_ms: i64,
+        end_ms: Option<i64>,
+    ) -> (Vec<String>, Vec<String>) {
+        let window_end = end_ms.unwrap_or(start_ms);
+        review_transitions::window_overlaps(&self.conn, camera, start_ms, window_end)
+            .unwrap_or_else(|| {
+                if let Some(sink) = &self.review_sink {
+                    sink.note_enrichment_failure();
+                }
+                (Vec::new(), Vec::new())
+            })
+    }
+
+    fn emit_review_new(&mut self, id: i64, camera: &str, severity: &str, start_ms: i64) {
+        let Some(sink) = self.review_sink.clone() else {
+            return;
+        };
+        let (labels, zones) = self.review_overlaps(camera, start_ms, None);
+        self.review_window_labels.insert(
+            id,
+            ReviewWindowSummary {
+                labels: labels.clone(),
+                zones: zones.clone(),
+                window_end: start_ms,
+            },
+        );
+        sink.try_emit(ReviewTransition {
+            kind: ReviewChange::New,
+            id,
+            camera: camera.to_owned(),
+            severity: severity.to_owned(),
+            start_ms,
+            end_ms: None,
+            labels,
+            zones,
+        });
+    }
+
+    fn emit_review_update(
+        &mut self,
+        id: i64,
+        camera: &str,
+        current_severity: &str,
+        start_ms: i64,
+        window_end: i64,
+        upgraded: bool,
+    ) {
+        let Some(sink) = self.review_sink.clone() else {
+            return;
+        };
+        let (labels, zones) = self.review_overlaps(camera, start_ms, Some(window_end));
+        let summary = ReviewWindowSummary {
+            labels: labels.clone(),
+            zones: zones.clone(),
+            window_end,
+        };
+        if !upgraded
+            && self
+                .review_window_labels
+                .get(&id)
+                .is_some_and(|sent| *sent == summary)
+        {
+            return;
+        }
+        self.review_window_labels.insert(id, summary);
+        let severity = if upgraded {
+            reviews::SEVERITY_ALERT
+        } else {
+            current_severity
+        };
+        sink.try_emit(ReviewTransition {
+            kind: ReviewChange::Update,
+            id,
+            camera: camera.to_owned(),
+            severity: severity.to_owned(),
+            start_ms,
+            end_ms: None,
+            labels,
+            zones,
+        });
+    }
+
+    fn emit_review_end(
+        &mut self,
+        id: i64,
+        camera: &str,
+        severity: &str,
+        start_ms: i64,
+        end_ms: i64,
+    ) {
+        let Some(sink) = self.review_sink.clone() else {
+            return;
+        };
+        let (labels, zones) = self.review_overlaps(camera, start_ms, Some(end_ms));
+        self.review_window_labels.remove(&id);
+        sink.try_emit(ReviewTransition {
+            kind: ReviewChange::End,
+            id,
+            camera: camera.to_owned(),
+            severity: severity.to_owned(),
+            start_ms,
+            end_ms: Some(end_ms),
+            labels,
+            zones,
+        });
     }
 
     /// # Errors
@@ -797,16 +926,21 @@ impl Index {
         let open = self
             .conn
             .query_row(
-                "SELECT id, severity, last_activity_ts FROM reviews WHERE camera = ?1 AND end_ts IS NULL",
+                "SELECT id, severity, last_activity_ts, start_ts FROM reviews WHERE camera = ?1 AND end_ts IS NULL",
                 params![activity.camera],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?)),
             )
             .optional()
             .map_err(|source| query("review lookup", &activity.camera, source))?;
         let severity = reviews::severity_for(activity.is_alert);
         match open {
-            None => insert_review(&self.conn, &activity.camera, severity, activity.activity_ts),
-            Some((id, item_severity, last_activity_ts)) => {
+            None => {
+                let id =
+                    insert_review(&self.conn, &activity.camera, severity, activity.activity_ts)?;
+                self.emit_review_new(id, &activity.camera, severity, activity.activity_ts);
+                Ok(())
+            }
+            Some((id, item_severity, last_activity_ts, start_ts)) => {
                 let open_item = reviews::OpenReview {
                     id,
                     severity: item_severity,
@@ -821,8 +955,16 @@ impl Index {
                         };
                         self.conn
                             .execute(statement, params![id, activity.activity_ts])
-                            .map(|_| ())
-                            .map_err(|source| query("review extend", &activity.camera, source))
+                            .map_err(|source| query("review extend", &activity.camera, source))?;
+                        self.emit_review_update(
+                            id,
+                            &activity.camera,
+                            &open_item.severity,
+                            start_ts,
+                            activity.activity_ts,
+                            upgrade_to_alert,
+                        );
+                        Ok(())
                     }
                     reviews::AggregationAction::CloseThenOpen { closed_end_ts } => {
                         let tx = self
@@ -834,9 +976,24 @@ impl Index {
                             params![id, closed_end_ts],
                         )
                         .map_err(|source| query("review split", &activity.camera, source))?;
-                        insert_review(&tx, &activity.camera, severity, activity.activity_ts)?;
+                        let new_id =
+                            insert_review(&tx, &activity.camera, severity, activity.activity_ts)?;
                         tx.commit()
-                            .map_err(|source| query("review split", &activity.camera, source))
+                            .map_err(|source| query("review split", &activity.camera, source))?;
+                        self.emit_review_end(
+                            id,
+                            &activity.camera,
+                            &open_item.severity,
+                            start_ts,
+                            closed_end_ts,
+                        );
+                        self.emit_review_new(
+                            new_id,
+                            &activity.camera,
+                            severity,
+                            activity.activity_ts,
+                        );
+                        Ok(())
                     }
                 }
             }
@@ -849,7 +1006,9 @@ impl Index {
     pub fn close_stale_reviews(&mut self, now_ms: i64) -> Result<usize, IndexError> {
         let mut statement = self
             .conn
-            .prepare("SELECT id, severity, last_activity_ts FROM reviews WHERE end_ts IS NULL")
+            .prepare(
+                "SELECT id, severity, last_activity_ts, camera, start_ts FROM reviews WHERE end_ts IS NULL",
+            )
             .map_err(|source| query("review sweep select", "", source))?;
         let mut rows = statement
             .query([])
@@ -868,17 +1027,25 @@ impl Index {
             let last_activity_ts: i64 = row
                 .get(2)
                 .map_err(|source| query("review sweep select", "", source))?;
+            let camera: String = row
+                .get(3)
+                .map_err(|source| query("review sweep select", "", source))?;
+            let start_ts: i64 = row
+                .get(4)
+                .map_err(|source| query("review sweep select", "", source))?;
             let open_item = reviews::OpenReview {
                 id,
                 severity,
                 last_activity_ts,
             };
             if let Some(end_ts) = reviews::sweep_close_ts(&open_item, now_ms) {
-                closing.push((id, end_ts));
+                closing.push((id, open_item.severity, camera, start_ts, end_ts));
             }
         }
+        drop(rows);
+        drop(statement);
         let mut closed = 0;
-        for (id, end_ts) in closing {
+        for (id, severity, camera, start_ts, end_ts) in closing {
             closed += self
                 .conn
                 .execute(
@@ -886,6 +1053,7 @@ impl Index {
                     params![id, end_ts],
                 )
                 .map_err(|source| query("review sweep close", "", source))?;
+            self.emit_review_end(id, &camera, &severity, start_ts, end_ts);
         }
         Ok(closed)
     }

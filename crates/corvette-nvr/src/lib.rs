@@ -19,6 +19,7 @@ pub struct Components {
     pub api: ApiServer,
     pub bridge_config: config::Config,
     pub bridge_recording: Option<Arc<record_role::RecordingRuntime>>,
+    pub review_transitions: Option<corvette_media_bridge::review_transitions::ReviewReceiver>,
     pub detect_args: Vec<OsString>,
     pub detect_env_socket: Option<OsString>,
     pub detect_env_ipc_socket: Option<OsString>,
