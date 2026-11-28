@@ -146,13 +146,17 @@ impl Handle {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Sends `DISCONNECT`, ends the task; returns within 2 s at the latest.
+    /// Flushes queued publishes, sends `DISCONNECT` and ends the task within 2 s.
     pub async fn stop(&self) {
+        let _deadline_hit = timeout(STOP_DEADLINE, self.queue_stop()).await;
+    }
+
+    async fn queue_stop(&self) {
         let (ack_tx, ack_rx) = oneshot::channel();
         if self.control_tx.send(Control::Stop(ack_tx)).await.is_err() {
             return;
         }
-        let _late_ack = timeout(STOP_DEADLINE, ack_rx).await;
+        let _late_ack = ack_rx.await;
     }
 }
 
@@ -495,10 +499,8 @@ impl<'a> Link<'a> {
                     self.last_activity = Instant::now();
                 }
                 Some(Control::Stop(ack_tx)) = control_rx.recv() => {
-                    if let Ok(disconnect) = packet::encode(&Packet::Disconnect) {
-                        // Best-effort goodbye: a silent broker must not delay stop.
-                        let _goodbye = write_timed(&mut self.stream, &disconnect).await;
-                    }
+                    let _flushed =
+                        timeout(STOP_DEADLINE, self.finish_stop(publish_rx)).await;
                     self.retain_unacked();
                     let _done = ack_tx.send(());
                     return LinkEnd::Stopped;
@@ -719,6 +721,18 @@ impl<'a> Link<'a> {
         write_timed(&mut self.stream, &bytes)
             .await
             .map_err(|err| err.to_string())
+    }
+
+    async fn finish_stop(&mut self, publish_rx: &mut mpsc::Receiver<QueuedPublish>) {
+        while let Ok(queued) = publish_rx.try_recv() {
+            if self.publish_frame(queued).await.is_err() {
+                return;
+            }
+        }
+        if let Ok(disconnect) = packet::encode(&Packet::Disconnect) {
+            // Best-effort goodbye: a silent broker must not delay stop.
+            let _goodbye = write_timed(&mut self.stream, &disconnect).await;
+        }
     }
 
     fn retain_unacked(&mut self) {

@@ -3,7 +3,9 @@
 //! republishes unacknowledged messages across reconnects.
 
 pub mod client;
+pub mod discovery;
 pub mod packet;
+pub mod service;
 
 #[cfg(test)]
 pub mod fake_broker;

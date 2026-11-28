@@ -519,6 +519,96 @@ async fn stop_while_the_broker_never_reads_ends_the_task() {
     guard.abort();
 }
 
+/// A broker that answers the handshake then reads a trickle: large writes
+/// park for a fraction of a second each instead of erroring out.
+async fn trickle_broker() -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr").to_string();
+    let task = tokio::spawn(async move {
+        while let Ok((mut conn, _peer)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut first = [0u8; 64];
+                let _read = conn.read(&mut first).await;
+                let _ack = conn.write_all(&[0x20, 0x02, 0x00, 0x00]).await;
+                let mut drip = vec![0u8; 32 * 1024];
+                loop {
+                    sleep(Duration::from_millis(10)).await;
+                    let Ok(n) = conn.read(&mut drip).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, task)
+}
+
+#[tokio::test]
+async fn stop_bounds_a_full_queue_against_a_broker_that_never_reads() {
+    let (addr, guard) = connack_then_deaf_broker().await;
+    let mut client = Client::connect(Settings {
+        broker_addr: addr,
+        ..Default::default()
+    });
+    wait_event(&mut client.events, |event| {
+        matches!(event, ClientEvent::Connected)
+    })
+    .await;
+    for _ in 0..(PUBLISH_QUEUE + 8) {
+        let _queued = client
+            .handle
+            .publish("q", vec![0u8; 64 * 1024], QoS::AtMostOnce, false);
+    }
+    let started = Instant::now();
+    timeout(Duration::from_millis(2100), client.handle.stop())
+        .await
+        .expect("stop outlived its 2s deadline");
+    assert!(started.elapsed() <= Duration::from_millis(2100));
+    wait_closed_async(&client.handle).await;
+    guard.abort();
+}
+
+#[tokio::test]
+async fn stop_flushes_a_full_queue_ahead_of_a_slow_broker_within_two_seconds() {
+    let (addr, guard) = trickle_broker().await;
+    let mut client = Client::connect(Settings {
+        broker_addr: addr,
+        ..Default::default()
+    });
+    wait_event(&mut client.events, |event| {
+        matches!(event, ClientEvent::Connected)
+    })
+    .await;
+    for _ in 0..(PUBLISH_QUEUE + 64) {
+        let _queued = client
+            .handle
+            .publish("f", vec![9u8; 256 * 1024], QoS::AtMostOnce, false);
+    }
+    let started = Instant::now();
+    timeout(Duration::from_millis(2100), client.handle.stop())
+        .await
+        .expect("stop outlived its 2s deadline");
+    assert!(started.elapsed() <= Duration::from_millis(2100));
+    wait_closed_async(&client.handle).await;
+    guard.abort();
+}
+
+/// Like `wait_closed`, but wall-clock: the task may still be finishing its flush.
+async fn wait_closed_async(handle: &Handle) {
+    for _ in 0..400 {
+        let closed =
+            handle.publish("late", vec![], QoS::AtMostOnce, false) == PublishResult::Closed;
+        if closed {
+            return;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    panic!("client task is still accepting publishes");
+}
+
 #[test]
 fn debug_output_never_contains_the_password() {
     let settings = Settings {

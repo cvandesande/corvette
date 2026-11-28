@@ -1,0 +1,136 @@
+//! Hand-built `JSON` for `Home Assistant` discovery configs, keys sorted for byte-exact tests.
+
+use std::fmt::Write;
+
+use crate::service::CameraInfo;
+
+pub(crate) struct Config {
+    pub(crate) topic: String,
+    pub(crate) payload: Vec<u8>,
+}
+
+/// Quotes and escapes one string for embedding in a JSON document.
+pub(crate) fn escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\u{08}' => escaped.push_str("\\b"),
+            '\u{0C}' => escaped.push_str("\\f"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            other => match u32::from(other) {
+                code @ 0x00..=0x1F => {
+                    let _written = write!(escaped, "\\u{code:04x}");
+                }
+                _ => escaped.push(other),
+            },
+        }
+    }
+    escaped
+}
+
+fn quoted(value: &str) -> String {
+    format!("\"{}\"", escape(value))
+}
+
+fn device_object(name: &str, display: &str) -> String {
+    format!(
+        "{{\"identifiers\":[{id}],\"manufacturer\":\"Corvette\",\"name\":{label}}}",
+        id = quoted(name),
+        label = quoted(display)
+    )
+}
+
+/// The four configs per camera, in camera order; the switch omits its
+/// `command_topic` key when commands are off, which leaves it read-only.
+pub(crate) fn configs(
+    prefix: &str,
+    discovery_prefix: &str,
+    commands: bool,
+    cameras: &[CameraInfo],
+) -> Vec<Config> {
+    let availability = quoted(&format!("{prefix}/available"));
+    let mut configs = Vec::with_capacity(cameras.len() * 4);
+    for camera in cameras {
+        let name = camera.name.as_str();
+        let device = device_object(name, &camera.display_name);
+        let command = if commands {
+            format!(
+                "\"command_topic\":{},",
+                quoted(&format!("{prefix}/{name}/enabled/set"))
+            )
+        } else {
+            String::new()
+        };
+        configs.push(Config {
+            topic: format!("{discovery_prefix}/switch/{name}/enabled/config"),
+            payload: format!(
+                "{{\"availability_topic\":{availability},{command}\"device\":{device},\
+                 \"payload_off\":\"OFF\",\"payload_on\":\"ON\",\"state_off\":\"OFF\",\
+                 \"state_on\":\"ON\",\"state_topic\":{state},\
+                 \"unique_id\":\"corvette:{name}:enabled\"}}",
+                state = quoted(&format!("{prefix}/{name}/enabled/state"))
+            )
+            .into_bytes(),
+        });
+        configs.push(Config {
+            topic: format!("{discovery_prefix}/binary_sensor/{name}/occupancy/config"),
+            payload: format!(
+                "{{\"availability_topic\":{availability},\"device\":{device},\
+                 \"device_class\":\"occupancy\",\"state_topic\":{state},\
+                 \"unique_id\":\"corvette:{name}:occupancy\"}}",
+                state = quoted(&format!("{prefix}/{name}/occupancy"))
+            )
+            .into_bytes(),
+        });
+        configs.push(Config {
+            topic: format!("{discovery_prefix}/event/{name}/event/config"),
+            payload: format!(
+                "{{\"availability_topic\":{availability},\"device\":{device},\
+                 \"event_types\":[\"alert\",\"detection\"],\"state_topic\":{state},\
+                 \"unique_id\":\"corvette:{name}:event\"}}",
+                state = quoted(&format!("{prefix}/{name}/event"))
+            )
+            .into_bytes(),
+        });
+        configs.push(Config {
+            topic: format!("{discovery_prefix}/image/{name}/snapshot/config"),
+            payload: format!(
+                "{{\"availability_topic\":{availability},\"device\":{device},\
+                 \"image_topic\":{image},\"unique_id\":\"corvette:{name}:snapshot\"}}",
+                image = quoted(&format!("{prefix}/{name}/snapshot"))
+            )
+            .into_bytes(),
+        });
+    }
+    configs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape;
+
+    #[test]
+    fn escaper_quotes_solidus_and_escapes_control_characters() {
+        let cases = [
+            ("plain", "plain"),
+            ("say \"hi\"", "say \\\"hi\\\""),
+            ("back\\slash", "back\\\\slash"),
+            ("tab\tsep", "tab\\tsep"),
+            ("line\nfeed", "line\\nfeed"),
+            ("cr\rreturn", "cr\\rreturn"),
+            ("bell\u{07}", "bell\\u0007"),
+            ("nul\u{00}", "nul\\u0000"),
+            ("unit\u{1f}", "unit\\u001f"),
+            ("back\u{08}space", "back\\bspace"),
+            ("form\u{0c}feed", "form\\ffeed"),
+            ("ünïcode ok", "ünïcode ok"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(escape(input), expected, "escape({input:?})");
+        }
+    }
+}

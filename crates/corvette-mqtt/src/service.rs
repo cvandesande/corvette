@@ -1,0 +1,548 @@
+//! The task that faces `Home Assistant` over the reconnecting client.
+//!
+//! Availability, discovery, state, commands and stats through one [`CameraControl`].
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, Interval, interval, sleep_until, timeout};
+
+use crate::client::{self, Client, ClientEvent, InboundMessage};
+use crate::discovery::{self, Config};
+use crate::packet::{LastWill, QoS, Subscription};
+
+/// At most one birth republish may run per this window.
+const BIRTH_COOLDOWN: Duration = Duration::from_secs(30);
+/// The stagger ceiling applied to a birth republish after an `online`.
+const BIRTH_MAX_SPREAD_MS: u64 = 5000;
+const STOP_DEADLINE: Duration = Duration::from_secs(2);
+const CONTROL_QUEUE: usize = 64;
+const CONTROL_USER: &str = "mqtt";
+const ONLINE: &[u8] = b"online";
+const OFFLINE: &[u8] = b"offline";
+const ON: &[u8] = b"ON";
+const OFF: &[u8] = b"OFF";
+
+/// One camera row; `enabled` is the state the toggle starts from.
+#[derive(Debug, Clone)]
+pub struct CameraInfo {
+    pub name: String,
+    pub display_name: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlError {
+    pub reason: String,
+}
+
+impl fmt::Display for ControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.reason)
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+/// Applies the runtime camera toggle; may take seconds, so it runs on the blocking pool.
+pub trait CameraControl: Send + Sync {
+    /// Audits the change under `user`; `Ok(true)` means accepted.
+    /// [`StateUpdate::Enabled`] confirms the state topic, not this return.
+    ///
+    /// # Errors
+    /// Any failure to reach or apply the change.
+    fn set_enabled(&self, camera: &str, enabled: bool, user: &str) -> Result<bool, ControlError>;
+}
+
+/// A runtime state change the caller observed and wants republished.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateUpdate {
+    Enabled { camera: String, enabled: bool },
+    Occupancy { camera: String, occupied: bool },
+}
+
+/// The task owns `client_id`, `last_will` and `subscriptions`; the rest of `broker` passes through.
+#[derive(Debug, Clone)]
+pub struct ServiceSettings {
+    pub prefix: String,
+    pub discovery_prefix: String,
+    pub client_id: String,
+    pub commands: bool,
+    pub stats_interval: Duration,
+    pub broker: client::Settings,
+    pub cameras: Vec<CameraInfo>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServiceCounters {
+    pub ignored_retained: u64,
+    pub ignored_payload: u64,
+    pub unknown_updates: u64,
+    pub failed_controls: u64,
+    pub dropped_commands: u64,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    published: AtomicU64,
+    ignored_retained: AtomicU64,
+    ignored_payload: AtomicU64,
+    unknown_updates: AtomicU64,
+    failed_controls: AtomicU64,
+    dropped_commands: AtomicU64,
+}
+
+impl Counters {
+    fn published(&self) {
+        self.published.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn ignored_retained(&self) {
+        self.ignored_retained.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn ignored_payload(&self) {
+        self.ignored_payload.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn unknown_updates(&self) {
+        self.unknown_updates.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn failed_controls(&self) {
+        self.failed_controls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn dropped_commands(&self) {
+        self.dropped_commands.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> ServiceCounters {
+        ServiceCounters {
+            ignored_retained: self.ignored_retained.load(Ordering::Relaxed),
+            ignored_payload: self.ignored_payload.load(Ordering::Relaxed),
+            unknown_updates: self.unknown_updates.load(Ordering::Relaxed),
+            failed_controls: self.failed_controls.load(Ordering::Relaxed),
+            dropped_commands: self.dropped_commands.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CameraState {
+    enabled: bool,
+    occupied: bool,
+}
+
+struct Birth {
+    pending: bool,
+    armed: bool,
+    due: Instant,
+    last_run: Option<Instant>,
+}
+
+#[derive(Debug)]
+pub struct ServiceHandle {
+    availability_topic: String,
+    client: client::Handle,
+    counters: Arc<Counters>,
+    task: JoinHandle<()>,
+    control_task: JoinHandle<()>,
+}
+
+impl ServiceHandle {
+    #[must_use]
+    pub fn counters(&self) -> ServiceCounters {
+        self.counters.snapshot()
+    }
+
+    /// Publishes `offline` availability and ends the task; returns within 2 s.
+    pub async fn stop(self) {
+        let _in_time = timeout(STOP_DEADLINE, self.finish()).await;
+    }
+
+    async fn finish(self) {
+        publish(
+            &self.client,
+            &self.counters,
+            &self.availability_topic,
+            OFFLINE,
+            QoS::AtLeastOnce,
+            true,
+        );
+        self.client.stop().await;
+        self.task.abort();
+        self.control_task.abort();
+    }
+}
+
+impl Drop for ServiceHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.control_task.abort();
+    }
+}
+
+#[derive(Debug)]
+pub struct Service;
+
+impl Service {
+    /// Publishes on every connect, applies `updates`, and with `commands`
+    /// on routes the exact per-camera set topics to `control`.
+    #[must_use]
+    pub fn start(
+        settings: ServiceSettings,
+        control: Arc<dyn CameraControl>,
+        updates: mpsc::Receiver<StateUpdate>,
+    ) -> ServiceHandle {
+        Self::start_with_seed(settings, control, updates, system_seed)
+    }
+
+    fn start_with_seed(
+        settings: ServiceSettings,
+        control: Arc<dyn CameraControl>,
+        updates: mpsc::Receiver<StateUpdate>,
+        seed: fn() -> u64,
+    ) -> ServiceHandle {
+        let prefix = settings.prefix.clone();
+        let availability_topic = format!("{prefix}/available");
+        let status_topic = format!("{}/status", settings.discovery_prefix);
+        let mut set_topics = HashMap::new();
+        for camera in &settings.cameras {
+            let topic = format!("{}/{}/enabled/set", settings.prefix, camera.name);
+            set_topics.insert(topic, camera.name.clone());
+        }
+        let mut broker = settings.broker.clone();
+        broker.client_id.clone_from(&settings.client_id);
+        broker.last_will = Some(LastWill {
+            topic: availability_topic.clone(),
+            payload: OFFLINE.to_vec(),
+            qos: QoS::AtLeastOnce,
+            retain: true,
+        });
+        let mut subscriptions = vec![Subscription {
+            topic: status_topic.clone(),
+            qos: QoS::AtMostOnce,
+        }];
+        if settings.commands {
+            subscriptions.extend(set_topics.keys().cloned().map(|topic| Subscription {
+                topic,
+                qos: QoS::AtLeastOnce,
+            }));
+        }
+        broker.subscriptions = subscriptions;
+        let client = Client::connect(broker);
+        let client_handle = client.handle.clone();
+        let states = settings
+            .cameras
+            .iter()
+            .map(|camera| {
+                (
+                    camera.name.clone(),
+                    CameraState {
+                        enabled: camera.enabled,
+                        occupied: false,
+                    },
+                )
+            })
+            .collect();
+        let counters = Arc::new(Counters::default());
+        let (control_done_tx, control_done_rx) = mpsc::unbounded_channel();
+        let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
+        let control_task = tokio::spawn(control_worker(control, control_done_tx, control_rx));
+        let context = Context {
+            settings,
+            control_queue: control_tx,
+            client: client.handle.clone(),
+            counters: Arc::clone(&counters),
+            states,
+            set_topics,
+            status_topic,
+            availability_topic: availability_topic.clone(),
+            stats_topic: format!("{prefix}/stats"),
+            birth: Birth {
+                pending: false,
+                armed: false,
+                due: Instant::now(),
+                last_run: None,
+            },
+            seed,
+        };
+        let task = tokio::spawn(run(context, client, control_done_rx, updates));
+        ServiceHandle {
+            availability_topic,
+            client: client_handle,
+            counters,
+            task,
+            control_task,
+        }
+    }
+}
+
+struct Context {
+    settings: ServiceSettings,
+    control_queue: mpsc::Sender<(String, bool)>,
+    client: client::Handle,
+    counters: Arc<Counters>,
+    states: HashMap<String, CameraState>,
+    set_topics: HashMap<String, String>,
+    status_topic: String,
+    availability_topic: String,
+    stats_topic: String,
+    birth: Birth,
+    seed: fn() -> u64,
+}
+
+impl Context {
+    fn publish(&self, topic: &str, payload: &[u8], qos: QoS, retain: bool) {
+        publish(&self.client, &self.counters, topic, payload, qos, retain);
+    }
+
+    fn publish_all(&self) {
+        self.publish(&self.availability_topic, ONLINE, QoS::AtLeastOnce, true);
+        let configs: Vec<Config> = discovery::configs(
+            &self.settings.prefix,
+            &self.settings.discovery_prefix,
+            self.settings.commands,
+            &self.settings.cameras,
+        );
+        for config in configs {
+            self.publish(&config.topic, &config.payload, QoS::AtLeastOnce, true);
+        }
+        for camera in &self.settings.cameras {
+            self.publish_enabled(&camera.name);
+            let occupied = self
+                .states
+                .get(&camera.name)
+                .is_some_and(|state| state.occupied);
+            let topic = format!("{}/{}/occupancy", self.settings.prefix, camera.name);
+            let payload = if occupied { ON } else { OFF };
+            self.publish(&topic, payload, QoS::AtLeastOnce, true);
+        }
+    }
+
+    fn publish_enabled(&self, camera: &str) {
+        let enabled = self.states.get(camera).is_some_and(|state| state.enabled);
+        let topic = format!("{}/{}/enabled/state", self.settings.prefix, camera);
+        let payload = if enabled { ON } else { OFF };
+        self.publish(&topic, payload, QoS::AtLeastOnce, true);
+    }
+
+    fn publish_occupancy(&self, camera: &str) {
+        let occupied = self.states.get(camera).is_some_and(|state| state.occupied);
+        let topic = format!("{}/{}/occupancy", self.settings.prefix, camera);
+        let payload = if occupied { ON } else { OFF };
+        self.publish(&topic, payload, QoS::AtLeastOnce, true);
+    }
+
+    fn publish_stats(&self) {
+        let payload = format!(
+            "{{\"published\":{},\"dropped\":{}}}",
+            self.counters.published.load(Ordering::Relaxed),
+            self.client.dropped()
+        );
+        self.publish(&self.stats_topic, payload.as_bytes(), QoS::AtMostOnce, true);
+    }
+
+    fn on_message(&mut self, message: &InboundMessage) {
+        if message.topic == self.status_topic {
+            self.on_status(message);
+            return;
+        }
+        let Some(camera) = self.set_topics.get(&message.topic).cloned() else {
+            return;
+        };
+        self.on_command(&camera, message);
+    }
+
+    fn on_status(&mut self, message: &InboundMessage) {
+        if message.payload.as_slice() != ONLINE || self.birth.pending {
+            return;
+        }
+        self.birth.pending = true;
+        let spread = (self.seed)() % (BIRTH_MAX_SPREAD_MS + 1);
+        self.birth.due = Instant::now() + Duration::from_millis(spread);
+        self.birth.armed = true;
+    }
+
+    fn on_birth_due(&mut self) {
+        self.birth.armed = false;
+        if !self.birth.pending {
+            return;
+        }
+        let cooldown_over = self
+            .birth
+            .last_run
+            .is_none_or(|ran| ran + BIRTH_COOLDOWN <= Instant::now());
+        if cooldown_over {
+            self.birth.pending = false;
+            self.birth.last_run = Some(Instant::now());
+            self.publish_all();
+            return;
+        }
+        let Some(ran) = self.birth.last_run else {
+            return;
+        };
+        self.birth.due = ran + BIRTH_COOLDOWN;
+        self.birth.armed = true;
+    }
+
+    fn on_update(&mut self, update: StateUpdate) {
+        match update {
+            StateUpdate::Enabled { camera, enabled } => {
+                let Some(state) = self.states.get_mut(&camera) else {
+                    self.counters.unknown_updates();
+                    return;
+                };
+                state.enabled = enabled;
+                self.publish_enabled(&camera);
+            }
+            StateUpdate::Occupancy { camera, occupied } => {
+                let Some(state) = self.states.get_mut(&camera) else {
+                    self.counters.unknown_updates();
+                    return;
+                };
+                state.occupied = occupied;
+                self.publish_occupancy(&camera);
+            }
+        }
+    }
+
+    fn on_command(&self, camera: &str, message: &InboundMessage) {
+        if message.retain {
+            self.counters.ignored_retained();
+            return;
+        }
+        let wanted = match message.payload.as_slice() {
+            ON => true,
+            OFF => false,
+            _ => {
+                self.counters.ignored_payload();
+                return;
+            }
+        };
+        if self
+            .control_queue
+            .try_send((camera.to_string(), wanted))
+            .is_err()
+        {
+            self.counters.dropped_commands();
+        }
+    }
+
+    fn on_control_outcome(&self, outcome: Option<(String, Result<bool, ControlError>)>) {
+        let Some((camera, result)) = outcome else {
+            return;
+        };
+        if result == Ok(true) {
+            return;
+        }
+        self.counters.failed_controls();
+        self.publish_enabled(&camera);
+    }
+}
+
+/// Runs control calls one at a time; a panic counts as a failed call.
+async fn control_worker(
+    control: Arc<dyn CameraControl>,
+    done: mpsc::UnboundedSender<(String, Result<bool, ControlError>)>,
+    mut queue: mpsc::Receiver<(String, bool)>,
+) {
+    while let Some((camera, wanted)) = queue.recv().await {
+        let worker = Arc::clone(&control);
+        let name = camera.clone();
+        let outcome = match tokio::task::spawn_blocking(move || {
+            worker.set_enabled(&name, wanted, CONTROL_USER)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => Err(ControlError {
+                reason: err.to_string(),
+            }),
+        };
+        let _noted = done.send((camera, outcome));
+    }
+}
+
+fn publish(
+    handle: &client::Handle,
+    counters: &Counters,
+    topic: &str,
+    payload: &[u8],
+    qos: QoS,
+    retain: bool,
+) {
+    counters.published();
+    let _queued = handle.publish(topic, payload.to_vec(), qos, retain);
+}
+
+async fn run(
+    mut context: Context,
+    mut client: Client,
+    mut control_done: mpsc::UnboundedReceiver<(String, Result<bool, ControlError>)>,
+    mut updates: mpsc::Receiver<StateUpdate>,
+) {
+    let mut ticker = (context.settings.stats_interval > Duration::ZERO)
+        .then(|| interval(context.settings.stats_interval));
+    if let Some(ticker) = ticker.as_mut() {
+        ticker.tick().await;
+    }
+    let (mut events_open, mut messages_open, mut updates_open) = (true, true, true);
+    loop {
+        tokio::select! {
+            event = client.events.recv(), if events_open => {
+                match event {
+                    Some(ClientEvent::Connected) => context.publish_all(),
+                    Some(_) => {}
+                    None => events_open = false,
+                }
+            }
+            message = client.messages.recv(), if messages_open => {
+                match message {
+                    Some(message) => context.on_message(&message),
+                    None => messages_open = false,
+                }
+            }
+            update = updates.recv(), if updates_open => {
+                match update {
+                    Some(update) => context.on_update(update),
+                    None => updates_open = false,
+                }
+            }
+            outcome = control_done.recv() => {
+                context.on_control_outcome(outcome);
+            }
+            () = sleep_until(context.birth.due), if context.birth.armed => {
+                context.on_birth_due();
+            }
+            () = stats_due(&mut ticker) => context.publish_stats(),
+        }
+        if !events_open && !messages_open {
+            return;
+        }
+    }
+}
+
+async fn stats_due(ticker: &mut Option<Interval>) {
+    match ticker {
+        Some(ticker) => {
+            ticker.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+fn system_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since_epoch| u64::from(since_epoch.subsec_nanos()))
+}
+
+#[cfg(test)]
+mod tests;
