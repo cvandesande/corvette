@@ -174,10 +174,18 @@ fn fill_area(area_table: &mut Table, area: &Area) {
 
 // Parsed tables keep their file position; fixed slots keep the root tables ahead of the camera blocks.
 fn place_root_tables(doc: &mut DocumentMut) {
-    for (name, slot) in [("access", -2), ("media", -1)] {
+    for (name, slot) in [("access", -4), ("media", -3), ("mqtt", -2)] {
         if let Some(table) = doc.get_mut(name).and_then(Item::as_table_mut) {
             table.set_position(Some(slot));
         }
+    }
+    if let Some(tls) = doc
+        .get_mut("mqtt")
+        .and_then(Item::as_table_mut)
+        .and_then(|mqtt| mqtt.get_mut("tls"))
+        .and_then(Item::as_table_mut)
+    {
+        tls.set_position(Some(-1));
     }
 }
 

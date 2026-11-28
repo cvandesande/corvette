@@ -102,6 +102,96 @@
         }
       }
     },
+    "mqtt": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "MQTT and Home Assistant publishing; with this table absent nothing connects.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Start the broker connection; with it false there is no connection, no topics, nothing listening."
+        },
+        "host": {
+          "type": "string",
+          "description": "Broker host name or address; required when enabled."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 1883,
+          "description": "Broker port."
+        },
+        "prefix": {
+          "type": "string",
+          "default": "corvette",
+          "description": "Root of every published and commanded topic; not empty, without + # or NUL, without a leading or trailing /."
+        },
+        "client_id": {
+          "type": "string",
+          "default": "corvette",
+          "description": "Stable client id so broker ACLs can name it."
+        },
+        "username": {
+          "type": "string",
+          "description": "Broker username; required whenever a password form is present."
+        },
+        "password": {
+          "type": "string",
+          "description": "Inline broker password; a file holding one stays mode 0600."
+        },
+        "secret_env": {
+          "type": "string",
+          "description": "Name of the environment variable holding the broker password."
+        },
+        "secret_file": {
+          "type": "string",
+          "description": "Path of a file holding the broker password."
+        },
+        "commands": {
+          "type": "boolean",
+          "default": false,
+          "description": "Inbound command subscription, separate from publishing."
+        },
+        "discovery_prefix": {
+          "type": "string",
+          "default": "homeassistant",
+          "description": "Home Assistant Discovery prefix."
+        },
+        "stats_interval": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 60,
+          "description": "Seconds between stats publishes."
+        },
+        "event_qos": {
+          "type": "integer",
+          "enum": [0, 1],
+          "default": 0,
+          "description": "QoS for event messages."
+        },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Client TLS files, never required; client_cert and client_key arrive as a pair.",
+          "properties": {
+            "ca_file": {
+              "type": "string",
+              "description": "Path of the CA file verifying the broker."
+            },
+            "client_cert": {
+              "type": "string",
+              "description": "Path of the client certificate."
+            },
+            "client_key": {
+              "type": "string",
+              "description": "Path of the client key."
+            }
+          }
+        }
+      }
+    },
     "cameras": {
       "type": "array",
       "minItems": 1,

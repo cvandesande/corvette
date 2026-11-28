@@ -3,12 +3,12 @@ use std::time::Duration;
 
 use corvette_detect::{
     ACCESS_KEYS, AREA_KEYS, CAMERA_KEYS, CONFIG_KEYS, CONFIRM_MAX, CONFIRM_MIN_EXCLUSIVE, Config,
-    DEFAULT_CONFIRM_THRESHOLD, DEFAULT_PAD_PIXELS, DEFAULT_STREAM_PATH, DEFAULT_STREAM_PORT,
-    MAX_DEADLINE_MS, MAX_EDGE, MAX_FPS, MAX_PAD_PIXELS, MAX_POLYGON_COORD, MAX_STREAM_PORT,
-    MEDIA_KEYS, MIN_CAMERAS, MIN_DEADLINE_MS, MIN_EDGE, MIN_FPS, MIN_POLYGON_COORD,
-    MIN_POLYGON_POINTS, MIN_STREAM_PORT, POINT_COORDINATES, REQUIRED_ACCESS_KEYS,
-    REQUIRED_AREA_KEYS, REQUIRED_CAMERA_KEYS, REQUIRED_CONFIG_KEYS, REQUIRED_STREAM_KEYS,
-    SOURCE_KEYS, STREAM_KEYS,
+    DEFAULT_CONFIRM_THRESHOLD, DEFAULT_MQTT_PORT, DEFAULT_PAD_PIXELS, DEFAULT_STREAM_PATH,
+    DEFAULT_STREAM_PORT, MAX_DEADLINE_MS, MAX_EDGE, MAX_FPS, MAX_MQTT_PORT, MAX_PAD_PIXELS,
+    MAX_POLYGON_COORD, MAX_STREAM_PORT, MEDIA_KEYS, MIN_CAMERAS, MIN_DEADLINE_MS, MIN_EDGE,
+    MIN_FPS, MIN_MQTT_PORT, MIN_POLYGON_COORD, MIN_POLYGON_POINTS, MIN_STREAM_PORT, MQTT_KEYS,
+    MQTT_TLS_KEYS, POINT_COORDINATES, REQUIRED_ACCESS_KEYS, REQUIRED_AREA_KEYS,
+    REQUIRED_CAMERA_KEYS, REQUIRED_CONFIG_KEYS, REQUIRED_STREAM_KEYS, SOURCE_KEYS, STREAM_KEYS,
 };
 use toml_edit::DocumentMut;
 
@@ -701,6 +701,31 @@ fn schema_agrees_with_the_source_and_stream_keys() {
         schema_names(media["properties"].as_object().expect("media properties")),
         sorted(MEDIA_KEYS)
     );
+    let mqtt = &schema["properties"]["mqtt"];
+    assert_eq!(
+        schema_names(mqtt["properties"].as_object().expect("mqtt properties")),
+        sorted(MQTT_KEYS)
+    );
+    assert_eq!(
+        schema_names(
+            mqtt["properties"]["tls"]["properties"]
+                .as_object()
+                .expect("mqtt tls properties")
+        ),
+        sorted(MQTT_TLS_KEYS)
+    );
+    assert_eq!(
+        number(&mqtt["properties"]["port"]["minimum"]),
+        f64::from(MIN_MQTT_PORT).to_bits(),
+    );
+    assert_eq!(
+        number(&mqtt["properties"]["port"]["maximum"]),
+        f64::from(MAX_MQTT_PORT).to_bits(),
+    );
+    assert_eq!(
+        number(&mqtt["properties"]["port"]["default"]),
+        f64::from(DEFAULT_MQTT_PORT).to_bits(),
+    );
 }
 
 const TWO_AREAS: &str = r#"[[cameras]]
@@ -747,6 +772,7 @@ fn to_value_saturates_a_deadline_to_u64_max_milliseconds() {
         deadline: Duration::MAX,
         access: None,
         media: None,
+        mqtt: None,
         cameras: Vec::new(),
     };
     assert_eq!(huge.to_value()["deadline_ms"].as_u64(), Some(u64::MAX));
@@ -1393,4 +1419,186 @@ fn an_empty_camera_name_is_refused() {
     let text = MINIMAL_AREA.replace("name = \"a\"", "name = \"\"");
     let refusal = Config::from_toml(&text).expect_err("refused");
     assert_eq!(refusal.to_string(), "cameras[0].name: empty");
+}
+
+const MQTT_CANARY_HOST: &str = "broker.mqtt-canary.test";
+
+fn mqtt_file(table: &str) -> String {
+    MINIMAL_AREA.replace("deadline_ms = 100", &format!("deadline_ms = 100\n{table}"))
+}
+
+#[test]
+fn mqtt_absent_means_no_table() {
+    let config = Config::from_toml(MINIMAL_AREA).expect("loads");
+    assert!(config.mqtt.is_none(), "absent table must stay absent");
+}
+
+#[test]
+fn mqtt_defaults_hold_and_keys_still_validate_when_disabled() {
+    let config = Config::from_toml(&mqtt_file("[mqtt]\nenabled = false\n")).expect("loads");
+    let mqtt = config.mqtt.expect("table stored");
+    assert!(!mqtt.enabled);
+    assert_eq!(mqtt.host, None);
+    assert_eq!(mqtt.port, DEFAULT_MQTT_PORT);
+    assert_eq!(mqtt.prefix, "corvette");
+    assert_eq!(mqtt.client_id, "corvette");
+    assert_eq!(mqtt.discovery_prefix, "homeassistant");
+    assert_eq!(mqtt.stats_interval, 60);
+    assert_eq!(mqtt.event_qos, 0);
+    assert!(!mqtt.commands);
+    assert_eq!(mqtt.username, None);
+    assert!(mqtt.tls.is_none());
+    let refusal = Config::from_toml(&mqtt_file("[mqtt]\nenabled = false\nbogus = 1\n"))
+        .expect_err("unknown key refuses even when disabled");
+    assert_eq!(refusal.to_string(), "mqtt.bogus: unknown key");
+}
+
+#[test]
+fn mqtt_full_table_loads_with_its_tls_pair() {
+    let table = format!(
+        "[mqtt]\nenabled = true\nhost = \"{MQTT_CANARY_HOST}\"\nport = 8883\nprefix = \"home\"\nclient_id = \"nvr\"\nusername = \"ops\"\npassword = \"{SECRET_CANARY}\"\ncommands = true\ndiscovery_prefix = \"hass\"\nstats_interval = 30\nevent_qos = 1\n\n[mqtt.tls]\nca_file = \"/ca.pem\"\nclient_cert = \"/c.pem\"\nclient_key = \"/k.pem\"\n"
+    );
+    let config = Config::from_toml(&mqtt_file(&table)).expect("loads");
+    let mqtt = config.mqtt.expect("stored");
+    assert!(mqtt.enabled);
+    assert_eq!(mqtt.host.as_deref(), Some(MQTT_CANARY_HOST));
+    assert_eq!(mqtt.port, 8883);
+    assert_eq!(mqtt.prefix, "home");
+    assert_eq!(mqtt.client_id, "nvr");
+    assert_eq!(mqtt.username.as_deref(), Some("ops"));
+    assert_eq!(mqtt.password.as_deref(), Some(SECRET_CANARY));
+    assert!(mqtt.commands);
+    assert_eq!(mqtt.discovery_prefix, "hass");
+    assert_eq!(mqtt.stats_interval, 30);
+    assert_eq!(mqtt.event_qos, 1);
+    let tls = mqtt.tls.expect("tls stored");
+    assert_eq!(tls.ca_file.as_deref(), Some("/ca.pem"));
+    assert_eq!(tls.client_cert.as_deref(), Some("/c.pem"));
+    assert_eq!(tls.client_key.as_deref(), Some("/k.pem"));
+}
+
+#[test]
+fn mqtt_refusals_name_the_key_once_and_never_a_value() {
+    let canary_fill = format!(
+        "enabled = true\nhost = \"{MQTT_CANARY_HOST}\"\nusername = \"ops\"\npassword = \"{SECRET_CANARY}\"\n"
+    );
+    let rows: [(&str, &str); 21] = [
+        (
+            "[mqtt]\nenabled = true\n",
+            "mqtt.host: required when mqtt is enabled",
+        ),
+        ("[mqtt]\nhost = \"\"\n", "mqtt.host: empty"),
+        (
+            &format!("[mqtt]\n{canary_fill}secret_env = \"VAR\"\n"),
+            "mqtt: expected at most one of password, secret_env, secret_file, found password, secret_env",
+        ),
+        (
+            &format!("[mqtt]\nhost = \"{MQTT_CANARY_HOST}\"\npassword = \"{SECRET_CANARY}\"\n"),
+            "mqtt.password: requires mqtt.username to be set",
+        ),
+        (
+            "[mqtt]\nhost = \"broker.test\"\nsecret_env = \"VAR\"\n",
+            "mqtt.secret_env: requires mqtt.username to be set",
+        ),
+        (
+            "[mqtt]\n[mqtt.tls]\nclient_cert = \"/c.pem\"\n",
+            "mqtt.tls.client_cert: expected client_key beside client_cert",
+        ),
+        (
+            "[mqtt]\n[mqtt.tls]\nclient_key = \"/k.pem\"\n",
+            "mqtt.tls.client_key: expected client_cert beside client_key",
+        ),
+        ("[mqtt]\nport = 0\n", "mqtt.port: 0 is below 1"),
+        ("[mqtt]\nport = 65536\n", "mqtt.port: 65536 is above 65535"),
+        (
+            "[mqtt]\nevent_qos = 2\n",
+            "mqtt.event_qos: expected 0 or 1, found 2",
+        ),
+        (
+            "[mqtt]\nprefix = \"\"\n",
+            "mqtt.prefix: expected a topic root: not empty, without + # or NUL, without a leading, trailing or doubled /",
+        ),
+        (
+            "[mqtt]\nprefix = \"a+b\"\n",
+            "mqtt.prefix: expected a topic root: not empty, without + # or NUL, without a leading, trailing or doubled /",
+        ),
+        (
+            "[mqtt]\ndiscovery_prefix = \"ha/\"\n",
+            "mqtt.discovery_prefix: expected a topic root: not empty, without + # or NUL, without a leading, trailing or doubled /",
+        ),
+        (
+            "[mqtt]\nprefix = \"a//b\"\n",
+            "mqtt.prefix: expected a topic root: not empty, without + # or NUL, without a leading, trailing or doubled /",
+        ),
+        (
+            "[mqtt]\ndiscovery_prefix = \"a//b\"\n",
+            "mqtt.discovery_prefix: expected a topic root: not empty, without + # or NUL, without a leading, trailing or doubled /",
+        ),
+        (
+            "[mqtt]\nstats_interval = 0\n",
+            "mqtt.stats_interval: 0 is below 1",
+        ),
+        (
+            "[mqtt]\nprefix = \"/root\"\n",
+            "mqtt.prefix: expected a topic root: not empty, without + # or NUL, without a leading, trailing or doubled /",
+        ),
+        ("mqtt = \"x\"", "mqtt: expected a table, found a string"),
+        (
+            "[mqtt]\nclient_id = 5\n",
+            "mqtt.client_id: expected a string, found an integer",
+        ),
+        (
+            "[mqtt]\nusername = 5\n",
+            "mqtt.username: expected a string, found an integer",
+        ),
+        (
+            "[mqtt]\ncommands = \"yes\"\n",
+            "mqtt.commands: expected a boolean, found a string",
+        ),
+    ];
+    for (table, want) in rows {
+        let text = mqtt_file(table);
+        let violations = Config::validate_file_text(&text).expect_err("refused");
+        assert_eq!(violations.len(), 1, "{table:?} gave {violations:?}");
+        let refusal = format!("{}: {}", violations[0].path, violations[0].rule);
+        assert_eq!(refusal, want);
+        let dumped = format!("{violations:?}");
+        assert!(
+            !dumped.contains(SECRET_CANARY) && !dumped.contains(MQTT_CANARY_HOST),
+            "a refusal carried a value: {dumped}"
+        );
+    }
+}
+
+#[test]
+fn mqtt_debug_never_prints_the_inline_password() {
+    let table = format!(
+        "[mqtt]\nenabled = true\nhost = \"{MQTT_CANARY_HOST}\"\nusername = \"ops\"\npassword = \"{SECRET_CANARY}\"\n"
+    );
+    let config = Config::from_toml(&mqtt_file(&table)).expect("loads");
+    let mqtt = config.mqtt.as_ref().expect("stored");
+    for dump in [
+        format!("{config:?}"),
+        format!("{config:#?}"),
+        format!("{mqtt:?}"),
+    ] {
+        assert!(
+            !dump.contains(SECRET_CANARY),
+            "a debug line echoed the password: {dump}"
+        );
+    }
+}
+
+#[test]
+fn commands_without_login_is_true_only_for_commands_and_no_login() {
+    let config =
+        Config::from_toml(&mqtt_file("[mqtt]\ncommands = true\nhost = \"b\"\n")).expect("loads");
+    assert!(config.mqtt.expect("stored").commands_without_login());
+    let config = Config::from_toml(&mqtt_file(
+        "[mqtt]\ncommands = true\nhost = \"b\"\nusername = \"ops\"\n",
+    ))
+    .expect("loads");
+    assert!(!config.mqtt.expect("stored").commands_without_login());
+    let config = Config::from_toml(&mqtt_file("[mqtt]\nhost = \"b\"\n")).expect("loads");
+    assert!(!config.mqtt.expect("stored").commands_without_login());
 }

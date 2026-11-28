@@ -898,6 +898,12 @@ roles = { admin = [] }
 [media]
 hls_bind = "0.0.0.0:8891"
 
+[mqtt]
+enabled = true
+host = "broker.test"
+username = "ops"
+password = "sekret9canary"
+
 [[cameras]]
 name = "front"
 display = "Front Porch"
@@ -940,7 +946,7 @@ async fn a_body_carrying_a_file_only_key_is_refused_on_both_routes_and_writes_no
     let path = saved_file("file_only", SAVED);
     let socket = start("file_only", Some(path.clone()));
     let current = revision(&std::fs::read(&path).expect("read"));
-    let cases: [(&str, String); 5] = [
+    let cases: [(&str, String); 6] = [
         (
             "access",
             body_with_root_key("access", json!({"roles": {"admin": []}})),
@@ -948,6 +954,13 @@ async fn a_body_carrying_a_file_only_key_is_refused_on_both_routes_and_writes_no
         (
             "media",
             body_with_root_key("media", json!({"rtsp_bind": "0.0.0.0:8554"})),
+        ),
+        (
+            "mqtt",
+            body_with_root_key(
+                "mqtt",
+                json!({"enabled": true, "host": "broker.example", "password": "sekret9canary"}),
+            ),
         ),
         (
             "display",
@@ -1003,12 +1016,14 @@ async fn a_read_body_serves_none_of_the_file_only_keys_or_a_source_value() {
     let value: Value = serde_json::from_str(body(&response)).expect("json body");
     assert!(value.get("access").is_none());
     assert!(value.get("media").is_none());
+    assert!(value.get("mqtt").is_none());
     let camera = &value["cameras"][0];
     assert!(camera.get("display").is_none());
     assert!(camera.get("order").is_none());
     assert!(camera.get("source").is_none());
     assert!(!body(&response).contains("sekret9canary"));
     assert!(!body(&response).contains("cam.test"));
+    assert!(!body(&response).contains("broker.test"));
 }
 
 #[tokio::test]

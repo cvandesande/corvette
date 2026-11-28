@@ -252,10 +252,10 @@ pub fn remote_user_is_auditable(user: &str) -> bool {
             .all(|byte| (0x20..0x7f).contains(&byte) && byte != b'"')
 }
 
-/// Refuses a body carrying a file-only key — `access`, `media`, `display`, `order`
-/// or `source`: the route view has none of them, so they arrive only by editing the file.
+/// Refuses a body carrying a file-only key — `access`, `media`, `mqtt`, `display`,
+/// `order` or `source`: the route view has none, so they arrive only by editing the file.
 fn file_only_refusal_answer(target: &str, value: &Value) -> Option<String> {
-    let root_key = ["access", "media"]
+    let root_key = ["access", "media", "mqtt"]
         .into_iter()
         .find(|key| value.get(*key).is_some());
     let camera_key = value
@@ -411,7 +411,7 @@ fn violation_entry(violation: &Violation) -> Value {
     entry.insert("path".to_owned(), Value::String(violation.path.clone()));
     entry.insert("rule".to_owned(), Value::String(violation.rule.clone()));
     if let Some(found) = &violation.found
-        && !holds_address_value(found, &violation.path)
+        && !hides_found(found, &violation.path)
     {
         entry.insert("found".to_owned(), found.clone());
     }
@@ -421,7 +421,11 @@ fn violation_entry(violation: &Violation) -> Value {
     Value::Object(entry)
 }
 
-fn holds_address_value(found: &Value, path: &str) -> bool {
+fn hides_found(found: &Value, path: &str) -> bool {
+    // `[mqtt]` keeps only numbers and booleans: a pasted secret can sit under any key of the table.
+    if path == "mqtt" || path.starts_with("mqtt.") {
+        return !(found.is_number() || found.is_boolean());
+    }
     // Loader paths mix separators: dotted for the route view, `camera front: source main:`
     // for stream keys, and indexes in brackets; the key is the last token either way.
     let field = path
@@ -632,6 +636,50 @@ mod apply_unit_tests {
         };
         let answer = invalid_config(TARGET, std::slice::from_ref(&violation));
         assert!(answer.contains("\"found\":\"wide\""), "{answer}");
+    }
+
+    #[test]
+    fn a_string_found_under_any_mqtt_key_never_reaches_the_answer() {
+        for path in [
+            "mqtt",
+            "mqtt.port",
+            "mqtt.event_qos",
+            "mqtt.stats_interval",
+            "mqtt.commands",
+            "mqtt.enabled",
+            "mqtt.client_id",
+            "mqtt.username",
+            "mqtt.host",
+            "mqtt.prefix",
+            "mqtt.discovery_prefix",
+            "mqtt.bogus",
+            "mqtt.tls",
+            "mqtt.tls.ca_file",
+        ] {
+            let violation = Violation {
+                path: path.to_owned(),
+                rule: "expected an integer".to_owned(),
+                found: Some(Value::String("sekret9mqttfound".to_owned())),
+                allowed: None,
+            };
+            let answer = invalid_config(TARGET, std::slice::from_ref(&violation));
+            assert!(
+                !answer.contains("sekret9mqttfound"),
+                "leaked through path {path:?}: {answer}"
+            );
+            assert!(answer.contains("\"rule\":\"expected an integer\""));
+        }
+    }
+
+    #[test]
+    fn mqtt_rule_errors_keep_numbers_and_drop_pasted_strings() {
+        let body = r#"{"worker_socket":"/run/detect.sock","labels":"/run/labels.txt","deadline_ms":5000,"cameras":[{"name":"front","width":640,"height":480,"fps":5}],"mqtt":{"port":99999,"event_qos":"sekret9mqttfound","stats_interval":"sekret9mqttfound","commands":"sekret9mqttfound","enabled":"sekret9mqttfound","client_id":"sekret9mqttfound","host":"sekret9mqttfound"}}"#;
+        let value: Value = serde_json::from_str(body).expect("body is JSON");
+        let violations = Config::validate_all(&value).expect_err("the mqtt keys refuse");
+        let answer = invalid_config(TARGET, &violations);
+        assert!(!answer.contains("sekret9mqttfound"), "{answer}");
+        assert!(answer.contains("\"found\":99999"), "{answer}");
+        assert!(answer.contains("mqtt.port: ") || answer.contains("\"path\":\"mqtt.port\""));
     }
 
     #[test]

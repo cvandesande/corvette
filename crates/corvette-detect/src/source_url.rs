@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::Path;
 
-use crate::config::StreamSource;
+use crate::config::{MqttConfig, StreamSource};
 
 const HEX_DIGITS: [char; 16] = [
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
@@ -104,6 +104,55 @@ pub fn resolve_stream_credentials(
     Ok((username, password))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MqttSecretError {
+    pub key: &'static str,
+    pub rule: String,
+}
+
+impl MqttSecretError {
+    fn refusal(key: &'static str, rule: impl Into<String>) -> Self {
+        Self {
+            key,
+            rule: rule.into(),
+        }
+    }
+}
+
+impl fmt::Display for MqttSecretError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "mqtt: {}: {}", self.key, self.rule)
+    }
+}
+
+impl std::error::Error for MqttSecretError {}
+
+/// Resolves the `[mqtt]` password: inline `password`, `secret_env` or `secret_file`, one at most.
+/// # Errors
+/// `MqttSecretError` when the table names a secret that cannot be answered.
+pub fn resolve_mqtt_password(
+    mqtt: &MqttConfig,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<String>, MqttSecretError> {
+    if let Some(password) = &mqtt.password {
+        return Ok(Some(password.clone()));
+    }
+    if let Some(variable) = &mqtt.secret_env {
+        let secret = env(variable)
+            .ok_or_else(|| MqttSecretError::refusal("secret_env", "variable is not set"))?;
+        if secret.is_empty() {
+            return Err(MqttSecretError::refusal("secret_env", "variable is empty"));
+        }
+        return Ok(Some(secret));
+    }
+    if let Some(reference) = &mqtt.secret_file {
+        return read_secret_file(reference)
+            .map(Some)
+            .map_err(|rule| MqttSecretError::refusal("secret_file", rule));
+    }
+    Ok(None)
+}
+
 /// True when the mode bits make the file accessible to group or others.
 #[must_use]
 pub const fn mode_readable_beyond_owner(mode_bits: u32) -> bool {
@@ -181,8 +230,10 @@ fn percent_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{StreamAddressError, StreamKind, resolve_stream_credentials};
-    use crate::config::StreamSource;
+    use super::{
+        StreamAddressError, StreamKind, resolve_mqtt_password, resolve_stream_credentials,
+    };
+    use crate::config::{MqttConfig, StreamSource};
     use std::os::unix::fs::PermissionsExt as _;
 
     const CANARY: &str = "p@ss:wor/d 1";
@@ -293,6 +344,82 @@ mod tests {
         assert!(
             !format!("{stream:?}").contains(CANARY),
             "stream Debug leaks the value"
+        );
+    }
+
+    fn mqtt(
+        password: Option<&str>,
+        secret_env: Option<&str>,
+        secret_file: Option<&str>,
+    ) -> MqttConfig {
+        MqttConfig {
+            enabled: true,
+            host: Some("broker.test".to_owned()),
+            port: 1883,
+            prefix: "corvette".to_owned(),
+            client_id: "corvette".to_owned(),
+            username: Some("ops".to_owned()),
+            password: password.map(str::to_owned),
+            secret_env: secret_env.map(str::to_owned),
+            secret_file: secret_file.map(str::to_owned),
+            commands: false,
+            discovery_prefix: "homeassistant".to_owned(),
+            stats_interval: 60,
+            event_qos: 0,
+            tls: None,
+        }
+    }
+
+    #[test]
+    fn the_inline_mqtt_password_resolves_as_given() {
+        let resolved = resolve_mqtt_password(&mqtt(Some(CANARY), None, None), &|_| None);
+        assert_eq!(resolved.expect("inline resolves").as_deref(), Some(CANARY));
+    }
+
+    #[test]
+    fn the_env_mqtt_password_resolves_and_refuses_unset_or_empty() {
+        let table = mqtt(None, Some(VARIABLE), None);
+        let resolved = resolve_mqtt_password(&table, &|name| {
+            (name == VARIABLE).then(|| CANARY.to_owned())
+        });
+        assert_eq!(
+            resolved.expect("variable resolves").as_deref(),
+            Some(CANARY)
+        );
+        let error = resolve_mqtt_password(&table, &|_| None).expect_err("unset refuses");
+        assert_eq!(error.to_string(), "mqtt: secret_env: variable is not set");
+        let error =
+            resolve_mqtt_password(&table, &|_| Some(String::new())).expect_err("empty refuses");
+        assert_eq!(error.to_string(), "mqtt: secret_env: variable is empty");
+    }
+
+    #[test]
+    fn the_file_mqtt_password_trims_one_trailing_newline() {
+        let path = secret_file("mqtt-trim", format!("{CANARY}\n").as_bytes());
+        let table = mqtt(None, None, Some(&path.display().to_string()));
+        let resolved = resolve_mqtt_password(&table, &|_| None);
+        assert_eq!(resolved.expect("file resolves").as_deref(), Some(CANARY));
+    }
+
+    #[test]
+    fn an_mqtt_table_without_a_credential_resolves_to_none() {
+        let resolved = resolve_mqtt_password(&mqtt(None, None, None), &|_| None);
+        assert_eq!(resolved.expect("no credential"), None);
+    }
+
+    #[test]
+    fn a_refused_mqtt_secret_never_prints_its_value() {
+        let path = secret_file("mqtt-leak", CANARY.as_bytes());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let table = mqtt(None, None, Some(&path.display().to_string()));
+        let error = resolve_mqtt_password(&table, &|_| None).expect_err("unreadable refuses");
+        assert!(
+            !error.to_string().contains(CANARY),
+            "Display leaks the value"
+        );
+        assert!(
+            !format!("{error:?}").contains(CANARY),
+            "Debug leaks the value"
         );
     }
 }

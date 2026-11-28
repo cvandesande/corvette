@@ -62,6 +62,7 @@ fn plan_for(sample: &Config) -> (PathBuf, CameraPlan) {
         deadline: sample.deadline,
         access: None,
         media: None,
+        mqtt: None,
         cameras: sample.cameras.clone(),
     };
     let plan = CameraPlan::new(&plan_config, &sample.cameras[0]).expect("the plan");

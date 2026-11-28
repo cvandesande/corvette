@@ -51,13 +51,16 @@ pub use clock::FrameClock;
 pub use config::{
     ACCESS_KEYS, AREA_KEYS, AccessConfig, CAMERA_KEYS, CONFIG_KEYS, CONFIRM_MAX,
     CONFIRM_MIN_EXCLUSIVE, CREDENTIAL_KEYS, CameraConfig, CameraSource, Config, ConfigError,
-    DEFAULT_CONFIRM_THRESHOLD, DEFAULT_PAD_PIXELS, DEFAULT_STREAM_PATH, DEFAULT_STREAM_PORT,
-    MAX_CAMERA_NAME, MAX_DEADLINE_MS, MAX_EDGE, MAX_FPS, MAX_PAD_PIXELS, MAX_POLYGON_COORD,
-    MAX_STREAM_PORT, MEDIA_KEYS, MIN_CAMERA_NAME, MIN_CAMERAS, MIN_DEADLINE_MS, MIN_EDGE, MIN_FPS,
-    MIN_PAD_PIXELS, MIN_POLYGON_COORD, MIN_POLYGON_POINTS, MIN_STREAM_PORT, MediaConfig,
-    POINT_COORDINATES, REQUIRED_ACCESS_KEYS, REQUIRED_AREA_KEYS, REQUIRED_CAMERA_KEYS,
-    REQUIRED_CONFIG_KEYS, REQUIRED_STREAM_KEYS, RESERVED_STREAM_KEYS, SOURCE_KEYS, STREAM_KEYS,
-    StreamSource, Violation, convert_item, syntax_error,
+    DEFAULT_CONFIRM_THRESHOLD, DEFAULT_MQTT_CLIENT_ID, DEFAULT_MQTT_DISCOVERY_PREFIX,
+    DEFAULT_MQTT_EVENT_QOS, DEFAULT_MQTT_PORT, DEFAULT_MQTT_PREFIX, DEFAULT_MQTT_STATS_INTERVAL,
+    DEFAULT_PAD_PIXELS, DEFAULT_STREAM_PATH, DEFAULT_STREAM_PORT, MAX_CAMERA_NAME, MAX_DEADLINE_MS,
+    MAX_EDGE, MAX_FPS, MAX_MQTT_PORT, MAX_PAD_PIXELS, MAX_POLYGON_COORD, MAX_STREAM_PORT,
+    MEDIA_KEYS, MIN_CAMERA_NAME, MIN_CAMERAS, MIN_DEADLINE_MS, MIN_EDGE, MIN_FPS, MIN_MQTT_PORT,
+    MIN_MQTT_STATS_INTERVAL, MIN_PAD_PIXELS, MIN_POLYGON_COORD, MIN_POLYGON_POINTS,
+    MIN_STREAM_PORT, MQTT_KEYS, MQTT_TLS_KEYS, MediaConfig, MqttConfig, MqttTls, POINT_COORDINATES,
+    REQUIRED_ACCESS_KEYS, REQUIRED_AREA_KEYS, REQUIRED_CAMERA_KEYS, REQUIRED_CONFIG_KEYS,
+    REQUIRED_STREAM_KEYS, RESERVED_STREAM_KEYS, SOURCE_KEYS, STREAM_KEYS, StreamSource, Violation,
+    convert_item, syntax_error,
 };
 pub use config_change::classify;
 pub use config_file::render;
@@ -90,8 +93,8 @@ pub use service_socket::{
 pub use shared_link::{LinkTimings, SharedInfer, SharedLink};
 pub use source::{FrameSource, STREAM_QUEUE_CAPACITY, SourceError};
 pub use source_url::{
-    StreamAddressError, StreamKind, mode_readable_beyond_owner, resolve_stream_credentials,
-    resolve_stream_url,
+    MqttSecretError, StreamAddressError, StreamKind, mode_readable_beyond_owner,
+    resolve_mqtt_password, resolve_stream_credentials, resolve_stream_url,
 };
 pub use supervised::{Status, Supervised};
 pub use track_events::{

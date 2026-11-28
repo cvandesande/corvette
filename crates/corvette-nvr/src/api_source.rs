@@ -82,6 +82,7 @@ mod tests {
             access: roles.map(|roles| AccessConfig { roles }),
             media: None,
             cameras,
+            mqtt: None,
         }
     }
 

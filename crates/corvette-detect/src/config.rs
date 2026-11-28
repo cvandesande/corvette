@@ -34,12 +34,30 @@ pub const CONFIG_KEYS: &[&str] = &[
     "deadline_ms",
     "access",
     "media",
+    "mqtt",
     "cameras",
 ];
 pub const REQUIRED_CONFIG_KEYS: &[&str] = &["worker_socket", "labels", "deadline_ms", "cameras"];
 pub const ACCESS_KEYS: &[&str] = &["roles"];
 pub const REQUIRED_ACCESS_KEYS: &[&str] = &["roles"];
 pub const MEDIA_KEYS: &[&str] = &["rtsp_bind", "fmp4_ws_bind", "hls_bind"];
+pub const MQTT_KEYS: &[&str] = &[
+    "enabled",
+    "host",
+    "port",
+    "prefix",
+    "client_id",
+    "username",
+    "password",
+    "secret_env",
+    "secret_file",
+    "commands",
+    "discovery_prefix",
+    "stats_interval",
+    "event_qos",
+    "tls",
+];
+pub const MQTT_TLS_KEYS: &[&str] = &["ca_file", "client_cert", "client_key"];
 pub const CAMERA_KEYS: &[&str] = &[
     "name",
     "display",
@@ -74,6 +92,15 @@ pub const MIN_STREAM_PORT: u32 = 1;
 pub const MAX_STREAM_PORT: u32 = 65535;
 pub const DEFAULT_STREAM_PORT: u32 = 554;
 pub const DEFAULT_STREAM_PATH: &str = "/";
+pub const MIN_MQTT_PORT: u32 = 1;
+pub const MAX_MQTT_PORT: u32 = 65535;
+pub const DEFAULT_MQTT_PORT: u32 = 1883;
+pub const DEFAULT_MQTT_PREFIX: &str = "corvette";
+pub const DEFAULT_MQTT_CLIENT_ID: &str = "corvette";
+pub const DEFAULT_MQTT_DISCOVERY_PREFIX: &str = "homeassistant";
+pub const MIN_MQTT_STATS_INTERVAL: u32 = 1;
+pub const DEFAULT_MQTT_STATS_INTERVAL: u32 = 60;
+pub const DEFAULT_MQTT_EVENT_QOS: u8 = 0;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -82,6 +109,7 @@ pub struct Config {
     pub deadline: Duration,
     pub access: Option<AccessConfig>,
     pub media: Option<MediaConfig>,
+    pub mqtt: Option<MqttConfig>,
     pub cameras: Vec<CameraConfig>,
 }
 
@@ -97,6 +125,63 @@ pub struct MediaConfig {
     pub rtsp_bind: Option<SocketAddr>,
     pub fmp4_ws_bind: Option<SocketAddr>,
     pub hls_bind: Option<SocketAddr>,
+}
+
+/// The `[mqtt]` table: broker address, login and the Home Assistant surface.
+#[derive(Clone)]
+pub struct MqttConfig {
+    pub enabled: bool,
+    pub host: Option<String>,
+    pub port: u32,
+    pub prefix: String,
+    pub client_id: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub secret_env: Option<String>,
+    pub secret_file: Option<String>,
+    pub commands: bool,
+    pub discovery_prefix: String,
+    pub stats_interval: u32,
+    pub event_qos: u8,
+    pub tls: Option<MqttTls>,
+}
+
+impl MqttConfig {
+    /// True when inbound commands are on and the connection carries no login.
+    #[must_use]
+    pub fn commands_without_login(&self) -> bool {
+        self.commands && self.username.as_deref().is_none_or(str::is_empty)
+    }
+}
+
+/// The `[mqtt.tls]` subtable: client TLS files, the certificate and key only as a pair.
+#[derive(Clone, Debug)]
+pub struct MqttTls {
+    pub ca_file: Option<String>,
+    pub client_cert: Option<String>,
+    pub client_key: Option<String>,
+}
+
+// Hand-written so a debug line never carries the inline broker password.
+impl fmt::Debug for MqttConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MqttConfig")
+            .field("enabled", &self.enabled)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("prefix", &self.prefix)
+            .field("client_id", &self.client_id)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("secret_env", &self.secret_env)
+            .field("secret_file", &self.secret_file)
+            .field("commands", &self.commands)
+            .field("discovery_prefix", &self.discovery_prefix)
+            .field("stats_interval", &self.stats_interval)
+            .field("event_qos", &self.event_qos)
+            .field("tls", &self.tls)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +350,9 @@ impl Config {
         let media = root
             .get("media")
             .map_or(Some(None), |media| Some(media_at(media, "media", &mut out)));
+        let mqtt = root
+            .get("mqtt")
+            .map_or(Some(None), |mqtt| Some(mqtt_at(mqtt, "mqtt", &mut out)));
         let cameras = match root.get("cameras") {
             Some(Value::Array(list)) => {
                 if list.len() < MIN_CAMERAS {
@@ -297,19 +385,23 @@ impl Config {
                 }
             }
         }
-        match (worker_socket, labels, deadline, access, media) {
-            (Some(worker_socket), Some(labels), Some(deadline), Some(access), Some(media))
-                if out.is_empty() =>
-            {
-                Ok(Self {
-                    worker_socket,
-                    labels,
-                    deadline,
-                    access,
-                    media,
-                    cameras: cameras_ok,
-                })
-            }
+        match (worker_socket, labels, deadline, access, media, mqtt) {
+            (
+                Some(worker_socket),
+                Some(labels),
+                Some(deadline),
+                Some(access),
+                Some(media),
+                Some(mqtt),
+            ) if out.is_empty() => Ok(Self {
+                worker_socket,
+                labels,
+                deadline,
+                access,
+                media,
+                mqtt,
+                cameras: cameras_ok,
+            }),
             _ => Err(out),
         }
     }
@@ -584,6 +676,226 @@ fn bind_at(
         ));
         None
     })
+}
+
+fn mqtt_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<MqttConfig> {
+    let object = object_at(value, base, out)?;
+    let at = Locator { base, link: dotted };
+    reject_unknown(object, at, MQTT_KEYS, out);
+    let enabled = flag_at(object, at, "enabled", false, out);
+    let commands = flag_at(object, at, "commands", false, out);
+    let host = mqtt_host_at(object, at, enabled, out);
+    let port = integer_at(
+        object,
+        at,
+        "port",
+        MIN_MQTT_PORT,
+        MAX_MQTT_PORT,
+        Some(DEFAULT_MQTT_PORT),
+        out,
+    );
+    let prefix = prefix_at(object, at, "prefix", DEFAULT_MQTT_PREFIX, out);
+    let discovery_prefix = prefix_at(
+        object,
+        at,
+        "discovery_prefix",
+        DEFAULT_MQTT_DISCOVERY_PREFIX,
+        out,
+    );
+    let client_id = match object.get("client_id") {
+        None => Some(DEFAULT_MQTT_CLIENT_ID.to_owned()),
+        Some(_) => text_at(object, at, "client_id", out).map(str::to_owned),
+    };
+    let username = text_at(object, at, "username", out).map(str::to_owned);
+    let (password, secret_env, secret_file) =
+        mqtt_credentials_at(object, at, base, username.as_deref(), out);
+    let stats_interval = integer_at(
+        object,
+        at,
+        "stats_interval",
+        MIN_MQTT_STATS_INTERVAL,
+        u32::MAX,
+        Some(DEFAULT_MQTT_STATS_INTERVAL),
+        out,
+    );
+    let event_qos = object
+        .get("event_qos")
+        .map_or(Some(DEFAULT_MQTT_EVENT_QOS), |found| {
+            let Some(raw) = found.as_i64() else {
+                out.push(wrong_type_at(at.key("event_qos"), "an integer", found));
+                return None;
+            };
+            if let Ok(qos @ (0 | 1)) = u8::try_from(raw) {
+                return Some(qos);
+            }
+            let allowed = Value::Array(vec![Value::from(0), Value::from(1)]);
+            out.push(ranged(
+                at.key("event_qos"),
+                format!("expected 0 or 1, found {raw}"),
+                found.clone(),
+                allowed,
+            ));
+            None
+        });
+    let tls = object.get("tls").map_or(Some(None), |tls| {
+        Some(mqtt_tls_at(tls, &dotted(base, "tls"), out))
+    });
+    Some(MqttConfig {
+        enabled: enabled?,
+        host,
+        port: port?,
+        prefix: prefix?,
+        client_id: client_id?,
+        username,
+        password,
+        secret_env,
+        secret_file,
+        commands: commands?,
+        discovery_prefix: discovery_prefix?,
+        stats_interval: stats_interval?,
+        event_qos: event_qos?,
+        tls: tls?,
+    })
+}
+
+fn mqtt_host_at(
+    object: &Map<String, Value>,
+    at: Locator<'_>,
+    enabled: Option<bool>,
+    out: &mut Vec<Violation>,
+) -> Option<String> {
+    let host = text_at(object, at, "host", out).map(str::to_owned);
+    if host.as_deref().is_some_and(str::is_empty) {
+        out.push(Violation {
+            found: Some(Value::String(String::new())),
+            ..Violation::new(at.key("host"), "empty".to_owned())
+        });
+    }
+    if enabled.is_some_and(|enabled| enabled) && !object.contains_key("host") {
+        out.push(Violation::new(
+            at.key("host"),
+            "required when mqtt is enabled".to_owned(),
+        ));
+    }
+    host
+}
+
+fn mqtt_credentials_at(
+    object: &Map<String, Value>,
+    at: Locator<'_>,
+    base: &str,
+    username: Option<&str>,
+    out: &mut Vec<Violation>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let chosen: Vec<&str> = CREDENTIAL_KEYS
+        .iter()
+        .copied()
+        .filter(|key| object.contains_key(*key))
+        .collect();
+    if chosen.len() > 1 {
+        out.push(Violation::new(
+            base.to_owned(),
+            format!(
+                "expected at most one of {}, found {}",
+                CREDENTIAL_KEYS.join(", "),
+                chosen.join(", ")
+            ),
+        ));
+    }
+    let has_username = username.is_some_and(|name| !name.is_empty());
+    if !chosen.is_empty() && !has_username {
+        for key in &chosen {
+            out.push(Violation::new(
+                at.key(key),
+                "requires mqtt.username to be set".to_owned(),
+            ));
+        }
+    }
+    (
+        credential_at(object, at, "password", out),
+        credential_at(object, at, "secret_env", out),
+        credential_at(object, at, "secret_file", out),
+    )
+}
+
+fn mqtt_tls_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<MqttTls> {
+    let object = object_at(value, base, out)?;
+    let at = Locator { base, link: dotted };
+    reject_unknown(object, at, MQTT_TLS_KEYS, out);
+    let ca_file = credential_at(object, at, "ca_file", out);
+    let client_cert = credential_at(object, at, "client_cert", out);
+    let client_key = credential_at(object, at, "client_key", out);
+    if client_cert.is_some() ^ client_key.is_some() {
+        let present = if client_cert.is_some() {
+            "client_cert"
+        } else {
+            "client_key"
+        };
+        let missing = if present == "client_cert" {
+            "client_key"
+        } else {
+            "client_cert"
+        };
+        out.push(Violation::new(
+            at.key(present),
+            format!("expected {missing} beside {present}"),
+        ));
+    }
+    Some(MqttTls {
+        ca_file,
+        client_cert,
+        client_key,
+    })
+}
+
+fn flag_at(
+    object: &Map<String, Value>,
+    at: Locator<'_>,
+    key: &str,
+    default: bool,
+    out: &mut Vec<Violation>,
+) -> Option<bool> {
+    match object.get(key) {
+        None => Some(default),
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(other) => {
+            out.push(wrong_type_at(at.key(key), "a boolean", other));
+            None
+        }
+    }
+}
+
+fn prefix_at(
+    object: &Map<String, Value>,
+    at: Locator<'_>,
+    key: &str,
+    default: &str,
+    out: &mut Vec<Violation>,
+) -> Option<String> {
+    let Some(found) = object.get(key) else {
+        return Some(default.to_owned());
+    };
+    let text = found.as_str().map(str::to_owned).or_else(|| {
+        out.push(Violation::new(
+            at.key(key),
+            format!("expected a string, found {}", kind(found)),
+        ));
+        None
+    })?;
+    if text.is_empty()
+        || text.contains(['+', '#', '\0'])
+        || text.starts_with('/')
+        || text.ends_with('/')
+        || text.contains("//")
+    {
+        out.push(Violation::new(
+            at.key(key),
+            "expected a topic root: not empty, without + # or NUL, without a leading, trailing or doubled /"
+                .to_owned(),
+        ));
+        return None;
+    }
+    Some(text)
 }
 
 fn area_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<Area> {

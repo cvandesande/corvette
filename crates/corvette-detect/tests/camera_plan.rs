@@ -33,6 +33,7 @@ fn config(labels: &Path) -> Config {
         deadline: Duration::from_secs(5),
         access: None,
         media: None,
+        mqtt: None,
         cameras: vec![front_camera()],
     }
 }

@@ -214,6 +214,7 @@ mod tests {
             access: None,
             media,
             cameras,
+            mqtt: None,
         }
     }
 

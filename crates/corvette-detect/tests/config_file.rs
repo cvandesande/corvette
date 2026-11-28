@@ -515,3 +515,149 @@ fn removing_a_camera_keeps_the_survivor_password_byte_exact() {
         Some("sekret-front")
     );
 }
+
+const MQTT_FILE: &str = r#"worker_socket = "/s"
+labels = "l.txt"
+deadline_ms = 100
+
+[[cameras]]
+name = "front"
+width = 640
+height = 480
+fps = 5
+enabled = false
+
+[mqtt]
+# broker at home
+enabled = true
+host = "broker.test"
+username = "ops"
+password = "sekret-mqtt"
+commands = true
+
+[mqtt.tls]
+ca_file = "/ca.pem"
+client_cert = "/c.pem"
+client_key = "/k.pem"
+"#;
+
+#[test]
+fn applying_a_camera_edit_keeps_mqtt_and_its_tls_table_byte_exact() {
+    let mut config = Config::from_toml(MQTT_FILE).expect("loads");
+    config.cameras[0].fps = 4;
+    let out = render(Some(MQTT_FILE), &config).expect("renders");
+    for verbatim in [
+        "[mqtt]\n# broker at home\nenabled = true\nhost = \"broker.test\"\nusername = \"ops\"\npassword = \"sekret-mqtt\"\ncommands = true\n",
+        "[mqtt.tls]\nca_file = \"/ca.pem\"\nclient_cert = \"/c.pem\"\nclient_key = \"/k.pem\"\n",
+        "fps = 4",
+    ] {
+        assert!(out.contains(verbatim), "text lost:\n{verbatim}\n{out}");
+    }
+    assert!(
+        out.find("[mqtt]").expect("mqtt present")
+            < out.find("[[cameras]]").expect("cameras present"),
+        "[mqtt] did not render ahead of the camera blocks:\n{out}"
+    );
+    let reloaded = Config::from_toml(&out).expect("reloads");
+    let mqtt = reloaded.mqtt.expect("mqtt reloads");
+    assert_eq!(mqtt.password.as_deref(), Some("sekret-mqtt"));
+    assert!(mqtt.commands);
+    assert_eq!(
+        mqtt.tls.expect("tls reloads").client_key.as_deref(),
+        Some("/k.pem")
+    );
+    let rerendered = render(Some(&out), &config).expect("renders again");
+    assert_eq!(
+        rerendered, out,
+        "render is not a fixed point:\n{out}\n{rerendered}"
+    );
+}
+
+const MQTT_FIRST_FILE: &str = r#"worker_socket = "/s"
+labels = "l.txt"
+deadline_ms = 100
+
+[mqtt]
+# broker ahead of the cameras
+enabled = true
+host = "broker.test"
+
+[mqtt.tls]
+ca_file = "/ca.pem"
+client_cert = "/c.pem"
+client_key = "/k.pem"
+
+[[cameras]]
+name = "front"
+width = 640
+height = 480
+fps = 5
+enabled = false
+"#;
+
+const MQTT_BETWEEN_FILE: &str = r#"worker_socket = "/s"
+labels = "l.txt"
+deadline_ms = 100
+
+[[cameras]]
+name = "front"
+width = 640
+height = 480
+fps = 5
+enabled = false
+
+[mqtt]
+# broker between the cameras
+enabled = true
+host = "broker.test"
+
+[mqtt.tls]
+ca_file = "/ca.pem"
+
+[[cameras]]
+name = "back"
+width = 640
+height = 480
+fps = 5
+enabled = false
+"#;
+
+#[test]
+fn a_camera_edit_keeps_mqtt_written_before_the_cameras_byte_exact() {
+    let mut config = Config::from_toml(MQTT_FIRST_FILE).expect("loads");
+    config.cameras[0].fps = 4;
+    let out = render(Some(MQTT_FIRST_FILE), &config).expect("renders");
+    for verbatim in [
+        "[mqtt]\n# broker ahead of the cameras\nenabled = true\nhost = \"broker.test\"\n",
+        "[mqtt.tls]\nca_file = \"/ca.pem\"\nclient_cert = \"/c.pem\"\nclient_key = \"/k.pem\"\n",
+        "fps = 4",
+    ] {
+        assert!(out.contains(verbatim), "text lost:\n{verbatim}\n{out}");
+    }
+    let rerendered = render(Some(&out), &config).expect("renders again");
+    assert_eq!(rerendered, out, "render is not a fixed point:\n{out}");
+}
+
+#[test]
+fn a_camera_edit_keeps_mqtt_written_between_cameras_byte_exact() {
+    let mut config = Config::from_toml(MQTT_BETWEEN_FILE).expect("loads");
+    config.cameras[1].fps = 7;
+    let out = render(Some(MQTT_BETWEEN_FILE), &config).expect("renders");
+    for verbatim in [
+        "[mqtt]\n# broker between the cameras\nenabled = true\nhost = \"broker.test\"\n",
+        "[mqtt.tls]\nca_file = \"/ca.pem\"\n",
+        "fps = 7",
+    ] {
+        assert!(out.contains(verbatim), "text lost:\n{verbatim}\n{out}");
+    }
+    let mqtt = out.find("[mqtt]").expect("mqtt present");
+    let tls = out.find("[mqtt.tls]").expect("tls present");
+    let cameras = out.find("[[cameras]]").expect("cameras present");
+    assert!(mqtt < tls, "[mqtt.tls] must stay after [mqtt]:\n{out}");
+    assert!(
+        mqtt < cameras,
+        "[mqtt] must render ahead of the cameras:\n{out}"
+    );
+    let rerendered = render(Some(&out), &config).expect("renders again");
+    assert_eq!(rerendered, out, "render is not a fixed point:\n{out}");
+}
