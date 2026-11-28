@@ -45,16 +45,17 @@ fn device_object(name: &str, display: &str) -> String {
     )
 }
 
-/// The four configs per camera, in camera order; the switch omits its
-/// `command_topic` key when commands are off, which leaves it read-only.
+/// The four configs per camera in camera order, then the NVR drop-counter sensor once;
+/// a switch with commands off omits `command_topic`, leaving it read-only.
 pub(crate) fn configs(
     prefix: &str,
     discovery_prefix: &str,
+    client_id: &str,
     commands: bool,
     cameras: &[CameraInfo],
 ) -> Vec<Config> {
     let availability = quoted(&format!("{prefix}/available"));
-    let mut configs = Vec::with_capacity(cameras.len() * 4);
+    let mut configs = Vec::with_capacity(cameras.len() * 4 + 1);
     for camera in cameras {
         let name = camera.name.as_str();
         let device = device_object(name, &camera.display_name);
@@ -107,6 +108,19 @@ pub(crate) fn configs(
             .into_bytes(),
         });
     }
+    let device = device_object(client_id, "Corvette NVR");
+    configs.push(Config {
+        topic: format!("{discovery_prefix}/sensor/{client_id}/dropped/config"),
+        payload: format!(
+            "{{\"availability_topic\":{availability},\"device\":{device},\
+             \"entity_category\":\"diagnostic\",\"name\":\"Dropped messages\",\
+             \"state_class\":\"total_increasing\",\"state_topic\":{stats},\
+             \"unique_id\":\"corvette:nvr:dropped\",\
+             \"value_template\":\"{{{{ value_json.dropped }}}}\"}}",
+            stats = quoted(&format!("{prefix}/stats"))
+        )
+        .into_bytes(),
+    });
     configs
 }
 

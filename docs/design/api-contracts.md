@@ -2064,9 +2064,9 @@ address empty, snapshots are skipped and counted once.
 ### Discovery entities
 
 Configs publish retained at
-`<discovery_prefix>/<component>/<camera>/<object_id>/config`, each with `unique_id`
-`corvette:<camera>:<kind>` and a `device` per camera (identifier: the camera name), plus
-`availability_topic: <prefix>/available`. Per camera:
+`<discovery_prefix>/<component>/<device>/<object_id>/config`, each with a `unique_id` and
+a `device`, plus `availability_topic: <prefix>/available`. Per camera, whose `device`
+identifier is the camera name and whose `unique_id` is `corvette:<camera>:<kind>`:
 
 - `switch/<camera>/enabled` — the state and set topics above with `ON`/`OFF` payloads; with
   `commands` off the config omits `command_topic`, which leaves the switch read-only.
@@ -2074,13 +2074,15 @@ Configs publish retained at
 - `event/<camera>/event` — `event_types: ["alert","detection"]` over `<prefix>/<camera>/event`.
 - `image/<camera>/snapshot` — raw JPEG over `<prefix>/<camera>/snapshot`.
 
+The NVR device — identifier `client_id`, name `Corvette NVR`, manufacturer `Corvette` —
+carries one config, published once per connect even with zero cameras:
+
+- `sensor/<client_id>/dropped` — `sensor` over `<prefix>/stats` with `value_template`
+  `{{ value_json.dropped }}`, name `Dropped messages`, `state_class: total_increasing`,
+  `entity_category: diagnostic`, `unique_id` `corvette:nvr:dropped`.
+
 ### Not yet published
 
-All four per-camera configs publish at birth and create their entities; the NVR sensor
-config and the removed-camera cleanup arrive with the recording-and-events sources:
-
-- The NVR drop-counter `sensor` over `<prefix>/stats`: the sensor config joins the same
-  sources.
 - Clearing a removed camera's configs: at startup, a retained empty payload on each config
   topic of a camera present on the broker but gone from the file.
 

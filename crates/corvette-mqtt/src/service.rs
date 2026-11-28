@@ -336,6 +336,7 @@ impl Context {
         let configs: Vec<Config> = discovery::configs(
             &self.settings.prefix,
             &self.settings.discovery_prefix,
+            &self.settings.client_id,
             self.settings.commands,
             &self.settings.cameras,
         );

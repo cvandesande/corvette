@@ -129,7 +129,7 @@ fn configs(broker: &FakeBroker) -> Vec<(String, String)> {
 async fn connect_carries_the_last_will_and_publishes_online_first() {
     let broker = FakeBroker::start().expect("broker");
     let (handle, _control, _updates) = start(&broker, vec![camera("front", true)], false);
-    wait_until("birth burst", || broker.record().publishes.len() >= 7).await;
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
     let record = broker.record();
     let will = record.connects[0].last_will.clone().expect("last will");
     assert_eq!(will.topic, "corvette/available");
@@ -158,7 +158,7 @@ async fn discovery_payloads_match_the_golden_strings_with_commands_on() {
         enabled: false,
     };
     let (handle, _control, _updates) = start(&broker, vec![front, yard], true);
-    wait_until("discovery burst", || configs(&broker).len() >= 8).await;
+    wait_until("discovery burst", || configs(&broker).len() >= 9).await;
     let golden: Vec<(&str, &str)> = vec![
         (
             "homeassistant/switch/front_door/enabled/config",
@@ -192,9 +192,13 @@ async fn discovery_payloads_match_the_golden_strings_with_commands_on() {
             "homeassistant/image/yard/snapshot/config",
             r#"{"availability_topic":"corvette/available","device":{"identifiers":["yard"],"manufacturer":"Corvette","name":"Yard"},"image_topic":"corvette/yard/snapshot","unique_id":"corvette:yard:snapshot"}"#,
         ),
+        (
+            "homeassistant/sensor/corvette/dropped/config",
+            r#"{"availability_topic":"corvette/available","device":{"identifiers":["corvette"],"manufacturer":"Corvette","name":"Corvette NVR"},"entity_category":"diagnostic","name":"Dropped messages","state_class":"total_increasing","state_topic":"corvette/stats","unique_id":"corvette:nvr:dropped","value_template":"{{ value_json.dropped }}"}"#,
+        ),
     ];
     let published = configs(&broker);
-    assert_eq!(published.len(), 8);
+    assert_eq!(published.len(), 9);
     for (topic, payload) in golden {
         let found = published
             .iter()
@@ -211,7 +215,7 @@ async fn discovery_payloads_match_the_golden_strings_with_commands_on() {
 async fn discovery_switch_omits_the_command_topic_when_commands_are_off() {
     let broker = FakeBroker::start().expect("broker");
     let (handle, _control, _updates) = start(&broker, vec![camera("front", true)], false);
-    wait_until("discovery burst", || configs(&broker).len() >= 4).await;
+    wait_until("discovery burst", || configs(&broker).len() >= 5).await;
     let published = configs(&broker);
     let switch = published
         .iter()
@@ -225,10 +229,62 @@ async fn discovery_switch_omits_the_command_topic_when_commands_are_off() {
 }
 
 #[tokio::test]
+async fn the_nvr_sensor_config_publishes_retained_with_exact_bytes_on_every_connect() {
+    let broker = FakeBroker::start().expect("broker");
+    let (handle, _control, updates) = start(&broker, vec![camera("front", true)], false);
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
+    let sensor_topic = "homeassistant/sensor/corvette/dropped/config";
+    let golden = r#"{"availability_topic":"corvette/available","device":{"identifiers":["corvette"],"manufacturer":"Corvette","name":"Corvette NVR"},"entity_category":"diagnostic","name":"Dropped messages","state_class":"total_increasing","state_topic":"corvette/stats","unique_id":"corvette:nvr:dropped","value_template":"{{ value_json.dropped }}"}"#;
+    let at_birth = publishes_on(&broker, sensor_topic);
+    assert_eq!(at_birth.len(), 1);
+    assert!(at_birth[0].retain);
+    assert_eq!(at_birth[0].qos, QoS::AtLeastOnce);
+    assert_eq!(
+        String::from_utf8(at_birth[0].payload.clone()).expect("utf-8 payload"),
+        golden
+    );
+    // The next publish the broker sees ends the connection, forcing a reconnect.
+    broker.set_close_after_publish(true);
+    updates
+        .send(StateUpdate::Occupancy {
+            camera: "front".to_string(),
+            occupied: true,
+        })
+        .await
+        .expect("occupancy accepted");
+    wait_until("second connect", || broker.record().connects.len() >= 2).await;
+    broker.set_close_after_publish(false);
+    wait_until("sensor republish", || {
+        publishes_on(&broker, sensor_topic).len() >= 2
+    })
+    .await;
+    let republished = publishes_on(&broker, sensor_topic);
+    assert_eq!(republished[1].payload, golden.as_bytes());
+    assert!(republished[1].retain);
+    assert_eq!(republished[1].qos, QoS::AtLeastOnce);
+    handle.stop().await;
+}
+
+#[tokio::test]
+async fn the_nvr_sensor_config_is_published_with_no_cameras() {
+    let broker = FakeBroker::start().expect("broker");
+    let (handle, _control, _updates) = start(&broker, Vec::new(), false);
+    wait_until("sensor config", || {
+        !publishes_on(&broker, "homeassistant/sensor/corvette/dropped/config").is_empty()
+    })
+    .await;
+    let configs = publishes_on(&broker, "homeassistant/sensor/corvette/dropped/config");
+    assert_eq!(configs.len(), 1);
+    assert!(configs[0].retain);
+    assert_eq!(configs[0].qos, QoS::AtLeastOnce);
+    handle.stop().await;
+}
+
+#[tokio::test]
 async fn every_config_carries_a_unique_id_and_a_device() {
     let broker = FakeBroker::start().expect("broker");
     let (handle, _control, _updates) = start(&broker, vec![camera("front", true)], true);
-    wait_until("discovery burst", || configs(&broker).len() >= 4).await;
+    wait_until("discovery burst", || configs(&broker).len() >= 5).await;
     for (topic, payload) in configs(&broker) {
         assert!(
             payload.contains("\"unique_id\""),
@@ -248,7 +304,7 @@ async fn nothing_published_leaks_the_broker_credentials() {
     settings.broker.username = Some("canary-user".to_string());
     settings.broker.password = Some("canary-password".to_string());
     let handle = Service::start(settings, control, rx);
-    wait_until("birth burst", || broker.record().publishes.len() >= 7).await;
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
     for publish in broker.record().publishes {
         assert!(
             !String::from_utf8_lossy(&publish.payload).contains("canary"),
@@ -267,7 +323,7 @@ async fn nothing_published_leaks_the_broker_credentials() {
 async fn state_topics_publish_on_connect_and_on_every_update() {
     let broker = FakeBroker::start().expect("broker");
     let (handle, _control, updates) = start(&broker, vec![camera("front", true)], false);
-    wait_until("birth burst", || broker.record().publishes.len() >= 7).await;
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
     let enabled = publishes_on(&broker, "corvette/front/enabled/state");
     assert_eq!(enabled.len(), 1);
     assert_eq!(enabled[0].payload, b"ON");
@@ -309,7 +365,7 @@ async fn state_topics_publish_on_connect_and_on_every_update() {
 async fn an_update_for_an_unknown_camera_is_counted_and_ignored() {
     let broker = FakeBroker::start().expect("broker");
     let (handle, _control, updates) = start(&broker, vec![camera("front", true)], false);
-    wait_until("birth burst", || broker.record().publishes.len() >= 7).await;
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
     let before = broker.record().publishes.len();
     updates
         .send(StateUpdate::Enabled {
@@ -330,7 +386,7 @@ async fn an_update_for_an_unknown_camera_is_counted_and_ignored() {
 async fn event_and_snapshot_updates_for_an_unknown_camera_are_counted_and_dropped() {
     let broker = FakeBroker::start().expect("broker");
     let (handle, _control, updates) = start(&broker, vec![camera("front", true)], false);
-    wait_until("birth burst", || broker.record().publishes.len() >= 7).await;
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
     let before = broker.record().publishes.len();
     updates
         .send(StateUpdate::Event {
@@ -358,7 +414,7 @@ async fn event_and_snapshot_updates_for_an_unknown_camera_are_counted_and_droppe
 async fn an_event_publishes_at_qos_0_by_default_not_retained_with_the_exact_bytes() {
     let broker = FakeBroker::start().expect("broker");
     let (handle, _control, updates) = start(&broker, vec![camera("front", true)], false);
-    wait_until("birth burst", || broker.record().publishes.len() >= 7).await;
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
     let payload = br#"{"event_type":"alert","type":"new","id":"7","camera":"front"}"#;
     updates
         .send(StateUpdate::Event {
@@ -387,7 +443,7 @@ async fn an_event_publishes_at_qos_1_when_the_table_sets_event_qos_1() {
     let (tx, rx) = mpsc::channel(16);
     let control = Arc::new(MockControl::new());
     let handle = Service::start(settings, control, rx);
-    wait_until("birth burst", || broker.record().publishes.len() >= 7).await;
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
     tx.send(StateUpdate::Event {
         camera: "front".to_string(),
         payload: b"{\"event_type\":\"alert\"}".to_vec(),
@@ -410,7 +466,7 @@ async fn an_event_publishes_at_qos_1_when_the_table_sets_event_qos_1() {
 async fn a_snapshot_publishes_at_qos_0_retained_with_the_exact_bytes() {
     let broker = FakeBroker::start().expect("broker");
     let (handle, _control, updates) = start(&broker, vec![camera("front", true)], false);
-    wait_until("birth burst", || broker.record().publishes.len() >= 7).await;
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
     let jpeg: Vec<u8> = vec![0xFF, 0xD8, 0xE0, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00];
     updates
         .send(StateUpdate::Snapshot {
@@ -439,7 +495,7 @@ async fn an_oversize_snapshot_is_skipped_and_counted() {
     let (tx, rx) = mpsc::channel(16);
     let control = Arc::new(MockControl::new());
     let handle = Service::start(settings, control, rx);
-    wait_until("birth burst", || broker.record().publishes.len() >= 7).await;
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
     tx.send(StateUpdate::Snapshot {
         camera: "front".to_string(),
         jpeg: vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x01, 0x02, 0x03],
@@ -459,7 +515,7 @@ async fn an_oversize_snapshot_is_skipped_and_counted() {
 async fn a_non_jpeg_payload_is_skipped_and_counted_as_invalid() {
     let broker = FakeBroker::start().expect("broker");
     let (handle, _control, updates) = start(&broker, vec![camera("front", true)], false);
-    wait_until("birth burst", || broker.record().publishes.len() >= 7).await;
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
     updates
         .send(StateUpdate::Snapshot {
             camera: "front".to_string(),
@@ -479,7 +535,7 @@ async fn a_non_jpeg_payload_is_skipped_and_counted_as_invalid() {
 async fn switching_a_camera_off_clears_its_snapshot_with_an_empty_retained_payload() {
     let broker = FakeBroker::start().expect("broker");
     let (handle, _control, updates) = start(&broker, vec![camera("front", true)], false);
-    wait_until("birth burst", || broker.record().publishes.len() >= 7).await;
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
     updates
         .send(StateUpdate::Snapshot {
             camera: "front".to_string(),
@@ -513,7 +569,7 @@ async fn switching_a_camera_off_clears_its_snapshot_with_an_empty_retained_paylo
 async fn a_reconnect_republishes_the_last_snapshot_retained() {
     let broker = FakeBroker::start().expect("broker");
     let (handle, _control, updates) = start(&broker, vec![camera("front", true)], false);
-    wait_until("birth burst", || broker.record().publishes.len() >= 7).await;
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
     let jpeg: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46];
     updates
         .send(StateUpdate::Snapshot {
@@ -551,7 +607,7 @@ async fn a_reconnect_republishes_the_last_snapshot_retained() {
 async fn a_second_snapshot_replaces_the_first_in_the_replay_copy() {
     let broker = FakeBroker::start().expect("broker");
     let (handle, _control, updates) = start(&broker, vec![camera("front", true)], false);
-    wait_until("birth burst", || broker.record().publishes.len() >= 7).await;
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
     let first: Vec<u8> = vec![0xFF, 0xD8, 0x01];
     let second: Vec<u8> = vec![0xFF, 0xD8, 0x02];
     updates
@@ -622,7 +678,7 @@ async fn a_camera_that_starts_disabled_clears_its_snapshot_topic_at_first_connec
 async fn a_camera_that_starts_enabled_publishes_nothing_on_its_snapshot_topic() {
     let broker = FakeBroker::start().expect("broker");
     let (handle, _control, updates) = start(&broker, vec![camera("front", true)], false);
-    wait_until("birth burst", || broker.record().publishes.len() >= 7).await;
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
     // The run task publishes one item at a time, so an occupancy publish
     // landing after the birth proves the whole birth set has been handled.
     updates
@@ -782,19 +838,19 @@ async fn three_onlines_in_one_second_republish_once_and_a_later_online_republish
     let handle = Service::start_with_seed(settings, control, rx, || 10);
     // A paused runtime only moves the clock on explicit advances or an armed
     // timer; token waits carry no timer so loopback bytes keep flowing.
-    await_fresh(&broker, &mut notes, 8).await;
+    await_fresh(&broker, &mut notes, 9).await;
     for _ in 0..3 {
         broker.inject_publish("homeassistant/status", b"online", QoS::AtMostOnce, false);
     }
     tokio::time::advance(Duration::from_millis(31)).await;
-    await_fresh(&broker, &mut notes, 16).await;
-    assert_eq!(fresh_republishes(&broker), 16);
+    await_fresh(&broker, &mut notes, 18).await;
+    assert_eq!(fresh_republishes(&broker), 18);
     broker.inject_publish("homeassistant/status", b"online", QoS::AtMostOnce, false);
     // The next online inside the 30 s window is deferred to its end, so its
     // republish only lands once the clock passes it.
     tokio::time::advance(Duration::from_secs(61)).await;
-    await_fresh(&broker, &mut notes, 24).await;
-    assert_eq!(fresh_republishes(&broker), 24);
+    await_fresh(&broker, &mut notes, 27).await;
+    assert_eq!(fresh_republishes(&broker), 27);
     handle.stop().await;
     drop(tx);
 }
@@ -803,7 +859,7 @@ async fn three_onlines_in_one_second_republish_once_and_a_later_online_republish
 async fn stop_publishes_offline_and_returns_within_two_seconds() {
     let broker = FakeBroker::start().expect("broker");
     let (handle, _control, _updates) = start(&broker, vec![camera("front", true)], false);
-    wait_until("birth burst", || broker.record().publishes.len() >= 7).await;
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
     timeout(Duration::from_secs(2), handle.stop())
         .await
         .expect("stop did not return within 2s");
@@ -827,7 +883,7 @@ async fn the_stats_payload_matches_the_golden_bytes() {
     settings.broker.keepalive_secs = 0;
     settings.stats_interval = Duration::from_hours(10);
     let handle = Service::start_with_seed(settings, control, rx, || 10);
-    await_fresh(&broker, &mut notes, 8).await;
+    await_fresh(&broker, &mut notes, 9).await;
     tokio::time::advance(Duration::from_hours(10)).await;
     wait_until("stats publish", || {
         !publishes_on(&broker, "corvette/stats").is_empty()
@@ -836,7 +892,7 @@ async fn the_stats_payload_matches_the_golden_bytes() {
     let stats = publishes_on(&broker, "corvette/stats");
     assert_eq!(
         String::from_utf8(stats[0].payload.clone()).expect("utf-8 stats"),
-        "{\"published\":8,\"dropped\":0,\"skipped_snapshots\":0,\"invalid_snapshots\":0,\"dropped_events\":0}"
+        "{\"published\":9,\"dropped\":0,\"skipped_snapshots\":0,\"invalid_snapshots\":0,\"dropped_events\":0}"
     );
     assert!(stats[0].retain);
     handle.stop().await;
@@ -969,22 +1025,22 @@ async fn a_birth_inside_the_cooldown_window_waits_for_the_window_end() {
     settings.stats_interval = Duration::ZERO;
     settings.broker.keepalive_secs = 0;
     let handle = Service::start_with_seed(settings, Arc::new(MockControl::new()), rx, || 0);
-    await_fresh(&broker, &mut notes, 8).await;
+    await_fresh(&broker, &mut notes, 9).await;
     broker.inject_publish("homeassistant/status", b"online", QoS::AtMostOnce, false);
     tokio::time::advance(Duration::from_millis(5)).await;
-    await_fresh(&broker, &mut notes, 16).await;
+    await_fresh(&broker, &mut notes, 18).await;
     let birth_at = Instant::now();
     broker.inject_publish("homeassistant/status", b"online", QoS::AtMostOnce, false);
     // The deferred birth arms one timer at the window end; a parked paused clock
     // jumps to it and no earlier, so the next fresh burst carries that clock.
-    await_fresh(&broker, &mut notes, 17).await;
+    await_fresh(&broker, &mut notes, 19).await;
     assert!(
         birth_at.elapsed() >= Duration::from_secs(29),
         "an in-window birth must wait for the window end, landed after {:?}",
         birth_at.elapsed()
     );
-    await_fresh(&broker, &mut notes, 24).await;
-    assert_eq!(fresh_republishes(&broker), 24);
+    await_fresh(&broker, &mut notes, 27).await;
+    assert_eq!(fresh_republishes(&broker), 27);
     handle.stop().await;
     drop(tx);
 }
@@ -998,7 +1054,7 @@ async fn stats_interval_zero_disables_stats_without_panicking() {
     let handle = Service::start(settings, Arc::new(MockControl::new()), rx);
     timeout(
         Duration::from_secs(3),
-        wait_until("birth burst", || broker.record().publishes.len() >= 7),
+        wait_until("birth burst", || broker.record().publishes.len() >= 8),
     )
     .await
     .expect("the run task died: stats interval zero must not panic");
