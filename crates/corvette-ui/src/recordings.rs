@@ -1,19 +1,19 @@
 //! The `/recordings` page: choosing continuous footage and playing it back.
 
-use corvette_api::{Camera, PreviewClip, ReviewSegment};
+use corvette_api::{Camera, PreviewClip};
 use leptos::prelude::*;
 use leptos::reactive::owner::LocalStorage;
 
-use crate::activity::{day_severity, severity_class};
+use crate::activity::{review_event_day_severity, severity_class};
 use crate::all_cameras::AllCamerasPlayback;
-use crate::api::EventReview;
+use crate::api::{ActivityReview, EventReview};
 use crate::calendar::{
     ActivityLegend, CalendarRecordingStatus, calendar_day_label, recording_day_available,
 };
 use crate::download_offer::{DownloadOffers, DownloadSelection};
 use crate::local_time::{
-    CalendarDay, CalendarSelection, browser_timezone, format_event_time, local_day_time,
-    next_local_day, recent_calendar_days, select_calendar_range,
+    CalendarDay, CalendarSelection, format_event_time, local_day_time, next_local_day,
+    recent_calendar_days, select_calendar_range,
 };
 use crate::media::{RECORDING_PRESETS, RecordingMedia, RecordingRange, recording_media};
 use crate::shell::{PageShell, Status, StatusGlyph};
@@ -23,6 +23,53 @@ use crate::timeline::RecordingTimeline;
 /// `.agents/issue-22/DESIGN-all-cameras-scrubber.md`), never a real Frigate
 /// camera name.
 const ALL_CAMERAS: &str = "all";
+
+/// Bar requests name the role's full camera set when the select says "all".
+fn bar_camera(camera: String) -> String {
+    if camera == ALL_CAMERAS {
+        String::new()
+    } else {
+        camera
+    }
+}
+
+/// Calendar availability for the day strip, one `/recordings` request for the
+/// whole window and camera set, re-fetched when the camera select changes.
+fn recording_days_resource(
+    recording_camera: RwSignal<String>,
+    days: Vec<CalendarDay>,
+) -> LocalResource<Result<std::collections::BTreeMap<String, bool>, String>> {
+    LocalResource::new(move || {
+        let camera = recording_camera.get();
+        let days = days.clone();
+        async move {
+            let cameras: Vec<String> = if camera == ALL_CAMERAS {
+                Vec::new()
+            } else {
+                vec![camera]
+            };
+            crate::api::fetch_recording_days(&cameras, &days).await
+        }
+    })
+}
+
+/// The loaded window's motion bars: one request, empty until a range loads.
+fn motion_bars(
+    recording_range: RwSignal<Option<RecordingRange>>,
+) -> LocalResource<Result<Vec<RecordingRange>, String>> {
+    LocalResource::new(move || {
+        let range = recording_range.get();
+        async move {
+            let Some(range) = range else {
+                return Ok(Vec::new());
+            };
+            let camera = bar_camera(range.camera);
+            let motion =
+                crate::api::fetch_camera_motion(&camera, range.start_time, range.end_time).await?;
+            Ok(crate::activity::consolidated_motion_ranges(&motion))
+        }
+    })
+}
 
 /// Renders the recording browser behind the route-level lazy boundary.
 #[component]
@@ -37,14 +84,13 @@ pub(crate) fn RecordingBrowser() -> impl IntoView {
     let recording_camera = RwSignal::new(ALL_CAMERAS.to_owned());
     let calendar_days = recent_calendar_days(21);
     let calendar_after = calendar_days.first().map_or(0.0, |day| day.start_time);
-    let timezone = browser_timezone();
     let start_clock = RwSignal::new("00:00".to_owned());
     let end_clock = RwSignal::new("23:59".to_owned());
     let downloads = StoredValue::new_local(DownloadSelection::default());
     let review_activity = LocalResource::new(move || {
-        let camera = recording_camera.get();
+        let camera = bar_camera(recording_camera.get());
         async move {
-            crate::api::fetch_review_activity(
+            crate::api::fetch_activity_reviews(
                 &camera,
                 calendar_after,
                 js_sys::Date::now() / 1_000.0,
@@ -52,23 +98,17 @@ pub(crate) fn RecordingBrowser() -> impl IntoView {
             .await
         }
     });
-    let recording_days = LocalResource::new(move || {
-        let camera = recording_camera.get();
-        let timezone = timezone.clone();
-        async move { crate::api::fetch_recording_days(&camera, &timezone).await }
-    });
+    let recording_days = recording_days_resource(recording_camera, calendar_days.clone());
+    let window_motion = motion_bars(recording_range);
     let recording_clips = LocalResource::new(move || {
         let range = recording_range.get();
         async move {
-            // "All" mode has no real `all` camera for `/{camera}/recordings`
+            // "All" mode has no real `all` camera for `/recordings?camera=`
             // to answer (F-12 in `.agents/issue-22/RESEARCH-all-cameras-scrubber.md`)
             // -- filtered out here rather than requested and failed, mirroring
             // the no-range-loaded-yet early return below.
             let Some(range) = range.filter(|range| range.camera != ALL_CAMERAS) else {
-                return Ok(RecordingMedia {
-                    clips: Vec::new(),
-                    motion_ranges: Vec::new(),
-                });
+                return Ok(RecordingMedia { clips: Vec::new() });
             };
             crate::api::fetch_recording_segments(&range.camera, range.start_time, range.end_time)
                 .await
@@ -120,6 +160,7 @@ pub(crate) fn RecordingBrowser() -> impl IntoView {
         review_activity,
         recording_days,
         recording_clips,
+        window_motion,
         preview_clips,
         downloads,
     });
@@ -148,9 +189,10 @@ struct RecordingContext {
     calendar_days: Vec<CalendarDay>,
     start_clock: RwSignal<String>,
     end_clock: RwSignal<String>,
-    review_activity: LocalResource<Result<Vec<ReviewSegment>, String>>,
+    review_activity: LocalResource<Result<Vec<ActivityReview>, String>>,
     recording_days: LocalResource<Result<std::collections::BTreeMap<String, bool>, String>>,
     recording_clips: LocalResource<Result<RecordingMedia, String>>,
+    window_motion: LocalResource<Result<Vec<RecordingRange>, String>>,
     preview_clips: LocalResource<Result<Vec<PreviewClip>, String>>,
     downloads: StoredValue<DownloadSelection, LocalStorage>,
 }
@@ -267,7 +309,7 @@ fn RecordingCalendarDays() -> impl IntoView {
             >
                 <span>{day.weekday}</span><strong>{day.day_number}</strong><small>{day.month}</small>
                 <i class=move || context.review_activity.get().and_then(Result::ok)
-                    .and_then(|reviews| day_severity(&reviews, day_start, next_local_day(day_start)))
+                    .and_then(|reviews| review_event_day_severity(&reviews, day_start, next_local_day(day_start)))
                     .map_or("activity-none", severity_class) aria-hidden="true"></i>
             </button> }
         }).collect_view()}
@@ -320,6 +362,7 @@ fn RecordingPlayback() -> impl IntoView {
                         cameras=context.cameras
                         preview_clips=context.preview_clips
                         review_activity=context.review_activity
+                        motion=context.window_motion
                     />
                 }
                 .into_any()
@@ -401,26 +444,28 @@ fn RangePlayback(range: RecordingRange) -> impl IntoView {
             context.recording_clips.get(),
             context.preview_clips.get(),
             context.review_activity.get(),
+            context.window_motion.get(),
         ) {
-            (None, _, _) | (_, None, _) | (_, _, None) => view! { <Status
+            (None, _, _, _) | (_, None, _, _) | (_, _, None, _) | (_, _, _, None) => view! { <Status
                 heading="Loading recordings"
                 detail="Checking retained footage and activity in the selected range."
                 glyph=StatusGlyph::Recording
             /> }.into_any(),
-            (Some(Err(error)), _, _) | (_, Some(Err(error)), _) | (_, _, Some(Err(error))) => {
+            (Some(Err(error)), _, _, _) | (_, Some(Err(error)), _, _)
+            | (_, _, Some(Err(error)), _) | (_, _, _, Some(Err(error))) => {
                 view! { <p class="recording-error" role="alert">{error}</p> }.into_any()
             }
-            (Some(Ok(media)), _, Some(Ok(_))) if media.clips.is_empty() => view! {
+            (Some(Ok(media)), _, _, _) if media.clips.is_empty() => view! {
                 <p class="recording-error" role="alert">
                     "Frigate has no retained recordings for this camera and time range."
                 </p>
             }.into_any(),
-            (Some(Ok(media)), Some(Ok(previews)), Some(Ok(reviews))) => view! {
+            (Some(Ok(media)), Some(Ok(previews)), Some(Ok(reviews)), Some(Ok(motion))) => view! {
                 <RecordingTimeline
                     range_start=range.start_time
                     range_end=range.end_time
                     clips=media.clips
-                    motion_ranges=media.motion_ranges
+                    motion_ranges=motion
                     previews
                     reviews
                 />

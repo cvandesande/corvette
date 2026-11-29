@@ -12,8 +12,8 @@ use crate::calendar::{
     ActivityLegend, CalendarRecordingStatus, calendar_day_label, recording_day_available,
 };
 use crate::local_time::{
-    CalendarDay, CalendarSelection, browser_timezone, local_day_start, next_local_day,
-    recent_calendar_days, select_calendar_range,
+    CalendarDay, CalendarSelection, local_day_start, next_local_day, recent_calendar_days,
+    select_calendar_range,
 };
 use crate::shell::{PageShell, Status, StatusGlyph};
 
@@ -24,10 +24,10 @@ pub(crate) fn EventBrowser() -> impl IntoView {
     let default_day = local_day_start(&js_sys::Date::new_0());
     let calendar_selection = RwSignal::new(None::<CalendarSelection>);
     let activity_filter = RwSignal::new(ActivityFilter::default());
-    let timezone = browser_timezone();
+    let days_for_calendar = calendar_days.clone();
     let recording_days = LocalResource::new(move || {
-        let timezone = timezone.clone();
-        async move { crate::api::fetch_recording_days("all", &timezone).await }
+        let days = days_for_calendar.clone();
+        async move { crate::api::fetch_recording_days(&[], &days).await }
     });
     let calendar_activity = LocalResource::new(move || {
         crate::api::fetch_reviews(calendar_after, js_sys::Date::now() / 1_000.0)

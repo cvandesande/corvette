@@ -1,4 +1,6 @@
 const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
+const { refuseMalformedActivityQuery } = require("./activity_query.cjs");
+const { refuseMalformedRecordingsQuery } = require("./recordings_query.cjs");
 
 // Issue #22 item R2's own Verify step: "All cameras" is now `/recordings`'
 // default camera selection (D-5), and choosing a preset in that mode packs
@@ -24,8 +26,27 @@ const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
 const mockCameraList = (page, cameras) => {
   return Promise.all([
     page.route("**/corvette/api/v1/cameras", (route) => route.fulfill({ json: { cameras } })),
-    page.route("**/api/review?*", (route) => route.fulfill({ json: [] })),
-    page.route("**/api/recordings/summary?*", (route) => route.fulfill({ json: {} })),
+    page.route("**/corvette/api/v1/activity?*", (route) => {
+      if (refuseMalformedActivityQuery(route)) {
+        return;
+      }
+      const params = new URL(route.request().url()).searchParams;
+      return route.fulfill({
+        json: {
+          after: Number(params.get("after")),
+          before: Number(params.get("before")),
+          motion_bucket_seconds: 30,
+          reviews: [],
+          motion: [],
+        },
+      });
+    }),
+    page.route("**/corvette/api/v1/recordings?*", (route) => {
+      if (refuseMalformedRecordingsQuery(route)) {
+        return;
+      }
+      return route.fulfill({ json: { ranges: [] } });
+    }),
     // "All" mode's own combined preview fetch (`camera == "all"`, F-13):
     // every test below that loads a range triggers this regardless of
     // whether it cares about previews, since R3's `AllCamerasPlayback` now
@@ -210,14 +231,13 @@ test("All mode fetches each real camera's own recordings and never a synthetic \
 }) => {
   const recordingsRequests = [];
   page.on("request", (request) => {
-    const { pathname } = new URL(request.url());
-    if (/^\/api\/[^/]+\/recordings$/.test(pathname)) {
-      recordingsRequests.push(pathname);
+    const { pathname, searchParams } = new URL(request.url());
+    if (pathname === "/corvette/api/v1/recordings" && searchParams.get("camera")) {
+      recordingsRequests.push(searchParams.get("camera"));
     }
   });
 
   await mockCameraList(page, nCameras(3));
-  await page.route("**/api/camera-*/recordings?*", (route) => route.fulfill({ json: [] }));
   await page.goto("/recordings");
   await page.getByRole("button", { name: "Last hour" }).click();
   await expect(page.locator(".all-cameras-tile")).toHaveCount(3);
@@ -226,38 +246,32 @@ test("All mode fetches each real camera's own recordings and never a synthetic \
   // its own real camera name (invariant 5) -- this is the item that first
   // makes this request happen at all; R2 only ever asserted its absence.
   await expect.poll(() => recordingsRequests.length).toBe(3);
-  expect(recordingsRequests).not.toContain("/api/all/recordings");
+  expect(recordingsRequests).not.toContain("all");
   // A sorted-array comparison, not `Set` equality: invariant 5 requires each
   // real camera fetched *exactly* once, and a `Set` would silently collapse
   // a duplicate fetch for the same camera into the same membership result.
-  expect(recordingsRequests.slice().sort()).toEqual([
-    "/api/camera-0/recordings",
-    "/api/camera-1/recordings",
-    "/api/camera-2/recordings",
-  ]);
+  expect(recordingsRequests.slice().sort()).toEqual(["camera-0", "camera-1", "camera-2"]);
 });
 
 // Issue #25 item S2 (D-6(a), invariant 6): `RecordingContext.review_activity`
 // (`recordings.rs`) is one already-combined "All" mode resource, forwarded
 // straight through `AllCamerasPlayback`/`AllCamerasGrid` with no
 // transformation and never refetched or merged per camera -- this is the
-// first test that exercises "All" mode's own `/api/review` request count at
-// all, since `review_activity` was never forwarded to "All" mode before this
-// item.
+// first test that exercises "All" mode's own `/activity` reviews request
+// count.
 for (const cameraCount of [1, 3]) {
-  test(`All mode requests /api/review exactly once regardless of camera count (${cameraCount} cameras)`, async ({
+  test(`All mode requests /activity reviews exactly once regardless of camera count (${cameraCount} cameras)`, async ({
     page,
   }) => {
     const reviewRequests = [];
     page.on("request", (request) => {
-      const { pathname } = new URL(request.url());
-      if (pathname === "/api/review") {
+      const { pathname, searchParams } = new URL(request.url());
+      if (pathname === "/corvette/api/v1/activity" && searchParams.get("include") === "reviews") {
         reviewRequests.push(request.url());
       }
     });
 
     await mockCameraList(page, nCameras(cameraCount));
-    await page.route("**/api/camera-*/recordings?*", (route) => route.fulfill({ json: [] }));
     await page.goto("/recordings");
     await page.getByRole("button", { name: "Last hour" }).click();
     await expect(page.locator(".all-cameras-tile")).toHaveCount(cameraCount);
@@ -278,16 +292,18 @@ test("moving the shared scrub updates each tile independently of the others' cli
   // tiles start in R4's own gap state (D-3(d)) before the first scrub below
   // -- neither camera has retained footage in that first sliver of the
   // range.
-  await page.route("**/api/camera-0/recordings?*", (route) =>
+  await page.route("**/corvette/api/v1/recordings?camera=camera-0&*", (route) =>
     route.fulfill({
-      json: [
-        { start_time: now - 3500, end_time: now - 1800, motion: null },
-        { start_time: now - 1700, end_time: now - 100, motion: null },
-      ],
+      json: {
+        ranges: [
+          { camera: "camera-0", start: now - 3500, end: now - 1800 },
+          { camera: "camera-0", start: now - 1700, end: now - 100 },
+        ],
+      },
     }),
   );
-  await page.route("**/api/camera-1/recordings?*", (route) =>
-    route.fulfill({ json: [{ start_time: now - 3500, end_time: now - 100, motion: null }] }),
+  await page.route("**/corvette/api/v1/recordings?camera=camera-1&*", (route) =>
+    route.fulfill({ json: { ranges: [{ camera: "camera-1", start: now - 3500, end: now - 100 }] } }),
   );
 
   await page.goto("/recordings");
@@ -336,11 +352,11 @@ test("the \"not yet settled\" indicator is independent per tile", async ({ page 
   // loaded range's own start) -- its `requested_offset` is exactly `0`,
   // which is also a real, un-stubbed `<video>`'s own default `currentTime`
   // before any media loads.
-  await page.route("**/api/camera-0/recordings?*", (route) =>
-    route.fulfill({ json: [{ start_time: 0, end_time: 9_999_999_999, motion: null }] }),
+  await page.route("**/corvette/api/v1/recordings?camera=camera-0&*", (route) =>
+    route.fulfill({ json: { ranges: [{ camera: "camera-0", start: 0, end: 9_999_999_999 }] } }),
   );
-  await page.route("**/api/camera-1/recordings?*", (route) =>
-    route.fulfill({ json: [{ start_time: 0, end_time: 9_999_999_999, motion: null }] }),
+  await page.route("**/corvette/api/v1/recordings?camera=camera-1&*", (route) =>
+    route.fulfill({ json: { ranges: [{ camera: "camera-1", start: 0, end: 9_999_999_999 }] } }),
   );
 
   await page.goto("/recordings");
@@ -379,9 +395,11 @@ test("a camera with no recordings anywhere in range shows the no-recordings plac
   // 2026-09-06: clips-empty-but-previews-non-empty gets the gap treatment
   // instead, see the dedicated test below). camera-1 has full coverage, as
   // a per-tile control.
-  await page.route("**/api/camera-0/recordings?*", (route) => route.fulfill({ json: [] }));
-  await page.route("**/api/camera-1/recordings?*", (route) =>
-    route.fulfill({ json: [{ start_time: 0, end_time: 9_999_999_999, motion: null }] }),
+  await page.route("**/corvette/api/v1/recordings?camera=camera-0&*", (route) =>
+    route.fulfill({ json: { ranges: [] } }),
+  );
+  await page.route("**/corvette/api/v1/recordings?camera=camera-1&*", (route) =>
+    route.fulfill({ json: { ranges: [{ camera: "camera-1", start: 0, end: 9_999_999_999 }] } }),
   );
 
   await page.goto("/recordings");
@@ -423,18 +441,20 @@ test("a real gap at the scrubbed time shows a dimmed nearest-frame preview with 
   // camera-0 has a real gap between two retained clips at `now - 1800`..
   // `now - 1700`. The loaded range's own start (`now - 3600`, "Last hour")
   // falls before either clip, so the tile starts in the gap state too.
-  await page.route("**/api/camera-0/recordings?*", (route) =>
+  await page.route("**/corvette/api/v1/recordings?camera=camera-0&*", (route) =>
     route.fulfill({
-      json: [
-        { start_time: now - 3500, end_time: now - 1800, motion: null },
-        { start_time: now - 1700, end_time: now - 100, motion: null },
-      ],
+      json: {
+        ranges: [
+          { camera: "camera-0", start: now - 3500, end: now - 1800 },
+          { camera: "camera-0", start: now - 1700, end: now - 100 },
+        ],
+      },
     }),
   );
   // camera-1 fully covers the whole loaded range -- there is no instant this
   // test scrubs to that the union doesn't also cover.
-  await page.route("**/api/camera-1/recordings?*", (route) =>
-    route.fulfill({ json: [{ start_time: now - 3500, end_time: now - 100, motion: null }] }),
+  await page.route("**/corvette/api/v1/recordings?camera=camera-1&*", (route) =>
+    route.fulfill({ json: { ranges: [{ camera: "camera-1", start: now - 3500, end: now - 100 }] } }),
   );
 
   await page.goto("/recordings");
@@ -495,12 +515,14 @@ test("dragging to an instant no camera covers snaps the shared playhead to the n
 }) => {
   const now = Date.now() / 1000;
   await mockCameraList(page, nCameras(1));
-  await page.route("**/api/camera-0/recordings?*", (route) =>
+  await page.route("**/corvette/api/v1/recordings?camera=camera-0&*", (route) =>
     route.fulfill({
-      json: [
-        { start_time: now - 3500, end_time: now - 1800, motion: null },
-        { start_time: now - 1700, end_time: now - 100, motion: null },
-      ],
+      json: {
+        ranges: [
+          { camera: "camera-0", start: now - 3500, end: now - 1800 },
+          { camera: "camera-0", start: now - 1700, end: now - 100 },
+        ],
+      },
     }),
   );
 
@@ -537,7 +559,9 @@ test("a camera with previews but no clips gets the gap treatment, not the no-rec
   // at v0.17.2), so a preview outliving its camera's last recording clip
   // is a routine, expected outcome of a non-`all` retain mode, not an
   // anomaly (R4's targeted fix, resolved 2026-09-06 STOP-AND-ASK gate).
-  await page.route("**/api/camera-0/recordings?*", (route) => route.fulfill({ json: [] }));
+  await page.route("**/corvette/api/v1/recordings?camera=camera-0&*", (route) =>
+    route.fulfill({ json: { ranges: [] } }),
+  );
   await page.route("**/api/preview/all/start/*/end/*", (route) =>
     route.fulfill({
       json: [
@@ -606,20 +630,47 @@ test("the merged track shows availability, motion, and review spans from more th
   // Two well-separated (>1s gap) clips, each with its own motion --
   // `push_contiguous_range`'s own merge-gap tolerance (`MAX_SEGMENT_GAP_SECONDS`)
   // keeps these as two distinct spans rather than folding them into one.
-  await page.route("**/api/camera-0/recordings?*", (route) =>
-    route.fulfill({ json: [{ start_time: now - 3500, end_time: now - 3000, motion: 5 }] }),
+  await page.route("**/corvette/api/v1/recordings?camera=camera-0&*", (route) =>
+    route.fulfill({ json: { ranges: [{ camera: "camera-0", start: now - 3500, end: now - 3000 }] } }),
   );
-  await page.route("**/api/camera-1/recordings?*", (route) =>
-    route.fulfill({ json: [{ start_time: now - 1500, end_time: now - 1000, motion: 5 }] }),
+  await page.route("**/corvette/api/v1/recordings?camera=camera-1&*", (route) =>
+    route.fulfill({ json: { ranges: [{ camera: "camera-1", start: now - 1500, end: now - 1000 }] } }),
   );
-  await page.route("**/api/review?*", (route) =>
-    route.fulfill({
-      json: [
-        { start_time: now - 3200, end_time: now - 3190, severity: "alert", camera: "camera-0" },
-        { start_time: now - 1200, end_time: now - 1190, severity: "detection", camera: "camera-1" },
-      ],
-    }),
-  );
+  await page.route("**/corvette/api/v1/activity?*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const include = params.get("include");
+    const reviews =
+      include === "reviews"
+        ? [
+            {
+              id: 1, camera: "camera-0", severity: "alert",
+              start: now - 3200, end: now - 3190,
+              labels: [], media: { clip: null, snapshot: null },
+            },
+            {
+              id: 2, camera: "camera-1", severity: "detection",
+              start: now - 1200, end: now - 1190,
+              labels: [], media: { clip: null, snapshot: null },
+            },
+          ]
+        : [];
+    const motion =
+      include === "motion"
+        ? [
+            { start: now - 3500, level: 5, cameras: ["camera-0"] },
+            { start: now - 1500, level: 5, cameras: ["camera-1"] },
+          ]
+        : [];
+    return route.fulfill({
+      json: {
+        after: Number(params.get("after")),
+        before: Number(params.get("before")),
+        motion_bucket_seconds: 30,
+        reviews,
+        motion,
+      },
+    });
+  });
 
   await page.goto("/recordings");
   await page.getByRole("button", { name: "Last hour" }).click();
@@ -644,11 +695,11 @@ test("the merged track shows availability, motion, and review spans from more th
 test("no merged availability span exposes which camera contributed to it", async ({ page }) => {
   const now = Date.now() / 1000;
   await mockCameraList(page, nCameras(2));
-  await page.route("**/api/camera-0/recordings?*", (route) =>
-    route.fulfill({ json: [{ start_time: now - 3500, end_time: now - 3000, motion: null }] }),
+  await page.route("**/corvette/api/v1/recordings?camera=camera-0&*", (route) =>
+    route.fulfill({ json: { ranges: [{ camera: "camera-0", start: now - 3500, end: now - 3000 }] } }),
   );
-  await page.route("**/api/camera-1/recordings?*", (route) =>
-    route.fulfill({ json: [{ start_time: now - 1500, end_time: now - 1000, motion: null }] }),
+  await page.route("**/corvette/api/v1/recordings?camera=camera-1&*", (route) =>
+    route.fulfill({ json: { ranges: [{ camera: "camera-1", start: now - 1500, end: now - 1000 }] } }),
   );
 
   await page.goto("/recordings");
@@ -714,17 +765,32 @@ test("a review marker rendered once a camera's own recording_clips resolves empt
   page.on("pageerror", (error) => pageErrors.push(String(error)));
 
   await mockCameraList(page, nCameras(1));
-  await page.route("**/api/camera-0/recordings?*", async (route) => {
+  await page.route("**/corvette/api/v1/recordings?*", async (route) => {
     await new Promise((resolve) => setTimeout(resolve, 300));
-    await route.fulfill({ json: [] });
+    await route.fulfill({ json: { ranges: [] } });
   });
-  await page.route("**/api/review?*", (route) =>
-    route.fulfill({
-      json: [
-        { start_time: now - 1800, end_time: now - 1790, severity: "alert", camera: "camera-0" },
-      ],
-    }),
-  );
+  await page.route("**/corvette/api/v1/activity?*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const reviews =
+      params.get("include") === "reviews"
+        ? [
+            {
+              id: 1, camera: "camera-0", severity: "alert",
+              start: now - 1800, end: now - 1790,
+              labels: [], media: { clip: null, snapshot: null },
+            },
+          ]
+        : [];
+    return route.fulfill({
+      json: {
+        after: Number(params.get("after")),
+        before: Number(params.get("before")),
+        motion_bucket_seconds: 30,
+        reviews,
+        motion: [],
+      },
+    });
+  });
 
   await page.goto("/recordings");
   await page.getByRole("button", { name: "Last hour" }).click();

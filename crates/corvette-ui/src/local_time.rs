@@ -17,10 +17,7 @@ fn format_date_time_parts(day: u32, month: u32, year: u32, hour: u32, minute: u3
     format!("{day} {} {year}, {hour:02}:{minute:02}", month_name(month))
 }
 
-/// Formats a timestamp as a local clock time, to the second.
-///
-/// Seconds are shown because the timeline zooms to a window a minute wide, and
-/// at that depth `HH:MM` labels the whole track identically.
+/// Local clock time, to the second: the timeline zooms below a minute wide.
 pub(crate) fn format_clock_time(unix_seconds: f64) -> String {
     let date = js_sys::Date::new(&JsValue::from_f64(unix_seconds * 1_000.0));
     format!(
@@ -77,10 +74,8 @@ pub(crate) fn select_calendar_range(
 }
 
 pub(crate) fn recent_calendar_days(count: u32) -> Vec<CalendarDay> {
-    // Days are stepped back from local noon, not from the current time: a fixed
-    // 24-hour step crosses two date boundaries on a 23-hour daylight-saving day
-    // and none on a 25-hour one, so the strip loses the short day and repeats the
-    // long one. No transition moves noon far enough to change its calendar date.
+    // Stepped back from local noon, not "now": a 24h step would drop or repeat
+    // a day across a DST change, and no transition moves noon's calendar date.
     const NOON_OFFSET_MILLIS: f64 = 43_200_000.0;
 
     let noon = local_day_start(&js_sys::Date::new_0()).mul_add(1_000.0, NOON_OFFSET_MILLIS);
@@ -111,34 +106,16 @@ pub(crate) fn recent_calendar_days(count: u32) -> Vec<CalendarDay> {
         .collect()
 }
 
-pub(crate) fn browser_timezone() -> String {
-    let formatter =
-        js_sys::Intl::DateTimeFormat::new(&js_sys::Array::new(), &js_sys::Object::new());
-    js_sys::Reflect::get(
-        &formatter.resolved_options(),
-        &JsValue::from_str("timeZone"),
-    )
-    .ok()
-    .and_then(|timezone| timezone.as_string())
-    .unwrap_or_else(|| "UTC".to_owned())
-}
-
 pub(crate) fn local_day_start(date: &js_sys::Date) -> f64 {
     local_time_of_day(date, 0, 0)
 }
 
-/// Returns the Unix seconds of `clock` on `day_start`'s calendar day, or
-/// `None` when `clock` is not an `HH:MM` time.
 pub(crate) fn local_day_time(day_start: f64, clock: &str) -> Option<f64> {
     let (hours, minutes) = parse_clock(clock)?;
     let date = js_sys::Date::new(&JsValue::from_f64(day_start * 1_000.0));
     Some(local_time_of_day(&date, hours, minutes))
 }
 
-/// Parses an `<input type="time">` value into local hours and minutes.
-///
-/// Returns `None` for anything that is not `HH:MM`, which is what the element
-/// reports once the user clears it.
 fn parse_clock(clock: &str) -> Option<(u32, u32)> {
     let (hours, minutes) = clock.split_once(':')?;
     let hours = hours.parse::<u32>().ok().filter(|hours| *hours < 24)?;
@@ -156,16 +133,13 @@ fn local_time_of_day(date: &js_sys::Date, hours: u32, minutes: u32) -> f64 {
         date.get_month() + 1,
         date.get_date(),
     );
-    // A local date built from a Date's own fields always parses; a
-    // spring-forward hour that does not exist is normalized rather than
-    // rejected.
+    // A date rebuilt from a Date's own fields always parses; a spring-forward
+    // hour that does not exist is normalized rather than rejected.
     js_sys::Date::parse(&local) / 1_000.0
 }
 
 pub(crate) fn next_local_day(day_start: f64) -> f64 {
-    // 36 hours: past the longest local day a daylight-saving transition can
-    // produce (25 hours) and short of two days, so the result always lands on
-    // the following calendar date whatever the offset does in between.
+    // +36h: past a 25-hour DST day, short of two days: always the next date.
     const NEXT_DAY_OFFSET_MILLIS: f64 = 129_600_000.0;
 
     let date = js_sys::Date::new(&JsValue::from_f64(
@@ -183,8 +157,6 @@ const fn weekday_name(day: u32) -> &'static str {
         4 => "Thu",
         5 => "Fri",
         6 => "Sat",
-        // ECMA-262 defines getDay as 0-6, so any other value means the
-        // argument did not come from a Date.
         _ => panic!("weekday number out of range 0-6"),
     }
 }
@@ -203,8 +175,6 @@ const fn month_name(month: u32) -> &'static str {
         9 => "Oct",
         10 => "Nov",
         11 => "Dec",
-        // ECMA-262 defines getMonth as 0-11, so any other value means the
-        // argument did not come from a Date.
         _ => panic!("month number out of range 0-11"),
     }
 }

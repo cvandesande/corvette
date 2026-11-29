@@ -1,56 +1,8 @@
-//! The "All cameras" grid on `/recordings`: one tile per camera, packed by
-//! `monitor_layout::pack_tiles` (issue #20's aspect-ratio-aware algorithm,
-//! reused verbatim) and re-packed on resize via a `ResizeObserver` -- D-2(b)
-//! in `.agents/issue-22/DESIGN-all-cameras-scrubber.md`. Unlike `monitor.rs`'s
-//! own wall, this page is ordinary in-flow content, not a fixed kiosk
-//! viewport, so its own container's size can change after mount and the
-//! layout has to follow it.
-//!
-//! Issue #22 item R3 added real playback: one shared `selected_time`/
-//! `uses_preview` pair drives every tile's own, unmodified
-//! `crate::timeline::TimelinePlayer` (D-1(c)) -- N independent per-camera
-//! state machines, never a single shared player, and never a cross-tile
-//! barrier (D-1's rejected option (b)). Each tile owns its own recording
-//! segments fetch and its own "not yet settled" signal.
-//!
-//! Item R4 adds the per-tile no-footage representation D-3(d) chose: a
-//! camera with no retained recordings anywhere in the loaded range gets an
-//! explicit placeholder, and a camera with a real gap at the shared scrub
-//! position (but clips elsewhere in range) gets a dimmed still frame at its
-//! own nearest playable time, labeled with its signed offset from the shared
-//! scrub position. Both are recomputed reactively as `selected_time` moves,
-//! never by snapping the shared signal itself (D-3's rejected option (c)).
-//!
-//! Resolved 2026-09-06 (`.agents/issue-22/PLAN-all-cameras-scrubber.md`'s
-//! STOP-AND-ASK gates, `REVIEW-R4.md`): a camera whose `clips` list is empty
-//! but whose `previews` list is not gets the SAME gap treatment as above --
-//! a dimmed nearest-frame preview and offset label -- rather than the plain
-//! no-recordings placeholder, since Frigate prunes recording segments and
-//! preview intervals independently per `retain.mode`
-//! (`frigate/record/cleanup.py:150-260` at `v0.17.2`) and a preview
-//! outliving its camera's last recording clip is a routine outcome, not an
-//! anomaly. See `AllCameraTileContent`'s own doc comment for the full branch
-//! and `nearest_preview`, this module's previews-only mirror of
-//! `crate::timeline::playable_time`.
-//!
-//! Issue #25 item S2 hoists each tile's own `recording_clips` fetch
-//! (`fetch_recording_segments` reduced through `recording_media`) up into
-//! `AllCamerasGrid`, which now owns one `LocalResource` per camera and passes
-//! each tile its own resource by index -- `AllCameraTile` no longer creates
-//! its own. Once every camera's own resource has resolved, `AllCamerasGrid`
-//! folds every `Ok(media)` through `merge_recording_media` (D-4(a)'s true
-//! interval union for `clips`, D-6(a)'s plain concatenation for
-//! `motion_ranges`) into one shared union track.
-//!
-//! Item S3 renders that union through `crate::timeline::RecordingScrubber`,
-//! as a sibling of this grid's own tiles, once every camera's own resource
-//! *and* `review_activity` (D-6(a)'s already-combined "All" mode reviews
-//! resource, forwarded with no transformation) have both resolved -- a
-//! "Loading recording availability" `Status` renders in its place until
-//! then. Issue #26: `AllCamerasPlayback` gates on the preview resource's
-//! status only, so this grid mounts exactly once.
+//! The "All cameras" grid on `/recordings`: one tile per camera, each with
+//! its own `TimelinePlayer`, driven by shared `selected_time`/`uses_preview`.
 
-use corvette_api::{Camera, PreviewClip, ReviewSegment};
+use crate::api::ActivityReview;
+use corvette_api::{Camera, PreviewClip};
 use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -63,37 +15,16 @@ use crate::monitor_layout::{TileRect, pack_tiles};
 use crate::shell::{Status, StatusGlyph};
 use crate::timeline::{RecordingScrubber, TimelinePlayer, clip_at_time, playable_time};
 
-/// Placeholder camera name for merged availability spans that cannot
-/// honestly name one real camera (D-4(a)'s own named cost, D-5(b)'s "discard
-/// it" resolution) -- the same sentinel `recordings.rs`'s own private
-/// `ALL_CAMERAS` constant uses for "every camera at once" (`recordings.rs`).
-/// Not imported from there: that constant is private to `recordings.rs`, and
-/// G-12 confirms no consumer of a merged clip (`AvailabilitySpans`,
-/// `MotionSpans`, `ReviewMarkers`) ever reads it back, so it is not worth a
-/// visibility change to share one literal.
 const MERGED_CAMERA_PLACEHOLDER: &str = "all";
 
-/// Renders every configured camera for the loaded range
-/// (`start_time`/`end_time`; the range's own `camera` field is always `"all"`
-/// and carries nothing a tile needs), reusing `cameras` and `preview_clips`
-/// (`RecordingBrowser`'s already-fetched resources -- D-5's own cost analysis
-/// for `cameras`, and F-13 for `preview_clips` already answering every
-/// camera at once under `camera == "all"`) rather than fetching either again.
-///
-/// Owns the one `selected_time`/`uses_preview` pair every tile's own
-/// `TimelinePlayer` is driven by -- the "one scrub position driving N tiles"
-/// mechanism D-1(c) describes.
 #[component]
 pub(crate) fn AllCamerasPlayback(
     start_time: f64,
     end_time: f64,
     cameras: LocalResource<Result<Vec<Camera>, String>>,
     preview_clips: LocalResource<Result<Vec<PreviewClip>, String>>,
-    /// `RecordingBrowser`'s already-fetched, already-combined "All" mode
-    /// reviews resource (`recordings.rs`'s `RecordingContext.review_activity`,
-    /// G-6) -- forwarded straight through to `AllCamerasGrid` with no
-    /// transformation (D-6(a)), never re-fetched or merged here.
-    review_activity: LocalResource<Result<Vec<ReviewSegment>, String>>,
+    review_activity: LocalResource<Result<Vec<ActivityReview>, String>>,
+    motion: LocalResource<Result<Vec<RecordingRange>, String>>,
 ) -> impl IntoView {
     let detail = format!(
         "{} – {}",
@@ -102,8 +33,6 @@ pub(crate) fn AllCamerasPlayback(
     );
     let selected_time = RwSignal::new(start_time);
     let uses_preview = RwSignal::new(true);
-    // Gate the grid on the preview resource's status only: a re-resolved
-    // list keeps this memo equal, so per-camera fetches run once (issue #26).
     let preview_status: Memo<Option<Result<(), String>>> =
         Memo::new(move |_| preview_clips.get().map(|result| result.map(|_| ())));
 
@@ -128,25 +57,13 @@ pub(crate) fn AllCamerasPlayback(
                     selected_time
                     uses_preview
                     review_activity
+                    motion
                 />
             }.into_any(),
         }}
     }
 }
 
-/// One tile per camera, packed into `.all-cameras-grid`'s own real pixel box
-/// on mount and again whenever that box resizes (D-2(b)) -- the resize-aware
-/// counterpart to `monitor.rs`'s `MonitorGrid`, which deliberately does not
-/// recompute on resize (that wall targets a fixed-size display loaded once).
-///
-/// Also owns every camera's own `recording_clips` fetch (hoisted here from
-/// `AllCameraTile`, D-3(a)) and folds them, once every one has resolved,
-/// through `merge_recording_media` into the shared union track this
-/// component renders through `crate::timeline::RecordingScrubber` -- no
-/// per-camera resource ever publishes its own resolved result back up
-/// through anything other than this component's own `merged_media` memo,
-/// keeping D-3(a)'s own named virtue (no child-to-parent publish of an
-/// async-resolved result) intact for both the fetches and their merge.
 #[component]
 fn AllCamerasGrid(
     cameras: Vec<Camera>,
@@ -155,11 +72,8 @@ fn AllCamerasGrid(
     end_time: f64,
     selected_time: RwSignal<f64>,
     uses_preview: RwSignal<bool>,
-    /// `RecordingBrowser`'s already-fetched, already-combined "All" mode
-    /// reviews resource (D-6(a), G-6) -- forwarded straight through to
-    /// `RecordingScrubber` with no transformation, never re-fetched or
-    /// merged here.
-    review_activity: LocalResource<Result<Vec<ReviewSegment>, String>>,
+    review_activity: LocalResource<Result<Vec<ActivityReview>, String>>,
+    motion: LocalResource<Result<Vec<RecordingRange>, String>>,
 ) -> impl IntoView {
     let grid_container = NodeRef::<html::Div>::new();
     let camera_dims: Vec<(u32, u32)> = cameras
@@ -167,15 +81,10 @@ fn AllCamerasGrid(
         .map(|camera| (camera.width, camera.height))
         .collect();
     let layout = RwSignal::new(Vec::<TileRect>::new());
-    // Non-`Send`/non-`Sync` browser objects live behind this; `on_cleanup`
-    // still requires a `Send + Sync` closure regardless of target -- see
-    // `monitor.rs`'s own `session` field for the identical rationale.
+    // Non-`Send` browser objects; `on_cleanup` needs a `Send + Sync` closure.
     let resize_watcher = StoredValue::new_local(None::<GridResizeWatcher>);
 
-    // One `LocalResource` per camera, in the same order as `cameras`,
-    // moved here verbatim from `AllCameraTile`'s own former `LocalResource`
-    // (D-3(a)). `AllCameraTile` now takes its own resource as an incoming
-    // prop instead of creating it.
+    // Index-aligned with `cameras`: tiles look their resource up by index.
     let recording_media_resources: Vec<LocalResource<Result<RecordingMedia, String>>> = cameras
         .iter()
         .map(|camera| {
@@ -198,17 +107,8 @@ fn AllCamerasGrid(
         })
         .collect();
 
-    // Waits for every camera's own resource to report `Some(_)` (`Ok` or
-    // `Err` -- an errored camera contributes nothing to the merge, the same
-    // tolerance `AllCameraTileContent`'s own per-tile error branch already
-    // shows) before folding them into one union track, rather than merging
-    // incrementally as each one resolves -- a plain-`Vec` prop change on
-    // `RecordingScrubber` would otherwise re-run its whole component
-    // function and reset its own pinch/zoom state on every straggling
-    // camera's resolution during initial load. Every resource's own `.get()`
-    // is read unconditionally on each run (never short-circuited) so this
-    // memo keeps tracking every one of them as a reactive dependency, even
-    // while some are still `None`.
+    // Merge only once every camera resolves: an incremental merge would
+    // reset the scrubber's pinch/zoom. Every `.get()` runs to keep tracking.
     let merged_media: Memo<Option<RecordingMedia>> = {
         let resources = recording_media_resources.clone();
         Memo::new(move |_| {
@@ -246,19 +146,14 @@ fn AllCamerasGrid(
     });
 
     view! {
-        {move || match (merged_media.get(), review_activity.get()) {
-            (Some(media), Some(reviews)) => view! {
+        {move || match (merged_media.get(), review_activity.get(), motion.get()) {
+            (Some(media), Some(reviews), Some(motion)) => view! {
                 <section class="recording-timeline" aria-label="All-cameras timeline">
                     <RecordingScrubber
                         range_start=start_time
                         range_end=end_time
                         clips=media.clips
-                        motion_ranges=media.motion_ranges
-                        // A failed `review_activity` fetch contributes no
-                        // markers rather than blocking the shared scrubber --
-                        // the same per-resource error tolerance
-                        // `merged_media`'s own fold already applies to an
-                        // errored camera.
+                        motion_ranges=motion.unwrap_or_default()
                         reviews=reviews.unwrap_or_default()
                         active_activity=RwSignal::new(None)
                         selected_time
@@ -294,11 +189,6 @@ fn AllCamerasGrid(
     }
 }
 
-/// Keeps a `ResizeObserver` and its JS-bound callback alive for exactly as
-/// long as `.all-cameras-grid` stays mounted, re-running `pack_tiles`
-/// against the container's own new content box on every observed resize.
-/// `monitor_layout::pack_tiles` itself is untouched -- this only adds a new
-/// caller and a new trigger to re-call it.
 struct GridResizeWatcher {
     observer: ResizeObserver,
     _on_resize: Closure<dyn FnMut(js_sys::Array)>,
@@ -333,9 +223,6 @@ impl GridResizeWatcher {
     }
 }
 
-/// Renders `rect`'s placement as an inline `style` value -- duplicated from
-/// `monitor.rs`'s identical `tile_placement_style` rather than hoisted into
-/// `monitor_layout.rs` itself (plan's own "Implementation-level choices" #4).
 fn tile_placement_style(rect: TileRect) -> String {
     format!(
         "left: {:.4}px; top: {:.4}px; width: {:.4}px; height: {:.4}px",
@@ -343,29 +230,6 @@ fn tile_placement_style(rect: TileRect) -> String {
     )
 }
 
-/// One live tile: renders the existing single-camera `TimelinePlayer`
-/// (`crate::timeline`, unmodified) against `media`, following the shared
-/// `selected_time`/`uses_preview` signals `AllCamerasPlayback` owns -- the
-/// "one scrub position driving N tiles" mechanism D-1(c) describes.
-/// `active_activity` is this tile's own, permanently-`None` signal: "All"
-/// mode never plays a clicked activity through to its end (Implementation-level
-/// choice 2), so nothing here needs it shared across tiles.
-///
-/// `media` is this camera's own `recording_clips` resource, hoisted up into
-/// (and created by) `AllCamerasGrid` (issue #25 S2, D-3(a)) rather than
-/// fetched here -- `/{camera}/recordings` has no bulk form (F-12), so
-/// `AllCamerasGrid` still creates one `LocalResource` per camera, just no
-/// longer inside this component. `previews` is the shared preview resource,
-/// filtered per camera in the content closure (issue #26).
-///
-/// A camera with nothing at all retained in the loaded range, a camera with
-/// previews but no clips, or a real gap at the shared scrub position, gets
-/// R4's own placeholder (`AllCameraTileContent`) instead of `TimelinePlayer`
-/// -- see that component's own doc comment for the full branch and D-3(d)'s
-/// no-footage representation. The "not yet settled" overlay (D-1(c)) only
-/// applies once a `TimelinePlayer` actually renders, so its own signal is
-/// created fresh inside `AllCameraTileContent`'s live branch rather than
-/// here.
 #[component]
 fn AllCameraTile(
     camera: Camera,
@@ -415,8 +279,6 @@ fn AllCameraTile(
                         }
                         .into_any()
                     }
-                    // Media still loading, or previews unresolved or failed --
-                    // the grid-level `Status` already reports preview errors.
                     _ => ().into_any(),
                 }
             }
@@ -424,45 +286,9 @@ fn AllCameraTile(
     }
 }
 
-/// Branches on this camera's own retained clips (and, since 2026-09-06's
-/// resolved STOP-AND-ASK gate, its previews) against the shared scrub
-/// position, per D-3(d):
-///
-/// - `clips` and `previews` both empty (nothing retained for this camera
-///   anywhere in the loaded range): an explicit "no recordings" placeholder.
-/// - `clips` empty but `previews` non-empty: the SAME dimmed-preview +
-///   signed-offset-label treatment as the ordinary gap case below, sourced
-///   from `nearest_preview` (this module's own previews-only mirror of
-///   `playable_time`) instead, since `playable_time` panics via
-///   `.expect(...)` on an empty `clips` slice
-///   (`crate::timeline::playable_time`, unmodified, per this item's Scope
-///   guard). Resolved 2026-09-06
-///   (`.agents/issue-22/PLAN-all-cameras-scrubber.md`'s STOP-AND-ASK gates,
-///   `REVIEW-R4.md`): Frigate prunes recording segments and preview
-///   intervals independently per `retain.mode`
-///   (`frigate/record/cleanup.py:150-260` at `v0.17.2`), so a preview
-///   outliving its camera's last recording clip is a routine outcome of a
-///   non-`all` retain mode, not an anomaly -- there genuinely is a usable
-///   preview frame here, so it is shown rather than hidden behind the plain
-///   no-recordings placeholder.
-/// - `clips` non-empty but a real gap at the shared scrub position
-///   (`clip_at_time` finds nothing, but `clips` is non-empty so
-///   `playable_time` cannot panic): a dimmed still frame at the nearest
-///   playable time (`RecordingRange::poster_url`), labeled with its signed
-///   offset from the shared scrub position.
-/// - otherwise: `TimelinePlayer`, unmodified, exactly as R3 built it, with
-///   its own fresh "not yet settled" signal and overlay.
-///
-/// The clips-based gap/live branch is a `Memo` over `clip_at_time`'s own
-/// boolean result, not a plain reactive closure, so `TimelinePlayer` is
-/// mounted once per live span and is not torn down and rebuilt on every
-/// scrub tick that stays inside the same span -- only `Memo`'s
-/// change-detected transitions between "gap" and "live" remount it. The
-/// previews-only branch has no such transition to guard (it is the only
-/// view this camera ever renders, for its own lifetime, once `clips` is
-/// known empty), so it is a plain reactive closure. Both gap-style
-/// branches' offset labels still update on every tick while showing, since
-/// they read `selected_time` directly.
+/// Gap/live switch: no clips -> placeholder or nearest preview (previews are
+/// pruned independently of clips, so they outlive them); gap inside clips ->
+/// nearest poster. The `Memo` keeps a mounted player alive across ticks.
 #[component]
 fn AllCameraTileContent(
     media: RecordingMedia,
@@ -486,22 +312,12 @@ fn AllCameraTileContent(
                 let Some((preview, nearest_time)) =
                     nearest_preview(&previews, selected_time.get())
                 else {
-                    // Structurally unreachable: this branch only renders
-                    // when `previews` is confirmed non-empty above.
+                    // Unreachable: renders only with non-empty previews.
                     return ().into_any();
                 };
                 let offset_seconds = nearest_time - selected_time.get();
-                // Requests the actual low-res preview video Frigate already
-                // retained, paused at the nearest playable instant via the
-                // standard Media Fragments URI temporal dimension
-                // (https://www.w3.org/TR/media-frags/#naming-time) -- the
-                // same "encode the moment in the URL" idiom
-                // `RecordingRange::poster_url`/`clip_url` already use, with
-                // no new JS seek wiring. Frigate's own recordings-snapshot
-                // endpoint (`GET /{camera}/recordings/{frame_time}/
-                // snapshot.{format}`, v0.17.2) cannot be reused here: it
-                // looks up its frame in the `Recordings` table and 404s
-                // when this camera has no retained recording clip at all.
+                // Pause the preview at the nearest instant via a Media
+                // Fragments URI (#t=); snapshot lookup needs a clip we lack.
                 let offset_in_preview = (nearest_time - preview.start).max(0.0);
                 let video_src = format!("{}#t={offset_in_preview:.3}", preview.src);
                 view! {
@@ -572,36 +388,14 @@ fn AllCameraTileContent(
     .into_any()
 }
 
-/// Renders a signed, whole-second offset from the shared scrub position to a
-/// gapped tile's own nearest playable frame, e.g. `"+12s"` when the nearest
-/// footage is later than the scrub position, `"-8s"` when it is earlier.
 fn format_gap_offset(offset_seconds: f64) -> String {
     format!("{offset_seconds:+.0}s")
 }
 
-/// A preview's own `end` is exclusive (mirrors `playback_source`'s own
-/// preview match, `crate::timeline`'s `preview.start <= time && time <
-/// preview.end`), so the nearest-preview computation below stays this far
-/// short of it -- the previews-only counterpart of `crate::timeline`'s own
-/// `CLIP_END_MARGIN_SECONDS`. Not reused directly: that constant is private
-/// to `timeline.rs`, and this item's Scope guard forbids editing that module.
+/// A preview's `end` is exclusive when playing, so stay this far short of it.
 const PREVIEW_END_MARGIN_SECONDS: f64 = 1.0;
 
-/// Mirrors `crate::timeline::playable_time`'s own logic and shape
-/// (unmodified, per this item's Scope guard), but reasons over
-/// `&[PreviewClip]` instead of `&[RecordingClip]` -- there is no
-/// previews-vs-clips adapter in `timeline.rs`, and `playable_time` itself
-/// panics via `.expect(...)` on an empty `clips` slice, so it cannot be
-/// called for a camera whose `clips` list is empty. Callers only invoke this
-/// once `previews` is confirmed non-empty (`AllCameraTileContent`'s own
-/// guard); `None` here would only mean `previews` was itself empty.
-///
-/// Returns the nearest preview that covers, or is closest to, `requested_time`,
-/// paired with the playable instant within it -- the exact `requested_time`
-/// itself when some preview already covers it, otherwise the closest instant
-/// clamped inside a preview's own `start..end - PREVIEW_END_MARGIN_SECONDS`
-/// span, same tie-breaking as `playable_time` (`total_cmp` on absolute
-/// distance).
+/// Previews-only stand-in for `playable_time`, which panics on empty clips.
 fn nearest_preview(previews: &[PreviewClip], requested_time: f64) -> Option<(PreviewClip, f64)> {
     if let Some(preview) = previews
         .iter()

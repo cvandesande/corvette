@@ -1,7 +1,6 @@
 //! Retained recording ranges, the media URLs addressing them, and range presets.
 
-use corvette_api::RecordingSegment;
-
+use crate::api::RecordedRange;
 use crate::local_time::{local_day_start, recent_calendar_days};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -19,7 +18,6 @@ pub(crate) struct RecordingClip {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RecordingMedia {
     pub(crate) clips: Vec<RecordingClip>,
-    pub(crate) motion_ranges: Vec<RecordingRange>,
 }
 
 impl RecordingRange {
@@ -38,35 +36,20 @@ impl RecordingRange {
     }
 }
 
-/// Maximum gap, in seconds, between two otherwise-adjacent segments (or
-/// per-camera merged spans, see `merge_recording_media`) that
-/// `push_contiguous_range` still folds into one contiguous span rather than
-/// starting a new one.
+/// Gap tolerance, in seconds, for stitching adjacent segments into one span.
 const MAX_SEGMENT_GAP_SECONDS: f64 = 1.0;
 
 pub(crate) fn recording_media(
     selection: &RecordingRange,
-    mut segments: Vec<RecordingSegment>,
+    mut ranges: Vec<RecordedRange>,
 ) -> RecordingMedia {
-    segments.sort_by(|left, right| left.start_time.total_cmp(&right.start_time));
+    ranges.sort_by(|left, right| left.start.total_cmp(&right.start));
     let mut clip_ranges = Vec::<RecordingRange>::new();
-    let mut motion_ranges = Vec::<RecordingRange>::new();
-    for segment in segments {
-        let start_time = segment.start_time.max(selection.start_time);
-        let end_time = segment.end_time.min(selection.end_time);
-        let has_motion = segment.motion.is_some_and(|motion| motion > 0.0);
+    for range in ranges {
+        let start_time = range.start.max(selection.start_time);
+        let end_time = range.end.min(selection.end_time);
         if start_time >= end_time {
             continue;
-        }
-
-        if has_motion {
-            push_contiguous_range(
-                &mut motion_ranges,
-                &selection.camera,
-                start_time,
-                end_time,
-                MAX_SEGMENT_GAP_SECONDS,
-            );
         }
         push_contiguous_range(
             &mut clip_ranges,
@@ -81,39 +64,20 @@ pub(crate) fn recording_media(
         .map(|range| RecordingClip { range })
         .collect::<Vec<_>>();
     clips.reverse();
-    RecordingMedia {
-        clips,
-        motion_ranges,
-    }
+    RecordingMedia { clips }
 }
 
-/// Merges every camera's own `RecordingMedia` (as `AllCamerasGrid`'s hoisted
-/// per-camera fetches resolve them) into one union track for the shared
-/// scrubber (D-4(a), D-6(a)). `clips`: concatenate every camera's own clips
-/// (each individually newest-first, per `recording_media`'s own
-/// `clips.reverse()` above -- no camera's own list arrives pre-sorted
-/// ascending, at any camera count), sort ascending by `range.start_time`,
-/// fold through the same `push_contiguous_range` `recording_media` itself
-/// uses, then reverse back to the newest-first convention every existing
-/// caller expects. `motion_ranges`: plain concatenation, no sort, no fold --
-/// order does not matter to `MotionSpans`' own independent-per-range
-/// rendering (D-6(a)).
-///
-/// `camera` is the merged spans' own placeholder `RecordingRange.camera`
-/// value: a union interval cannot honestly name one camera
-/// (`RecordingClip`/`RecordingRange` gain no attribution field, D-5(b)), and
-/// `AvailabilitySpans`/`MotionSpans`/`ReviewMarkers` never read a merged
-/// clip's own `camera` field (G-12), so any placeholder is structurally
-/// unread by anything this merge feeds.
+/// Merges every camera's `RecordingMedia` into one union track for the shared
+/// scrubber. Inputs are newest-first, so sort ascending before the fold and
+/// reverse back to newest-first. `camera` is a placeholder label: a union span
+/// cannot name one camera and consumers of merged clips never read it.
 pub(crate) fn merge_recording_media(
     camera: &str,
     per_camera: Vec<RecordingMedia>,
 ) -> RecordingMedia {
     let mut clip_ranges = Vec::<RecordingRange>::new();
-    let mut motion_ranges = Vec::<RecordingRange>::new();
     for media in per_camera {
         clip_ranges.extend(media.clips.into_iter().map(|clip| clip.range));
-        motion_ranges.extend(media.motion_ranges);
     }
     clip_ranges.sort_by(|left, right| left.start_time.total_cmp(&right.start_time));
 
@@ -133,10 +97,7 @@ pub(crate) fn merge_recording_media(
         .collect::<Vec<_>>();
     clips.reverse();
 
-    RecordingMedia {
-        clips,
-        motion_ranges,
-    }
+    RecordingMedia { clips }
 }
 
 fn push_contiguous_range(
@@ -216,25 +177,25 @@ mod tests {
             end_time: 200.0,
         };
         let segments = vec![
-            RecordingSegment {
-                start_time: 150.0,
-                end_time: 160.0,
-                motion: Some(0.0),
+            RecordedRange {
+                camera: "front".to_owned(),
+                start: 150.0,
+                end: 160.0,
             },
-            RecordingSegment {
-                start_time: 90.0,
-                end_time: 110.0,
-                motion: Some(2.0),
+            RecordedRange {
+                camera: "front".to_owned(),
+                start: 90.0,
+                end: 110.0,
             },
-            RecordingSegment {
-                start_time: 160.5,
-                end_time: 170.0,
-                motion: Some(3.0),
+            RecordedRange {
+                camera: "front".to_owned(),
+                start: 160.5,
+                end: 170.0,
             },
-            RecordingSegment {
-                start_time: 205.0,
-                end_time: 215.0,
-                motion: None,
+            RecordedRange {
+                camera: "front".to_owned(),
+                start: 205.0,
+                end: 215.0,
             },
         ];
 
@@ -257,18 +218,6 @@ mod tests {
                         },
                     },
                 ],
-                motion_ranges: vec![
-                    RecordingRange {
-                        camera: "front".to_owned(),
-                        start_time: 100.0,
-                        end_time: 110.0,
-                    },
-                    RecordingRange {
-                        camera: "front".to_owned(),
-                        start_time: 160.5,
-                        end_time: 170.0,
-                    },
-                ],
             }
         );
     }
@@ -283,11 +232,6 @@ mod tests {
                     end_time: 160.0,
                 },
             }],
-            motion_ranges: vec![RecordingRange {
-                camera: "camera-a".to_owned(),
-                start_time: 100.0,
-                end_time: 110.0,
-            }],
         };
         let camera_b = RecordingMedia {
             clips: vec![RecordingClip {
@@ -296,11 +240,6 @@ mod tests {
                     start_time: 150.0,
                     end_time: 200.0,
                 },
-            }],
-            motion_ranges: vec![RecordingRange {
-                camera: "camera-b".to_owned(),
-                start_time: 180.0,
-                end_time: 190.0,
             }],
         };
 
@@ -314,37 +253,14 @@ mod tests {
                         end_time: 200.0,
                     },
                 }],
-                // Plain concatenation (D-6(a)): each entry keeps its own
-                // camera and neither sort nor fold touches motion_ranges.
-                motion_ranges: vec![
-                    RecordingRange {
-                        camera: "camera-a".to_owned(),
-                        start_time: 100.0,
-                        end_time: 110.0,
-                    },
-                    RecordingRange {
-                        camera: "camera-b".to_owned(),
-                        start_time: 180.0,
-                        end_time: 190.0,
-                    },
-                ],
             }
         );
     }
 
-    /// Regression test for D-4(a)'s own named risk: `recording_media` always
-    /// returns `clips` newest-first (never pre-sorted ascending), so a merge
-    /// across cameras must re-sort ascending before folding, not just
-    /// concatenate each camera's own newest-first list as-is. Here
-    /// `camera-a`'s own two clips are unrelated (a >100s gap apart) and
-    /// `camera-b`'s single clip bridges both of them; only sorting ascending
-    /// before the fold produces the one fully-merged span this test expects.
     #[test]
     fn merge_recording_media_sorts_ascending_before_folding_newest_first_per_camera_lists() {
         let camera_a = RecordingMedia {
-            // Newest-first, exactly as `recording_media` itself returns:
-            // chronologically this camera's own clips are 100-150 then
-            // 260-300, listed here in reverse.
+            // Newest-first, as `recording_media` returns.
             clips: vec![
                 RecordingClip {
                     range: RecordingRange {
@@ -361,10 +277,8 @@ mod tests {
                     },
                 },
             ],
-            motion_ranges: Vec::new(),
         };
         let camera_b = RecordingMedia {
-            // Bridges the gap between camera-a's two spans.
             clips: vec![RecordingClip {
                 range: RecordingRange {
                     camera: "camera-b".to_owned(),
@@ -372,7 +286,6 @@ mod tests {
                     end_time: 261.0,
                 },
             }],
-            motion_ranges: Vec::new(),
         };
 
         assert_eq!(
@@ -385,7 +298,6 @@ mod tests {
                         end_time: 300.0,
                     },
                 }],
-                motion_ranges: Vec::new(),
             }
         );
     }

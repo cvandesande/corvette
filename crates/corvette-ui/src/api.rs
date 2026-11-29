@@ -4,9 +4,11 @@
 #![allow(clippy::future_not_send)]
 
 use crate::activity::MotionWindow;
+use crate::calendar::recording_day_flags;
+use crate::local_time::{CalendarDay, next_local_day};
 use corvette_api::{
     Camera, CameraEntry, CameraList, CameraStatus, CameraStatusList, ClipLinkAnswer, MediaLink,
-    PreviewClip, RecordingSegment, ReviewSegment, ReviewSeverity,
+    PreviewClip, ReviewSeverity,
 };
 use gloo_net::http::{Request, RequestBuilder};
 use serde::Deserialize;
@@ -19,9 +21,7 @@ const CAMERA_STATUS_PATH: &str = "/corvette/api/v1/cameras/status";
 const ACTIVITY_PATH: &str = "/corvette/api/v1/activity";
 const CLIP_LINK_PATH: &str = "/corvette/api/v1/clip-link";
 const EVENTS_PATH: &str = "/corvette/api/v1/events";
-const REVIEW_PATH: &str = "/api/review";
-const RECORDING_SUMMARY_PATH: &str = "/api/recordings/summary";
-const REVIEW_LIMIT: u32 = 1_000;
+const RECORDINGS_PATH: &str = "/corvette/api/v1/recordings";
 
 // One request's bare path and its query pairs, kept apart: the request builder appends `&`
 // to a url that already has a query, and these routes answer 400 for that empty segment.
@@ -81,6 +81,19 @@ pub(crate) struct EventReviewList {
 pub(crate) struct ActivityAnswer {
     pub reviews: Vec<ActivityReview>,
     pub motion: Vec<ActivityMotion>,
+}
+
+/// One merged recorded range of `GET /corvette/api/v1/recordings`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct RecordedRange {
+    pub camera: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RecordedRanges {
+    ranges: Vec<RecordedRange>,
 }
 
 // The request builder exposes no URL; callers pass the path separately.
@@ -214,27 +227,23 @@ fn events_request(after: f64, before: f64) -> RequestQuery {
     (EVENTS_PATH.to_string(), params)
 }
 
-fn review_request(camera: &str, after: f64, before: f64) -> RequestQuery {
-    let params = vec![
-        ("cameras", camera.to_string()),
-        ("after", after.to_string()),
-        ("before", before.to_string()),
-        ("limit", REVIEW_LIMIT.to_string()),
-    ];
-    (REVIEW_PATH.to_string(), params)
+fn recordings_calendar_requests(cameras: &[String], start: f64, end: f64) -> Vec<RequestQuery> {
+    let mut params = Vec::new();
+    if !cameras.is_empty() {
+        params.push(("cameras", cameras.join(",")));
+    }
+    params.push(("start", start.to_string()));
+    params.push(("end", end.to_string()));
+    vec![(RECORDINGS_PATH.to_string(), params)]
 }
 
-fn recording_days_request(camera: &str, timezone: &str) -> RequestQuery {
+fn recordings_camera_request(camera: &str, start: f64, end: f64) -> RequestQuery {
     let params = vec![
-        ("cameras", camera.to_string()),
-        ("timezone", timezone.to_string()),
+        ("camera", camera.to_string()),
+        ("start", start.to_string()),
+        ("end", end.to_string()),
     ];
-    (RECORDING_SUMMARY_PATH.to_string(), params)
-}
-
-fn recording_segments_request(camera: &str, after: f64, before: f64) -> RequestQuery {
-    let params = vec![("after", after.to_string()), ("before", before.to_string())];
-    (format!("/api/{camera}/recordings"), params)
+    (RECORDINGS_PATH.to_string(), params)
 }
 
 pub(super) async fn fetch_reviews(after: f64, before: f64) -> Result<Vec<ActivityReview>, String> {
@@ -252,31 +261,34 @@ pub(super) async fn fetch_motion_activity(
     Ok(answer.motion)
 }
 
-pub(super) async fn fetch_review_activity(
-    camera: &str,
-    after: f64,
-    before: f64,
-) -> Result<Vec<ReviewSegment>, String> {
-    if camera.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let (request, path) = get_with_query(review_request(camera, after, before));
-    fetch_json(request, &path).await
-}
-
 pub(super) async fn fetch_activity_reviews(
     camera: &str,
     after: f64,
     before: f64,
 ) -> Result<Vec<ActivityReview>, String> {
-    if camera.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let (request, path) = get_with_query(activity_camera_request(camera, after, before, "reviews"));
+    let query = if camera.is_empty() {
+        activity_request(after, before, "reviews")
+    } else {
+        activity_camera_request(camera, after, before, "reviews")
+    };
+    let (request, path) = get_with_query(query);
     let answer: ActivityAnswer = fetch_json(request, &path).await?;
     Ok(answer.reviews)
+}
+
+pub(crate) async fn fetch_camera_motion(
+    camera: &str,
+    after: f64,
+    before: f64,
+) -> Result<Vec<ActivityMotion>, String> {
+    let query = if camera.is_empty() {
+        activity_request(after, before, "motion")
+    } else {
+        activity_camera_request(camera, after, before, "motion")
+    };
+    let (request, path) = get_with_query(query);
+    let answer: ActivityAnswer = fetch_json(request, &path).await?;
+    Ok(answer.motion)
 }
 
 pub(super) async fn fetch_clip_link(
@@ -332,26 +344,42 @@ pub(crate) async fn fetch_motion_thumbs(
     stills
 }
 
-pub(super) async fn fetch_recording_days(
-    camera: &str,
-    timezone: &str,
+pub(crate) async fn fetch_recording_days(
+    cameras: &[String],
+    days: &[CalendarDay],
 ) -> Result<BTreeMap<String, bool>, String> {
-    if camera.is_empty() {
+    let (Some(first), Some(last)) = (days.first(), days.last()) else {
         return Ok(BTreeMap::new());
+    };
+    let start = first.start_time;
+    let end = next_local_day(last.start_time);
+    let mut ranges = Vec::new();
+    for query in recordings_calendar_requests(cameras, start, end) {
+        let (request, path) = get_with_query(query);
+        let answer: RecordedRanges = fetch_json(request, &path).await?;
+        ranges.extend(answer.ranges);
     }
-
-    let (request, path) = get_with_query(recording_days_request(camera, timezone));
-    fetch_json(request, &path).await
+    let bounds = days
+        .iter()
+        .map(|day| {
+            (
+                day.date_key.clone(),
+                day.start_time,
+                next_local_day(day.start_time),
+            )
+        })
+        .collect::<Vec<_>>();
+    Ok(recording_day_flags(&ranges, &bounds))
 }
 
 pub(super) async fn fetch_recording_segments(
     camera: &str,
-    after: f64,
-    before: f64,
-) -> Result<Vec<RecordingSegment>, String> {
-    let camera = format!("{}", js_sys::encode_uri_component(camera));
-    let (request, path) = get_with_query(recording_segments_request(&camera, after, before));
-    fetch_json(request, &path).await
+    start: f64,
+    end: f64,
+) -> Result<Vec<RecordedRange>, String> {
+    let (request, path) = get_with_query(recordings_camera_request(camera, start, end));
+    let answer: RecordedRanges = fetch_json(request, &path).await?;
+    Ok(answer.ranges)
 }
 
 pub(super) async fn fetch_preview_clips(
@@ -369,9 +397,10 @@ pub(super) async fn fetch_preview_clips(
 #[cfg(test)]
 mod tests {
     use super::{
-        EVENTS_WINDOW_SECONDS, EventReview, EventReviewList, RequestQuery, activity_camera_request,
-        activity_request, clip_link_request, event_detail_path, events_request, recent_reviews,
-        recording_days_request, recording_segments_request, review_request, review_title,
+        EVENTS_WINDOW_SECONDS, EventReview, EventReviewList, RecordedRange, RecordedRanges,
+        RequestQuery, activity_camera_request, activity_request, clip_link_request,
+        event_detail_path, events_request, recent_reviews, recordings_calendar_requests,
+        recordings_camera_request, review_title,
     };
     use crate::api::ActivityReviewMedia;
     use corvette_api::{MediaLink, ReviewSeverity};
@@ -385,15 +414,19 @@ mod tests {
 
     #[test]
     fn no_request_url_has_an_empty_query_segment() {
-        let requests = [
+        let mut requests = vec![
             activity_request(1000.0, 2000.0, "reviews"),
             activity_camera_request("front yard", 1000.0, 2000.0, "reviews"),
             clip_link_request("front yard", 100.0, 130.0, 360),
             events_request(1000.0, 87400.0),
-            review_request("front", 1000.0, 2000.0),
-            recording_days_request("front", "Europe/Brussels"),
-            recording_segments_request("front%20yard", 1000.0, 2000.0),
+            recordings_camera_request("front", 1000.0, 2000.0),
         ];
+        requests.extend(recordings_calendar_requests(
+            &["front".to_owned(), "back".to_owned()],
+            1000.0,
+            2000.0,
+        ));
+        requests.extend(recordings_calendar_requests(&[], 1000.0, 2000.0));
         for query in requests {
             let url = issued(&query);
             assert!(!query.0.contains('?'), "query left in the path: {url}");
@@ -441,6 +474,54 @@ mod tests {
     #[test]
     fn event_detail_path_addresses_one_review_with_no_query() {
         assert_eq!(event_detail_path(42), "/corvette/api/v1/events/42");
+    }
+
+    #[test]
+    fn calendar_recordings_window_is_one_request_for_the_whole_camera_set() {
+        let cameras = ["front".to_owned(), "back".to_owned(), "yard".to_owned()];
+        let requests = recordings_calendar_requests(&cameras, 1_000.0, 1_815_400.0);
+        assert_eq!(requests.len(), 1, "one request per window and camera set");
+        assert_eq!(
+            issued(&requests[0]),
+            "/corvette/api/v1/recordings?cameras=front,back,yard&start=1000&end=1815400"
+        );
+    }
+
+    #[test]
+    fn calendar_recordings_without_cameras_omits_the_parameter() {
+        assert_eq!(
+            issued(&recordings_calendar_requests(&[], 1_000.0, 2_000.0)[0]),
+            "/corvette/api/v1/recordings?start=1000&end=2000"
+        );
+    }
+
+    #[test]
+    fn player_recordings_request_names_one_camera() {
+        assert_eq!(
+            issued(&recordings_camera_request("front", 1_000.0, 2_000.0)),
+            "/corvette/api/v1/recordings?camera=front&start=1000&end=2000"
+        );
+    }
+
+    #[test]
+    fn recorded_ranges_decode_the_contract_body() {
+        let answer: RecordedRanges = serde_json::from_str(
+            r#"{"ranges":[{"camera":"front","start":1700000000.25,"end":1700000060.0},
+                          {"camera":"back","start":1700000030.0,"end":1700000120.5}]}"#,
+        )
+        .expect("contract body decodes");
+        assert_eq!(answer.ranges.len(), 2);
+        assert_eq!(answer.ranges[0].camera, "front");
+        assert!((answer.ranges[0].start - 1_700_000_000.25).abs() < f64::EPSILON);
+        assert!((answer.ranges[0].end - 1_700_000_060.0).abs() < f64::EPSILON);
+        assert_eq!(
+            answer.ranges[1],
+            RecordedRange {
+                camera: "back".to_owned(),
+                start: 1_700_000_030.0,
+                end: 1_700_000_120.5,
+            }
+        );
     }
 
     #[test]

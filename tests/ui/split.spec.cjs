@@ -1,24 +1,28 @@
 const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
 const { refuseMalformedActivityQuery } = require("./activity_query.cjs");
 const { refuseMalformedEventsQuery } = require("./events_query.cjs");
+const { refuseMalformedRecordingsQuery } = require("./recordings_query.cjs");
 
 const isRecordingPayload = (request) =>
   new URL(request.url()).pathname.includes("split___recordings_route_view_");
 
-// Keyed on the browser's local calendar date, matching the time zone the UI
-// requests recording days in (issue #27).
-const recentRecordingDays = (count) =>
-  Object.fromEntries(
-    Array.from({ length: count }, (_, offset) => {
-      const date = new Date();
-      date.setDate(date.getDate() - offset);
-      const pad = (part) => String(part).padStart(2, "0");
-      return [
-        `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
-        true,
-      ];
-    }),
-  );
+// Calendar availability as recorded ranges: one recorded minute at each of the
+// last `count` local noons, which overlaps its local day even on a
+// daylight-saving shift.
+const recentRecordingRanges = (count) =>
+  Array.from({ length: count }, (_, offset) => {
+    const noon = new Date();
+    noon.setHours(12, 0, 0, 0);
+    noon.setDate(noon.getDate() - offset);
+    const start = noon.getTime() / 1000;
+    return { camera: "front", start, end: start + 60 };
+  });
+
+const rangesForDates = (dates) =>
+  dates.map((date) => {
+    const start = Date.parse(`${date}T12:00:00`) / 1000;
+    return { camera: "front", start, end: start + 60 };
+  });
 
 // Civil-date arithmetic, done in UTC where no daylight-saving shift can occur.
 const consecutiveDates = (lastDate, count) =>
@@ -52,9 +56,12 @@ test.describe("daylight-saving date conversion", () => {
     test(`event calendar covers every local date across a ${day}`, async ({ page }) => {
       const dates = consecutiveDates(lastDate, 21);
       await page.clock.setFixedTime(new Date(now));
-      await page.route("**/api/recordings/summary?*", (route) =>
-        route.fulfill({ json: Object.fromEntries(dates.map((date) => [date, true])) }),
-      );
+      await page.route("**/corvette/api/v1/recordings?*", (route) => {
+        if (refuseMalformedRecordingsQuery(route)) {
+          return;
+        }
+        return route.fulfill({ json: { ranges: rangesForDates(dates) } });
+      });
       await page.route("**/corvette/api/v1/activity?*", (route) =>
         route.fulfill({
           json: { after: 0, before: 0, motion_bucket_seconds: 30, reviews: [], motion: [] },
@@ -91,13 +98,12 @@ test.describe("single-day request bounds", () => {
     };
 
     await page.clock.setFixedTime(new Date("2026-08-03T12:00:00-04:00"));
-    await page.route("**/api/recordings/summary?*", (route) =>
-      route.fulfill({
-        json: Object.fromEntries(
-          consecutiveDates("2026-08-03", 21).map((date) => [date, true]),
-        ),
-      }),
-    );
+    await page.route("**/corvette/api/v1/recordings?*", (route) => {
+      if (refuseMalformedRecordingsQuery(route)) {
+        return;
+      }
+      return route.fulfill({ json: { ranges: rangesForDates(consecutiveDates("2026-08-03", 21)) } });
+    });
     await page.route("**/corvette/api/v1/activity?*", (route) => {
       const params = new URL(route.request().url()).searchParams;
       const bounds = [Number(params.get("after")), Number(params.get("before"))];
@@ -187,25 +193,56 @@ test.describe("recording timeline", () => {
       }
       return route.fulfill({ json: { reviews: [] } });
     });
-    await page.route("**/api/review?*", (route) =>
-      route.fulfill({
-        json: [
-          { start_time: now - 1800, end_time: now - 1800, severity: "detection", camera: "front" },
-          { start_time: now - 200, end_time: now - 190, severity: "alert", camera: "front" },
-        ],
-      }),
-    );
-    await page.route("**/api/recordings/summary?*", (route) =>
-      route.fulfill({ json: recentRecordingDays(21) }),
-    );
-    await page.route("**/api/front/recordings?*", (route) =>
-      route.fulfill({
-        json: [
-          { start_time: now - 510, end_time: now - 480, motion: 1 },
-          { start_time: now - 210, end_time: now - 180, motion: null },
-        ],
-      }),
-    );
+    await page.route("**/corvette/api/v1/activity?*", (route) => {
+      if (refuseMalformedActivityQuery(route)) {
+        return;
+      }
+      const params = new URL(route.request().url()).searchParams;
+      const answer = (reviews, motion) => ({
+        after: Number(params.get("after")),
+        before: Number(params.get("before")),
+        motion_bucket_seconds: 30,
+        reviews,
+        motion,
+      });
+      if (params.get("include") === "motion") {
+        return route.fulfill({
+          json: answer([], [{ start: now - 510, level: 5, cameras: ["front"] }]),
+        });
+      }
+      return route.fulfill({
+        json: answer(
+          [
+            {
+              id: 1, camera: "front", severity: "detection",
+              start: now - 1800, end: now - 1800,
+              labels: ["car"], media: { clip: null, snapshot: null },
+            },
+            {
+              id: 2, camera: "front", severity: "alert",
+              start: now - 200, end: now - 190,
+              labels: ["person"], media: { clip: null, snapshot: null },
+            },
+          ],
+          [],
+        ),
+      });
+    });
+    await page.route("**/corvette/api/v1/recordings?*", (route) => {
+      if (refuseMalformedRecordingsQuery(route)) {
+        return;
+      }
+      const params = new URL(route.request().url()).searchParams;
+      // The player asks for its camera's ranges; the calendar asks for the
+      // whole camera set and needs every recent day covered.
+      const ranges = params.get("camera")
+        ? [
+            { camera: "front", start: now - 510, end: now - 480 },
+            { camera: "front", start: now - 210, end: now - 180 },
+          ]
+        : recentRecordingRanges(21);
+      return route.fulfill({ json: { ranges } });
+    });
     await page.route("**/api/preview/front/start/*/end/*", (route) =>
       route.fulfill({
         json: [
@@ -702,29 +739,37 @@ test("event cards show the issued still, and no picture when the review has none
       return;
     }
     const params = new URL(route.request().url()).searchParams;
+    const onlyMotion = params.get("include") === "motion";
     const before = Number(params.get("before"));
     const kept = { start: before - 60, end: before - 50 };
-    snapshotUrl =
+    const snapshot =
       `/corvette/api/v1/media/front/start/${kept.start}/end/${kept.end}/still.jpg?height=360`;
-    const review = (id, severity, offset, labels, snapshot) => ({
+    // The review bar and the motion bar ask separately, and their windows
+    // differ by milliseconds; only the review answer carries the still.
+    if (!onlyMotion) {
+      snapshotUrl = snapshot;
+    }
+    const review = (id, severity, offset, labels, snap) => ({
       id,
       camera: "front",
       severity,
       start: before - offset,
       end: before - offset + 10,
       labels,
-      media: { clip: null, snapshot: snapshot === null ? null : { url: snapshot } },
+      media: { clip: null, snapshot: snap === null ? null : { url: snap } },
     });
     return route.fulfill({
       json: {
         after: Number(params.get("after")),
         before,
         motion_bucket_seconds: 30,
-        reviews: [
-          review(7, "alert", 60, ["person"], snapshotUrl),
-          review(8, "alert", 120, ["car"], null),
-          review(9, "detection", 180, [], null),
-        ],
+        reviews: onlyMotion
+          ? []
+          : [
+              review(7, "alert", 60, ["person"], snapshot),
+              review(8, "alert", 120, ["car"], null),
+              review(9, "detection", 180, [], null),
+            ],
         motion: [],
       },
     });
@@ -828,9 +873,12 @@ test("events route browses a selected day and filters severity", async ({ page }
     media: { clip: null, snapshot: null },
   });
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.route("**/api/recordings/summary?*", (route) =>
-    route.fulfill({ json: recentRecordingDays(20) }),
-  );
+  await page.route("**/corvette/api/v1/recordings?*", (route) => {
+    if (refuseMalformedRecordingsQuery(route)) {
+      return;
+    }
+    return route.fulfill({ json: { ranges: recentRecordingRanges(20) } });
+  });
   await page.route("**/corvette/api/v1/activity?*", (route) => {
     if (refuseMalformedActivityQuery(route)) {
       return;

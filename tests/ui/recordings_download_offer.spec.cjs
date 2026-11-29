@@ -1,5 +1,7 @@
 const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
+const { refuseMalformedActivityQuery } = require("./activity_query.cjs");
 const { refuseMalformedEventsQuery } = require("./events_query.cjs");
+const { refuseMalformedRecordingsQuery } = require("./recordings_query.cjs");
 
 // The recordings page offers Corvette's stitched download only after a head-only probe of the download route answers 200 application/mp4; a next-start header chains further parts, every other answer shows no control and no error text.
 
@@ -27,18 +29,36 @@ async function stubRecordingsPage(page, download) {
     }
     return route.fulfill({ json: { reviews: [] } });
   });
-  await page.route("**/api/review?*", (route) => route.fulfill({ json: [] }));
-  await page.route("**/api/recordings/summary?*", (route) => route.fulfill({ json: {} }));
-  await page.route("**/api/front/recordings?*", (route) => {
+  await page.route("**/corvette/api/v1/activity?*", (route) => {
+    if (refuseMalformedActivityQuery(route)) {
+      return;
+    }
     const params = new URL(route.request().url()).searchParams;
     return route.fulfill({
-      json: [
-        {
-          start_time: Number(params.get("after")),
-          end_time: Number(params.get("before")),
-          motion: 0,
-        },
-      ],
+      json: {
+        after: Number(params.get("after")),
+        before: Number(params.get("before")),
+        motion_bucket_seconds: 30,
+        reviews: [],
+        motion: [],
+      },
+    });
+  });
+  await page.route("**/corvette/api/v1/recordings?*", (route) => {
+    if (refuseMalformedRecordingsQuery(route)) {
+      return;
+    }
+    const params = new URL(route.request().url()).searchParams;
+    return route.fulfill({
+      json: {
+        ranges: [
+          {
+            camera: params.get("camera") ?? "front",
+            start: Number(params.get("start")),
+            end: Number(params.get("end")),
+          },
+        ],
+      },
     });
   });
   await page.route("**/api/preview/**", (route) => route.fulfill({ json: [] }));

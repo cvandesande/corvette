@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use corvette_api::{ClipLinkAnswer, ReviewSegment, ReviewSeverity};
+use corvette_api::{ClipLinkAnswer, ReviewSeverity};
 use leptos::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -636,7 +636,7 @@ fn motion_thumb_plan(cards: &[ActivityCard]) -> Vec<MotionWindow> {
         .collect()
 }
 
-fn consolidated_motion_ranges(motion: &[ActivityMotion]) -> Vec<RecordingRange> {
+pub(crate) fn consolidated_motion_ranges(motion: &[ActivityMotion]) -> Vec<RecordingRange> {
     let mut ranges = motion
         .iter()
         .filter(|bucket| bucket.level > 0)
@@ -741,20 +741,6 @@ impl ActivityFilter {
     }
 }
 
-pub(crate) fn day_severity(
-    reviews: &[ReviewSegment],
-    day_start: f64,
-    day_end: f64,
-) -> Option<ReviewSeverity> {
-    day_severity_from_ranges(
-        reviews
-            .iter()
-            .map(|review| (review.start_time, review.end_time, review.severity)),
-        day_start,
-        day_end,
-    )
-}
-
 fn day_severity_from_ranges(
     ranges: impl Iterator<Item = (f64, Option<f64>, ReviewSeverity)>,
     day_start: f64,
@@ -789,36 +775,6 @@ mod tests {
     use super::*;
     use crate::api::ActivityReviewMedia;
     use corvette_api::{ClipLinkAnswer, MediaLink};
-
-    #[test]
-    fn day_uses_the_highest_overlapping_review_severity() {
-        let reviews = [
-            ReviewSegment {
-                camera: "front".to_owned(),
-                start_time: 90.0,
-                end_time: Some(110.0),
-                severity: ReviewSeverity::Detection,
-            },
-            ReviewSegment {
-                camera: "front".to_owned(),
-                start_time: 120.0,
-                end_time: Some(130.0),
-                severity: ReviewSeverity::Alert,
-            },
-            ReviewSegment {
-                camera: "front".to_owned(),
-                start_time: 140.0,
-                end_time: Some(210.0),
-                severity: ReviewSeverity::SignificantMotion,
-            },
-        ];
-
-        assert_eq!(
-            day_severity(&reviews, 100.0, 200.0),
-            Some(ReviewSeverity::Alert)
-        );
-        assert_eq!(day_severity(&reviews, 220.0, 230.0), None);
-    }
 
     fn card(severity: ReviewSeverity) -> ActivityCard {
         ActivityCard {

@@ -39,8 +39,6 @@ const setup = async (page, cameras) => {
   page.on("request", (request) => requests.push(request.url()));
   await Promise.all([
     page.route("**/corvette/api/v1/cameras", (route) => route.fulfill({ json: { cameras } })),
-    page.route("**/api/review?*", (route) => route.fulfill({ json: [] })),
-    page.route("**/api/review/activity/motion?*", (route) => route.fulfill({ json: [] })),
     page.route("**/corvette/api/v1/cameras/*/still.jpg*", (route) =>
       route.fulfill({ contentType: "image/jpeg", body: JPEG }),
     ),

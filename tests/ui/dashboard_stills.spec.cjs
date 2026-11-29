@@ -44,8 +44,6 @@ const GARAGE_CAMERA = {
 const stubDashboardApis = (page, cameras) =>
   Promise.all([
     page.route("**/corvette/api/v1/cameras", (route) => route.fulfill({ json: { cameras } })),
-    page.route("**/api/review?*", (route) => route.fulfill({ json: [] })),
-    page.route("**/api/review/activity/motion?*", (route) => route.fulfill({ json: [] })),
   ]);
 
 const stubStills = (page) =>

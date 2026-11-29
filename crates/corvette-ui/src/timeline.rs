@@ -1,14 +1,13 @@
 //! The recording timeline and the single player that follows its playhead.
 
-use corvette_api::{PreviewClip, ReviewSegment};
+use crate::api::ActivityReview;
+use corvette_api::PreviewClip;
 use leptos::prelude::*;
 
 use crate::activity::{severity_class, severity_label};
 use crate::local_time::{format_clock_time, format_event_time};
 use crate::media::{RecordingClip, RecordingRange};
 
-/// A span of the selection, used both for the whole selection and for the
-/// narrower window the track is currently showing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TimelineView {
     start_time: f64,
@@ -20,19 +19,14 @@ impl TimelineView {
         self.end_time - self.start_time
     }
 
-    /// Where `time` sits across the span, as 0.0 at its start and 1.0 at its
-    /// end. Times outside the span report the nearer edge.
     fn fraction_of(self, time: f64) -> f64 {
         ((time - self.start_time) / self.duration()).clamp(0.0, 1.0)
     }
 }
 
-/// The selected window and the playhead every span on the track moves.
 #[derive(Clone, Copy)]
 struct TimelineControls {
-    /// The whole selection, which zooming never leaves.
     bounds: TimelineView,
-    /// The part of `bounds` the track currently shows.
     view: RwSignal<TimelineView>,
     active_activity: RwSignal<Option<TimelineActivity>>,
     selected_time: RwSignal<f64>,
@@ -40,16 +34,13 @@ struct TimelineControls {
 }
 
 impl TimelineControls {
-    /// Moves the playhead to `time`, playing `activity` through to its end when
-    /// one was clicked and stopping at `time` when it was plain availability.
     fn select(self, activity: Option<TimelineActivity>, time: f64) {
         self.active_activity.set(activity);
         self.uses_preview.set(true);
         self.selected_time.set(time);
     }
 
-    /// Positions a span against the current view. Reads a signal, so call sites
-    /// must be inside a reactive closure for zooming to move the span.
+    /// Positions a span; reads a signal, so call it inside a reactive closure.
     fn span_style(self, start_time: f64, end_time: f64) -> String {
         let view = self.view.get();
         timeline_segment_style(start_time, end_time, view.start_time, view.end_time)
@@ -63,7 +54,7 @@ pub(crate) fn RecordingTimeline(
     clips: Vec<RecordingClip>,
     motion_ranges: Vec<RecordingRange>,
     previews: Vec<PreviewClip>,
-    reviews: Vec<ReviewSegment>,
+    reviews: Vec<ActivityReview>,
 ) -> impl IntoView {
     let playback_activities = timeline_activities(&motion_ranges, &reviews, range_start, range_end);
     let active_activity = RwSignal::new(None::<TimelineActivity>);
@@ -95,16 +86,15 @@ pub(crate) fn RecordingTimeline(
     }
 }
 
-/// The track UI: the heading, the availability/motion/review spans, the
-/// playhead, and the zoomable scale beneath it. Owns its own pan/zoom `view`
-/// window internally -- nothing outside this component ever reads it.
+/// The track UI: heading, availability/motion/review spans, playhead, scale.
+/// Owns its pan/zoom window internally; nothing outside reads it.
 #[component]
 pub(crate) fn RecordingScrubber(
     range_start: f64,
     range_end: f64,
     clips: Vec<RecordingClip>,
     motion_ranges: Vec<RecordingRange>,
-    reviews: Vec<ReviewSegment>,
+    reviews: Vec<ActivityReview>,
     active_activity: RwSignal<Option<TimelineActivity>>,
     selected_time: RwSignal<f64>,
     uses_preview: RwSignal<bool>,
@@ -170,11 +160,8 @@ pub(crate) fn RecordingScrubber(
     }
 }
 
-/// Turns wheel and two-finger gestures on the track into movements of the view
-/// window, and owns the fingers currently down.
-///
-/// Every gesture is measured against the track's width on screen, so all of
-/// these do nothing until the track has been laid out.
+/// Turns wheel and two-finger gestures into movements of the view window.
+/// They need the track laid out on screen, so all no-op until then.
 #[derive(Clone, Copy)]
 struct TimelineGestures {
     bounds: TimelineView,
@@ -184,9 +171,7 @@ struct TimelineGestures {
 }
 
 impl TimelineGestures {
-    /// Zooms on `ctrl`/`meta` and the wheel, and pans on a horizontal wheel.
-    ///
-    /// A plain vertical wheel is left alone so that it still scrolls the page.
+    /// `ctrl`/`meta` + wheel zooms; a plain vertical wheel still scrolls.
     fn wheel(self, event: &web_sys::WheelEvent) {
         if event.ctrl_key() || event.meta_key() {
             event.prevent_default();
@@ -238,8 +223,6 @@ impl TimelineGestures {
             .set(zoom_view(current, self.bounds, scale, anchor));
     }
 
-    /// Moves the window against `pan_pixels` of finger travel, so the footage
-    /// under the fingers follows them.
     fn pan_by(self, pan_pixels: f64) {
         let Some(track) = self.laid_out_track() else {
             return;
@@ -249,7 +232,6 @@ impl TimelineGestures {
         self.view.set(pan_view(current, self.bounds, seconds));
     }
 
-    /// The track's box on screen, once it has one to divide screen pixels by.
     fn laid_out_track(self) -> Option<web_sys::DomRect> {
         self.track
             .get_untracked()
@@ -258,7 +240,6 @@ impl TimelineGestures {
     }
 }
 
-/// Names the window the track is showing, so a zoomed view says where it is.
 #[component]
 fn TimelineScale(view: RwSignal<TimelineView>) -> impl IntoView {
     view! {
@@ -273,7 +254,6 @@ fn TimelineScale(view: RwSignal<TimelineView>) -> impl IntoView {
     }
 }
 
-/// Renders one clickable span per stretch of retained footage.
 #[component]
 fn AvailabilitySpans(clips: Vec<RecordingClip>, controls: TimelineControls) -> impl IntoView {
     clips
@@ -293,7 +273,6 @@ fn AvailabilitySpans(clips: Vec<RecordingClip>, controls: TimelineControls) -> i
         .collect_view()
 }
 
-/// Renders one playable span per stretch of recorded motion.
 #[component]
 fn MotionSpans(
     motion_ranges: Vec<RecordingRange>,
@@ -326,22 +305,19 @@ fn MotionSpans(
         .collect_view()
 }
 
-/// Renders one marker per review, skipping any that fall outside the window.
 #[component]
 fn ReviewMarkers(
-    reviews: Vec<ReviewSegment>,
+    reviews: Vec<ActivityReview>,
     clips: Vec<RecordingClip>,
     controls: TimelineControls,
 ) -> impl IntoView {
     reviews
         .into_iter()
         .filter_map(|review| {
-            let is_point = review
-                .end_time
-                .is_some_and(|end_time| end_time <= review.start_time);
+            let is_point = review.end.is_some_and(|end_time| end_time <= review.start);
             let (start_time, end_time) = review_timeline_bounds(
-                review.start_time,
-                review.end_time,
+                review.start,
+                review.end,
                 controls.bounds.start_time,
                 controls.bounds.end_time,
             )?;
@@ -374,25 +350,20 @@ fn ReviewMarkers(
         .collect_view()
 }
 
-/// The shortest window zooming can produce. A minute across the full track is
-/// roughly a tenth of a second per pixel on a phone, which is finer than the
-/// playhead's one-second step can address.
+/// Shortest zoomable window: a minute across the track is already finer
+/// per pixel than the playhead's one-second step can address.
 const MINIMUM_VIEW_SECONDS: f64 = 60.0;
 
-/// Converts a wheel notch into a zoom factor. A notch is 100 pixels on most
-/// platforms, so this makes one notch change the window by about a fifth,
-/// small enough that a single flick does not overshoot the span being aimed at.
+/// Per-pixel zoom exponent: one 100-pixel notch changes the window by
+/// about a fifth, too small to overshoot the span a flick aims at.
 const WHEEL_ZOOM_PER_PIXEL: f64 = 0.002;
 
-/// Two fingers closer together than this pinch too coarsely to derive a scale
-/// from, and at zero would divide by it.
+/// Below this, a pinch is too coarse to scale from; zero divides.
 const MINIMUM_PINCH_SPAN_PIXELS: f64 = 8.0;
 
-/// Narrows or widens `view` within `bounds` by `scale`, keeping `anchor_time`
-/// under the same point on the track.
-///
-/// A `scale` below 1.0 zooms in. The result is never shorter than
-/// `MINIMUM_VIEW_SECONDS`, never longer than `bounds`, and never outside it.
+/// Narrows (`scale` < 1.0) or widens `view` within `bounds`, keeping
+/// `anchor_time` under the same track point; never shorter than
+/// `MINIMUM_VIEW_SECONDS`, never longer than or outside `bounds`.
 fn zoom_view(
     view: TimelineView,
     bounds: TimelineView,
@@ -409,15 +380,12 @@ fn zoom_view(
     )
 }
 
-/// Moves `view` by `seconds` without changing its duration, stopping at the
-/// edges of `bounds`.
 fn pan_view(view: TimelineView, bounds: TimelineView, seconds: f64) -> TimelineView {
     positioned_view(view.start_time + seconds, view.duration(), bounds)
 }
 
 fn positioned_view(start_time: f64, duration: f64, bounds: TimelineView) -> TimelineView {
-    // The clamp is well-formed only while duration fits inside bounds, which is
-    // what both callers guarantee before reaching here.
+    // Only well-formed while duration fits bounds; callers guarantee it.
     let start_time = start_time.clamp(bounds.start_time, bounds.end_time - duration);
     TimelineView {
         start_time,
@@ -425,15 +393,12 @@ fn positioned_view(start_time: f64, duration: f64, bounds: TimelineView) -> Time
     }
 }
 
-/// Reads the time under a pointer, given the track's position and width on
-/// screen.
 fn time_at_client_x(view: TimelineView, track_left: f64, track_width: f64, client_x: f64) -> f64 {
     let fraction = ((client_x - track_left) / track_width).clamp(0.0, 1.0);
     fraction.mul_add(view.duration(), view.start_time)
 }
 
-/// The fingers of a two-finger gesture, tracked so that spreading them zooms
-/// the view and sliding them together moves it.
+/// The two fingers of a pinch: spreading zooms, sliding together pans.
 #[derive(Clone, Copy, Default)]
 struct PinchGesture {
     fingers: [Option<TrackedFinger>; 2],
@@ -445,14 +410,11 @@ struct TrackedFinger {
     client_x: f64,
 }
 
-/// What one finger's movement changed about a two-finger gesture.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PinchDelta {
     /// Multiplier for the view's duration; below 1.0 the fingers spread apart.
     scale: f64,
-    /// How far the fingers travelled together, in screen pixels.
     pan_pixels: f64,
-    /// The point on screen the zoom keeps fixed.
     anchor_client_x: f64,
 }
 
@@ -487,18 +449,14 @@ impl PinchGesture {
         self
     }
 
-    /// Moves one finger, reporting the zoom and pan the pair now describes.
-    ///
-    /// Reports nothing until both fingers are down, so a one-finger drag stays
-    /// with the playhead rather than moving the view under it.
+    /// No delta until both fingers are down, so a lone drag is the playhead's.
     fn slide(self, pointer_id: i32, client_x: f64) -> (Self, Option<PinchDelta>) {
         if !self.tracks(pointer_id) {
             return (self, None);
         }
 
-        // A finger is followed even while it is alone on the track, so that a
-        // pinch beginning after a playhead drag measures from where that finger
-        // now is rather than from where it first landed.
+        // A lone finger is followed, so a pinch after a playhead drag measures
+        // from where that finger now is, not where it first landed.
         let previous = self.fingers;
         let moved = self.press(pointer_id, client_x);
         let ([Some(first), Some(second)], [Some(next_first), Some(next_second)]) =
@@ -524,27 +482,21 @@ impl PinchGesture {
     }
 }
 
-/// Playhead offsets closer together than this count as already positioned:
-/// seeking to one restarts decoding for no visible change.
+/// This close counts as positioned: a seek restarts decoding for nothing.
 const SEEK_TOLERANCE_SECONDS: f64 = 0.25;
 
-/// A completed seek lands on the nearest keyframe rather than on the exact
-/// offset, so a seek is accepted with a looser bound than it is requested with.
+/// A seek lands on a keyframe, so the settled bound is looser than asked.
 const SETTLED_SEEK_TOLERANCE_SECONDS: f64 = 0.5;
 
-/// A clip's end timestamp is exclusive, so the playhead stops this far short of
-/// it to stay on a moment the clip actually contains.
+/// A clip's end is exclusive, so the playhead stops this far short of it.
 const CLIP_END_MARGIN_SECONDS: f64 = 1.0;
 
 /// Keeps a final reported time inside its source without moving it visibly.
 const SOURCE_END_EPSILON_SECONDS: f64 = 0.001;
 
-/// Owns the signals `TimelinePlayer`'s seek/settle state machine reads and
-/// writes, so its own event handlers stay one call each. Moving toward a
-/// newly selected time either swaps the active source, issues a seek on the
-/// existing `<video>`, or queues one behind a seek already in flight
-/// (`pending_seek`); `on_loaded_metadata`/`on_seeked` react to the video's
-/// own confirmation that a seek landed.
+/// Owns the seek/settle signals `TimelinePlayer` handlers share: a new
+/// selected time swaps the source, seeks the `<video>`, or queues behind a
+/// seek already in flight (`pending_seek`, cleared on `seeked`).
 #[derive(Clone, Copy)]
 struct SeekReconciler {
     video: NodeRef<leptos::html::Video>,
@@ -552,8 +504,7 @@ struct SeekReconciler {
     active_source: RwSignal<Option<PlaybackSource>>,
     pending_seek: RwSignal<Option<f64>>,
     tracks_playback: RwSignal<bool>,
-    /// Mirrors `tracks_playback` for a caller with a per-tile "not yet
-    /// settled" indicator; absent for the single-camera call site.
+    /// Mirrors `tracks_playback` for a caller's "not yet settled" indicator.
     settled: Option<RwSignal<bool>>,
 }
 
@@ -565,7 +516,6 @@ impl SeekReconciler {
         }
     }
 
-    /// Reacts to a change in `selected_time`/`uses_preview`.
     fn reconcile(self, selected_time: f64, uses_preview: bool) {
         let next_source = self.sources.with_value(|(clips, previews)| {
             playback_source(clips, previews, selected_time, uses_preview)
@@ -603,7 +553,6 @@ impl SeekReconciler {
         });
     }
 
-    /// Reacts to the video's own `loadedmetadata` event.
     fn on_loaded_metadata(self, video: &web_sys::HtmlVideoElement, selected_time: f64) {
         self.active_source.with_untracked(|source| {
             if let Some(source) = source {
@@ -618,7 +567,6 @@ impl SeekReconciler {
         });
     }
 
-    /// Reacts to the video's own `seeked` event.
     fn on_seeked(self, video: &web_sys::HtmlVideoElement) {
         let Some(requested_offset) = self.pending_seek.get_untracked() else {
             return;
@@ -632,10 +580,8 @@ impl SeekReconciler {
     }
 }
 
-/// Owns the signals the play/pause button and the video's own `play`/
-/// `timeupdate` events react to: switching from a muted preview to the
-/// full-resolution clip on the first real play, and following the playhead
-/// once `tracks_playback` says this player has settled.
+/// Owns the play/pause and `play`/`timeupdate` reaction signals: the first
+/// real play on a muted preview switches to the full-resolution clip.
 #[derive(Clone, Copy)]
 struct PlaybackControl {
     video: NodeRef<leptos::html::Video>,
@@ -650,9 +596,6 @@ struct PlaybackControl {
 }
 
 impl PlaybackControl {
-    /// Reacts to the play/pause button. Starting from a muted preview
-    /// switches the source to the full-resolution clip instead of playing
-    /// it directly; `on_play` starts real playback once that source loads.
     fn toggle(self) {
         let Some(video) = self.video.get() else {
             return;
@@ -674,8 +617,7 @@ impl PlaybackControl {
         }
     }
 
-    /// Reacts to the video's own `play` event: a muted preview immediately
-    /// pauses itself and switches to the full-resolution clip instead.
+    /// A muted preview pauses itself and swaps to the full-res clip.
     fn on_play(self) {
         if self.uses_preview.get_untracked() {
             if let Some(video) = self.video.get()
@@ -692,9 +634,7 @@ impl PlaybackControl {
         self.is_playing.set(true);
     }
 
-    /// Reacts to the video's own `timeupdate` event: follows the playhead
-    /// while settled, ceding to `ActivityPlaybackState::advance` when a
-    /// clicked activity is playing through to its end.
+    /// Follows the playhead while settled, ceding to `advance` mid-activity.
     fn on_timeupdate(self, video: &web_sys::HtmlVideoElement) {
         if !self.tracks_playback.get_untracked() {
             return;
@@ -720,9 +660,7 @@ pub(crate) fn TimelinePlayer(
     active_activity: RwSignal<Option<TimelineActivity>>,
     selected_time: RwSignal<f64>,
     uses_preview: RwSignal<bool>,
-    /// Mirrors `tracks_playback` for a caller's own "not yet settled"
-    /// indicator; absent for the single-camera call site, which is
-    /// unaffected.
+    /// Mirrors settle state for a caller's own "not yet settled" indicator.
     #[prop(optional)]
     settled: Option<RwSignal<bool>>,
 ) -> impl IntoView {
@@ -942,12 +880,8 @@ pub(crate) fn playable_time(clips: &[RecordingClip], requested_time: f64) -> f64
         .expect("recording timeline requires at least one clip")
 }
 
-/// Snaps `requested_time` to `playable_time`'s own nearest-playable answer, or
-/// returns it unchanged when `clips` has nothing to snap to.
-///
-/// `playable_time` panics on an empty slice, which a merged "All cameras"
-/// clips list can legitimately be; every call into it from the track UI goes
-/// through this guard instead.
+/// Snaps via `playable_time`, or passes through when `clips` is empty --
+/// `playable_time` panics there, which merged All-cameras lists can be.
 pub(crate) fn snap_or_raw(clips: &[RecordingClip], requested_time: f64) -> f64 {
     if clips.is_empty() {
         requested_time
@@ -956,8 +890,6 @@ pub(crate) fn snap_or_raw(clips: &[RecordingClip], requested_time: f64) -> f64 {
     }
 }
 
-/// Positions the span `span_start..span_end` within the window
-/// `range_start..range_end` as CSS percentages.
 fn timeline_segment_style(
     span_start: f64,
     span_end: f64,
@@ -976,8 +908,7 @@ fn review_timeline_bounds(
     range_start: f64,
     range_end: f64,
 ) -> Option<(f64, f64)> {
-    /// Frigate reports an instantaneous review as a zero-length span, which
-    /// would compute to a zero-width marker the reader cannot see or click.
+    /// A zero-length review would render an invisible, unclickable marker.
     const MINIMUM_MARKER_SECONDS: f64 = 1.0;
 
     let review_end = review_end.unwrap_or(range_end);
@@ -993,7 +924,7 @@ fn review_timeline_bounds(
 
 fn timeline_activities(
     motion_ranges: &[RecordingRange],
-    reviews: &[ReviewSegment],
+    reviews: &[ActivityReview],
     range_start: f64,
     range_end: f64,
 ) -> Vec<TimelineActivity> {
@@ -1004,7 +935,7 @@ fn timeline_activities(
             end_time: range.end_time,
         })
         .chain(reviews.iter().filter_map(|review| {
-            review_timeline_bounds(review.start_time, review.end_time, range_start, range_end).map(
+            review_timeline_bounds(review.start, review.end, range_start, range_end).map(
                 |(start_time, end_time)| TimelineActivity {
                     start_time,
                     end_time,
@@ -1138,15 +1069,11 @@ mod tests {
         assert_eq!(next_timeline_activity(&activities, activities[2]), None);
     }
 
-    /// A week-long selection, the range zoom exists for: a 30-second motion
-    /// span is 0.005% of it, which rounds to nothing the reader can hit.
     const WEEK: TimelineView = TimelineView {
         start_time: 0.0,
         end_time: 604_800.0,
     };
 
-    /// Compares view arithmetic well inside a millisecond, which is finer than
-    /// the playhead's one-second step or any label derived from it.
     fn assert_close(actual: f64, expected: f64) {
         assert!(
             (actual - expected).abs() < 0.001,
@@ -1208,7 +1135,6 @@ mod tests {
         };
         let into = zoom_view(half, WEEK, (-100.0 * WHEEL_ZOOM_PER_PIXEL).exp(), 151_200.0);
 
-        // Clamped to the whole selection, which one notch out already exceeds.
         assert_eq!(out, WEEK);
         assert!((into.duration() / half.duration() - 0.818_7).abs() < 0.001);
     }
@@ -1218,8 +1144,6 @@ mod tests {
         let (dragged, delta) = PinchGesture::default().press(1, 100.0).slide(1, 200.0);
         assert_eq!(delta, None);
 
-        // The lone finger was still followed to 200, so the pinch measures its
-        // span from there rather than from where it first landed.
         let (_, delta) = dragged.press(2, 400.0).slide(2, 600.0);
         assert_eq!(
             delta,
@@ -1246,8 +1170,6 @@ mod tests {
     fn fingers_travelling_together_move_the_view_by_what_they_travelled() {
         let pinched = PinchGesture::default().press(1, 100.0).press(2, 200.0);
 
-        // A browser reports one pointer at a time, so a 50-pixel two-finger
-        // slide arrives as two events that each move the midpoint half as far.
         let (moved, first_step) = pinched.slide(1, 150.0);
         let (_, second_step) = moved.slide(2, 250.0);
 

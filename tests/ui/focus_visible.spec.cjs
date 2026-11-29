@@ -1,6 +1,7 @@
 const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
 const { refuseMalformedActivityQuery } = require("./activity_query.cjs");
 const { refuseMalformedEventsQuery } = require("./events_query.cjs");
+const { refuseMalformedRecordingsQuery } = require("./recordings_query.cjs");
 
 // styles.css harmonizes every element's keyboard focus indicator to this one
 // outline (see the pre-existing `.camera-card-link:focus-visible` and its
@@ -31,20 +32,16 @@ const tabToFocus = async (page, anchor, target, maxTabs = 1) => {
   throw new Error(`Tab did not reach the target within ${maxTabs} press(es)`);
 };
 
-// Keyed on the browser's local calendar date, matching the time zone the UI
-// requests recording days in (issue #27).
-const recentRecordingDays = (count) =>
-  Object.fromEntries(
-    Array.from({ length: count }, (_, offset) => {
-      const date = new Date();
-      date.setDate(date.getDate() - offset);
-      const pad = (part) => String(part).padStart(2, "0");
-      return [
-        `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
-        true,
-      ];
-    }),
-  );
+// Calendar availability as recorded ranges: one recorded minute at each of
+// the last `count` local noons, overlapping its local day.
+const recentRecordingRanges = (count) =>
+  Array.from({ length: count }, (_, offset) => {
+    const noon = new Date();
+    noon.setHours(12, 0, 0, 0);
+    noon.setDate(noon.getDate() - offset);
+    const start = noon.getTime() / 1000;
+    return { camera: "front", start, end: start + 60 };
+  });
 
 test.describe("site chrome", () => {
   test("primary navigation link shows the harmonized outline on keyboard focus", async ({
@@ -144,13 +141,27 @@ test.describe("recording browser controls", () => {
       }
       return route.fulfill({ json: { reviews: [] } });
     });
-    await page.route("**/api/review?*", (route) => route.fulfill({ json: [] }));
-    await page.route("**/api/review/activity/motion?*", (route) =>
-      route.fulfill({ json: [] }),
-    );
-    await page.route("**/api/recordings/summary?*", (route) =>
-      route.fulfill({ json: recentRecordingDays(21) }),
-    );
+    await page.route("**/corvette/api/v1/activity?*", (route) => {
+      if (refuseMalformedActivityQuery(route)) {
+        return;
+      }
+      const params = new URL(route.request().url()).searchParams;
+      return route.fulfill({
+        json: {
+          after: Number(params.get("after")),
+          before: Number(params.get("before")),
+          motion_bucket_seconds: 30,
+          reviews: [],
+          motion: [],
+        },
+      });
+    });
+    await page.route("**/corvette/api/v1/recordings?*", (route) => {
+      if (refuseMalformedRecordingsQuery(route)) {
+        return;
+      }
+      return route.fulfill({ json: { ranges: recentRecordingRanges(21) } });
+    });
 
     await page.goto("/recordings");
     // The calendar's day buttons render disabled until `recording_days`
@@ -239,22 +250,51 @@ test.describe("recording timeline", () => {
       }
       return route.fulfill({ json: { reviews: [] } });
     });
-    await page.route("**/api/review?*", (route) =>
-      route.fulfill({
-        json: [
-          { camera: "front", start_time: now - 1800, end_time: now - 1800, severity: "detection" },
-          { camera: "front", start_time: now - 200, end_time: now - 190, severity: "alert" },
-        ],
-      }),
-    );
-    await page.route("**/api/recordings/summary?*", (route) =>
-      route.fulfill({ json: recentRecordingDays(21) }),
-    );
-    await page.route("**/api/front/recordings?*", (route) =>
-      route.fulfill({
-        json: [{ start_time: now - 510, end_time: now - 480, motion: 1 }],
-      }),
-    );
+    await page.route("**/corvette/api/v1/activity?*", (route) => {
+      if (refuseMalformedActivityQuery(route)) {
+        return;
+      }
+      const params = new URL(route.request().url()).searchParams;
+      const include = params.get("include");
+      const reviews =
+        include === "reviews"
+          ? [
+              {
+                id: 1, camera: "front", severity: "detection",
+                start: now - 1800, end: now - 1800,
+                labels: [], media: { clip: null, snapshot: null },
+              },
+              {
+                id: 2, camera: "front", severity: "alert",
+                start: now - 200, end: now - 190,
+                labels: [], media: { clip: null, snapshot: null },
+              },
+            ]
+          : [];
+      const motion =
+        include === "motion"
+          ? [{ start: now - 510, level: 5, cameras: ["front"] }]
+          : [];
+      return route.fulfill({
+        json: {
+          after: Number(params.get("after")),
+          before: Number(params.get("before")),
+          motion_bucket_seconds: 30,
+          reviews,
+          motion,
+        },
+      });
+    });
+    await page.route("**/corvette/api/v1/recordings?*", (route) => {
+      if (refuseMalformedRecordingsQuery(route)) {
+        return;
+      }
+      const { pathname, searchParams } = new URL(route.request().url());
+      const ranges = searchParams.get("camera")
+        ? [{ camera: "front", start: now - 510, end: now - 480 }]
+        : recentRecordingRanges(21);
+      return route.fulfill({ json: { ranges } });
+    });
     await page.route("**/api/preview/front/start/*/end/*", (route) =>
       route.fulfill({
         json: [
@@ -368,13 +408,27 @@ test.describe("selected-event playback", () => {
         },
       }),
     );
-    await page.route("**/api/review?*", (route) => route.fulfill({ json: [] }));
-    await page.route("**/api/review/activity/motion?*", (route) =>
-      route.fulfill({ json: [] }),
-    );
-    await page.route("**/api/recordings/summary?*", (route) =>
-      route.fulfill({ json: recentRecordingDays(21) }),
-    );
+    await page.route("**/corvette/api/v1/activity?*", (route) => {
+      if (refuseMalformedActivityQuery(route)) {
+        return;
+      }
+      const params = new URL(route.request().url()).searchParams;
+      return route.fulfill({
+        json: {
+          after: Number(params.get("after")),
+          before: Number(params.get("before")),
+          motion_bucket_seconds: 30,
+          reviews: [],
+          motion: [],
+        },
+      });
+    });
+    await page.route("**/corvette/api/v1/recordings?*", (route) => {
+      if (refuseMalformedRecordingsQuery(route)) {
+        return;
+      }
+      return route.fulfill({ json: { ranges: recentRecordingRanges(21) } });
+    });
 
     await page.goto("/recordings?event=7");
     await expect(page.locator(".calendar-grid button").first()).toBeEnabled();

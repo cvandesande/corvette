@@ -26,8 +26,6 @@ test("the expanded view mounts its HLS player directly and the indicator reads L
     page.route("**/corvette/api/v1/cameras", (route) =>
       route.fulfill({ json: { cameras: [FRONT_CAMERA] } }),
     ),
-    page.route("**/api/review?*", (route) => route.fulfill({ json: [] })),
-    page.route("**/api/review/activity/motion?*", (route) => route.fulfill({ json: [] })),
     page.route("**/corvette/api/v1/cameras/*/still.jpg*", (route) =>
       route.fulfill({ contentType: "image/jpeg", body: JPEG }),
     ),

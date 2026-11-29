@@ -6,10 +6,22 @@ const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
 const mockCameraList = (page, cameras) => {
   return Promise.all([
     page.route("**/corvette/api/v1/cameras", (route) => route.fulfill({ json: { cameras } })),
-    page.route("**/api/review?*", (route) => route.fulfill({ json: [] })),
-    page.route("**/api/review/activity/motion?*", (route) => route.fulfill({ json: [] })),
     page.route("**/corvette/api/v1/events?*", (route) => route.fulfill({ json: { reviews: [] } })),
-    page.route("**/api/recordings/summary?*", (route) => route.fulfill({ json: {} })),
+    page.route("**/corvette/api/v1/activity?*", (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      return route.fulfill({
+        json: {
+          after: Number(params.get("after")),
+          before: Number(params.get("before")),
+          motion_bucket_seconds: 30,
+          reviews: [],
+          motion: [],
+        },
+      });
+    }),
+    page.route("**/corvette/api/v1/recordings?*", (route) =>
+      route.fulfill({ json: { ranges: [] } }),
+    ),
     page.route("**/api/preview/all/start/*/end/*", (route) => route.fulfill({ json: [] })),
   ]);
 };
