@@ -1,5 +1,6 @@
 const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
 const { refuseMalformedActivityQuery } = require("./activity_query.cjs");
+const { refuseMalformedPreviewsQuery } = require("./previews_query.cjs");
 const { refuseMalformedRecordingsQuery } = require("./recordings_query.cjs");
 
 // Issue #22 item R2's own Verify step: "All cameras" is now `/recordings`'
@@ -51,7 +52,12 @@ const mockCameraList = (page, cameras) => {
     // every test below that loads a range triggers this regardless of
     // whether it cares about previews, since R3's `AllCamerasPlayback` now
     // gates its whole grid on this resolving alongside `cameras`.
-    page.route("**/api/preview/all/start/*/end/*", (route) => route.fulfill({ json: [] })),
+    page.route("**/corvette/api/v1/previews?*", (route) => {
+      if (refuseMalformedPreviewsQuery(route)) {
+        return;
+      }
+      return route.fulfill({ json: { previews: [] } });
+    }),
   ]);
 };
 
@@ -562,18 +568,25 @@ test("a camera with previews but no clips gets the gap treatment, not the no-rec
   await page.route("**/corvette/api/v1/recordings?camera=camera-0&*", (route) =>
     route.fulfill({ json: { ranges: [] } }),
   );
-  await page.route("**/api/preview/all/start/*/end/*", (route) =>
-    route.fulfill({
-      json: [
-        {
-          camera: "camera-0",
-          src: "/clips/previews/camera-0/hour.mp4",
-          type: "video/mp4",
-          start: now - 1800,
-          end: now - 1700,
-        },
-      ],
-    }),
+  await page.route("**/corvette/api/v1/previews?*", (route) => {
+    if (refuseMalformedPreviewsQuery(route)) {
+      return;
+    }
+    return route.fulfill({
+      json: {
+        previews: [
+          {
+            camera: "camera-0",
+            start: now - 1800,
+            end: now - 1700,
+            url: "/corvette/api/v1/previews/camera-0/hour.mp4",
+          },
+        ],
+      },
+    });
+  });
+  await page.route("**/corvette/api/v1/previews/camera-0/hour.mp4", (route) =>
+    route.fulfill({ contentType: "video/mp4", body: Buffer.alloc(0) }),
   );
 
   await page.goto("/recordings");
@@ -601,7 +614,7 @@ test("a camera with previews but no clips gets the gap treatment, not the no-rec
   await scrubTo(now - 2000);
   await expect(tile.locator(".all-cameras-tile-gap-preview")).toHaveAttribute(
     "src",
-    "/clips/previews/camera-0/hour.mp4#t=0.000",
+    "/corvette/api/v1/previews/camera-0/hour.mp4#t=0.000",
   );
   await expect(tile.locator(".all-cameras-tile-gap-offset")).toContainText("+200s");
 
@@ -613,7 +626,7 @@ test("a camera with previews but no clips gets the gap treatment, not the no-rec
   await scrubTo(now - 1600);
   await expect(tile.locator(".all-cameras-tile-gap-preview")).toHaveAttribute(
     "src",
-    "/clips/previews/camera-0/hour.mp4#t=99.000",
+    "/corvette/api/v1/previews/camera-0/hour.mp4#t=99.000",
   );
   await expect(tile.locator(".all-cameras-tile-gap-offset")).toContainText("-101s");
 });

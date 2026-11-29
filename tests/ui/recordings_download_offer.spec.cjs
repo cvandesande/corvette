@@ -1,6 +1,7 @@
 const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
 const { refuseMalformedActivityQuery } = require("./activity_query.cjs");
 const { refuseMalformedEventsQuery } = require("./events_query.cjs");
+const { refuseMalformedPreviewsQuery } = require("./previews_query.cjs");
 const { refuseMalformedRecordingsQuery } = require("./recordings_query.cjs");
 
 // The recordings page offers Corvette's stitched download only after a head-only probe of the download route answers 200 application/mp4; a next-start header chains further parts, every other answer shows no control and no error text.
@@ -61,7 +62,12 @@ async function stubRecordingsPage(page, download) {
       },
     });
   });
-  await page.route("**/api/preview/**", (route) => route.fulfill({ json: [] }));
+  await page.route("**/corvette/api/v1/previews?*", (route) => {
+    if (refuseMalformedPreviewsQuery(route)) {
+      return;
+    }
+    return route.fulfill({ json: { previews: [] } });
+  });
   await page.route("**/api/*/recordings/*/snapshot.jpg*", (route) =>
     route.fulfill({ contentType: "image/jpeg", body: Buffer.alloc(0) }),
   );

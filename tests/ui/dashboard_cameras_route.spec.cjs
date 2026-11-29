@@ -1,4 +1,5 @@
 const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
+const { refuseMalformedPreviewsQuery } = require("./previews_query.cjs");
 
 // Issue #4 item A9's own Verify step: the UI's camera list comes from
 // Corvette's `/corvette/api/v1/cameras` route -- the order and errors it
@@ -22,7 +23,12 @@ const mockCameraList = (page, cameras) => {
     page.route("**/corvette/api/v1/recordings?*", (route) =>
       route.fulfill({ json: { ranges: [] } }),
     ),
-    page.route("**/api/preview/all/start/*/end/*", (route) => route.fulfill({ json: [] })),
+    page.route("**/corvette/api/v1/previews?*", (route) => {
+      if (refuseMalformedPreviewsQuery(route)) {
+        return;
+      }
+      return route.fulfill({ json: { previews: [] } });
+    }),
   ]);
 };
 

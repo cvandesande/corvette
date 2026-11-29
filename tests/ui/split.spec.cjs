@@ -1,6 +1,7 @@
 const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
 const { refuseMalformedActivityQuery } = require("./activity_query.cjs");
 const { refuseMalformedEventsQuery } = require("./events_query.cjs");
+const { refuseMalformedPreviewsQuery } = require("./previews_query.cjs");
 const { refuseMalformedRecordingsQuery } = require("./recordings_query.cjs");
 
 const isRecordingPayload = (request) =>
@@ -243,20 +244,24 @@ test.describe("recording timeline", () => {
         : recentRecordingRanges(21);
       return route.fulfill({ json: { ranges } });
     });
-    await page.route("**/api/preview/front/start/*/end/*", (route) =>
-      route.fulfill({
-        json: [
-          {
-            camera: "front",
-            src: "/clips/previews/front/hour.mp4",
-            type: "video/mp4",
-            start: now - 3600,
-            end: now,
-          },
-        ],
-      }),
-    );
-    await page.route("**/clips/previews/front/hour.mp4", (route) =>
+    await page.route("**/corvette/api/v1/previews?*", (route) => {
+      if (refuseMalformedPreviewsQuery(route)) {
+        return;
+      }
+      return route.fulfill({
+        json: {
+          previews: [
+            {
+              camera: "front",
+              start: now - 3600,
+              end: now,
+              url: "/corvette/api/v1/previews/front/hour.mp4",
+            },
+          ],
+        },
+      });
+    });
+    await page.route("**/corvette/api/v1/previews/front/hour.mp4", (route) =>
       route.fulfill({ contentType: "video/mp4", body: Buffer.alloc(0) }),
     );
 
@@ -282,7 +287,7 @@ test.describe("recording timeline", () => {
   test("scrubs against Frigate's low-resolution preview video", async ({ page }) => {
     await expect(page.locator(".timeline-player")).toHaveAttribute(
       "src",
-      "/clips/previews/front/hour.mp4",
+      "/corvette/api/v1/previews/front/hour.mp4",
     );
   });
 

@@ -8,7 +8,7 @@ use crate::calendar::recording_day_flags;
 use crate::local_time::{CalendarDay, next_local_day};
 use corvette_api::{
     Camera, CameraEntry, CameraList, CameraStatus, CameraStatusList, ClipLinkAnswer, MediaLink,
-    PreviewClip, ReviewSeverity,
+    PreviewClip, PreviewEntry, PreviewList, ReviewSeverity,
 };
 use gloo_net::http::{Request, RequestBuilder};
 use serde::Deserialize;
@@ -22,6 +22,7 @@ const ACTIVITY_PATH: &str = "/corvette/api/v1/activity";
 const CLIP_LINK_PATH: &str = "/corvette/api/v1/clip-link";
 const EVENTS_PATH: &str = "/corvette/api/v1/events";
 const RECORDINGS_PATH: &str = "/corvette/api/v1/recordings";
+const PREVIEWS_PATH: &str = "/corvette/api/v1/previews";
 
 // One request's bare path and its query pairs, kept apart: the request builder appends `&`
 // to a url that already has a query, and these routes answer 400 for that empty segment.
@@ -246,6 +247,15 @@ fn recordings_camera_request(camera: &str, start: f64, end: f64) -> RequestQuery
     (RECORDINGS_PATH.to_string(), params)
 }
 
+fn previews_request(camera: &str, start: f64, end: f64) -> RequestQuery {
+    let params = vec![
+        ("camera", camera.to_string()),
+        ("start", start.to_string()),
+        ("end", end.to_string()),
+    ];
+    (PREVIEWS_PATH.to_string(), params)
+}
+
 pub(super) async fn fetch_reviews(after: f64, before: f64) -> Result<Vec<ActivityReview>, String> {
     let (request, path) = get_with_query(activity_request(after, before, "reviews"));
     let answer: ActivityAnswer = fetch_json(request, &path).await?;
@@ -387,11 +397,19 @@ pub(super) async fn fetch_preview_clips(
     after: f64,
     before: f64,
 ) -> Result<Vec<PreviewClip>, String> {
-    let camera = js_sys::encode_uri_component(camera);
-    let path = format!("/api/preview/{camera}/start/{after}/end/{before}");
-    Ok(fetch_json_or_absent(Request::get(&path), &path)
-        .await?
-        .unwrap_or_default())
+    let (request, path) = get_with_query(previews_request(camera, after, before));
+    let answer: PreviewList = fetch_json(request, &path).await?;
+    Ok(answer.previews.into_iter().map(preview_clip).collect())
+}
+
+fn preview_clip(entry: PreviewEntry) -> PreviewClip {
+    PreviewClip {
+        camera: entry.camera,
+        src: entry.url,
+        media_type: "video/mp4".to_owned(),
+        start: entry.start,
+        end: entry.end,
+    }
 }
 
 #[cfg(test)]
@@ -399,11 +417,11 @@ mod tests {
     use super::{
         EVENTS_WINDOW_SECONDS, EventReview, EventReviewList, RecordedRange, RecordedRanges,
         RequestQuery, activity_camera_request, activity_request, clip_link_request,
-        event_detail_path, events_request, recent_reviews, recordings_calendar_requests,
-        recordings_camera_request, review_title,
+        event_detail_path, events_request, preview_clip, previews_request, recent_reviews,
+        recordings_calendar_requests, recordings_camera_request, review_title,
     };
     use crate::api::ActivityReviewMedia;
-    use corvette_api::{MediaLink, ReviewSeverity};
+    use corvette_api::{MediaLink, PreviewClip, PreviewList, ReviewSeverity};
 
     // The url the browser issues from a builder: `?` then `&`-joined pairs.
     fn issued(query: &RequestQuery) -> String {
@@ -420,6 +438,7 @@ mod tests {
             clip_link_request("front yard", 100.0, 130.0, 360),
             events_request(1000.0, 87400.0),
             recordings_camera_request("front", 1000.0, 2000.0),
+            previews_request("front", 1000.0, 2000.0),
         ];
         requests.extend(recordings_calendar_requests(
             &["front".to_owned(), "back".to_owned()],
@@ -500,6 +519,64 @@ mod tests {
         assert_eq!(
             issued(&recordings_camera_request("front", 1_000.0, 2_000.0)),
             "/corvette/api/v1/recordings?camera=front&start=1000&end=2000"
+        );
+    }
+
+    #[test]
+    fn previews_url_names_one_camera_and_its_window() {
+        assert_eq!(
+            issued(&previews_request("front", 1_000.0, 2_000.0)),
+            "/corvette/api/v1/previews?camera=front&start=1000&end=2000"
+        );
+    }
+
+    #[test]
+    fn previews_camera_with_a_space_and_an_ampersand_stays_one_query_value() {
+        let (path, params) = previews_request("front & yard", 100.0, 130.0);
+        assert!(!path.contains('?'), "query left the path: {path}");
+        assert_eq!(
+            params,
+            [
+                ("camera", "front & yard".to_owned()),
+                ("start", "100".to_owned()),
+                ("end", "130".to_owned()),
+            ],
+            "the camera name stays one value, not path text"
+        );
+    }
+
+    #[test]
+    fn preview_entries_decode_the_contract_body_and_map_to_clips() {
+        let answer: PreviewList = serde_json::from_str(
+            r#"{"previews":[{"camera":"front","start":1000.0,"end":1060.0,
+                "url":"/corvette/api/v1/previews/front/1000.0-1060.0.mp4"}]}"#,
+        )
+        .expect("contract body decodes");
+        assert_eq!(answer.previews.len(), 1);
+        let clips: Vec<PreviewClip> = answer.previews.into_iter().map(preview_clip).collect();
+        assert_eq!(
+            clips,
+            [PreviewClip {
+                camera: "front".to_owned(),
+                src: "/corvette/api/v1/previews/front/1000.0-1060.0.mp4".to_owned(),
+                media_type: "video/mp4".to_owned(),
+                start: 1000.0,
+                end: 1060.0,
+            }]
+        );
+    }
+
+    #[test]
+    fn empty_previews_list_maps_to_no_clips() {
+        let answer: PreviewList =
+            serde_json::from_str(r#"{"previews":[]}"#).expect("empty contract body decodes");
+        assert!(
+            answer
+                .previews
+                .into_iter()
+                .map(preview_clip)
+                .next()
+                .is_none()
         );
     }
 
