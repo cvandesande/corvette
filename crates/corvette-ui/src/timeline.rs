@@ -1453,7 +1453,7 @@ mod tests {
         }];
         let previews = vec![PreviewClip {
             camera: "front".to_owned(),
-            src: "/clips/previews/front/hour.mp4".to_owned(),
+            src: "/corvette/api/v1/previews/front/90-210.mp4".to_owned(),
             media_type: "video/mp4".to_owned(),
             start: 90.0,
             end: 210.0,
@@ -1462,7 +1462,7 @@ mod tests {
         let source = playback_source(&clips, &previews, 150.0, true, None)
             .expect("recorded timestamp should have a playback source");
 
-        assert_eq!(source.url, "/clips/previews/front/hour.mp4");
+        assert_eq!(source.url, "/corvette/api/v1/previews/front/90-210.mp4");
         assert!(source.poster.is_none());
         assert!((source.start_time - 90.0).abs() < f64::EPSILON);
     }

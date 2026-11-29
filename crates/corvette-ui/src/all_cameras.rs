@@ -430,7 +430,7 @@ mod tests {
     fn preview(camera: &str, start: f64, end: f64) -> PreviewClip {
         PreviewClip {
             camera: camera.to_owned(),
-            src: format!("/clips/previews/{camera}/{start}-{end}.mp4"),
+            src: format!("/corvette/api/v1/previews/{camera}/{start}-{end}.mp4"),
             media_type: "video/mp4".to_owned(),
             start,
             end,
