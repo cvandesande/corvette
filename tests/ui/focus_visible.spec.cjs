@@ -1,4 +1,5 @@
 const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
+const { refuseMalformedActivityQuery } = require("./activity_query.cjs");
 
 // styles.css harmonizes every element's keyboard focus indicator to this one
 // outline (see the pre-existing `.camera-card-link:focus-visible` and its
@@ -76,19 +77,38 @@ test.describe("recent-activity filters", () => {
     page,
   }) => {
     await page.setViewportSize({ width: 390, height: 844 });
-    const reviews = Array.from({ length: 5 }, (_, index) => ({
-      id: `review-${index}`,
-      camera: "front",
-      start_time: 1_700_000_000 - index * 60,
-      end_time: 1_700_000_000 - index * 60 + 10,
-      severity: "alert",
-      thumb_path: "/media/frigate/clips/review/thumb.webp",
-      data: {},
-    }));
-    await page.route("**/api/review?*", (route) => route.fulfill({ json: reviews }));
-    await page.route("**/api/review/activity/motion?*", (route) =>
-      route.fulfill({ json: [] }),
+    await page.route("**/corvette/api/v1/cameras", (route) =>
+      route.fulfill({ json: { cameras: [] } }),
     );
+    await page.route("**/corvette/api/v1/activity?*", (route) => {
+      if (refuseMalformedActivityQuery(route)) {
+        return;
+      }
+      const params = new URL(route.request().url()).searchParams;
+      const before = Number(params.get("before"));
+      const reviews = Array.from({ length: 5 }, (_, index) => ({
+        id: index + 1,
+        camera: "front",
+        severity: "alert",
+        start: before - (index + 1) * 60,
+        end: before - (index + 1) * 60 + 10,
+        labels: ["person"],
+        media: { clip: null, snapshot: null },
+      }));
+      // The list and the motion buckets arrive as two `include` requests.
+      const onlyMotion = params.get("include") === "motion";
+      return route.fulfill({
+        json: {
+          after: Number(params.get("after")),
+          before,
+          motion_bucket_seconds: 30,
+          reviews: onlyMotion ? [] : reviews,
+          motion: onlyMotion
+            ? [{ start: before - 90, level: 25, cameras: ["front"] }]
+            : [],
+        },
+      });
+    });
 
     await page.goto("/");
     const lastVisibleEventCard = page.locator(".event-card-link:visible").last();

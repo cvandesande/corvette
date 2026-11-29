@@ -340,11 +340,7 @@ fn RecordingPlayback() -> impl IntoView {
 fn EventPlayback(event: Event) -> impl IntoView {
     let context = expect_context::<RecordingContext>();
     let clip_url = format!("/api/events/{}/clip.mp4", event.id);
-    let heading = format!(
-        "{} on {}",
-        event.sub_label.as_deref().unwrap_or(&event.label),
-        event.camera,
-    );
+    let heading = format!("{} on {}", event.label, event.camera);
     view! {
         <div class="recording-heading playback-heading">
             <div><h2>{heading}</h2><p>{format_event_time(event.start_time)}</p></div>

@@ -54,9 +54,10 @@ test.describe("daylight-saving date conversion", () => {
       await page.route("**/api/recordings/summary?*", (route) =>
         route.fulfill({ json: Object.fromEntries(dates.map((date) => [date, true])) }),
       );
-      await page.route("**/api/review?*", (route) => route.fulfill({ json: [] }));
-      await page.route("**/api/review/activity/motion?*", (route) =>
-        route.fulfill({ json: [] }),
+      await page.route("**/corvette/api/v1/activity?*", (route) =>
+        route.fulfill({
+          json: { after: 0, before: 0, motion_bucket_seconds: 30, reviews: [], motion: [] },
+        }),
       );
 
       await page.goto("/events");
@@ -96,13 +97,16 @@ test.describe("single-day request bounds", () => {
         ),
       }),
     );
-    await page.route("**/api/review?*", (route) => {
-      reviewBounds.push(boundsOf(route.request()));
-      return route.fulfill({ json: [] });
-    });
-    await page.route("**/api/review/activity/motion?*", (route) => {
-      motionBounds.push(boundsOf(route.request()));
-      return route.fulfill({ json: [] });
+    await page.route("**/corvette/api/v1/activity?*", (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      const bounds = [Number(params.get("after")), Number(params.get("before"))];
+      (params.get("include") === "motion" ? motionBounds : reviewBounds).push(bounds);
+      return route.fulfill({
+        json: {
+          after: bounds[0], before: bounds[1],
+          motion_bucket_seconds: 30, reviews: [], motion: [],
+        },
+      });
     });
 
     await page.goto("/events");
@@ -472,78 +476,71 @@ test.describe("recording timeline", () => {
 });
 
 test("recent events are filtered review activity from the last six hours", async ({ page }) => {
-  const activityRequests = [];
+  const alertLookups = [];
   const playlistRequests = [];
   let alertBounds;
-  let mergedMotionPreviewPath;
+  let mergedMotionStillPath;
+  const alertReview = (bounds) => ({
+    id: 7,
+    camera: "front",
+    severity: "alert",
+    start: bounds.start,
+    end: bounds.end,
+    labels: ["person"],
+    media: {
+      clip: {
+        url:
+          `/corvette/api/v1/media/front/start/${bounds.start}` +
+          `/end/${bounds.end}/master.m3u8`,
+      },
+      snapshot: null,
+    },
+  });
+  const activityAnswer = (params, reviews, motion) => ({
+    after: Number(params.get("after")),
+    before: Number(params.get("before")),
+    motion_bucket_seconds: 30,
+    reviews,
+    motion,
+  });
   await page.route("**/corvette/api/v1/cameras", (route) => route.fulfill({ json: { cameras: [] } }));
-  await page.route("**/api/review?*", (route) => {
-    const url = new URL(route.request().url());
-    const after = Number(url.searchParams.get("after"));
-    const before = Number(url.searchParams.get("before"));
-    expect(before - after).toBeCloseTo(6 * 60 * 60, 0);
-    alertBounds = { start: before - 60, end: before - 50 };
-    return route.fulfill({
-      json: [
-        {
-          id: "alert-review",
-          camera: "front",
-          start_time: before - 60,
-          end_time: before - 50,
-          severity: "alert",
-          thumb_path: "/media/frigate/clips/review/alert.webp",
-          data: { objects: ["person"], zones: ["drive"], audio: [] },
-        },
-      ],
-    });
-  });
-  await page.route("**/api/review/activity/motion?*", (route) => {
-    const before = Number(new URL(route.request().url()).searchParams.get("before"));
-    mergedMotionPreviewPath =
-      `/api/back/start/${before - 180}/end/${before - 120}/preview.gif`;
-    return route.fulfill({
-      json: [
-        { start_time: before - 180, motion: 42, camera: "back" },
-        { start_time: before - 150, motion: 21, camera: "back" },
-        { start_time: before - 120, motion: 0, camera: "" },
-        { start_time: before - 60, motion: 12, camera: "back" },
-      ],
-    });
-  });
   await page.route("**/corvette/api/v1/activity?*", (route) => {
-    activityRequests.push(route.request().url());
     if (refuseMalformedActivityQuery(route)) {
       return;
     }
     const params = new URL(route.request().url()).searchParams;
+    if (params.get("cameras")) {
+      alertLookups.push(route.request().url());
+      return route.fulfill({ json: activityAnswer(params, [alertReview(alertBounds)], []) });
+    }
+    const after = Number(params.get("after"));
+    const before = Number(params.get("before"));
+    if (params.get("include") === "reviews") {
+      expect(before - after).toBeCloseTo(6 * 60 * 60, 0);
+      alertBounds = { start: before - 60, end: before - 50 };
+      return route.fulfill({ json: activityAnswer(params, [alertReview(alertBounds)], []) });
+    }
+    mergedMotionStillPath =
+      `/corvette/api/v1/media/back/start/${before - 180}/end/${before - 120}/still.jpg?height=360&grant=issued-by-the-route`;
+    return route.fulfill({
+      json: activityAnswer(params, [], [
+        { start: before - 180, level: 42, cameras: ["back"] },
+        { start: before - 150, level: 21, cameras: ["back"] },
+        { start: before - 120, level: 0, cameras: [] },
+        { start: before - 60, level: 12, cameras: ["back"] },
+      ]),
+    });
+  });
+  await page.route("**/corvette/api/v1/clip-link?*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const base =
+      `/corvette/api/v1/media/${params.get("camera")}/start/${params.get("start")}` +
+      `/end/${params.get("end")}`;
     return route.fulfill({
       json: {
-        after: Number(params.get("after")),
-        before: Number(params.get("before")),
-        motion_bucket_seconds: 30,
-        reviews: [
-          {
-            id: "alert-review",
-            camera: "front",
-            severity: "alert",
-            start: alertBounds.start,
-            end: alertBounds.end,
-            objects: ["person"],
-            zones: ["drive"],
-            detections: [],
-            sub_labels: [],
-            audio: [],
-            media: {
-              thumbnail: null,
-              clip: {
-                url:
-                  `/corvette/api/v1/media/front/start/${alertBounds.start}` +
-                  `/end/${alertBounds.end}/master.m3u8`,
-              },
-            },
-          },
-        ],
-        motion: [],
+        url: `${base}/master.m3u8`,
+        // The query is an address only the route could invent, so showing it proves the page used the answer.
+        still: `${base}/still.jpg?height=${params.get("height")}&grant=issued-by-the-route`,
       },
     });
   });
@@ -558,12 +555,6 @@ test("recent events are filtered review activity from the last six hours", async
     }
     return route.fulfill({ status: 404 });
   });
-  await page.route("**/clips/review/*.webp", (route) =>
-    route.fulfill({ contentType: "image/webp", body: Buffer.alloc(0) }),
-  );
-  await page.route("**/api/*/start/*/end/*/preview.gif", (route) =>
-    route.fulfill({ contentType: "image/gif", body: Buffer.alloc(0) }),
-  );
 
   await page.goto("/");
   const cards = page.locator(".event-card");
@@ -576,7 +567,7 @@ test("recent events are filtered review activity from the last six hours", async
   await expect(cards).toContainText(["Motion", "Motion"]);
   await expect(cards.nth(1).locator("img")).toHaveAttribute(
     "src",
-    mergedMotionPreviewPath,
+    mergedMotionStillPath,
   );
   await page.getByRole("button", { name: "Alerts", exact: true }).click();
   await expect(cards).toHaveCount(1);
@@ -604,7 +595,7 @@ test("recent events are filtered review activity from the last six hours", async
     }),
   ).toBe(true);
   await expect.poll(() => hlsScriptRequests.length).toBe(1);
-  const activityUrl = new URL(activityRequests[0]);
+  const activityUrl = new URL(alertLookups[0]);
   expect(activityUrl.pathname).toBe("/corvette/api/v1/activity");
   expect(activityUrl.searchParams.get("cameras")).toBe("front");
   expect(Number(activityUrl.searchParams.get("after"))).toBe(alertBounds.start);
@@ -635,43 +626,44 @@ test("recent events open on alerts and detections and motion is one tap away", a
       },
     }),
   );
-  await page.route("**/api/review?*", (route) => {
-    const after = Number(new URL(route.request().url()).searchParams.get("after"));
+  await page.route("**/corvette/api/v1/activity?*", (route) => {
+    if (refuseMalformedActivityQuery(route)) {
+      return;
+    }
+    const params = new URL(route.request().url()).searchParams;
+    const after = Number(params.get("after"));
+    const reviews = [
+      {
+        id: 7,
+        camera: "front",
+        severity: "alert",
+        start: after + 60,
+        end: after + 70,
+        labels: ["person"],
+        media: { clip: null, snapshot: null },
+      },
+      {
+        id: 8,
+        camera: "living",
+        severity: "detection",
+        start: after + 120,
+        end: after + 130,
+        labels: ["cat"],
+        media: { clip: null, snapshot: null },
+      },
+    ];
+    const motion = [{ start: after + 180, level: 25, cameras: ["front"] }];
+    const onlyMotion = params.get("include") === "motion";
     return route.fulfill({
-      json: [
-        {
-          id: "alert-review",
-          camera: "front",
-          start_time: after + 60,
-          end_time: after + 70,
-          severity: "alert",
-          thumb_path: "/media/frigate/clips/review/alert.webp",
-          data: { objects: ["person"], zones: ["drive"], audio: [] },
-        },
-        {
-          id: "detection-review",
-          camera: "living",
-          start_time: after + 120,
-          end_time: after + 130,
-          severity: "detection",
-          thumb_path: "/media/frigate/clips/review/detection.webp",
-          data: { objects: ["cat"], zones: [], audio: [] },
-        },
-      ],
+      json: {
+        after,
+        before: Number(params.get("before")),
+        motion_bucket_seconds: 30,
+        reviews: onlyMotion ? [] : reviews,
+        motion: onlyMotion ? motion : [],
+      },
     });
   });
-  await page.route("**/api/review/activity/motion?*", (route) => {
-    const after = Number(new URL(route.request().url()).searchParams.get("after"));
-    return route.fulfill({
-      json: [{ start_time: after + 180, motion: 25, camera: "front" }],
-    });
-  });
-  await page.route("**/clips/review/*.webp", (route) =>
-    route.fulfill({ contentType: "image/webp", body: Buffer.alloc(0) }),
-  );
-  await page.route("**/api/*/start/*/end/*/preview.gif", (route) =>
-    route.fulfill({ contentType: "image/gif", body: Buffer.alloc(0) }),
-  );
 
   await page.goto("/");
   const cards = page.locator(".event-card");
@@ -694,128 +686,91 @@ test("recent events open on alerts and detections and motion is one tap away", a
   await expect(cards).toHaveCount(2);
 });
 
-test("event cards show the detection snapshot, falling back to the review crop", async ({
+test("event cards show the issued still, and no picture when the review has none", async ({
   page,
 }) => {
+  let snapshotUrl = null;
   await page.route("**/corvette/api/v1/cameras", (route) => route.fulfill({ json: { cameras: [] } }));
-  await page.route("**/api/review?*", (route) => {
-    const before = Number(new URL(route.request().url()).searchParams.get("before"));
+  await page.route("**/corvette/api/v1/activity?*", (route) => {
+    if (refuseMalformedActivityQuery(route)) {
+      return;
+    }
+    const params = new URL(route.request().url()).searchParams;
+    const before = Number(params.get("before"));
+    const kept = { start: before - 60, end: before - 50 };
+    snapshotUrl =
+      `/corvette/api/v1/media/front/start/${kept.start}/end/${kept.end}/still.jpg?height=360`;
+    const review = (id, severity, offset, labels, snapshot) => ({
+      id,
+      camera: "front",
+      severity,
+      start: before - offset,
+      end: before - offset + 10,
+      labels,
+      media: { clip: null, snapshot: snapshot === null ? null : { url: snapshot } },
+    });
     return route.fulfill({
-      json: [
-        {
-          id: "kept-snapshot",
-          camera: "front",
-          start_time: before - 60,
-          end_time: before - 50,
-          severity: "alert",
-          thumb_path: "/media/frigate/clips/review/kept.webp",
-          data: { objects: ["person"], zones: [], audio: [], detections: ["event-kept"] },
-        },
-        {
-          id: "expired-snapshot",
-          camera: "front",
-          start_time: before - 120,
-          end_time: before - 110,
-          severity: "alert",
-          thumb_path: "/media/frigate/clips/review/expired.webp",
-          data: { objects: ["car"], zones: [], audio: [], detections: ["event-expired"] },
-        },
-        {
-          id: "audio-only",
-          camera: "front",
-          start_time: before - 180,
-          end_time: before - 170,
-          severity: "detection",
-          thumb_path: "/media/frigate/clips/review/audio.webp",
-          data: { objects: [], zones: [], audio: ["speech"], detections: [] },
-        },
-      ],
+      json: {
+        after: Number(params.get("after")),
+        before,
+        motion_bucket_seconds: 30,
+        reviews: [
+          review(7, "alert", 60, ["person"], snapshotUrl),
+          review(8, "alert", 120, ["car"], null),
+          review(9, "detection", 180, [], null),
+        ],
+        motion: [],
+      },
     });
   });
-  await page.route("**/api/review/activity/motion?*", (route) => route.fulfill({ json: [] }));
-  await page.route("**/api/events/event-kept/snapshot.jpg*", (route) =>
-    route.fulfill({ contentType: "image/png", body: DECODABLE_IMAGE }),
-  );
-  // Frigate expires a snapshot on its own retention, so the event outlives it.
-  await page.route("**/api/events/event-expired/snapshot.jpg*", (route) =>
-    route.fulfill({
-      status: 404,
-      json: { success: false, message: "Snapshot not available" },
-    }),
-  );
-  await page.route("**/clips/review/*.webp", (route) =>
-    route.fulfill({ contentType: "image/png", body: DECODABLE_IMAGE }),
-  );
 
   await page.goto("/");
   const images = page.locator(".event-card img");
   await expect(images).toHaveCount(3);
 
-  await expect(images.nth(0)).toHaveAttribute(
-    "src",
-    "/api/events/event-kept/snapshot.jpg?crop=1&height=360&quality=80",
-  );
-  // The expired snapshot and the review with no tracked object both land on
-  // the review's own crop rather than showing a broken image.
-  await expect(images.nth(1)).toHaveAttribute("src", "/clips/review/expired.webp");
-  await expect(images.nth(2)).toHaveAttribute("src", "/clips/review/audio.webp");
+  await expect(images.nth(0)).toHaveAttribute("src", snapshotUrl);
+  // A review whose midpoint has no piece covering it gets no picture: the
+  // card keeps the `img` slot with its alt text instead of a dead address.
+  expect(await images.nth(1).evaluate((image) => image.getAttribute("src"))).toBeNull();
+  expect(await images.nth(2).evaluate((image) => image.getAttribute("src"))).toBeNull();
 });
 
 test("a review whose footage expired reports the absence, not a media error", async ({
   page,
 }) => {
-  let activityRequestCount = 0;
+  let alertLookups = 0;
   await page.route("**/corvette/api/v1/cameras", (route) => route.fulfill({ json: { cameras: [] } }));
-  await page.route("**/api/review?*", (route) => {
-    const before = Number(new URL(route.request().url()).searchParams.get("before"));
-    return route.fulfill({
-      json: [
-        {
-          id: "expired-review",
-          camera: "front",
-          start_time: before - 60,
-          end_time: before - 50,
-          severity: "alert",
-          thumb_path: "/media/frigate/clips/review/alert.webp",
-          data: { objects: ["person"], zones: [], audio: [] },
-        },
-      ],
-    });
-  });
-  await page.route("**/api/review/activity/motion?*", (route) => route.fulfill({ json: [] }));
   await page.route("**/corvette/api/v1/activity?*", (route) => {
-    activityRequestCount += 1;
     if (refuseMalformedActivityQuery(route)) {
       return;
     }
     const params = new URL(route.request().url()).searchParams;
+    const after = Number(params.get("after"));
+    const before = Number(params.get("before"));
+    const lookup = Boolean(params.get("cameras"));
+    if (lookup) {
+      alertLookups += 1;
+    }
     return route.fulfill({
       json: {
-        after: Number(params.get("after")),
-        before: Number(params.get("before")),
+        after,
+        before,
         motion_bucket_seconds: 30,
         reviews: [
           {
-            id: "expired-review",
+            id: 7,
             camera: "front",
             severity: "alert",
-            start: Number(params.get("after")),
-            end: Number(params.get("before")),
-            objects: ["person"],
-            zones: [],
-            detections: [],
-            sub_labels: [],
-            audio: [],
-            media: { thumbnail: null, clip: null },
+            start: lookup ? after : before - 60,
+            end: lookup ? before : before - 50,
+            labels: ["person"],
+            media: { clip: null, snapshot: null },
           },
         ],
         motion: [],
       },
     });
   });
-  await page.route("**/clips/review/*.webp", (route) =>
-    route.fulfill({ contentType: "image/webp", body: Buffer.alloc(0) }),
-  );
 
   await page.goto("/");
   await page.locator(".event-card").getByRole("button").click();
@@ -827,92 +782,81 @@ test("a review whose footage expired reports the absence, not a media error", as
   await expect(playback.getByRole("button", { name: "Retry" })).toBeVisible();
   await expect(playback.locator("video")).toHaveCount(0);
   await playback.getByRole("button", { name: "Retry" }).click();
-  await expect.poll(() => activityRequestCount).toBe(2);
+  await expect.poll(() => alertLookups).toBe(2);
 });
 
 test("events route browses a selected day and filters severity", async ({ page }) => {
-  const activityRequests = [];
+  const alertLookups = [];
   const playlistRequests = [];
   let alertBounds;
+  const activityAnswer = (params, reviews, motion) => ({
+    after: Number(params.get("after")),
+    before: Number(params.get("before")),
+    motion_bucket_seconds: 30,
+    reviews,
+    motion,
+  });
+  const alertReview = (bounds) => ({
+    id: 7,
+    camera: "front",
+    severity: "alert",
+    start: bounds.start,
+    end: bounds.end,
+    labels: ["person"],
+    media: {
+      clip: {
+        url:
+          `/corvette/api/v1/media/front/start/${bounds.start}` +
+          `/end/${bounds.end}/master.m3u8`,
+      },
+      snapshot: null,
+    },
+  });
+  const catReview = (after) => ({
+    id: 8,
+    camera: "back",
+    severity: "detection",
+    start: after + 120,
+    end: after + 130,
+    labels: ["cat"],
+    media: { clip: null, snapshot: null },
+  });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.route("**/api/recordings/summary?*", (route) =>
     route.fulfill({ json: recentRecordingDays(20) }),
   );
-  await page.route("**/api/review?*", (route) => {
-    const url = new URL(route.request().url());
-    const after = Number(url.searchParams.get("after"));
-    const before = Number(url.searchParams.get("before"));
-    const rangeDuration = before - after;
-    if (rangeDuration < 2 * 24 * 60 * 60) {
-      expect(rangeDuration).toBeGreaterThanOrEqual(23 * 60 * 60);
-      expect(rangeDuration).toBeLessThanOrEqual(25 * 60 * 60);
-    }
-    alertBounds = { start: after + 60, end: after + 70 };
-    return route.fulfill({
-      json: [
-        {
-          id: "alert-review",
-          camera: "front",
-          start_time: after + 60,
-          end_time: after + 70,
-          severity: "alert",
-          thumb_path: "/media/frigate/clips/review/alert.webp",
-          data: { objects: ["person"], zones: ["drive"], audio: [] },
-        },
-        {
-          id: "detection-review",
-          camera: "back",
-          start_time: after + 120,
-          end_time: after + 130,
-          severity: "detection",
-          thumb_path: "/media/frigate/clips/review/detection.webp",
-          data: { objects: ["cat"], zones: [], audio: [] },
-        },
-      ],
-    });
-  });
-  await page.route("**/api/review/activity/motion?*", (route) => {
-    const after = Number(new URL(route.request().url()).searchParams.get("after"));
-    return route.fulfill({
-      json: [{ start_time: after + 180, motion: 25, camera: "front" }],
-    });
-  });
   await page.route("**/corvette/api/v1/activity?*", (route) => {
-    activityRequests.push(route.request().url());
     if (refuseMalformedActivityQuery(route)) {
       return;
     }
     const params = new URL(route.request().url()).searchParams;
+    if (params.get("cameras")) {
+      alertLookups.push(route.request().url());
+      return route.fulfill({ json: activityAnswer(params, [alertReview(alertBounds)], []) });
+    }
+    const after = Number(params.get("after"));
+    const before = Number(params.get("before"));
+    if (params.get("include") === "reviews") {
+      const rangeDuration = before - after;
+      if (rangeDuration < 2 * 24 * 60 * 60) {
+        expect(rangeDuration).toBeGreaterThanOrEqual(23 * 60 * 60);
+        expect(rangeDuration).toBeLessThanOrEqual(25 * 60 * 60);
+      }
+      alertBounds = { start: after + 60, end: after + 70 };
+      return route.fulfill({
+        json: activityAnswer(params, [alertReview(alertBounds), catReview(after)], []),
+      });
+    }
     return route.fulfill({
-      json: {
-        after: Number(params.get("after")),
-        before: Number(params.get("before")),
-        motion_bucket_seconds: 30,
-        reviews: [
-          {
-            id: "alert-review",
-            camera: "front",
-            severity: "alert",
-            start: alertBounds.start,
-            end: alertBounds.end,
-            objects: ["person"],
-            zones: ["drive"],
-            detections: [],
-            sub_labels: [],
-            audio: [],
-            media: {
-              thumbnail: null,
-              clip: {
-                url:
-                  `/corvette/api/v1/media/front/start/${alertBounds.start}` +
-                  `/end/${alertBounds.end}/master.m3u8`,
-              },
-            },
-          },
-        ],
-        motion: [],
-      },
+      json: activityAnswer(params, [], [{ start: after + 180, level: 25, cameras: ["front"] }]),
     });
+  });
+  await page.route("**/corvette/api/v1/clip-link?*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const base =
+      `/corvette/api/v1/media/${params.get("camera")}/start/${params.get("start")}` +
+      `/end/${params.get("end")}`;
+    return route.fulfill({ json: { url: `${base}/master.m3u8`, still: `${base}/still.jpg` } });
   });
   await page.route("**/corvette/api/v1/media/**", (route) => {
     const requestUrl = route.request().url();
@@ -925,12 +869,6 @@ test("events route browses a selected day and filters severity", async ({ page }
     }
     return route.fulfill({ status: 404 });
   });
-  await page.route("**/clips/review/*.webp", (route) =>
-    route.fulfill({ contentType: "image/webp", body: Buffer.alloc(0) }),
-  );
-  await page.route("**/api/*/start/*/end/*/preview.gif", (route) =>
-    route.fulfill({ contentType: "image/gif", body: Buffer.alloc(0) }),
-  );
 
   await page.goto("/events");
   await expect(page.getByRole("heading", { name: "Events", exact: true })).toBeVisible();
@@ -970,7 +908,7 @@ test("events route browses a selected day and filters severity", async ({ page }
       return `${recorded.pathname}${recorded.search}` === alertClipUrl;
     }),
   ).toBe(true);
-  const activityUrl = new URL(activityRequests[0]);
+  const activityUrl = new URL(alertLookups[0]);
   expect(activityUrl.pathname).toBe("/corvette/api/v1/activity");
   expect(activityUrl.searchParams.get("cameras")).toBe("front");
   expect(Number(activityUrl.searchParams.get("after"))).toBe(alertBounds.start);

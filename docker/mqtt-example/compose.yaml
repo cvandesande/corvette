@@ -15,6 +15,7 @@ services:
     command: ["/usr/local/bin/corvette-nvr", "--socket", "/run/corvette-detect/status.sock", "--config", "/etc/corvette/cameras.toml"]
     environment:
       - CORVETTE_API_SOCKET=/run/corvette-detect/api.sock
+      - CORVETTE_API_ACTIVITY_BACKING=corvette
     volumes:
       - ./cameras.toml:/etc/corvette/cameras.toml:ro
       - ./secrets/mqtt-password:/run/secrets/mqtt-password:ro

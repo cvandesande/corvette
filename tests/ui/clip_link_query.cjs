@@ -18,7 +18,7 @@ const refuseMalformedClipLinkQuery = (route) => {
         return refuse(`query parameter \`${decodeURIComponent(segment)}\` is missing its value`);
       }
       const name = decodeURIComponent(segment.slice(0, equals));
-      if (!["camera", "start", "end"].includes(name)) {
+      if (!["camera", "start", "end", "height"].includes(name)) {
         return refuse(`unknown query parameter \`${name}\``);
       }
       if (params.has(name)) {
@@ -34,6 +34,12 @@ const refuseMalformedClipLinkQuery = (route) => {
   }
   if (params.get("camera") === "") {
     return refuse("`camera` must name one camera");
+  }
+  if (params.has("height")) {
+    const height = params.get("height");
+    if (!/^\d+$/.test(height) || Number(height) < 1 || Number(height) > 720) {
+      return refuse("`height` must be a whole number of pixels from 1 to 720");
+    }
   }
   const values = [];
   for (const name of ["start", "end"]) {

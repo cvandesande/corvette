@@ -60,8 +60,10 @@ const installHarness = (page) =>
 const setupLiveView = (page) =>
   Promise.all([
     page.route("**/corvette/api/v1/cameras", (route) => route.fulfill({ json: { cameras: [FRONT_CAMERA] } })),
-    page.route("**/api/review?*", (route) => route.fulfill({ json: [] })),
-    page.route("**/api/review/activity/motion?*", (route) => route.fulfill({ json: [] })),
+    page.route("**/corvette/api/v1/activity?*", (route) =>
+      route.fulfill({
+        json: { after: 0, before: 0, motion_bucket_seconds: 30, reviews: [], motion: [] },
+      })),
     page.route("**/corvette/api/v1/cameras/*/still.jpg*", (route) =>
       route.fulfill({ contentType: "image/jpeg", body: JPEG })),
     // Never answered, so the live view settles on the bare video it holds from here on.
@@ -98,33 +100,25 @@ const activityAnswer = (request, reviews) => {
 };
 
 const activityReview = (id, bounds, clipUrl) => ({
-  id, camera: "front", severity: "alert", start: bounds.start, end: bounds.end,
-  objects: ["person"], zones: [], detections: [], sub_labels: [], audio: [],
-  media: { thumbnail: null, clip: clipUrl === null ? null : { url: clipUrl } },
+  id, camera: "front", severity: "alert", start: bounds.start, end: bounds.end ?? null,
+  labels: ["person"],
+  media: { clip: clipUrl === null ? null : { url: clipUrl }, snapshot: null },
 });
 
-async function stubAlertModal(page, firstActivityAnswer) {
-  const fixture = { bounds: null };
+// An in-progress alert with an issued clip link, listed and looked up alike.
+async function stubAlertModal(page) {
+  const start = Date.now() / 1000 - 60;
+  const link = `/corvette/api/v1/media/front/start/${start}/end/${start + 90}/master.m3u8`;
+  const bounds = { start, end: null };
   await page.route("**/corvette/api/v1/cameras", (route) => route.fulfill({ json: { cameras: [] } }));
-  await page.route("**/api/review?*", (route) => {
-    const before = Number(new URL(route.request().url()).searchParams.get("before"));
-    fixture.bounds = { start: before - 60, end: before - 50 };
-    return route.fulfill({ json: [{
-      id: "alert-review", camera: "front", severity: "alert",
-      start_time: fixture.bounds.start, end_time: null,
-      thumb_path: "/clips/review/alert.webp",
-      data: { objects: ["person"], zones: [], audio: [] },
-    }] });
-  });
-  await page.route("**/api/review/activity/motion?*", (route) => route.fulfill({ json: [] }));
   await page.route("**/corvette/api/v1/activity?*", (route) => {
     if (refuseMalformedActivityQuery(route)) {
       return;
     }
-    return firstActivityAnswer(route, fixture);
+    return route.fulfill({ json: activityAnswer(route.request(), [
+      activityReview(1, bounds, link),
+    ]) });
   });
-  await page.route("**/clips/review/*.webp", (route) =>
-    route.fulfill({ contentType: "image/webp", body: Buffer.alloc(0) }));
   await page.route("**/corvette/api/v1/clip-link?*", (route) => {
     if (refuseMalformedClipLinkQuery(route)) {
       return;
@@ -138,6 +132,7 @@ async function stubAlertModal(page, firstActivityAnswer) {
     }
     return route.fulfill({ status: 404 });
   });
+  return link;
 }
 
 const openAlertWithLink = async (page, beforeVisit) => {
@@ -145,14 +140,7 @@ const openAlertWithLink = async (page, beforeVisit) => {
   if (beforeVisit) {
     await beforeVisit();
   }
-  let link = null;
-  await stubAlertModal(page, (route, modalFixture) => {
-    const start = modalFixture.bounds.start;
-    link = `/corvette/api/v1/media/front/start/${start}/end/${start + 90}/master.m3u8`;
-    return route.fulfill({ json: activityAnswer(route.request(), [
-      activityReview("alert-review", { ...modalFixture.bounds, end: null }, link),
-    ]) });
-  });
+  const link = await stubAlertModal(page);
   await page.goto("/");
   await page.locator(".event-card").getByRole("button").click();
   const playback = page.getByRole("dialog", { name: "Selected event playback" });

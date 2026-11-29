@@ -1,16 +1,15 @@
-//! The activity model built from Frigate's review records and sampled motion.
+//! The activity model built from Corvette reviews and sampled motion buckets.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use corvette_api::{
-    ActivityReview, MediaLink, MotionActivity, ReviewEvent, ReviewSegment, ReviewSeverity,
-};
+use corvette_api::{ClipLinkAnswer, ReviewSegment, ReviewSeverity};
 use leptos::prelude::*;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{Event, HtmlVideoElement};
 
+use crate::api::{ActivityMotion, ActivityReview};
 use crate::expanded_view::ensure_hls_script_loaded;
 use crate::local_time::format_event_time;
 use crate::media::RecordingRange;
@@ -18,11 +17,73 @@ use crate::shell::{Status, StatusGlyph};
 
 pub(crate) const RECENT_ACTIVITY_HOURS: u32 = 6;
 
-/// Width of the buckets Frigate samples motion into, so the span a sample
-/// stands for. Sent as `scale`, which is why both sides read one definition.
+/// Width of a motion bucket, so the span a sample stands for; the server
+/// buckets at the same width its response names in `motion_bucket_seconds`.
 pub(crate) const MOTION_BUCKET_SECONDS: u32 = 30;
 
-const MOTION_ID_PREFIX: &str = "motion-";
+/// One motion card's picture window: one `clip-link` request answers its still.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MotionWindow {
+    pub camera: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+impl MotionWindow {
+    pub(crate) fn key(&self) -> String {
+        format!("{}|{}|{}", self.camera, self.start, self.end)
+    }
+}
+
+/// One card in the activity list: a review, or one consolidated motion range.
+#[derive(Clone, Debug)]
+pub(crate) struct ActivityCard {
+    pub camera: String,
+    pub start: f64,
+    pub end: Option<f64>,
+    pub severity: ReviewSeverity,
+    pub labels: Vec<String>,
+    pub picture: CardPicture,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum CardPicture {
+    /// A review carries its issued snapshot, or none when no piece covers it.
+    Snapshot { review_id: i64, url: Option<String> },
+    /// A motion range's picture arrives from one clip-link request per window.
+    MotionThumb(MotionWindow),
+}
+
+impl ActivityCard {
+    fn from_review(review: ActivityReview) -> Self {
+        Self {
+            camera: review.camera,
+            start: review.start,
+            end: review.end,
+            severity: review.severity,
+            labels: review.labels,
+            picture: CardPicture::Snapshot {
+                review_id: review.id,
+                url: review.media.snapshot.map(|snapshot| snapshot.url),
+            },
+        }
+    }
+
+    fn from_motion_range(range: RecordingRange) -> Self {
+        Self {
+            camera: range.camera.clone(),
+            start: range.start_time,
+            end: Some(range.end_time),
+            severity: ReviewSeverity::SignificantMotion,
+            labels: Vec::new(),
+            picture: CardPicture::MotionThumb(MotionWindow {
+                camera: range.camera,
+                start: range.start_time,
+                end: range.end_time,
+            }),
+        }
+    }
+}
 
 #[component]
 pub(crate) fn ActivityFilters(filter: RwSignal<ActivityFilter>) -> impl IntoView {
@@ -52,13 +113,18 @@ const COMPACT_EVENT_LIMIT: usize = 4;
 
 #[component]
 pub(crate) fn ReviewEventList(
-    events: Vec<ReviewEvent>,
+    events: Vec<ActivityCard>,
     filter: RwSignal<ActivityFilter>,
     layout: EventListLayout,
     empty_heading: String,
 ) -> impl IntoView {
     let expanded = RwSignal::new(false);
-    let selected_review = RwSignal::new(None::<ReviewEvent>);
+    let selected_review = RwSignal::new(None::<ActivityCard>);
+    let thumb_windows = motion_thumb_plan(&events);
+    let thumbs = LocalResource::new(move || {
+        let windows = thumb_windows.clone();
+        async move { crate::api::fetch_motion_thumbs(windows).await }
+    });
     move || {
         let events = review_events_for_filter(events.clone(), filter.get());
         if events.is_empty() {
@@ -73,24 +139,20 @@ pub(crate) fn ReviewEventList(
             EventListLayout::Compact => events.len().saturating_sub(COMPACT_EVENT_LIMIT),
             EventListLayout::Complete => 0,
         };
+        let stills = thumbs.get().unwrap_or_default();
         view! {
             <div class="event-grid" aria-label="Events">
                 {events.into_iter().enumerate().map(|(index, event)| {
-                    let thumbnail_url = review_thumbnail_url(&event.thumb_path);
-                    let snapshot_url = event.data.detections.first().map(|id| {
-                        event_snapshot_url(id)
-                    });
-                    // Frigate expires a snapshot on its own retention, so
-                    // the review thumbnail stands in once it has gone.
-                    let shows_snapshot = RwSignal::new(snapshot_url.is_some());
-                    let detail = review_event_title(&event);
-                    let thumbnail_alt = format!("{detail} activity from {}", event.camera);
-                    let event_for_selection = event.clone();
-                    let zones = if event.data.zones.is_empty() {
-                        "No zone".to_owned()
-                    } else {
-                        event.data.zones.join(", ")
+                    let picture = match &event.picture {
+                        CardPicture::Snapshot { url, .. } => url.clone(),
+                        CardPicture::MotionThumb(window) => stills
+                            .get(&window.key())
+                            .cloned()
+                            .flatten(),
                     };
+                    let detail = activity_card_title(&event);
+                    let picture_alt = format!("{detail} activity from {}", event.camera);
+                    let event_for_selection = event.clone();
                     view! {
                         <article
                             class="event-card"
@@ -105,26 +167,19 @@ pub(crate) fn ReviewEventList(
                                 type="button"
                                 on:click=move |_| selected_review.set(Some(event_for_selection.clone()))
                             >
-                                <img
-                                    src=move || match snapshot_url.clone() {
-                                        Some(snapshot) if shows_snapshot.get() => snapshot,
-                                        _ => thumbnail_url.clone(),
-                                    }
-                                    alt=thumbnail_alt
-                                    loading="lazy"
-                                    on:error=move |_| shows_snapshot.set(false)
-                                />
+                                // A card with no picture keeps the `img` slot
+                                // with its alt text, as a failed load renders today.
+                                <img src=picture alt=picture_alt loading="lazy"/>
                                 <div class="event-card-body">
                                     <div class="event-card-heading">
                                         <h2>{detail}</h2>
-                                        <span>{format_event_time(event.start_time)}</span>
+                                        <span>{format_event_time(event.start)}</span>
                                     </div>
                                     <p>{event.camera}</p>
                                     <p class=format!(
                                         "event-severity {}",
                                         severity_class(event.severity),
                                     )>{severity_label(event.severity)}</p>
-                                    <p class="event-zone">{zones}</p>
                                 </div>
                             </button>
                         </article>
@@ -153,8 +208,8 @@ pub(crate) fn ReviewEventList(
 
 #[component]
 fn ReviewPlayback(
-    review: ReviewEvent,
-    selected_review: RwSignal<Option<ReviewEvent>>,
+    review: ActivityCard,
+    selected_review: RwSignal<Option<ActivityCard>>,
 ) -> impl IntoView {
     let close_button = NodeRef::<leptos::html::Button>::new();
     Effect::new(move |_| {
@@ -163,28 +218,34 @@ fn ReviewPlayback(
         }
     });
     let camera = review.camera.clone();
-    let start_time = review.start_time;
-    let end_time = review
-        .end_time
-        .unwrap_or_else(|| js_sys::Date::now() / 1_000.0);
-    let review_id = review.id.clone();
-    let motion = is_motion_id(&review.id);
+    let start_time = review.start;
+    let end_time = review.end.unwrap_or_else(|| js_sys::Date::now() / 1_000.0);
+    let picture = review.picture.clone();
     let clip = LocalResource::new(move || {
         let camera = camera.clone();
-        let review_id = review_id.clone();
+        let picture = picture.clone();
         async move {
-            if motion {
-                motion_outcome(&crate::api::fetch_clip_link(&camera, start_time, end_time).await)
-            } else {
-                let (after, before) = clip_query_range(start_time, end_time);
-                clip_outcome(
-                    &crate::api::fetch_activity_reviews(&camera, after, before).await,
-                    &review_id,
-                )
+            match picture {
+                CardPicture::MotionThumb(window) => motion_outcome(
+                    &crate::api::fetch_clip_link(
+                        &window.camera,
+                        window.start,
+                        window.end,
+                        crate::api::MOTION_STILL_HEIGHT,
+                    )
+                    .await,
+                ),
+                CardPicture::Snapshot { review_id, .. } => {
+                    let (after, before) = clip_query_range(start_time, end_time);
+                    clip_outcome(
+                        &crate::api::fetch_activity_reviews(&camera, after, before).await,
+                        review_id,
+                    )
+                }
             }
         }
     });
-    let heading = review_event_title(&review);
+    let heading = activity_card_title(&review);
     view! {
         <div
             class="playback-modal"
@@ -203,7 +264,7 @@ fn ReviewPlayback(
                 on:click=|event| event.stop_propagation()
             >
                 <div class="recording-heading playback-heading">
-                    <div><h2>{heading}</h2><p>{format_event_time(review.start_time)}</p></div>
+                    <div><h2>{heading}</h2><p>{format_event_time(review.start)}</p></div>
                     <button
                         type="button"
                         node_ref=close_button
@@ -499,7 +560,7 @@ impl ClipOutcome {
     }
 }
 
-fn clip_outcome(reviews: &Result<Vec<ActivityReview>, String>, review_id: &str) -> ClipOutcome {
+fn clip_outcome(reviews: &Result<Vec<ActivityReview>, String>, review_id: i64) -> ClipOutcome {
     let Ok(reviews) = reviews else {
         return ClipOutcome::LoadFailed;
     };
@@ -515,11 +576,7 @@ fn clip_outcome(reviews: &Result<Vec<ActivityReview>, String>, review_id: &str) 
     ClipOutcome::NoRecording
 }
 
-fn is_motion_id(id: &str) -> bool {
-    id.starts_with(MOTION_ID_PREFIX)
-}
-
-fn motion_outcome(link: &Result<Option<MediaLink>, String>) -> ClipOutcome {
+fn motion_outcome(link: &Result<Option<ClipLinkAnswer>, String>) -> ClipOutcome {
     match link {
         Ok(Some(link)) => ClipOutcome::Playable(link.url.clone()),
         Ok(None) => ClipOutcome::NoRecording,
@@ -540,7 +597,10 @@ fn clip_query_range(start: f64, end: f64) -> (f64, f64) {
     }
 }
 
-fn review_events_for_filter(events: Vec<ReviewEvent>, filter: ActivityFilter) -> Vec<ReviewEvent> {
+fn review_events_for_filter(
+    events: Vec<ActivityCard>,
+    filter: ActivityFilter,
+) -> Vec<ActivityCard> {
     events
         .into_iter()
         .filter(|event| filter.keeps(event.severity))
@@ -548,32 +608,45 @@ fn review_events_for_filter(events: Vec<ReviewEvent>, filter: ActivityFilter) ->
 }
 
 pub(crate) fn review_and_motion_events(
-    mut reviews: Vec<ReviewEvent>,
-    motion: &[MotionActivity],
-) -> Vec<ReviewEvent> {
-    reviews.extend(
+    reviews: Vec<ActivityReview>,
+    motion: &[ActivityMotion],
+) -> Vec<ActivityCard> {
+    let mut cards = reviews
+        .into_iter()
+        .map(ActivityCard::from_review)
+        .collect::<Vec<_>>();
+    cards.extend(
         consolidated_motion_ranges(motion)
             .into_iter()
-            .map(motion_review_event),
+            .map(ActivityCard::from_motion_range),
     );
-    reviews.sort_by(|left, right| right.start_time.total_cmp(&left.start_time));
-    reviews
+    cards.sort_by(|left, right| right.start.total_cmp(&left.start));
+    cards
 }
 
-fn consolidated_motion_ranges(motion: &[MotionActivity]) -> Vec<RecordingRange> {
+/// The distinct motion-card windows, one clip-link request each.
+fn motion_thumb_plan(cards: &[ActivityCard]) -> Vec<MotionWindow> {
+    let mut seen = std::collections::HashSet::new();
+    cards
+        .iter()
+        .filter_map(|card| match &card.picture {
+            CardPicture::MotionThumb(window) if seen.insert(window.key()) => Some(window.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn consolidated_motion_ranges(motion: &[ActivityMotion]) -> Vec<RecordingRange> {
     let mut ranges = motion
         .iter()
-        .filter(|activity| activity.motion > 0.0)
-        .flat_map(|activity| {
-            activity
-                .camera
-                .split(',')
-                .filter(|camera| !camera.is_empty())
-                .map(|camera| RecordingRange {
-                    camera: camera.to_owned(),
-                    start_time: activity.start_time,
-                    end_time: activity.start_time + f64::from(MOTION_BUCKET_SECONDS),
-                })
+        .filter(|bucket| bucket.level > 0)
+        .flat_map(|bucket| {
+            let start_time = bucket.start;
+            bucket.cameras.iter().map(move |camera| RecordingRange {
+                camera: camera.clone(),
+                start_time,
+                end_time: start_time + f64::from(MOTION_BUCKET_SECONDS),
+            })
         })
         .collect::<Vec<_>>();
     ranges.sort_by(|left, right| {
@@ -600,31 +673,15 @@ fn motion_ranges_touch(previous: &RecordingRange, next: &RecordingRange) -> bool
     same_camera && intervals_touch
 }
 
-fn motion_review_event(range: RecordingRange) -> ReviewEvent {
-    let encoded_camera = js_sys::encode_uri_component(&range.camera);
-    ReviewEvent {
-        id: format!("{MOTION_ID_PREFIX}{}-{}", range.camera, range.start_time),
-        camera: range.camera,
-        start_time: range.start_time,
-        end_time: Some(range.end_time),
-        severity: ReviewSeverity::SignificantMotion,
-        thumb_path: format!(
-            "/api/{encoded_camera}/start/{}/end/{}/preview.gif",
-            range.start_time, range.end_time
-        ),
-        data: corvette_api::ReviewEventData::default(),
-    }
-}
-
 pub(crate) fn review_event_day_severity(
-    events: &[ReviewEvent],
+    reviews: &[ActivityReview],
     day_start: f64,
     day_end: f64,
 ) -> Option<ReviewSeverity> {
     day_severity_from_ranges(
-        events
+        reviews
             .iter()
-            .map(|event| (event.start_time, event.end_time, event.severity)),
+            .map(|review| (review.start, review.end, review.severity)),
         day_start,
         day_end,
     )
@@ -634,27 +691,12 @@ pub(crate) fn recent_activity_empty_heading() -> String {
     format!("No events in the last {RECENT_ACTIVITY_HOURS} hours")
 }
 
-fn review_event_title(event: &ReviewEvent) -> String {
-    event
-        .data
-        .sub_labels
+/// The card title is its first label, else the severity word.
+fn activity_card_title(card: &ActivityCard) -> String {
+    card.labels
         .first()
-        .or_else(|| event.data.objects.first())
-        .or_else(|| event.data.audio.first())
         .cloned()
-        .unwrap_or_else(|| severity_label(event.severity).to_owned())
-}
-
-fn event_snapshot_url(event_id: &str) -> String {
-    let event_id = js_sys::encode_uri_component(event_id);
-    format!("/api/events/{event_id}/snapshot.jpg?crop=1&height=360&quality=80")
-}
-
-fn review_thumbnail_url(thumb_path: &str) -> String {
-    let relative_path = thumb_path
-        .strip_prefix("/media/frigate/")
-        .unwrap_or_else(|| thumb_path.trim_start_matches('/'));
-    format!("/{relative_path}")
+        .unwrap_or_else(|| severity_label(card.severity).to_owned())
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -745,7 +787,8 @@ pub(crate) const fn severity_label(severity: ReviewSeverity) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use corvette_api::{MediaLink, ReviewMedia};
+    use crate::api::ActivityReviewMedia;
+    use corvette_api::{ClipLinkAnswer, MediaLink};
 
     #[test]
     fn day_uses_the_highest_overlapping_review_severity() {
@@ -777,59 +820,58 @@ mod tests {
         assert_eq!(day_severity(&reviews, 220.0, 230.0), None);
     }
 
+    fn card(severity: ReviewSeverity) -> ActivityCard {
+        ActivityCard {
+            camera: "front".to_owned(),
+            start: 100.0,
+            end: Some(110.0),
+            severity,
+            labels: Vec::new(),
+            picture: CardPicture::Snapshot {
+                review_id: 1,
+                url: None,
+            },
+        }
+    }
+
+    fn kept_severities(cards: &[ActivityCard]) -> Vec<ReviewSeverity> {
+        cards.iter().map(|card| card.severity).collect()
+    }
+
     #[test]
     fn recent_activity_filter_keeps_only_the_selected_severity() {
-        let events = [
-            ReviewSeverity::Alert,
-            ReviewSeverity::Detection,
-            ReviewSeverity::SignificantMotion,
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(index, severity)| ReviewEvent {
-            id: index.to_string(),
-            camera: "front".to_owned(),
-            start_time: 100.0,
-            end_time: Some(110.0),
-            severity,
-            thumb_path: "/media/frigate/clips/review/thumb.webp".to_owned(),
-            data: corvette_api::ReviewEventData::default(),
-        })
-        .collect::<Vec<_>>();
+        let cards = || {
+            [
+                card(ReviewSeverity::Alert),
+                card(ReviewSeverity::Detection),
+                card(ReviewSeverity::SignificantMotion),
+            ]
+            .into_iter()
+            .collect::<Vec<_>>()
+        };
 
         assert_eq!(
-            review_events_for_filter(events.clone(), ActivityFilter::All),
-            events
+            kept_severities(&review_events_for_filter(cards(), ActivityFilter::All)),
+            [
+                ReviewSeverity::Alert,
+                ReviewSeverity::Detection,
+                ReviewSeverity::SignificantMotion
+            ]
         );
         assert_eq!(
-            review_events_for_filter(events.clone(), ActivityFilter::Alert),
-            [events[0].clone()]
+            kept_severities(&review_events_for_filter(cards(), ActivityFilter::Alert)),
+            [ReviewSeverity::Alert]
         );
-        let kept = review_events_for_filter(events.clone(), ActivityFilter::AlertsAndDetections);
-        assert_eq!(kept, [events[0].clone(), events[1].clone()]);
+        assert_eq!(
+            kept_severities(&review_events_for_filter(
+                cards(),
+                ActivityFilter::AlertsAndDetections
+            )),
+            [ReviewSeverity::Alert, ReviewSeverity::Detection]
+        );
         assert_eq!(
             ActivityFilter::default(),
             ActivityFilter::AlertsAndDetections
-        );
-        assert_eq!(
-            review_event_day_severity(&events, 90.0, 120.0),
-            Some(ReviewSeverity::Alert)
-        );
-        assert_eq!(
-            review_events_for_filter(events, ActivityFilter::Detection),
-            [ReviewEvent {
-                id: "1".to_owned(),
-                camera: "front".to_owned(),
-                start_time: 100.0,
-                end_time: Some(110.0),
-                severity: ReviewSeverity::Detection,
-                thumb_path: "/media/frigate/clips/review/thumb.webp".to_owned(),
-                data: corvette_api::ReviewEventData::default(),
-            }]
-        );
-        assert_eq!(
-            review_thumbnail_url("/media/frigate/clips/review/thumb.webp"),
-            "/clips/review/thumb.webp"
         );
         assert_eq!(
             recent_activity_empty_heading(),
@@ -838,27 +880,129 @@ mod tests {
     }
 
     #[test]
+    fn card_title_is_the_first_label_or_else_the_severity_word() {
+        let mut labeled = card(ReviewSeverity::Detection);
+        labeled.labels = ["person".to_owned(), "cat".to_owned()].into();
+        assert_eq!(activity_card_title(&labeled), "person");
+        assert_eq!(activity_card_title(&card(ReviewSeverity::Alert)), "Alert");
+        assert_eq!(
+            activity_card_title(&card(ReviewSeverity::SignificantMotion)),
+            "Motion"
+        );
+    }
+
+    #[test]
+    fn day_severity_uses_the_reviews_overlapping_the_day() {
+        let reviews = [activity_review(1, Some(110.0), None), {
+            let mut later = activity_review(2, Some(210.0), None);
+            later.start = 140.0;
+            later.severity = ReviewSeverity::Detection;
+            later
+        }];
+        assert_eq!(
+            review_event_day_severity(&reviews, 90.0, 120.0),
+            Some(ReviewSeverity::Alert)
+        );
+        assert_eq!(review_event_day_severity(&reviews, 220.0, 230.0), None);
+    }
+
+    #[test]
+    fn motion_cards_plan_one_thumb_request_per_window() {
+        let window = MotionWindow {
+            camera: "front".to_owned(),
+            start: 100.0,
+            end: 130.0,
+        };
+        let motion = ActivityCard {
+            camera: "front".to_owned(),
+            start: 100.0,
+            end: Some(130.0),
+            severity: ReviewSeverity::SignificantMotion,
+            labels: Vec::new(),
+            picture: CardPicture::MotionThumb(window.clone()),
+        };
+        let planned = motion_thumb_plan(&[motion.clone(), motion, card(ReviewSeverity::Alert)]);
+        assert_eq!(planned, [window]);
+    }
+
+    #[test]
+    fn reviews_and_motion_merge_into_cards_newest_first() {
+        let reviews = vec![activity_review(7, Some(110.0), None)];
+        let motion = [ActivityMotion {
+            start: 200.0,
+            level: 2,
+            cameras: vec!["front".to_owned()],
+        }];
+        let cards = review_and_motion_events(reviews, &motion);
+        assert_eq!(
+            cards.iter().map(|card| card.start).collect::<Vec<_>>(),
+            [200.0, 100.0]
+        );
+        assert!(matches!(cards[0].picture, CardPicture::MotionThumb(_)));
+    }
+
+    #[test]
+    fn decodes_the_corvette_backing_activity_answer() {
+        let body = r#"{
+            "after": 100, "before": 200, "motion_bucket_seconds": 30,
+            "reviews": [{
+                "id": 7, "camera": "front", "severity": "alert",
+                "start": 150.5, "end": null, "labels": ["cat", "person"],
+                "media": {
+                    "clip": {"url": "/corvette/api/v1/media/front/start/150/end/160/master.m3u8"},
+                    "snapshot": {"url": "/corvette/api/v1/media/front/start/150/end/160/still.jpg?height=360"}
+                }
+            }],
+            "motion": [{"start": 150, "level": 4, "cameras": ["front"]}]
+        }"#;
+        let answer: crate::api::ActivityAnswer =
+            serde_json::from_str(body).expect("the contract shape decodes");
+        assert_eq!(answer.reviews.len(), 1);
+        let review = &answer.reviews[0];
+        assert_eq!(review.id, 7);
+        assert_eq!(review.severity, ReviewSeverity::Alert);
+        assert_eq!(review.end, None);
+        assert_eq!(review.labels, ["cat", "person"]);
+        assert_eq!(
+            review.media.clip.as_ref().map(|link| link.url.as_str()),
+            Some("/corvette/api/v1/media/front/start/150/end/160/master.m3u8")
+        );
+        assert_eq!(
+            review.media.snapshot.as_ref().map(|link| link.url.as_str()),
+            Some("/corvette/api/v1/media/front/start/150/end/160/still.jpg?height=360")
+        );
+        assert_eq!(
+            answer.motion,
+            [ActivityMotion {
+                start: 150.0,
+                level: 4,
+                cameras: vec!["front".to_owned()],
+            }]
+        );
+    }
+
+    #[test]
     fn adjacent_motion_buckets_merge_per_camera_but_gaps_remain() {
         let motion = [
-            MotionActivity {
-                start_time: 100.0,
-                motion: 10.0,
-                camera: "front,back".to_owned(),
+            ActivityMotion {
+                start: 100.0,
+                level: 10,
+                cameras: vec!["front".to_owned(), "back".to_owned()],
             },
-            MotionActivity {
-                start_time: 130.0,
-                motion: 20.0,
-                camera: "front".to_owned(),
+            ActivityMotion {
+                start: 130.0,
+                level: 20,
+                cameras: vec!["front".to_owned()],
             },
-            MotionActivity {
-                start_time: 160.0,
-                motion: 0.0,
-                camera: String::new(),
+            ActivityMotion {
+                start: 160.0,
+                level: 0,
+                cameras: Vec::new(),
             },
-            MotionActivity {
-                start_time: 190.0,
-                motion: 30.0,
-                camera: "front".to_owned(),
+            ActivityMotion {
+                start: 190.0,
+                level: 30,
+                cameras: vec!["front".to_owned()],
             },
         ];
 
@@ -884,23 +1028,19 @@ mod tests {
         );
     }
 
-    fn activity_review(id: &str, end: Option<f64>, clip: Option<&str>) -> ActivityReview {
+    fn activity_review(id: i64, end: Option<f64>, clip: Option<&str>) -> ActivityReview {
         ActivityReview {
-            id: id.to_owned(),
+            id,
             camera: "front".to_owned(),
             severity: ReviewSeverity::Alert,
             start: 100.0,
             end,
-            objects: Vec::new(),
-            zones: Vec::new(),
-            detections: Vec::new(),
-            sub_labels: Vec::new(),
-            audio: Vec::new(),
-            media: ReviewMedia {
-                thumbnail: None,
+            labels: Vec::new(),
+            media: ActivityReviewMedia {
                 clip: clip.map(|url| MediaLink {
                     url: url.to_owned(),
                 }),
+                snapshot: None,
             },
         }
     }
@@ -909,45 +1049,38 @@ mod tests {
 
     #[test]
     fn clip_outcome_gives_the_matching_review_its_link() {
-        let reviews: Reviews = Ok(vec![activity_review("alert", Some(110.0), Some("/a.m3u8"))]);
+        let reviews: Reviews = Ok(vec![activity_review(7, Some(110.0), Some("/a.m3u8"))]);
         assert_eq!(
-            clip_outcome(&reviews, "alert"),
+            clip_outcome(&reviews, 7),
             ClipOutcome::Playable("/a.m3u8".to_owned())
         );
     }
 
     #[test]
     fn clip_outcome_of_an_ended_review_without_a_link_is_no_recording() {
-        let reviews: Reviews = Ok(vec![activity_review("alert", Some(110.0), None)]);
-        assert_eq!(clip_outcome(&reviews, "alert"), ClipOutcome::NoRecording);
+        let reviews: Reviews = Ok(vec![activity_review(7, Some(110.0), None)]);
+        assert_eq!(clip_outcome(&reviews, 7), ClipOutcome::NoRecording);
     }
 
     #[test]
     fn clip_outcome_of_a_review_absent_from_the_answer_is_not_returned() {
-        let other_review: Reviews = Ok(vec![activity_review(
-            "other",
-            Some(110.0),
-            Some("/other.m3u8"),
-        )]);
-        assert_eq!(
-            clip_outcome(&other_review, "alert"),
-            ClipOutcome::NotReturned
-        );
+        let other_review: Reviews = Ok(vec![activity_review(8, Some(110.0), Some("/other.m3u8"))]);
+        assert_eq!(clip_outcome(&other_review, 7), ClipOutcome::NotReturned);
         let empty: Reviews = Ok(Vec::new());
-        assert_eq!(clip_outcome(&empty, "alert"), ClipOutcome::NotReturned);
+        assert_eq!(clip_outcome(&empty, 7), ClipOutcome::NotReturned);
     }
 
     #[test]
     fn clip_outcome_of_an_in_progress_review_is_in_progress() {
-        let reviews: Reviews = Ok(vec![activity_review("alert", None, None)]);
-        assert_eq!(clip_outcome(&reviews, "alert"), ClipOutcome::InProgress);
+        let reviews: Reviews = Ok(vec![activity_review(7, None, None)]);
+        assert_eq!(clip_outcome(&reviews, 7), ClipOutcome::InProgress);
     }
 
     #[test]
     fn clip_outcome_of_an_in_progress_review_with_a_link_is_playable() {
-        let reviews: Reviews = Ok(vec![activity_review("alert", None, Some("/alert.m3u8"))]);
+        let reviews: Reviews = Ok(vec![activity_review(7, None, Some("/alert.m3u8"))]);
         assert_eq!(
-            clip_outcome(&reviews, "alert"),
+            clip_outcome(&reviews, 7),
             ClipOutcome::Playable("/alert.m3u8".to_owned())
         );
     }
@@ -955,20 +1088,15 @@ mod tests {
     #[test]
     fn clip_outcome_of_a_failed_request_is_load_failed() {
         let failed: Reviews = Err("request /corvette/api/v1/activity: no route".to_owned());
-        assert_eq!(clip_outcome(&failed, "alert"), ClipOutcome::LoadFailed);
-    }
-
-    #[test]
-    fn a_motion_id_is_recognised_by_its_prefix() {
-        assert!(is_motion_id("motion-front-1760227200"));
-        assert!(!is_motion_id("1760227200.123-abc123"));
+        assert_eq!(clip_outcome(&failed, 7), ClipOutcome::LoadFailed);
     }
 
     #[test]
     fn motion_outcome_of_a_link_is_playable() {
         assert_eq!(
-            motion_outcome(&Ok(Some(MediaLink {
+            motion_outcome(&Ok(Some(ClipLinkAnswer {
                 url: "/m.m3u8".to_owned(),
+                still: Some("/m.jpg".to_owned()),
             }))),
             ClipOutcome::Playable("/m.m3u8".to_owned())
         );
@@ -990,11 +1118,11 @@ mod tests {
     #[test]
     fn clip_outcome_uses_the_link_of_the_review_whose_id_matches() {
         let reviews: Reviews = Ok(vec![
-            activity_review("other", Some(110.0), Some("/other.m3u8")),
-            activity_review("alert", Some(110.0), Some("/alert.m3u8")),
+            activity_review(8, Some(110.0), Some("/other.m3u8")),
+            activity_review(7, Some(110.0), Some("/alert.m3u8")),
         ]);
         assert_eq!(
-            clip_outcome(&reviews, "alert"),
+            clip_outcome(&reviews, 7),
             ClipOutcome::Playable("/alert.m3u8".to_owned())
         );
     }

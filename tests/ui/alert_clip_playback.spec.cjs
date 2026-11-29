@@ -4,96 +4,97 @@ const { refuseMalformedClipLinkQuery } = require("./clip_link_query.cjs");
 
 // The alert dialog's "no clip" outcomes for review alerts and Motion entries, an alert in progress that plays its link, and the player's failure state: each message exact, a visible Retry, and one Retry tap that re-asks the route or rebuilds the player.
 
-const activityAnswer = (request, reviews) => {
+const activityAnswer = (request, reviews, motion = []) => {
   const params = new URL(request.url()).searchParams;
   return {
     after: Number(params.get("after")),
     before: Number(params.get("before")),
     motion_bucket_seconds: 30,
     reviews,
-    motion: [],
+    motion,
   };
 };
+
+const REVIEW_ID = 1;
 
 const activityReview = (id, bounds, clipUrl) => ({
   id,
   camera: "front",
   severity: "alert",
   start: bounds.start,
-  end: bounds.end,
-  objects: ["person"],
-  zones: [],
-  detections: [],
-  sub_labels: [],
-  audio: [],
-  media: { thumbnail: null, clip: clipUrl === null ? null : { url: clipUrl } },
+  end: bounds.end ?? null,
+  labels: ["person"],
+  media: {
+    clip: clipUrl === null ? null : { url: clipUrl },
+    snapshot: null,
+  },
 });
 
+// The main page lists the card, the dialog re-asks `/activity` for its camera and
+// plays the review it answers; `firstActivityAnswer` answers that first re-ask.
 async function stubAlertModal(page, firstActivityAnswer, card) {
   const activityRequests = [];
   const clipLinkRequests = [];
   const playlistRequests = [];
   const media = { failing: false };
-  const fixture = { bounds: null, playlist: null, motion: null };
+  const now = Date.now() / 1000;
+  const fixture = {
+    bounds: { start: now - 60, end: now - 50 },
+    playlist:
+      `/corvette/api/v1/media/front/start/${now - 60}/end/${now - 50}/master.m3u8`,
+    link:
+      `/corvette/api/v1/media/front/start/${now - 60}/end/${now - 60 + 90}/master.m3u8`,
+    motion: {
+      start: now - 180,
+      end: now - 150,
+      // The query is an address only the route could invent, so playing it proves the page used the answer.
+      playlist:
+        `/corvette/api/v1/media/front/start/${now - 180}/end/${now - 150}/master.m3u8?grant=issued-by-the-route`,
+      still:
+        `/corvette/api/v1/media/front/start/${now - 180}/end/${now - 150}/still.jpg?height=360&grant=issued-by-the-route`,
+    },
+  };
+  const cardReview = () => {
+    if (!card.openReview) {
+      return activityReview(REVIEW_ID, fixture.bounds, fixture.playlist);
+    }
+    return activityReview(
+      REVIEW_ID,
+      { ...fixture.bounds, end: null },
+      card.inProgressWithLink ? fixture.link : null,
+    );
+  };
   await page.route("**/corvette/api/v1/cameras", (route) =>
     route.fulfill({ json: { cameras: [] } }),
   );
-  await page.route("**/api/review?*", (route) => {
-    if (card.motion) {
-      return route.fulfill({ json: [] });
-    }
-    const before = Number(new URL(route.request().url()).searchParams.get("before"));
-    fixture.bounds = { start: before - 60, end: before - 50 };
-    fixture.playlist =
-      `/corvette/api/v1/media/front/start/${before - 60}/end/${before - 50}/master.m3u8`;
-    return route.fulfill({
-      json: [
-        {
-          id: "alert-review",
-          camera: "front",
-          severity: "alert",
-          start_time: fixture.bounds.start,
-          end_time: card.openReview ? null : fixture.bounds.end,
-          thumb_path: "/clips/review/alert.webp",
-          data: { objects: ["person"], zones: [], audio: [] },
-        },
-      ],
-    });
-  });
-  await page.route("**/api/review/activity/motion?*", (route) => {
-    if (!card.motion) {
-      return route.fulfill({ json: [] });
-    }
-    const before = Number(new URL(route.request().url()).searchParams.get("before"));
-    const start = before - 180;
-    const end = start + 30;
-    // The query is an address only the route could invent, so playing it proves the page used the answer.
-    const playlist = `/corvette/api/v1/media/front/start/${start}/end/${end}/master.m3u8?grant=issued-by-the-route`;
-    fixture.motion ??= { start, end, playlist };
-    return route.fulfill({
-      json: [{ start_time: start, motion: 42, camera: "front" }],
-    });
-  });
   await page.route("**/corvette/api/v1/activity?*", (route) => {
-    activityRequests.push(route.request().url());
     if (refuseMalformedActivityQuery(route)) {
       return;
     }
-    if (activityRequests.length === 1) {
-      return firstActivityAnswer(route, fixture);
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("cameras")) {
+      activityRequests.push(route.request().url());
+      if (activityRequests.length === 1 && firstActivityAnswer) {
+        return firstActivityAnswer(route, fixture);
+      }
+      if (!firstActivityAnswer && activityRequests.length === 1) {
+        return route.fulfill({
+          status: 500,
+          json: { code: "unexpected", message: "a motion entry does not ask the activity route" },
+        });
+      }
+      return route.fulfill({
+        json: activityAnswer(route.request(), [
+          activityReview(REVIEW_ID, fixture.bounds, fixture.playlist),
+        ]),
+      });
     }
-    return route.fulfill({
-      json: activityAnswer(route.request(), [
-        activityReview("alert-review", fixture.bounds, fixture.playlist),
-      ]),
-    });
+    const reviews = card.motion ? [] : [cardReview()];
+    const motion = card.motion
+      ? [{ start: fixture.motion.start, level: 42, cameras: ["front"] }]
+      : [];
+    return route.fulfill({ json: activityAnswer(route.request(), reviews, motion) });
   });
-  await page.route("**/clips/review/*.webp", (route) =>
-    route.fulfill({ contentType: "image/webp", body: Buffer.alloc(0) }),
-  );
-  await page.route("**/api/*/start/*/end/*/preview.gif", (route) =>
-    route.fulfill({ contentType: "image/gif", body: Buffer.alloc(0) }),
-  );
   await page.route("**/corvette/api/v1/clip-link?*", (route) => {
     clipLinkRequests.push(route.request().url());
     if (refuseMalformedClipLinkQuery(route)) {
@@ -159,9 +160,10 @@ async function assertMotionUnavailabilityThenRetry(page, stubbed, message) {
   await expect(retry).toBeVisible();
   const video = playback.locator("video");
   await expect(video).toHaveCount(0);
-  await expect.poll(() => stubbed.clipLinkRequests.length).toBe(1);
-  await retry.click();
+  // The card's still ask lands first, then the dialog's own clip-link request.
   await expect.poll(() => stubbed.clipLinkRequests.length).toBe(2);
+  await retry.click();
+  await expect.poll(() => stubbed.clipLinkRequests.length).toBe(3);
   await expect(video).toHaveAttribute("data-clip-url", stubbed.fixture.motion.playlist);
   await expect.poll(() =>
     stubbed.playlistRequests.some((request) => {
@@ -180,7 +182,7 @@ test("an activity answer without the review says the server did not return the a
     (route, fixture) =>
       route.fulfill({
         json: activityAnswer(route.request(), [
-          activityReview("another-review", fixture.bounds, fixture.playlist),
+          activityReview(2, fixture.bounds, fixture.playlist),
         ]),
       }),
     { openReview: false },
@@ -196,7 +198,7 @@ test("an alert in progress with no recording yet says so and offers Retry", asyn
     (route, fixture) =>
       route.fulfill({
         json: activityAnswer(route.request(), [
-          activityReview("alert-review", { ...fixture.bounds, end: null }, null),
+          activityReview(REVIEW_ID, { ...fixture.bounds, end: null }, null),
         ]),
       }),
     { openReview: true },
@@ -211,20 +213,17 @@ test("an alert in progress with no recording yet says so and offers Retry", asyn
 });
 
 test("an alert still in progress with a link plays that link", async ({ page }) => {
-  let link = null;
   const stubbed = await stubAlertModal(
     page,
-    (route, fixture) => {
-      link =
-        `/corvette/api/v1/media/front/start/${fixture.bounds.start}/end/${fixture.bounds.start + 90}/master.m3u8`;
-      return route.fulfill({
+    (route, fixture) =>
+      route.fulfill({
         json: activityAnswer(route.request(), [
-          activityReview("alert-review", { ...fixture.bounds, end: null }, link),
+          activityReview(REVIEW_ID, { ...fixture.bounds, end: null }, fixture.link),
         ]),
-      });
-    },
-    { openReview: true },
+      }),
+    { openReview: true, inProgressWithLink: true },
   );
+  const link = stubbed.fixture.link;
   await page.goto("/");
   await page.locator(".event-card").getByRole("button").click();
   const playback = page.getByRole("dialog", { name: "Selected event playback" });
@@ -264,7 +263,7 @@ test("a clip the player cannot play says so, and Retry builds a new player for t
     (route, fixture) =>
       route.fulfill({
         json: activityAnswer(route.request(), [
-          activityReview("alert-review", fixture.bounds, fixture.playlist),
+          activityReview(REVIEW_ID, fixture.bounds, fixture.playlist),
         ]),
       }),
     { openReview: false },
@@ -299,7 +298,7 @@ test("a browser with no native HLS shows the same failure after hls.js fails", a
     (route, fixture) =>
       route.fulfill({
         json: activityAnswer(route.request(), [
-          activityReview("alert-review", fixture.bounds, fixture.playlist),
+          activityReview(REVIEW_ID, fixture.bounds, fixture.playlist),
         ]),
       }),
     { openReview: false },
@@ -328,7 +327,7 @@ test("a motion entry plays the link the server issues for its range", async ({ p
     {
       motion: true,
       clipLinkAnswer: (route, fixture) =>
-        route.fulfill({ json: { url: fixture.motion.playlist } }),
+        route.fulfill({ json: { url: fixture.motion.playlist, still: fixture.motion.still } }),
     },
   );
   await page.goto("/");
@@ -346,10 +345,12 @@ test("a motion entry plays the link the server issues for its range", async ({ p
   ).toBe(true);
   await expect(playback.getByRole("alert")).toHaveCount(0);
   await expect(playback.getByRole("button", { name: "Retry" })).toHaveCount(0);
-  expect(stubbed.clipLinkRequests).toHaveLength(1);
+  // One clip-link per card for its still (row 8), then the dialog's own request.
+  expect(stubbed.clipLinkRequests).toHaveLength(2);
   const clipLinkUrl = new URL(stubbed.clipLinkRequests[0]);
   expect(clipLinkUrl.pathname).toBe("/corvette/api/v1/clip-link");
   expect(clipLinkUrl.searchParams.get("camera")).toBe("front");
+  expect(clipLinkUrl.searchParams.get("height")).toBe("360");
   expect(clipLinkUrl.searchParams.get("start")).toBe(String(stubbed.fixture.motion.start));
   expect(clipLinkUrl.searchParams.get("end")).toBe(String(stubbed.fixture.motion.end));
   expect(stubbed.activityRequests).toHaveLength(0);
@@ -366,9 +367,9 @@ test("a motion entry with no recorded footage says so and offers Retry", async (
     {
       motion: true,
       clipLinkAnswer: (route, fixture, attempt) =>
-        attempt === 1
+        attempt === 2
           ? route.fulfill({ status: 404, json: { code: "not_found", message: "no recording" } })
-          : route.fulfill({ json: { url: fixture.motion.playlist } }),
+          : route.fulfill({ json: { url: fixture.motion.playlist, still: fixture.motion.still } }),
     },
   );
   await assertMotionUnavailabilityThenRetry(
@@ -389,12 +390,12 @@ test("a motion entry whose link request fails says the clip could not be loaded"
     {
       motion: true,
       clipLinkAnswer: (route, fixture, attempt) =>
-        attempt === 1
+        attempt === 2
           ? route.fulfill({
               status: 503,
               json: { code: "config_unavailable", message: "configuration unavailable" },
             })
-          : route.fulfill({ json: { url: fixture.motion.playlist } }),
+          : route.fulfill({ json: { url: fixture.motion.playlist, still: fixture.motion.still } }),
     },
   );
   await assertMotionUnavailabilityThenRetry(page, stubbed, "Could not load this alert's clip.");

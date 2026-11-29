@@ -1,6 +1,6 @@
 //! The `/events` page: a date-ranged review feed over the retention window.
 
-use corvette_api::ReviewEvent;
+use crate::api::ActivityReview;
 use leptos::prelude::*;
 use std::collections::BTreeMap;
 
@@ -105,7 +105,7 @@ fn EventCalendarDays(
     calendar_days: Vec<CalendarDay>,
     default_day: f64,
     calendar_selection: RwSignal<Option<CalendarSelection>>,
-    calendar_activity: LocalResource<Result<Vec<ReviewEvent>, String>>,
+    calendar_activity: LocalResource<Result<Vec<ActivityReview>, String>>,
     recording_days: LocalResource<Result<BTreeMap<String, bool>, String>>,
 ) -> impl IntoView {
     let selection_of = move || {
