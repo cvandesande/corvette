@@ -710,6 +710,8 @@ where `code` is a stable machine value to branch on and `message` describes the 
   off.
 - `picture_unavailable` (`503`): the still route could not get a usable picture from the
   backing; the reason is logged, not returned.
+- `frame_unavailable` (`503`): the range-still route could not decode a frame, because the
+  decode failed or its decoder program is absent; the reason is logged, not returned.
 - `status_unavailable` (`503`): the status route could not get a usable stats answer from
   the backing; the reason is logged, not returned.
 - `detection_unavailable` (`503`): the objects, detection status or configuration routes
@@ -999,6 +1001,41 @@ positions in the current plan: when retention deletes a piece between a
 playlist request and a later segment request, the numbers after it shift
 onto the following pieces; a clip is requested promptly after its playlist,
 and a short plan keeps that window small.
+
+## A recorded range answers one still picture
+
+`GET /corvette/api/v1/media/<camera>/start/<start>/end/<end>/still.jpg`, with the
+optional query `height`, answers one JPEG frame taken from the recorded footage.
+`<camera>` is a percent-encoded path segment and `<start>`, `<end>` are Unix
+seconds, decimals allowed, not negative, equal allowed; `height` is a whole
+number of pixels from 1 to 720, default 270.
+
+The frame is the midpoint `(start + end) / 2` of the range: the middle of a
+motion or review range is a better representative than its first frame. The
+piece covering that instant comes from Corvette's recording index by the same
+overlap read `media.clip` makes, and its stored path must be exactly
+`recordings/<camera>/<date>/<hour>/<name>.mp4` under the storage root, the
+playlist route's rule. A decoder reads the piece by path, input-seeks to the
+instant minus the piece start, decodes forward, one frame, and scales it to the
+requested height with even width at fixed JPEG quality; there is no crop and no
+quality parameter.
+
+The answer is `200 image/jpeg` with `Cache-Control: no-store` — retention
+deletes pieces — and closes the connection; a `Range` header is ignored. The
+route runs at most two decoders at once and keeps a bounded in-process cache of
+64 frames keyed by camera, millisecond and height; waiting requests queue
+inside the same five-second connection deadline as every other route.
+
+Malformed parameters answer `400 bad_request` before any configuration or
+index read. An inverted range, a range longer than 31 days, and a range whose
+midpoint no stored piece covers answer `404 not_found`; a camera that does not
+exist or that the caller's role may not see answers `404 not_found` "No such
+camera.". An unreadable index, a piece file missing or unreadable, and a stored
+path outside the layout answer `503 recording_unavailable` with the playlist
+route's fixed-word log. A failed decode answers `503 frame_unavailable`, whose
+reason is logged and never returned. The route decodes only where the decoder
+program exists — the `corvette` image installs `ffmpeg` — and elsewhere answers
+`frame_unavailable`.
 
 ## A recorded range downloads as one stitched MP4
 

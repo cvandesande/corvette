@@ -22,6 +22,7 @@ pub mod detection_config;
 pub mod download;
 pub mod events;
 pub mod playlist;
+pub mod range_still;
 pub mod rebase;
 pub mod recordings;
 pub mod status;
@@ -123,6 +124,7 @@ struct ConnectionContext {
     media_root: PathBuf,
     clock: Clock,
     status_state: Arc<StatusState>,
+    range_stills: Arc<range_still::RangeStills>,
 }
 
 pub struct ApiServer {
@@ -137,6 +139,7 @@ pub struct ApiServer {
     clock: Clock,
     status_state: Arc<StatusState>,
     detection: detection::Relay,
+    ffmpeg_program: PathBuf,
 }
 
 impl std::fmt::Debug for ApiServer {
@@ -184,7 +187,14 @@ impl ApiServer {
             clock: Arc::new(system_clock),
             status_state: Arc::new(StatusState::default()),
             detection: detection::Relay::default(),
+            ffmpeg_program: PathBuf::from(range_still::DEFAULT_PROGRAM),
         })
+    }
+
+    #[must_use]
+    pub fn with_ffmpeg_program(mut self, program: &Path) -> Self {
+        self.ffmpeg_program = program.to_path_buf();
+        self
     }
 
     #[must_use]
@@ -248,6 +258,7 @@ impl ApiServer {
             clock,
             status_state,
             detection,
+            ffmpeg_program,
         } = self;
         let context = ConnectionContext {
             timeout: connection_timeout,
@@ -259,6 +270,7 @@ impl ApiServer {
             media_root,
             clock,
             status_state,
+            range_stills: Arc::new(range_still::RangeStills::new(&ffmpeg_program)),
         };
         tokio::pin!(shutdown);
         loop {
@@ -696,6 +708,7 @@ async fn route(request: &Request, context: &ConnectionContext) -> Response {
         media_root,
         clock,
         status_state,
+        range_stills,
         ..
     } = context;
     let Some(user) = request
@@ -716,6 +729,9 @@ async fn route(request: &Request, context: &ConnectionContext) -> Response {
     }
     if let Some(segment) = detection::objects_segment(&request.path) {
         return detection::objects(request, config, segment, detection).await;
+    }
+    if let Some(still_range) = range_still::still_parts(&request.path) {
+        return range_still::handle(request, config, index_path, still_range, range_stills).await;
     }
     if let Some(media) = playlist::media_parts(&request.path) {
         return playlist::handle(request, config, index_path, media).await;

@@ -287,8 +287,8 @@ fn stalled(camera: &str) {
     );
 }
 
-/// The camera characters this route echoes into `Content-Disposition` and log lines.
-fn camera_name_is_plain(name: &str) -> bool {
+/// The camera characters the download and range-still routes echo into `Content-Disposition` and log lines.
+pub(crate) fn camera_name_is_plain(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()

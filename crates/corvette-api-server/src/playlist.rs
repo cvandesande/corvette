@@ -364,7 +364,7 @@ fn read_row(row: &Row<'_>) -> rusqlite::Result<PieceRow> {
 
 /// The `pieces.path` layout the bridge writes — `recordings/<camera>/<date>/<hour>/<name>.mp4`
 /// — as a path safe to join onto the storage root, mirroring the bridge's own check.
-fn piece_relative_path<'a>(stored: &'a str, camera: &str) -> Option<&'a str> {
+pub(crate) fn piece_relative_path<'a>(stored: &'a str, camera: &str) -> Option<&'a str> {
     let parts = Path::new(stored).components().collect::<Vec<_>>();
     let [
         Component::Normal(recordings),
