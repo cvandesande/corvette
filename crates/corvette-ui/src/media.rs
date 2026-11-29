@@ -1,4 +1,4 @@
-//! Retained recording ranges, the media URLs addressing them, and range presets.
+//! Retained recording ranges and the presets that select them.
 
 use crate::api::RecordedRange;
 use crate::local_time::{local_day_start, recent_calendar_days};
@@ -18,22 +18,6 @@ pub(crate) struct RecordingClip {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RecordingMedia {
     pub(crate) clips: Vec<RecordingClip>,
-}
-
-impl RecordingRange {
-    pub(crate) fn clip_url(&self) -> String {
-        let camera = js_sys::encode_uri_component(&self.camera);
-        format!(
-            "/api/{camera}/start/{}/end/{}/clip.mp4",
-            self.start_time, self.end_time
-        )
-    }
-
-    pub(crate) fn poster_url(&self) -> String {
-        let camera = js_sys::encode_uri_component(&self.camera);
-        let frame_time = self.start_time.midpoint(self.end_time);
-        format!("/api/{camera}/recordings/{frame_time}/snapshot.jpg?height=720")
-    }
 }
 
 /// Gap tolerance, in seconds, for stitching adjacent segments into one span.

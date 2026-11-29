@@ -70,12 +70,13 @@ struct ClipLadderState {
 }
 
 /// Every `Closure` handed to hls.js or the element lives until the ladder drops: freeing one while JavaScript is inside its call crashes the page.
-struct ClipLadder {
+pub(crate) struct ClipLadder {
     state: Rc<RefCell<ClipLadderState>>,
 }
 
 impl ClipLadder {
-    fn start(
+    /// Drives an element the caller owns; `autoplay` false leaves starting to the caller.
+    pub(crate) fn start(
         video: &HtmlVideoElement,
         playlist_url: String,
         playback_failed: WriteSignal<bool>,

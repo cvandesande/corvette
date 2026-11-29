@@ -2,6 +2,7 @@ const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
 const { refuseMalformedActivityQuery } = require("./activity_query.cjs");
 const { refuseMalformedPreviewsQuery } = require("./previews_query.cjs");
 const { refuseMalformedRecordingsQuery } = require("./recordings_query.cjs");
+const { refuseMalformedClipLinkQuery } = require("./clip_link_query.cjs");
 
 // Issue #22 item R2's own Verify step: "All cameras" is now `/recordings`'
 // default camera selection (D-5), and choosing a preset in that mode packs
@@ -57,6 +58,46 @@ const mockCameraList = (page, cameras) => {
         return;
       }
       return route.fulfill({ json: { previews: [] } });
+    }),
+    page.route("**/corvette/api/v1/clip-link?*", (route) => {
+      if (refuseMalformedClipLinkQuery(route)) {
+        return;
+      }
+      const params = new URL(route.request().url()).searchParams;
+      const start = Number(params.get("start"));
+      const end = Number(params.get("end"));
+      const camera = params.get("camera");
+      return route.fulfill({
+        json: {
+          url: `/corvette/api/v1/media/${camera}/start/${start - 4}/end/${end + 4}/master.m3u8`,
+          still: `/corvette/api/v1/media/${camera}/start/${start}/end/${end}/still.jpg?height=${params.get("height")}`,
+        },
+      });
+    }),
+    page.route("**/corvette/api/v1/media/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/master.m3u8")) {
+        return route.fulfill({
+          contentType: "application/vnd.apple.mpegurl",
+          body: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360\nindex.m3u8\n',
+        });
+      }
+      if (path.endsWith("/index.m3u8")) {
+        const firstPiece = Number(path.split("/start/")[1].split("/end/")[0]) + 1;
+        let body = '#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init-0.mp4"\n';
+        body += `#EXT-X-PROGRAM-DATE-TIME:${new Date(firstPiece * 1000).toISOString()}\n`;
+        for (let n = 0; n < 16; n += 1) {
+          body += `#EXTINF:2.000,\nseg-${n}.m4s\n`;
+        }
+        return route.fulfill({
+          contentType: "application/vnd.apple.mpegurl",
+          body: `${body}#EXT-X-ENDLIST\n`,
+        });
+      }
+      if (/\/(seg-\d+\.m4s|init-\d+\.mp4)$/.test(path)) {
+        return route.fulfill({ contentType: "video/mp4", body: Buffer.alloc(0) });
+      }
+      return route.fulfill({ contentType: "image/jpeg", body: Buffer.alloc(0) });
     }),
   ]);
 };
@@ -329,35 +370,34 @@ test("moving the shared scrub updates each tile independently of the others' cli
   await scrubTo(now - 3000);
   await expect(page.locator(".all-cameras-tile video")).toHaveCount(2);
   await expect(tileVideo("camera-0")).toHaveAttribute(
-    "src",
-    `/api/camera-0/start/${now - 3500}/end/${now - 1800}/clip.mp4`,
+    "data-playlist-url",
+    `/corvette/api/v1/media/camera-0/start/${now - 3504}/end/${now - 1796}/master.m3u8`,
   );
   await expect(tileVideo("camera-1")).toHaveAttribute(
-    "src",
-    `/api/camera-1/start/${now - 3500}/end/${now - 100}/clip.mp4`,
+    "data-playlist-url",
+    `/corvette/api/v1/media/camera-1/start/${now - 3504}/end/${now - 96}/master.m3u8`,
   );
 
   await scrubTo(now - 1600);
   await expect(tileVideo("camera-0")).toHaveAttribute(
-    "src",
-    `/api/camera-0/start/${now - 1700}/end/${now - 100}/clip.mp4`,
+    "data-playlist-url",
+    `/corvette/api/v1/media/camera-0/start/${now - 1704}/end/${now - 96}/master.m3u8`,
   );
   // camera-1's own single continuous clip never had a boundary to cross, so
   // its source stays exactly what it was -- proving the shared scrub drives
   // each tile independently rather than through one shared player.
   await expect(tileVideo("camera-1")).toHaveAttribute(
-    "src",
-    `/api/camera-1/start/${now - 3500}/end/${now - 100}/clip.mp4`,
+    "data-playlist-url",
+    `/corvette/api/v1/media/camera-1/start/${now - 3504}/end/${now - 96}/master.m3u8`,
   );
 });
 
 test("the \"not yet settled\" indicator is independent per tile", async ({ page }) => {
   await mockCameraList(page, nCameras(2));
   // A segment clamped to the whole loaded range on both cameras, so each
-  // tile's initial source starts exactly at the shared scrub position (the
-  // loaded range's own start) -- its `requested_offset` is exactly `0`,
-  // which is also a real, un-stubbed `<video>`'s own default `currentTime`
-  // before any media loads.
+  // tile's source is its clip-link window. The stub playlist's first piece
+  // starts one second after the issued window's start, so the scrub
+  // position sits three seconds into that playlist's own media time.
   await page.route("**/corvette/api/v1/recordings?camera=camera-0&*", (route) =>
     route.fulfill({ json: { ranges: [{ camera: "camera-0", start: 0, end: 9_999_999_999 }] } }),
   );
@@ -379,7 +419,18 @@ test("the \"not yet settled\" indicator is independent per tile", async ({ page 
   await expect(unsettledIndicator("camera-1")).toBeVisible();
 
   // Confirms only camera-0's own landing, exactly as a real `seeked`/
-  // `loadedmetadata` event would once this tile's source finishes loading.
+  // `loadedmetadata` event would once this tile's source finishes loading:
+  // the element reports itself settled three seconds in, at the stub
+  // playlist's own media time for the shared scrub position.
+  await page
+    .locator('.all-cameras-tile[data-camera="camera-0"] video')
+    .evaluate((el) => {
+      Object.defineProperty(el, "currentTime", {
+        configurable: true,
+        get: () => 3,
+        set: () => {},
+      });
+    });
   await page
     .locator('.all-cameras-tile[data-camera="camera-0"] video')
     .dispatchEvent("loadedmetadata");
@@ -483,10 +534,15 @@ test("a real gap at the scrubbed time shows a dimmed nearest-frame preview with 
   // signal from moving away from the requested instant at all, even though
   // camera-0 alone lacks footage for it.
   await expectPlayheadValueNear(playhead, now - 1750);
-  await expect(tile.locator(".all-cameras-tile-gap-preview")).toHaveAttribute(
-    "src",
-    `/api/camera-0/recordings/${now - 1700}/snapshot.jpg?height=720`,
+  const gapSrc = await tile
+    .locator(".all-cameras-tile-gap-preview")
+    .getAttribute("src");
+  const still = gapSrc.match(
+    /^\/corvette\/api\/v1\/media\/camera-0\/start\/([\d.]+)\/end\/([\d.]+)\/still\.jpg\?height=270$/,
   );
+  expect(still, `gap still address: ${gapSrc}`).not.toBeNull();
+  expect(Number(still[1])).toBeCloseTo(now - 1700.5, 1);
+  expect(Number(still[2])).toBeCloseTo(now - 1699.5, 1);
   await expect(tile.locator(".all-cameras-tile-gap-offset")).toContainText("+50s");
 
   // Nearer to camera-0's first clip's own end margin (`now - 1801`, one
@@ -494,10 +550,15 @@ test("a real gap at the scrubbed time shows a dimmed nearest-frame preview with 
   // the nearest footage is now *earlier* than the scrub position.
   await scrubTo(now - 1795);
   await expectPlayheadValueNear(playhead, now - 1795);
-  await expect(tile.locator(".all-cameras-tile-gap-preview")).toHaveAttribute(
-    "src",
-    `/api/camera-0/recordings/${now - 1801}/snapshot.jpg?height=720`,
+  const flippedSrc = await tile
+    .locator(".all-cameras-tile-gap-preview")
+    .getAttribute("src");
+  const flippedStill = flippedSrc.match(
+    /^\/corvette\/api\/v1\/media\/camera-0\/start\/([\d.]+)\/end\/([\d.]+)\/still\.jpg\?height=270$/,
   );
+  expect(flippedStill, `gap still address: ${flippedSrc}`).not.toBeNull();
+  expect(Number(flippedStill[1])).toBeCloseTo(now - 1801.5, 1);
+  expect(Number(flippedStill[2])).toBeCloseTo(now - 1800.5, 1);
   await expect(tile.locator(".all-cameras-tile-gap-offset")).toContainText("-6s");
 
   // Scrubbing back into real coverage removes the gap placeholder and

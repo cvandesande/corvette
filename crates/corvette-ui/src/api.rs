@@ -20,6 +20,7 @@ const CAMERAS_PATH: &str = "/corvette/api/v1/cameras";
 const CAMERA_STATUS_PATH: &str = "/corvette/api/v1/cameras/status";
 const ACTIVITY_PATH: &str = "/corvette/api/v1/activity";
 const CLIP_LINK_PATH: &str = "/corvette/api/v1/clip-link";
+const MEDIA_PATH: &str = "/corvette/api/v1/media";
 const EVENTS_PATH: &str = "/corvette/api/v1/events";
 const RECORDINGS_PATH: &str = "/corvette/api/v1/recordings";
 const PREVIEWS_PATH: &str = "/corvette/api/v1/previews";
@@ -130,6 +131,23 @@ async fn fetch_json<T: DeserializeOwned>(request: RequestBuilder, path: &str) ->
         .ok_or_else(|| format!("request {path}: server returned HTTP 404"))
 }
 
+async fn fetch_text(request: RequestBuilder, path: &str) -> Result<String, String> {
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("request {path}: {error}"))?;
+    if !response.ok() {
+        return Err(format!(
+            "request {path}: server returned HTTP {}",
+            response.status()
+        ));
+    }
+    response
+        .text()
+        .await
+        .map_err(|error| format!("read {path} response: {error}"))
+}
+
 pub(super) async fn fetch_camera_entries() -> Result<Vec<CameraEntry>, String> {
     let list: CameraList = fetch_json(Request::get(CAMERAS_PATH), CAMERAS_PATH).await?;
     Ok(list.cameras)
@@ -221,6 +239,162 @@ fn clip_link_request(camera: &str, start: f64, end: f64, height: u32) -> Request
         ("height", height.to_string()),
     ];
     (CLIP_LINK_PATH.to_string(), params)
+}
+
+fn range_still_request(camera: &str, start: f64, end: f64, height: u32) -> RequestQuery {
+    let camera = js_sys::encode_uri_component(camera);
+    (
+        format!("{MEDIA_PATH}/{camera}/start/{start}/end/{end}/still.jpg"),
+        vec![("height", height.to_string())],
+    )
+}
+
+/// A gap tile's frame: the range-still route's issued address; the route answers the window's midpoint frame.
+pub(crate) fn range_still_url(camera: &str, start: f64, end: f64, height: u32) -> String {
+    let (path, params) = range_still_request(camera, start, end, height);
+    let pairs: Vec<String> = params
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    format!("{path}?{}", pairs.join("&"))
+}
+
+/// The recorded window an issued media address names through its `start` and `end`
+/// path segments, padding included. Anchored on the issued tail, so a camera named
+/// `start` cannot mislead it; `None` for negative, non-finite, inverted or absent.
+pub(crate) fn playlist_window(url: &str) -> Option<(f64, f64)> {
+    let segments: Vec<&str> = url.split('/').collect();
+    let tail = segments.len().checked_sub(5)?;
+    if segments[tail] != "start" || segments[tail + 2] != "end" {
+        return None;
+    }
+    let (start, end) = (
+        playlist_number(segments[tail + 1])?,
+        playlist_number(segments[tail + 3])?,
+    );
+    (start < end).then_some((start, end))
+}
+
+fn playlist_number(text: &str) -> Option<f64> {
+    (!text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.'))
+    .then(|| text.parse::<f64>().ok())?
+}
+
+/// The media playlist addressing the range an issued `master.m3u8` names; any
+/// other final file name is not an issued media address.
+pub(crate) fn index_playlist_url(master_url: &str) -> Option<String> {
+    let (prefix, file) = master_url.rsplit_once('/')?;
+    (file == "master.m3u8").then(|| format!("{prefix}/index.m3u8"))
+}
+
+pub(crate) async fn fetch_playlist(master_url: &str) -> Result<String, String> {
+    let url = index_playlist_url(master_url)
+        .ok_or_else(|| format!("request {master_url}: not an issued master playlist"))?;
+    fetch_text(Request::get(&url), &url).await
+}
+
+/// A time this far from every playlist edge still maps to that edge.
+const MEDIA_EDGE_TOLERANCE_SECONDS: f64 = 1.0;
+
+/// The media offset an HLS player reports for `wall_time` within `index.m3u8`:
+/// pieces sit end to end by stored durations, so media time keeps accumulating
+/// across discontinuities rather than restarting; a time in a gap or outside
+/// the playlist maps to the nearest segment edge within 1.0 s, else `None`.
+pub(crate) fn media_time(playlist_text: &str, wall_time: f64) -> Option<f64> {
+    let mut segments: Vec<(f64, f64, f64)> = Vec::new();
+    let mut wall_start: Option<f64> = None;
+    let mut duration: Option<f64> = None;
+    let mut media_start = 0.0;
+    for line in playlist_text.lines() {
+        let line = line.trim();
+        if let Some(stamp) = line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:") {
+            wall_start = parse_utc_millis(stamp);
+        } else if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            duration = rest.split(',').next().and_then(playlist_number);
+        } else if line.starts_with("seg-")
+            && line.strip_suffix(".m4s").is_some()
+            && let (Some(start), Some(length)) = (wall_start, duration.take())
+        {
+            segments.push((start, media_start, length));
+            wall_start = Some(start + length);
+            media_start += length;
+        }
+    }
+    for &(start, media, length) in &segments {
+        if start <= wall_time && wall_time < start + length {
+            return Some(media + (wall_time - start));
+        }
+    }
+    let mut nearest: Option<(f64, f64)> = None;
+    for &(start, media, length) in &segments {
+        for edge in [(start, media), (start + length, media + length)] {
+            let distance = (edge.0 - wall_time).abs();
+            if nearest.is_none_or(|(best, _)| distance < best) {
+                nearest = Some((distance, edge.1));
+            }
+        }
+    }
+    nearest
+        .filter(|(distance, _)| *distance <= MEDIA_EDGE_TOLERANCE_SECONDS)
+        .map(|(_, media)| media)
+}
+
+/// Unix seconds for the served `YYYY-MM-DDTHH:MM:SS.mmmZ` form; any other
+/// spelling is refused.
+fn parse_utc_millis(stamp: &str) -> Option<f64> {
+    let bytes = stamp.as_bytes();
+    let shape_ok = bytes.len() == 24
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[19] == b'.'
+        && bytes[23] == b'Z';
+    if !shape_ok {
+        return None;
+    }
+    let field = |range: std::ops::Range<usize>| -> Option<i32> {
+        let text = &stamp[range];
+        text.bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| text.parse().ok())?
+    };
+    let (year, month, day) = (field(0..4)?, field(5..7)?, field(8..10)?);
+    let (hour, minute, second) = (field(11..13)?, field(14..16)?, field(17..19)?);
+    let milli = field(20..23)?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last_day = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if day < 1 || day > last_day || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let days = i32::try_from(days_from_civil(
+        i64::from(year),
+        i64::from(month),
+        i64::from(day),
+    ))
+    .ok()?;
+    let seconds = f64::from(days).mul_add(86_400.0, f64::from(hour * 3_600 + minute * 60 + second));
+    Some(seconds + f64::from(milli) / 1_000.0)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let shifted = year - i64::from(month <= 2);
+    let era = if shifted >= 0 { shifted } else { shifted - 399 } / 400;
+    let year_of_era = shifted - era * 400;
+    let shifted_month = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 fn events_request(after: f64, before: f64) -> RequestQuery {
@@ -417,7 +591,8 @@ mod tests {
     use super::{
         EVENTS_WINDOW_SECONDS, EventReview, EventReviewList, RecordedRange, RecordedRanges,
         RequestQuery, activity_camera_request, activity_request, clip_link_request,
-        event_detail_path, events_request, preview_clip, previews_request, recent_reviews,
+        event_detail_path, events_request, index_playlist_url, media_time, parse_utc_millis,
+        playlist_window, preview_clip, previews_request, recent_reviews,
         recordings_calendar_requests, recordings_camera_request, review_title,
     };
     use crate::api::ActivityReviewMedia;
@@ -479,6 +654,27 @@ mod tests {
             issued(&clip_link_request("front yard", 100.0, 130.0, 360)),
             "/corvette/api/v1/clip-link?camera=front yard&start=100&end=130&height=360"
         );
+    }
+
+    #[test]
+    fn playlist_window_returns_the_padding_carried_by_the_issued_path() {
+        assert_eq!(
+            playlist_window("/corvette/api/v1/media/front/start/96/end/204.5/master.m3u8"),
+            Some((96.0, 204.5))
+        );
+    }
+
+    #[test]
+    fn playlist_window_refuses_a_path_without_both_numbered_range_segments() {
+        let refusals = [
+            "/corvette/api/v1/media/front/master.m3u8",
+            "/corvette/api/v1/media/front/start/96/master.m3u8",
+            "/corvette/api/v1/media/front/start/96/end/master.m3u8",
+            "/corvette/api/v1/media/front/start/soon/end/204/master.m3u8",
+        ];
+        for url in refusals {
+            assert_eq!(playlist_window(url), None, "{url}");
+        }
     }
 
     #[test]
@@ -722,5 +918,143 @@ mod tests {
             "car"
         );
         assert_eq!(review_title(&[]), "Motion");
+    }
+
+    const T0_TEXT: &str = "2023-11-14T22:13:20.000Z";
+    const T0: f64 = 1_700_000_000.0;
+
+    fn run(stamp: &str, durations: &[&str]) -> String {
+        let mut lines = vec![format!("#EXT-X-PROGRAM-DATE-TIME:{stamp}")];
+        for duration in durations {
+            lines.push(format!("#EXTINF:{duration},"));
+            lines.push(format!("seg-{}.m4s", lines.len()));
+        }
+        lines.join("\n")
+    }
+
+    fn playlist(runs: &[(String, &str)]) -> String {
+        format!(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n{}\n#EXT-X-ENDLIST\n",
+            runs.iter()
+                .map(|(body, discontinuity)| format!("{discontinuity}{body}"))
+                .collect::<Vec<String>>()
+                .join("\n#EXT-X-DISCONTINUITY\n")
+        )
+    }
+
+    #[test]
+    fn a_single_run_maps_wall_clock_onto_cumulative_durations() {
+        let text = playlist(&[(run(T0_TEXT, &["2.000", "3.500", "1.000"]), "")]);
+        let at = |offset: f64| media_time(&text, T0 + offset);
+        assert!((at(1.0).expect("inside the first segment") - 1.0).abs() < 1e-9);
+        assert!((at(2.0).expect("exactly on a segment boundary") - 2.0).abs() < 1e-9);
+        assert!((at(4.25).expect("inside the second segment") - 4.25).abs() < 1e-9);
+        assert!((at(6.499).expect("inside the last segment") - 6.499).abs() < 1e-6);
+        assert!(at(-0.001).expect("one millisecond before the first segment") < 1e-9);
+        assert!(
+            media_time(&text, T0 + 8.0).is_none(),
+            "beyond the edge tolerance"
+        );
+    }
+
+    #[test]
+    fn a_gap_between_runs_keeps_media_time_cumulative() {
+        let later = "2023-11-14T22:13:24.000Z";
+        let text = playlist(&[(run(T0_TEXT, &["1.000"]), ""), (run(later, &["2.000"]), "")]);
+        let at = |offset: f64| media_time(&text, T0 + offset);
+        assert!((at(4.5).expect("inside the second run") - 1.5).abs() < 1e-9);
+        assert!((at(1.6).expect("near the first run's end edge") - 1.0).abs() < 1e-9);
+        assert!(at(2.3).is_none(), "deep in the gap");
+    }
+
+    #[test]
+    fn a_malformed_program_date_time_is_refused() {
+        for stamp in [
+            "soon",
+            "2023-11-14T22:13:20Z",
+            "2023-11-14T22:13:20.000+00:00",
+            "2023-13-14T22:13:20.000Z",
+            "2025-02-29T22:13:20.000Z",
+        ] {
+            let text = playlist(&[(run(stamp, &["2.000"]), "")]);
+            assert!(
+                media_time(&text, T0).is_none(),
+                "stamp {stamp} must not place media"
+            );
+        }
+    }
+
+    #[test]
+    fn the_served_utc_milliseconds_form_is_parsed() {
+        assert_eq!(parse_utc_millis("1970-01-01T00:00:00.000Z"), Some(0.0));
+        assert_eq!(parse_utc_millis(T0_TEXT), Some(T0));
+        assert_eq!(
+            parse_utc_millis("2024-02-29T12:00:00.000Z"),
+            Some(1_709_208_000.0)
+        );
+    }
+
+    #[test]
+    fn an_extinf_without_its_segment_line_is_ignored() {
+        let text = format!(
+            "{}\n#EXTINF:10.000,\n",
+            playlist(&[(run(T0_TEXT, &["2.000"]), "")])
+        );
+        assert!(
+            media_time(&text, T0 + 3.4).is_none(),
+            "the ghost duration must not map"
+        );
+        assert!((media_time(&text, T0 + 2.5).expect("near the real end edge") - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fractional_durations_and_milliseconds_map() {
+        let text = playlist(&[(run("2023-11-14T22:13:20.123Z", &["0.123", "2.345"]), "")]);
+        let at = |offset: f64| media_time(&text, T0 + 0.123 + offset);
+        assert!((at(1.0).expect("inside the second segment") - 1.0).abs() < 1e-6);
+        assert!((at(0.0).expect("the run's own start") - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_hundred_segments_map_where_their_durations_accumulate() {
+        let durations: Vec<String> = (0..100).map(|_| "1.000".to_owned()).collect();
+        let refs: Vec<&str> = durations.iter().map(String::as_str).collect();
+        let text = playlist(&[(run(T0_TEXT, &refs), "")]);
+        let at = |offset: f64| media_time(&text, T0 + offset);
+        assert!((at(57.5).expect("inside the fifty-eighth segment") - 57.5).abs() < 1e-6);
+        assert!((at(99.5).expect("inside the last segment") - 99.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_media_playlist_address_is_the_issued_directorys_own() {
+        assert_eq!(
+            index_playlist_url("/corvette/api/v1/media/front/start/96/end/204/master.m3u8"),
+            Some("/corvette/api/v1/media/front/start/96/end/204/index.m3u8".to_owned())
+        );
+        assert_eq!(
+            index_playlist_url("/corvette/api/v1/media/front/download.mp4"),
+            None
+        );
+    }
+
+    #[test]
+    fn playlist_window_refuses_windows_the_server_never_issues() {
+        let refusals = [
+            "/corvette/api/v1/media/front/start/-4/end/204/master.m3u8",
+            "/corvette/api/v1/media/front/start/NaN/end/204/master.m3u8",
+            "/corvette/api/v1/media/front/start/96/end/inf/master.m3u8",
+            "/corvette/api/v1/media/front/start/204/end/96/master.m3u8",
+        ];
+        for url in refusals {
+            assert_eq!(playlist_window(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn playlist_window_anchors_on_the_issued_tail_not_a_camera_name() {
+        assert_eq!(
+            playlist_window("/corvette/api/v1/media/start/1/end/2/start/96/end/204/master.m3u8"),
+            Some((96.0, 204.0))
+        );
     }
 }

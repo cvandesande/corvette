@@ -352,11 +352,12 @@ fn AllCameraTileContent(
         {move || if is_gap.get() {
             let nearest_time = playable_time(&clips, selected_time.get());
             let offset_seconds = nearest_time - selected_time.get();
-            let poster = RecordingRange {
-                camera: camera_name.clone(),
-                start_time: nearest_time,
-                end_time: nearest_time,
-            }.poster_url();
+            let poster = crate::api::range_still_url(
+                &camera_name,
+                nearest_time - 0.5,
+                nearest_time + 0.5,
+                GAP_STILL_HEIGHT,
+            );
             view! {
                 <div class="all-cameras-tile-gap">
                     <img class="all-cameras-tile-gap-preview" src=poster alt="" />
@@ -387,6 +388,8 @@ fn AllCameraTileContent(
     }
     .into_any()
 }
+
+const GAP_STILL_HEIGHT: u32 = 270;
 
 fn format_gap_offset(offset_seconds: f64) -> String {
     format!("{offset_seconds:+.0}s")

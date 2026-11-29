@@ -1,12 +1,17 @@
 //! The recording timeline and the single player that follows its playhead.
 
-use crate::api::ActivityReview;
+use crate::api::{ActivityReview, fetch_clip_link, fetch_playlist, media_time, playlist_window};
 use corvette_api::PreviewClip;
 use leptos::prelude::*;
+use leptos::reactive::owner::LocalStorage;
 
 use crate::activity::{severity_class, severity_label};
+use crate::clip_ladder::ClipLadder;
 use crate::local_time::{format_clock_time, format_event_time};
 use crate::media::{RecordingClip, RecordingRange};
+
+/// The poster height the player asks the clip-link route for.
+const CLIP_STILL_HEIGHT: u32 = 720;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TimelineView {
@@ -506,6 +511,8 @@ struct SeekReconciler {
     tracks_playback: RwSignal<bool>,
     /// Mirrors `tracks_playback` for a caller's "not yet settled" indicator.
     settled: Option<RwSignal<bool>>,
+    clip_link: RwSignal<Option<AppliedClipLink>>,
+    ladder: StoredValue<Option<ClipLadder>, LocalStorage>,
 }
 
 impl SeekReconciler {
@@ -516,15 +523,36 @@ impl SeekReconciler {
         }
     }
 
+    /// The media offset to seek to; `None` when no playlist places the time.
+    fn requested_offset(self, source: &PlaybackSource, selected_time: f64) -> Option<f64> {
+        if !source.playlist {
+            return Some(selected_time - source.start_time);
+        }
+        self.clip_link
+            .get_untracked()
+            .filter(|link| link.source.url == source.url)
+            .and_then(|link| media_time(&link.playlist, selected_time))
+    }
+
     fn reconcile(self, selected_time: f64, uses_preview: bool) {
         let next_source = self.sources.with_value(|(clips, previews)| {
-            playback_source(clips, previews, selected_time, uses_preview)
+            playback_source(
+                clips,
+                previews,
+                selected_time,
+                uses_preview,
+                self.clip_link.get().as_ref(),
+            )
         });
         let source_changed = self.active_source.with_untracked(|active| {
             active.as_ref().map(|source| &source.url)
                 != next_source.as_ref().map(|source| &source.url)
         });
         if source_changed {
+            // Release the element before the new source writes its own media.
+            if let Some(Some(ladder)) = self.ladder.try_update_value(Option::take) {
+                drop(ladder);
+            }
             self.set_tracks_playback(false);
             self.active_source.set(next_source);
             return;
@@ -540,7 +568,9 @@ impl SeekReconciler {
             let Some(source) = source else {
                 return;
             };
-            let requested_offset = selected_time - source.start_time;
+            let Some(requested_offset) = self.requested_offset(source, selected_time) else {
+                return;
+            };
             if (video.current_time() - requested_offset).abs() < SEEK_TOLERANCE_SECONDS {
                 return;
             }
@@ -555,14 +585,19 @@ impl SeekReconciler {
 
     fn on_loaded_metadata(self, video: &web_sys::HtmlVideoElement, selected_time: f64) {
         self.active_source.with_untracked(|source| {
-            if let Some(source) = source {
-                let requested_offset = (selected_time - source.start_time).max(0.0);
-                if (video.current_time() - requested_offset).abs() >= SEEK_TOLERANCE_SECONDS {
-                    self.set_tracks_playback(false);
-                    video.set_current_time(requested_offset);
-                } else {
-                    self.set_tracks_playback(true);
-                }
+            let Some(source) = source else {
+                return;
+            };
+            let Some(requested_offset) = self.requested_offset(source, selected_time) else {
+                self.set_tracks_playback(true);
+                return;
+            };
+            let requested_offset = requested_offset.max(0.0);
+            if (video.current_time() - requested_offset).abs() >= SEEK_TOLERANCE_SECONDS {
+                self.set_tracks_playback(false);
+                video.set_current_time(requested_offset);
+            } else {
+                self.set_tracks_playback(true);
             }
         });
     }
@@ -592,6 +627,8 @@ struct PlaybackControl {
     active_source: RwSignal<Option<PlaybackSource>>,
     tracks_playback: RwSignal<bool>,
     selected_time: RwSignal<f64>,
+    ladder_failed: RwSignal<bool>,
+    seek: SeekReconciler,
     activity_playback: ActivityPlaybackState,
 }
 
@@ -601,6 +638,7 @@ impl PlaybackControl {
             return;
         };
         self.playback_error.set(None);
+        self.ladder_failed.set(false);
         if video.paused() {
             if self.uses_preview.get_untracked() {
                 self.starts_after_load.set(true);
@@ -634,6 +672,33 @@ impl PlaybackControl {
         self.is_playing.set(true);
     }
 
+    fn on_loaded_metadata(self) {
+        let Some(video) = self.video.get() else {
+            return;
+        };
+        self.seek
+            .on_loaded_metadata(&video, self.selected_time.get_untracked());
+        if self.starts_after_load.get_untracked() {
+            self.starts_after_load.set(false);
+            if let Err(error) = video.play() {
+                self.playback_error
+                    .set(Some(format!("The recording could not start: {error:?}")));
+            }
+        }
+    }
+
+    fn on_ended(self) {
+        if let Some(video) = self.video.get() {
+            self.activity_playback.advance(&video, true);
+        }
+    }
+
+    fn on_seeked(self) {
+        if let Some(video) = self.video.get() {
+            self.seek.on_seeked(&video);
+        }
+    }
+
     /// Follows the playhead while settled, ceding to `advance` mid-activity.
     fn on_timeupdate(self, video: &web_sys::HtmlVideoElement) {
         if !self.tracks_playback.get_untracked() {
@@ -652,6 +717,115 @@ impl PlaybackControl {
     }
 }
 
+/// One clip-link request per retained span, asked the first time that span is the source.
+#[derive(Clone, Copy)]
+struct FullQualityFetch {
+    sources: StoredValue<(Vec<RecordingClip>, Vec<PreviewClip>)>,
+    selected_time: RwSignal<f64>,
+    uses_preview: RwSignal<bool>,
+    clip_link: RwSignal<Option<AppliedClipLink>>,
+    fetch_key: StoredValue<Option<RecordingRange>>,
+    starts_after_load: RwSignal<bool>,
+    playback_error: RwSignal<Option<String>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct AppliedClipLink {
+    range: RecordingRange,
+    source: PlaybackSource,
+    playlist: String,
+}
+
+impl FullQualityFetch {
+    fn ask(self) {
+        let choice = self.sources.with_value(|(clips, previews)| {
+            playback_choice(
+                clips,
+                previews,
+                self.selected_time.get(),
+                self.uses_preview.get(),
+            )
+        });
+        let Some(PlaybackChoice::Full(clip)) = choice else {
+            return;
+        };
+        let range = clip.range;
+        let asked = self.fetch_key.with_value(Clone::clone);
+        let answered = self
+            .clip_link
+            .with_untracked(|link| link.as_ref().is_some_and(|link| link.range == range));
+        if asked.as_ref() == Some(&range) || answered {
+            return;
+        }
+        self.fetch_key.set_value(Some(range.clone()));
+        let camera = range.camera.clone();
+        let (start, end) = (range.start_time, range.end_time);
+        let (
+            clip_link,
+            fetch_key,
+            starts_after_load,
+            playback_error,
+            sources,
+            selected_time,
+            uses_preview,
+        ) = (
+            self.clip_link,
+            self.fetch_key,
+            self.starts_after_load,
+            self.playback_error,
+            self.sources,
+            self.selected_time,
+            self.uses_preview,
+        );
+        leptos::task::spawn_local(async move {
+            let answered = if let Some(answer) =
+                fetch_clip_link(&camera, start, end, CLIP_STILL_HEIGHT)
+                    .await
+                    .ok()
+                    .flatten()
+                && let Some((start_time, end_time)) = playlist_window(&answer.url)
+                && let Ok(playlist) = fetch_playlist(&answer.url).await
+            {
+                Some(AppliedClipLink {
+                    range: range.clone(),
+                    source: PlaybackSource {
+                        url: answer.url,
+                        poster: answer.still,
+                        start_time,
+                        end_time,
+                        playlist: true,
+                    },
+                    playlist,
+                })
+            } else {
+                None
+            };
+            let still_selected = sources.with_value(|(clips, previews)| {
+                matches!(
+                    playback_choice(
+                        clips,
+                        previews,
+                        selected_time.get_untracked(),
+                        uses_preview.get_untracked(),
+                    ),
+                    Some(PlaybackChoice::Full(chosen)) if chosen.range == range
+                )
+            });
+            if !still_selected {
+                fetch_key.set_value(None);
+                return;
+            }
+            if let Some(link) = answered {
+                clip_link.set(Some(link));
+            } else {
+                fetch_key.set_value(None);
+                starts_after_load.set(false);
+                playback_error.set(Some("The recording is not available.".to_owned()));
+            }
+        });
+    }
+}
+
 #[component]
 pub(crate) fn TimelinePlayer(
     clips: Vec<RecordingClip>,
@@ -665,15 +839,20 @@ pub(crate) fn TimelinePlayer(
     settled: Option<RwSignal<bool>>,
 ) -> impl IntoView {
     let video = NodeRef::<leptos::html::Video>::new();
-    let initial_source = playback_source(&clips, &previews, selected_time.get_untracked(), true);
+    let initial_source =
+        playback_source(&clips, &previews, selected_time.get_untracked(), true, None);
     let sources = StoredValue::new((clips, previews));
     let activities = StoredValue::new(activities);
     let active_source = RwSignal::new(initial_source);
+    let clip_link = RwSignal::new(None::<AppliedClipLink>);
     let pending_seek = RwSignal::new(None::<f64>);
     let is_playing = RwSignal::new(false);
     let playback_error = RwSignal::new(None::<String>);
     let starts_after_load = RwSignal::new(false);
     let tracks_playback = RwSignal::new(false);
+    let ladder_failed = RwSignal::new(false);
+    let ladder = StoredValue::new_local(None::<ClipLadder>);
+    let fetch_key = StoredValue::new(None::<RecordingRange>);
     let seek = SeekReconciler {
         video,
         sources,
@@ -681,6 +860,8 @@ pub(crate) fn TimelinePlayer(
         pending_seek,
         tracks_playback,
         settled,
+        clip_link,
+        ladder,
     };
     let activity_playback = ActivityPlaybackState {
         sources,
@@ -691,6 +872,7 @@ pub(crate) fn TimelinePlayer(
         starts_after_load,
         tracks_playback,
         playback_error,
+        clip_link,
     };
     let control = PlaybackControl {
         video,
@@ -701,14 +883,33 @@ pub(crate) fn TimelinePlayer(
         active_source,
         tracks_playback,
         selected_time,
+        ladder_failed,
+        seek,
         activity_playback,
     };
+
+    let links = FullQualityFetch {
+        sources,
+        selected_time,
+        uses_preview,
+        clip_link,
+        fetch_key,
+        starts_after_load,
+        playback_error,
+    };
+    Effect::new(move |_| links.ask());
+
+    Effect::new(move |_| {
+        if ladder_failed.get() {
+            playback_error.set(Some("This clip did not play in this browser.".to_owned()));
+        }
+    });
 
     Effect::new(move |_| {
         seek.reconcile(selected_time.get(), uses_preview.get());
     });
 
-    view! {
+    let player = view! {
         <div class="timeline-player-controls">
             <button type="button" on:click=move |_| control.toggle()
             >{move || if is_playing.get() { "Pause" } else { "Play" }}</button>
@@ -716,39 +917,18 @@ pub(crate) fn TimelinePlayer(
         <video
             node_ref=video
             class="recording-player timeline-player"
-            src=move || active_source.get().map(|source| source.url)
+            src=move || active_source.get().filter(|source| !source.playlist).map(|source| source.url)
             poster=move || active_source.get().and_then(|source| source.poster)
+            data-playlist-url=move || active_source.get().filter(|source| source.playlist).map(|source| source.url)
             preload="auto"
             muted
             controls
             playsinline
             on:play=move |_| control.on_play()
             on:pause=move |_| is_playing.set(false)
-            on:ended=move |_| {
-                if let Some(video) = video.get() {
-                    activity_playback.advance(&video, true);
-                }
-            }
-            on:loadedmetadata=move |_| {
-            let Some(video) = video.get() else {
-                return;
-            };
-            seek.on_loaded_metadata(&video, selected_time.get_untracked());
-            if starts_after_load.get_untracked() {
-                starts_after_load.set(false);
-                if let Err(error) = video.play() {
-                    playback_error.set(Some(format!(
-                        "The recording could not start: {error:?}",
-                    )));
-                }
-            }
-            }
-            on:seeked=move |_| {
-            let Some(video) = video.get() else {
-                return;
-            };
-            seek.on_seeked(&video);
-            }
+            on:ended=move |_| control.on_ended()
+            on:loadedmetadata=move |_| control.on_loaded_metadata()
+            on:seeked=move |_| control.on_seeked()
             on:timeupdate=move |_| {
             let Some(video) = video.get() else {
                 return;
@@ -759,7 +939,33 @@ pub(crate) fn TimelinePlayer(
         {move || playback_error.get().map(|error| view! {
             <p class="recording-error" role="alert">{error}</p>
         })}
+    };
+
+    // The `src` attribute write must flush before the ladder takes the element.
+    Effect::new(move |_| attach_ladder(&ladder, video, active_source.get(), ladder_failed));
+    player
+}
+
+fn attach_ladder(
+    ladder: &StoredValue<Option<ClipLadder>, LocalStorage>,
+    video: NodeRef<leptos::html::Video>,
+    source: Option<PlaybackSource>,
+    ladder_failed: RwSignal<bool>,
+) {
+    if let Some(Some(previous)) = ladder.try_update_value(Option::take) {
+        drop(previous);
     }
+    let (Some(source), Some(element)) = (source.filter(|source| source.playlist), video.get())
+    else {
+        return;
+    };
+    ladder_failed.set(false);
+    ladder.set_value(Some(ClipLadder::start(
+        &element,
+        source.url,
+        ladder_failed.write_only(),
+        false,
+    )));
 }
 
 #[derive(Clone, Copy)]
@@ -772,6 +978,7 @@ struct ActivityPlaybackState {
     starts_after_load: RwSignal<bool>,
     tracks_playback: RwSignal<bool>,
     playback_error: RwSignal<Option<String>>,
+    clip_link: RwSignal<Option<AppliedClipLink>>,
 }
 
 impl ActivityPlaybackState {
@@ -794,10 +1001,16 @@ impl ActivityPlaybackState {
             let next_time = self
                 .sources
                 .with_value(|(clips, _)| playable_time(clips, next_activity.start_time));
-            let source_changes = self
-                .sources
-                .with_value(|(clips, previews)| playback_source(clips, previews, next_time, false))
-                .is_some_and(|next_source| next_source.url != source.url);
+            let source_changes = self.sources.with_value(|(clips, previews)| {
+                playback_source(
+                    clips,
+                    previews,
+                    next_time,
+                    false,
+                    self.clip_link.get_untracked().as_ref(),
+                )
+                .is_none_or(|next_source| next_source.url != source.url)
+            });
             if source_changes {
                 self.starts_after_load.set(true);
             }
@@ -824,33 +1037,52 @@ pub(crate) struct PlaybackSource {
     poster: Option<String>,
     start_time: f64,
     end_time: f64,
+    playlist: bool,
 }
 
-pub(crate) fn playback_source(
+/// Which side a moment plays from: preview track while scrubbing, else the span's clip-link window.
+enum PlaybackChoice {
+    Preview(PreviewClip),
+    Full(RecordingClip),
+}
+
+fn playback_choice(
     clips: &[RecordingClip],
     previews: &[PreviewClip],
     time: f64,
     uses_preview: bool,
-) -> Option<PlaybackSource> {
+) -> Option<PlaybackChoice> {
     if uses_preview
         && let Some(preview) = previews
             .iter()
             .find(|preview| preview.start <= time && time < preview.end)
     {
-        return Some(PlaybackSource {
-            url: preview.src.clone(),
+        return Some(PlaybackChoice::Preview(preview.clone()));
+    }
+    clip_at_time(clips, time).map(PlaybackChoice::Full)
+}
+
+/// Full-quality sources stay `None` until their span's clip-link answer arrives.
+pub(crate) fn playback_source(
+    clips: &[RecordingClip],
+    previews: &[PreviewClip],
+    time: f64,
+    uses_preview: bool,
+    clip_link: Option<&AppliedClipLink>,
+) -> Option<PlaybackSource> {
+    match playback_choice(clips, previews, time, uses_preview) {
+        Some(PlaybackChoice::Preview(preview)) => Some(PlaybackSource {
+            url: preview.src,
             poster: None,
             start_time: preview.start,
             end_time: preview.end,
-        });
+            playlist: false,
+        }),
+        Some(PlaybackChoice::Full(clip)) => clip_link
+            .filter(|link| link.range == clip.range)
+            .map(|link| link.source.clone()),
+        None => None,
     }
-
-    clip_at_time(clips, time).map(|clip| PlaybackSource {
-        url: clip.range.clip_url(),
-        poster: Some(clip.range.poster_url()),
-        start_time: clip.range.start_time,
-        end_time: clip.range.end_time,
-    })
 }
 
 pub(crate) fn clip_at_time(clips: &[RecordingClip], time: f64) -> Option<RecordingClip> {
@@ -1227,11 +1459,44 @@ mod tests {
             end: 210.0,
         }];
 
-        let source = playback_source(&clips, &previews, 150.0, true)
+        let source = playback_source(&clips, &previews, 150.0, true, None)
             .expect("recorded timestamp should have a playback source");
 
         assert_eq!(source.url, "/clips/previews/front/hour.mp4");
         assert!(source.poster.is_none());
         assert!((source.start_time - 90.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_full_quality_moment_waits_for_its_clip_link_answer() {
+        let clips = vec![RecordingClip {
+            range: RecordingRange {
+                camera: "front".to_owned(),
+                start_time: 100.0,
+                end_time: 200.0,
+            },
+        }];
+        assert!(playback_source(&clips, &[], 150.0, false, None).is_none());
+
+        let link = AppliedClipLink {
+            range: RecordingRange {
+                camera: "front".to_owned(),
+                start_time: 100.0,
+                end_time: 200.0,
+            },
+            source: PlaybackSource {
+                url: "/media/front/start/96/end/204/master.m3u8".to_owned(),
+                poster: Some("/media/front/start/100/end/200/still.jpg?height=720".to_owned()),
+                start_time: 96.0,
+                end_time: 204.0,
+                playlist: true,
+            },
+            playlist: String::new(),
+        };
+        let source = playback_source(&clips, &[], 150.0, false, Some(&link))
+            .expect("the answered span plays from its issued playlist");
+        assert_eq!(source.url, "/media/front/start/96/end/204/master.m3u8");
+        assert!(source.playlist);
+        assert!((source.start_time - 96.0).abs() < f64::EPSILON);
     }
 }

@@ -1,5 +1,6 @@
 const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
 const { refuseMalformedPreviewsQuery } = require("./previews_query.cjs");
+const { refuseMalformedClipLinkQuery } = require("./clip_link_query.cjs");
 
 // Issue #4 item A9's own Verify step: the UI's camera list comes from
 // Corvette's `/corvette/api/v1/cameras` route -- the order and errors it
@@ -28,6 +29,46 @@ const mockCameraList = (page, cameras) => {
         return;
       }
       return route.fulfill({ json: { previews: [] } });
+    }),
+    page.route("**/corvette/api/v1/clip-link?*", (route) => {
+      if (refuseMalformedClipLinkQuery(route)) {
+        return;
+      }
+      const params = new URL(route.request().url()).searchParams;
+      const start = Number(params.get("start"));
+      const end = Number(params.get("end"));
+      const camera = params.get("camera");
+      return route.fulfill({
+        json: {
+          url: `/corvette/api/v1/media/${camera}/start/${start - 4}/end/${end + 4}/master.m3u8`,
+          still: `/corvette/api/v1/media/${camera}/start/${start}/end/${end}/still.jpg?height=${params.get("height")}`,
+        },
+      });
+    }),
+    page.route("**/corvette/api/v1/media/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/master.m3u8")) {
+        return route.fulfill({
+          contentType: "application/vnd.apple.mpegurl",
+          body: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360\nindex.m3u8\n',
+        });
+      }
+      if (path.endsWith("/index.m3u8")) {
+        const firstPiece = Number(path.split("/start/")[1].split("/end/")[0]) + 1;
+        let body = '#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init-0.mp4"\n';
+        body += `#EXT-X-PROGRAM-DATE-TIME:${new Date(firstPiece * 1000).toISOString()}\n`;
+        for (let n = 0; n < 16; n += 1) {
+          body += `#EXTINF:2.000,\nseg-${n}.m4s\n`;
+        }
+        return route.fulfill({
+          contentType: "application/vnd.apple.mpegurl",
+          body: `${body}#EXT-X-ENDLIST\n`,
+        });
+      }
+      if (/\/(seg-\d+\.m4s|init-\d+\.mp4)$/.test(path)) {
+        return route.fulfill({ contentType: "video/mp4", body: Buffer.alloc(0) });
+      }
+      return route.fulfill({ contentType: "image/jpeg", body: Buffer.alloc(0) });
     }),
   ]);
 };

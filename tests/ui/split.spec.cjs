@@ -3,6 +3,7 @@ const { refuseMalformedActivityQuery } = require("./activity_query.cjs");
 const { refuseMalformedEventsQuery } = require("./events_query.cjs");
 const { refuseMalformedPreviewsQuery } = require("./previews_query.cjs");
 const { refuseMalformedRecordingsQuery } = require("./recordings_query.cjs");
+const { refuseMalformedClipLinkQuery } = require("./clip_link_query.cjs");
 
 const isRecordingPayload = (request) =>
   new URL(request.url()).pathname.includes("split___recordings_route_view_");
@@ -163,6 +164,7 @@ test.describe("recording timeline", () => {
   // recorded motion, and a later one that did not. Two reviews sit inside the
   // window, the first of them instantaneous.
   let now;
+  let clipLinkRequests;
 
   test.beforeEach(async ({ page }) => {
     now = Date.now() / 1000;
@@ -264,6 +266,47 @@ test.describe("recording timeline", () => {
     await page.route("**/corvette/api/v1/previews/front/hour.mp4", (route) =>
       route.fulfill({ contentType: "video/mp4", body: Buffer.alloc(0) }),
     );
+    clipLinkRequests = [];
+    await page.route("**/corvette/api/v1/clip-link?*", (route) => {
+      if (refuseMalformedClipLinkQuery(route)) {
+        return;
+      }
+      const params = new URL(route.request().url()).searchParams;
+      clipLinkRequests.push(route.request().url());
+      const start = Number(params.get("start"));
+      const end = Number(params.get("end"));
+      return route.fulfill({
+        json: {
+          url: `/corvette/api/v1/media/front/start/${start - 4}/end/${end + 4}/master.m3u8`,
+          still: `/corvette/api/v1/media/front/start/${start}/end/${end}/still.jpg?height=${params.get("height")}`,
+        },
+      });
+    });
+    await page.route("**/corvette/api/v1/media/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/master.m3u8")) {
+        return route.fulfill({
+          contentType: "application/vnd.apple.mpegurl",
+          body: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360\nindex.m3u8\n',
+        });
+      }
+      if (path.endsWith("/index.m3u8")) {
+        const firstPiece = Number(path.split("/start/")[1].split("/end/")[0]) + 1;
+        let body = '#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init-0.mp4"\n';
+        body += `#EXT-X-PROGRAM-DATE-TIME:${new Date(firstPiece * 1000).toISOString()}\n`;
+        for (let n = 0; n < 16; n += 1) {
+          body += `#EXTINF:2.000,\nseg-${n}.m4s\n`;
+        }
+        return route.fulfill({
+          contentType: "application/vnd.apple.mpegurl",
+          body: `${body}#EXT-X-ENDLIST\n`,
+        });
+      }
+      if (/\/(seg-\d+\.m4s|init-\d+\.mp4)$/.test(path)) {
+        return route.fulfill({ contentType: "video/mp4", body: Buffer.alloc(0) });
+      }
+      return route.fulfill({ contentType: "image/jpeg", body: Buffer.alloc(0) });
+    });
 
     await page.goto("/recordings");
     // "All cameras" is the page's own default (issue #22 D-5); every test in
@@ -316,7 +359,8 @@ test.describe("recording timeline", () => {
     await expect.poll(() => playhead.inputValue().then(Number)).toBeCloseTo(now - 210, 0);
   });
 
-  test("plays the full-resolution clip once playback starts", async ({ page }) => {
+  test("plays full quality from the clip-link playlist once playback starts", async ({ page }) => {
+    const video = page.locator(".timeline-player");
     const playhead = page.getByRole("slider", { name: "Recording playhead" });
     await playhead.evaluate((input, value) => {
       input.value = value;
@@ -325,10 +369,121 @@ test.describe("recording timeline", () => {
     await expect.poll(() => playhead.inputValue().then(Number)).toBeCloseTo(now - 210, 0);
 
     await page.getByRole("button", { name: "Play", exact: true }).click();
-    await expect(page.locator(".timeline-player")).toHaveAttribute(
-      "src",
-      new RegExp(`/api/front/start/${now - 210}/end/${now - 180}/clip\\.mp4`),
+    expect(clipLinkRequests.some((url) => url.includes("height=720"))).toBe(true);
+    await expect(video).toHaveAttribute(
+      "data-playlist-url",
+      `/corvette/api/v1/media/front/start/${now - 214}/end/${now - 176}/master.m3u8`,
     );
+    await expect(video).toHaveAttribute(
+      "poster",
+      new RegExp(
+        `/corvette/api/v1/media/front/start/${now - 210}/end/${now - 180}/still\\.jpg\\?height=720$`,
+      ),
+    );
+  });
+
+  test("seeks the full-resolution playlist at its own media time", async ({ page }) => {
+    const video = page.locator(".timeline-player");
+    const playhead = page.getByRole("slider", { name: "Recording playhead" });
+    // A real `<video>` never loads media under this suite's stubs, so the
+    // element reports its own time and records seeks, as the mid-seek test does.
+    await video.evaluate((el) => {
+      el._time = 0;
+      Object.defineProperty(el, "currentTime", {
+        configurable: true,
+        get: () => el._time,
+        set: (value) => {
+          el._requestedTime = value;
+        },
+      });
+      Object.defineProperty(el, "readyState", { configurable: true, get: () => 4 });
+    });
+    await playhead.evaluate((input, value) => {
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }, String(now - 300));
+    await expect.poll(() => playhead.inputValue().then(Number)).toBeCloseTo(now - 210, 0);
+
+    await page.getByRole("button", { name: "Play", exact: true }).click();
+    await expect(video).toHaveAttribute(
+      "data-playlist-url",
+      `/corvette/api/v1/media/front/start/${now - 214}/end/${now - 176}/master.m3u8`,
+    );
+    // The playlist's first piece starts one second after the padded window
+    // start and carries two-second pieces, so the playhead at `now - 210`
+    // sits three seconds into the playlist's own media time -- not the four
+    // seconds the padded path's own offset would give.
+    await video.dispatchEvent("loadedmetadata");
+    await expect
+      .poll(() => video.evaluate((el) => el._requestedTime))
+      .toBeCloseTo(3, 1);
+  });
+
+  test("a late clip-link answer for a span that is no longer selected is dropped", async ({
+    page,
+  }) => {
+    let heldAnswer = null;
+    await page.route(/\/(master\.m3u8|init-\d+\.mp4|seg-\d+\.m4s)$/, () => {});
+    await page.route("**/corvette/api/v1/clip-link?*", (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      const start = Number(params.get("start"));
+      const end = Number(params.get("end"));
+      if (start === now - 510) {
+        heldAnswer = route;
+        return;
+      }
+      return route.fulfill({
+        json: {
+          url: `/corvette/api/v1/media/front/start/${start - 4}/end/${end + 4}/master.m3u8`,
+          still: `/corvette/api/v1/media/front/start/${start}/end/${end}/still.jpg?height=${params.get("height")}`,
+        },
+      });
+    });
+
+    await page.getByRole("button", { name: "Play", exact: true }).click();
+    await expect.poll(() => heldAnswer !== null).toBe(true);
+
+    // The scrub re-arms the preview track, so this second Play is what
+    // switches the selection to the second span's own full-quality source.
+    const playhead = page.getByRole("slider", { name: "Recording playhead" });
+    await playhead.evaluate((input, value) => {
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }, String(now - 210));
+    await page.getByRole("button", { name: "Play", exact: true }).click();
+    const secondSpanUrl = `/corvette/api/v1/media/front/start/${now - 214}/end/${now - 176}/master.m3u8`;
+    await expect(page.locator(".timeline-player")).toHaveAttribute(
+      "data-playlist-url",
+      secondSpanUrl,
+    );
+
+    await heldAnswer.fulfill({
+      json: {
+        url: `/corvette/api/v1/media/front/start/${now - 514}/end/${now - 476}/master.m3u8`,
+        still: `/corvette/api/v1/media/front/start/${now - 510}/end/${now - 480}/still.jpg?height=720`,
+      },
+    });
+    // Each poll round waits first, so the late answer has reached the page
+    // and been judged before the element is read.
+    await expect
+      .poll(
+        async () => {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          return page.locator(".timeline-player").getAttribute("data-playlist-url");
+        },
+        { timeout: 3000 },
+      )
+      .toBe(secondSpanUrl);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  });
+
+  test("footage the clip-link route does not serve shows the failure state", async ({ page }) => {
+    await page.route("**/corvette/api/v1/clip-link?*", (route) =>
+      route.fulfill({ status: 404, json: { code: "no_footage", message: "no footage served" } }),
+    );
+    await page.getByRole("button", { name: "Play", exact: true }).click();
+    await expect(page.getByRole("alert")).toHaveText("The recording is not available.");
+    await expect(page.locator(".timeline-player")).not.toHaveAttribute("data-playlist-url", /.*/);
   });
 
   // Issue #22 item R3: exercises `TimelinePlayer`'s own seek/settle state
