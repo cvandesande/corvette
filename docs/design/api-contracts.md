@@ -1151,15 +1151,23 @@ The route accepts `GET` only, with the identity rules "Corvette's own API lives 
 ## Recorded coverage answers as merged ranges
 
 A timeline and a player need to know where footage exists before addressing it.
-This route answers one camera's recorded coverage of a requested range as merged
-continuous ranges, read from Corvette's recording index (`index.sqlite`, the
+This route answers the recorded coverage of a requested range — for one camera
+or a set of cameras — as merged continuous ranges, read from Corvette's
+recording index (`index.sqlite`, the
 media bridge's file, opened strictly read-only through `CORVETTE_API_INDEX_PATH`,
 default `/media/corvette/index.sqlite`).
 
-`GET /corvette/api/v1/recordings?camera=&start=&end=` answers
+`GET /corvette/api/v1/recordings?camera=&start=&end=` or
+`GET /corvette/api/v1/recordings?cameras=&start=&end=` answers
 `{"ranges":[{"camera","start","end"}, ...]}`:
 
-- `camera` is required and names one camera.
+- `camera` names one camera. `cameras` names several as a comma-separated
+  list and is the alternative to `camera`; giving both answers `400`
+  `bad_request`. Omitting both covers every camera the caller's role may see.
+  A name in `cameras` that does not exist or that the role may not see drops
+  from the answer silently, with no hint that it exists, so the list form
+  reveals nothing about cameras the caller cannot see; `camera` keeps the
+  `404` this section states below.
 - `start` and `end` are required Unix seconds, decimal fractions allowed, finite
   and not negative, with `start < end` and a range of at most 31 days (2678400 s),
   the bounds of the activity route's `after` and `before`.
@@ -1176,12 +1184,16 @@ A stored piece belongs to the range when it overlaps it: it starts before `end`
 and ends after `start`, the half-open rule of "Ranges use half-open overlap". The
 answer carries Unix seconds with millisecond precision, because the index stores
 milliseconds, and every returned range is clipped to the requested bounds.
-Ranges are ordered by `start`. Pieces that touch at their ends or overlap merge
-into one range — adjacent pieces are continuous coverage — and a gap of any
-positive length separates ranges. Each entry names the requested camera; an
-empty array answers when the camera is allowed and no piece overlaps the range.
+Ranges of each camera appear together, the cameras in the role's dashboard
+order, and each camera's ranges are ordered by `start`. Pieces that touch at
+their ends or overlap merge into one range — adjacent pieces are continuous
+coverage — and a gap of any positive length separates ranges; merging never
+joins pieces of different cameras. Each entry names the camera of its own
+range; an empty array answers when no camera is left to read or no piece
+overlaps the range.
 
-A camera that does not exist or a camera the caller's role may not see answers
+With `camera`, a camera that does not exist or a camera the caller's role may
+not see answers
 `404` `not_found` exactly as the range-link route answers for such a camera, so
 the route reveals nothing about cameras the caller cannot see. The route answers
 `503` `config_unavailable` under the condition the cameras route states for it,

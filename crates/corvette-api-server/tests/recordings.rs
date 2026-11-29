@@ -382,6 +382,100 @@ async fn a_role_answers_like_the_range_link_route_for_a_camera_it_may_not_see() 
 }
 
 #[tokio::test]
+async fn cameras_omitted_answers_every_camera_the_role_may_see() {
+    let env = TestEnv::start("cameras-omitted").await;
+    env.seed_index(&[piece("front", 1000, 1050), piece("back", 1020, 1080)]);
+
+    assert_eq!(
+        env.ranges("admin", "start=0&end=2000").await,
+        json!([
+            {"camera": "back", "start": 1020.0, "end": 1080.0},
+            {"camera": "front", "start": 1000.0, "end": 1050.0}
+        ])
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn a_camera_list_never_answers_a_camera_the_role_may_not_see() {
+    let env = TestEnv::start("cameras-role-filter").await;
+    env.seed_index(&[piece("front", 1000, 1050), piece("back", 1000, 1050)]);
+
+    assert_eq!(
+        env.ranges("frontonly", "start=0&end=2000").await,
+        json!([{"camera": "front", "start": 1000.0, "end": 1050.0}])
+    );
+    assert_eq!(
+        env.ranges("frontonly", "cameras=front,back&start=0&end=2000")
+            .await,
+        json!([{"camera": "front", "start": 1000.0, "end": 1050.0}])
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn hidden_and_unknown_names_in_cameras_drop_without_a_hint() {
+    let env = TestEnv::start("cameras-silent-drop").await;
+    env.seed_index(&[piece("front", 1000, 1050), piece("back", 1000, 1050)]);
+
+    assert_eq!(
+        env.ranges("frontonly", "cameras=back,ghost,front&start=0&end=2000")
+            .await,
+        json!([{"camera": "front", "start": 1000.0, "end": 1050.0}])
+    );
+    assert_eq!(
+        env.ranges("admin", "cameras=ghost&start=0&end=2000").await,
+        json!([])
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn an_empty_cameras_value_answers_no_ranges() {
+    let env = TestEnv::start("cameras-empty").await;
+    env.seed_index(&[piece("front", 1000, 1050)]);
+
+    assert_eq!(
+        env.ranges("admin", "cameras=&start=0&end=2000").await,
+        json!([])
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn a_camera_list_merges_each_camera_without_merging_across_cameras() {
+    let env = TestEnv::start("cameras-merge").await;
+    env.seed_index(&[
+        piece("front", 1000, 1050),
+        piece("front", 1050, 1100),
+        piece("back", 1020, 1080),
+    ]);
+
+    assert_eq!(
+        env.ranges("admin", "cameras=back,front&start=0&end=2000")
+            .await,
+        json!([
+            {"camera": "back", "start": 1020.0, "end": 1080.0},
+            {"camera": "front", "start": 1000.0, "end": 1100.0}
+        ])
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn a_repeated_name_in_cameras_answers_the_camera_once() {
+    let env = TestEnv::start("cameras-duplicate").await;
+    env.seed_index(&[piece("front", 1000, 1050)]);
+
+    assert_eq!(
+        env.ranges("admin", "cameras=front,front&start=0&end=2000")
+            .await,
+        json!([{"camera": "front", "start": 1000.0, "end": 1050.0}])
+    );
+    env.finish();
+}
+
+#[tokio::test]
 async fn an_absent_index_answers_recording_unavailable_without_creating_it() {
     let env = TestEnv::start("absent-index").await;
 
@@ -416,12 +510,13 @@ async fn a_file_that_is_not_a_database_answers_recording_unavailable_without_nam
 #[tokio::test]
 async fn malformed_queries_answer_bad_request() {
     let env = TestEnv::start("bad-queries").await;
-    let cases: [&str; 9] = [
+    let cases: [&str; 10] = [
         "",
         "camera=front",
         "camera=front&start=100",
         "camera=front&end=200",
         "camera=&start=100&end=200",
+        "camera=front&cameras=back&start=0&end=200",
         "camera=front&start=abc&end=200",
         "camera=front&start=-1&end=200",
         "camera=front&start=200&end=200",

@@ -839,22 +839,43 @@ async fn recordings(request: &Request, config: &ConfigSource, index_path: &Path)
         Ok(cameras) => cameras,
         Err(err) => return config_unavailable(&err),
     };
-    if !allowed.contains(&query.camera) {
-        return no_footage();
+    let cameras = match &query.camera {
+        Some(camera) if allowed.contains(camera) => vec![camera.clone()],
+        Some(_) => return no_footage(),
+        // A requested name the role may not see drops without a hint it exists.
+        None => {
+            let mut cameras = allowed;
+            if let Some(requested) = &query.cameras {
+                cameras.retain(|name| requested.contains(name));
+            }
+            cameras
+        }
+    };
+    if cameras.is_empty() {
+        return Response::json(
+            "200 OK",
+            recordings::ranges_body(&recordings::CameraRanges::new()),
+        );
     }
     // rusqlite is synchronous: the index read moves off the async worker.
     let index_path = index_path.to_path_buf();
-    let camera = query.camera.clone();
     let start_ms = recordings::to_millis(query.start);
     let end_ms = recordings::to_millis(query.end);
-    let read =
-        tokio::task::spawn_blocking(move || -> Result<Vec<(i64, i64)>, recordings::IndexError> {
+    let read = tokio::task::spawn_blocking(
+        move || -> Result<recordings::CameraRanges, recordings::IndexError> {
             let connection = database::open_read_only(&index_path)?;
-            recordings::overlapping_ranges(&connection, &camera, start_ms, end_ms)
-        })
-        .await;
+            cameras
+                .iter()
+                .map(|camera| {
+                    recordings::overlapping_ranges(&connection, camera, start_ms, end_ms)
+                        .map(|ranges| (camera.clone(), ranges))
+                })
+                .collect()
+        },
+    )
+    .await;
     match read {
-        Ok(Ok(ranges)) => Response::json("200 OK", recordings::ranges_body(&query.camera, &ranges)),
+        Ok(Ok(per_camera)) => Response::json("200 OK", recordings::ranges_body(&per_camera)),
         Ok(Err(_)) | Err(_) => recording_unavailable(),
     }
 }

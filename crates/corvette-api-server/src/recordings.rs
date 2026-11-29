@@ -43,21 +43,25 @@ impl From<rusqlite::Error> for IndexError {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RecordingsQuery {
-    pub(crate) camera: String,
+    pub(crate) camera: Option<String>,
+    pub(crate) cameras: Option<Vec<String>>,
     pub(crate) start: f64,
     pub(crate) end: f64,
 }
 
 impl RecordingsQuery {
     pub(crate) fn parse(query: &str) -> Result<Self, String> {
-        let params = parse_parameters(query, &["camera", "start", "end"])?;
-        let camera = params
-            .get("camera")
-            .map(String::as_str)
-            .ok_or_else(|| "missing query parameter `camera`".to_owned())?;
-        if camera.is_empty() {
+        let params = parse_parameters(query, &["camera", "cameras", "start", "end"])?;
+        if params.contains_key("camera") && params.contains_key("cameras") {
+            return Err("`camera` and `cameras` cannot both be given".to_owned());
+        }
+        if params.get("camera").is_some_and(String::is_empty) {
             return Err("`camera` must name one camera".to_owned());
         }
+        let camera = params.get("camera").cloned();
+        let cameras = params
+            .get("cameras")
+            .map(|value| crate::activity::parse_camera_list(value));
         let start = params
             .get("start")
             .map(String::as_str)
@@ -70,7 +74,8 @@ impl RecordingsQuery {
             .and_then(|value| parse_timestamp("end", value))?;
         check_range("start", "end", start, end)?;
         Ok(Self {
-            camera: camera.to_owned(),
+            camera,
+            cameras,
             start,
             end,
         })
@@ -122,14 +127,18 @@ pub(crate) fn overlapping_ranges(
     Ok(merge_ranges(&clipped))
 }
 
-pub(crate) fn ranges_body(camera: &str, ranges: &[(i64, i64)]) -> Vec<u8> {
-    let entries: Vec<Value> = ranges
+pub(crate) type CameraRanges = Vec<(String, Vec<(i64, i64)>)>;
+
+pub(crate) fn ranges_body(cameras: &CameraRanges) -> Vec<u8> {
+    let entries: Vec<Value> = cameras
         .iter()
-        .map(|(start_ms, end_ms)| {
-            json!({
-                "camera": camera,
-                "start": seconds_number(*start_ms),
-                "end": seconds_number(*end_ms),
+        .flat_map(|(camera, ranges)| {
+            ranges.iter().map(move |(start_ms, end_ms)| {
+                json!({
+                    "camera": camera,
+                    "start": seconds_number(*start_ms),
+                    "end": seconds_number(*end_ms),
+                })
             })
         })
         .collect();

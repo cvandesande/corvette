@@ -76,13 +76,7 @@ impl ActivityQuery {
             .and_then(|value| parse_timestamp("before", value))?;
         check_range("after", "before", after, before)?;
 
-        let cameras = params.get("cameras").map(|value| {
-            value
-                .split(',')
-                .filter(|camera| !camera.is_empty())
-                .map(str::to_owned)
-                .collect()
-        });
+        let cameras = params.get("cameras").map(|value| parse_camera_list(value));
 
         let mut include_reviews = true;
         let mut include_motion = true;
@@ -110,6 +104,15 @@ impl ActivityQuery {
             include_motion,
         })
     }
+}
+
+/// Splits a comma-separated camera list, dropping empty entries.
+pub(crate) fn parse_camera_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .filter(|camera| !camera.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Rejects a range whose end is not after its start, or longer than [`MAX_RANGE_SECONDS`].
