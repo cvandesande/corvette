@@ -8,7 +8,7 @@ const mockCameraList = (page, cameras) => {
     page.route("**/corvette/api/v1/cameras", (route) => route.fulfill({ json: { cameras } })),
     page.route("**/api/review?*", (route) => route.fulfill({ json: [] })),
     page.route("**/api/review/activity/motion?*", (route) => route.fulfill({ json: [] })),
-    page.route("**/api/events?*", (route) => route.fulfill({ json: [] })),
+    page.route("**/corvette/api/v1/events?*", (route) => route.fulfill({ json: { reviews: [] } })),
     page.route("**/api/recordings/summary?*", (route) => route.fulfill({ json: {} })),
     page.route("**/api/preview/all/start/*/end/*", (route) => route.fulfill({ json: [] })),
   ]);

@@ -1,4 +1,5 @@
 const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
+const { refuseMalformedEventsQuery } = require("./events_query.cjs");
 
 // The recordings page offers Corvette's stitched download only after a head-only probe of the download route answers 200 application/mp4; a next-start header chains further parts, every other answer shows no control and no error text.
 
@@ -20,7 +21,12 @@ async function stubRecordingsPage(page, download) {
   await page.route("**/corvette/api/v1/cameras", (route) =>
     route.fulfill({ json: cameraAnswer }),
   );
-  await page.route("**/api/events?*", (route) => route.fulfill({ json: [] }));
+  await page.route("**/corvette/api/v1/events?*", (route) => {
+    if (refuseMalformedEventsQuery(route)) {
+      return;
+    }
+    return route.fulfill({ json: { reviews: [] } });
+  });
   await page.route("**/api/review?*", (route) => route.fulfill({ json: [] }));
   await page.route("**/api/recordings/summary?*", (route) => route.fulfill({ json: {} }));
   await page.route("**/api/front/recordings?*", (route) => {

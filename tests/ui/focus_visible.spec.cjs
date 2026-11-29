@@ -1,5 +1,6 @@
 const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
 const { refuseMalformedActivityQuery } = require("./activity_query.cjs");
+const { refuseMalformedEventsQuery } = require("./events_query.cjs");
 
 // styles.css harmonizes every element's keyboard focus indicator to this one
 // outline (see the pre-existing `.camera-card-link:focus-visible` and its
@@ -137,7 +138,12 @@ test.describe("recording browser controls", () => {
         },
       }),
     );
-    await page.route("**/api/events?*", (route) => route.fulfill({ json: [] }));
+    await page.route("**/corvette/api/v1/events?*", (route) => {
+      if (refuseMalformedEventsQuery(route)) {
+        return;
+      }
+      return route.fulfill({ json: { reviews: [] } });
+    });
     await page.route("**/api/review?*", (route) => route.fulfill({ json: [] }));
     await page.route("**/api/review/activity/motion?*", (route) =>
       route.fulfill({ json: [] }),
@@ -227,7 +233,12 @@ test.describe("recording timeline", () => {
         },
       }),
     );
-    await page.route("**/api/events?*", (route) => route.fulfill({ json: [] }));
+    await page.route("**/corvette/api/v1/events?*", (route) => {
+      if (refuseMalformedEventsQuery(route)) {
+        return;
+      }
+      return route.fulfill({ json: { reviews: [] } });
+    });
     await page.route("**/api/review?*", (route) =>
       route.fulfill({
         json: [
@@ -323,20 +334,38 @@ test.describe("selected-event playback", () => {
         },
       }),
     );
-    await page.route("**/api/events?*", (route) =>
+    const review = {
+      id: 7,
+      camera: "front",
+      severity: "alert",
+      start: 1_700_000_000,
+      end: 1_700_000_010,
+      labels: ["person"],
+      media: {
+        clip: {
+          url:
+            "/corvette/api/v1/media/front/start/1699999996/end/1700000014/master.m3u8",
+        },
+        snapshot: {
+          url:
+            "/corvette/api/v1/media/front/start/1700000000/end/1700000010/still.jpg?height=360",
+        },
+      },
+    };
+    await page.route("**/corvette/api/v1/events?*", (route) => {
+      if (refuseMalformedEventsQuery(route)) {
+        return;
+      }
+      return route.fulfill({ json: { reviews: [review] } });
+    });
+    await page.route("**/corvette/api/v1/events/7", (route) =>
       route.fulfill({
-        json: [
-          {
-            id: "event-1",
-            camera: "front",
-            label: "person",
-            sub_label: null,
-            start_time: 1_700_000_000,
-            end_time: 1_700_000_010,
-            zones: [],
-            has_clip: true,
-          },
-        ],
+        json: {
+          ...review,
+          events: [
+            { label: "person", box: [0.1, 0.2, 0.3, 0.4], zones: ["front"], first_motion: 1_700_000_000 },
+          ],
+        },
       }),
     );
     await page.route("**/api/review?*", (route) => route.fulfill({ json: [] }));
@@ -347,8 +376,13 @@ test.describe("selected-event playback", () => {
       route.fulfill({ json: recentRecordingDays(21) }),
     );
 
-    await page.goto("/recordings?event=event-1");
+    await page.goto("/recordings?event=7");
     await expect(page.locator(".calendar-grid button").first()).toBeEnabled();
+    await expect(page.getByRole("heading", { name: "person on front" })).toBeVisible();
+    await expect(page.locator("video.recording-player")).toHaveAttribute(
+      "poster",
+      review.media.snapshot.url,
+    );
     const lastDay = page.locator(".calendar-grid button").last();
     const closeButton = page.getByRole("button", { name: "Close", exact: true });
 

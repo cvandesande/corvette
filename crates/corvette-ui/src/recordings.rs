@@ -1,11 +1,12 @@
 //! The `/recordings` page: choosing continuous footage and playing it back.
 
-use corvette_api::{Camera, Event, PreviewClip, ReviewSegment};
+use corvette_api::{Camera, PreviewClip, ReviewSegment};
 use leptos::prelude::*;
 use leptos::reactive::owner::LocalStorage;
 
 use crate::activity::{day_severity, severity_class};
 use crate::all_cameras::AllCamerasPlayback;
+use crate::api::EventReview;
 use crate::calendar::{
     ActivityLegend, CalendarRecordingStatus, calendar_day_label, recording_day_available,
 };
@@ -88,13 +89,13 @@ pub(crate) fn RecordingBrowser() -> impl IntoView {
         let event_id = web_sys::window()
             .and_then(|window| window.location().search().ok())
             .and_then(|query| query.strip_prefix("?event=").map(str::to_owned));
-        let Some(event_id) = event_id else {
+        let Ok(event_id) = event_id.as_deref().unwrap_or_default().parse::<i64>() else {
             return;
         };
         let Some(Ok(events)) = events.get() else {
             return;
         };
-        selected_event.set(events.into_iter().find(|event| event.id == event_id));
+        selected_event.set(events.into_iter().find(|review| review.id == event_id));
     });
 
     Effect::new(move |_| {
@@ -138,7 +139,7 @@ pub(crate) fn RecordingBrowser() -> impl IntoView {
 #[derive(Clone)]
 struct RecordingContext {
     cameras: LocalResource<Result<Vec<Camera>, String>>,
-    selected_event: RwSignal<Option<Event>>,
+    selected_event: RwSignal<Option<EventReview>>,
     recording_range: RwSignal<Option<RecordingRange>>,
     calendar_selection: RwSignal<Option<CalendarSelection>>,
     playback_failed: RwSignal<bool>,
@@ -337,21 +338,45 @@ fn RecordingPlayback() -> impl IntoView {
 }
 
 #[component]
-fn EventPlayback(event: Event) -> impl IntoView {
+fn EventPlayback(event: EventReview) -> impl IntoView {
     let context = expect_context::<RecordingContext>();
-    let clip_url = format!("/api/events/{}/clip.mp4", event.id);
-    let heading = format!("{} on {}", event.label, event.camera);
+    let event_id = event.id;
+    let start_line = format_event_time(event.start);
+    let detail = LocalResource::new(move || crate::api::fetch_event_detail(event_id));
     view! {
         <div class="recording-heading playback-heading">
-            <div><h2>{heading}</h2><p>{format_event_time(event.start_time)}</p></div>
+            <div>
+                <h2>{move || {
+                    detail.get().and_then(Result::ok).map(|review| {
+                        format!("{} on {}", crate::api::review_title(&review.labels), review.camera)
+                    })
+                }}</h2>
+                <p>{start_line}</p>
+            </div>
             <button type="button" on:click=move |_| {
                 context.playback_failed.set(false);
                 context.selected_event.set(None);
             }>"Close"</button>
         </div>
-        <video class="recording-player" src=clip_url controls autoplay playsinline
-            on:error=move |_| context.playback_failed.set(true)
-        >"This browser cannot play the event recording."</video>
+        {move || match detail.get() {
+            None => view! { <Status
+                heading="Checking availability"
+                detail="Asking the server for this event's recording."
+                glyph=StatusGlyph::Recording
+            /> }.into_any(),
+            Some(Err(error)) => view! { <p class="recording-error" role="alert">{error}</p> }.into_any(),
+            Some(Ok(review)) => match (review.media.clip, review.media.snapshot) {
+                (Some(clip), snapshot) => view! { <video
+                    class="recording-player" src=clip.url
+                    poster=snapshot.map(|picture| picture.url)
+                    controls autoplay playsinline
+                    on:error=move |_| context.playback_failed.set(true)
+                >"This browser cannot play the event recording."</video> }.into_any(),
+                (None, _) => view! { <p class="recording-error" role="alert">
+                    "The recording could not be loaded. It may have expired or still be processing."
+                </p> }.into_any(),
+            },
+        }}
         {move || context.playback_failed.get().then(|| view! {
             <p class="recording-error" role="alert">
                 "The recording could not be loaded. It may have expired or still be processing."

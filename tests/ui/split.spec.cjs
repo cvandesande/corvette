@@ -1,5 +1,6 @@
 const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
 const { refuseMalformedActivityQuery } = require("./activity_query.cjs");
+const { refuseMalformedEventsQuery } = require("./events_query.cjs");
 
 const isRecordingPayload = (request) =>
   new URL(request.url()).pathname.includes("split___recordings_route_view_");
@@ -180,7 +181,12 @@ test.describe("recording timeline", () => {
         },
       }),
     );
-    await page.route("**/api/events?*", (route) => route.fulfill({ json: [] }));
+    await page.route("**/corvette/api/v1/events?*", (route) => {
+      if (refuseMalformedEventsQuery(route)) {
+        return;
+      }
+      return route.fulfill({ json: { reviews: [] } });
+    });
     await page.route("**/api/review?*", (route) =>
       route.fulfill({
         json: [
