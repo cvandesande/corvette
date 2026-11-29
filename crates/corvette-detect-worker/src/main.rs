@@ -4,7 +4,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::FileTypeExt as _;
+use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -267,7 +267,15 @@ fn claim_socket(path: &Path) -> Result<UnixListener, String> {
     if stale && let Err(error) = fs::remove_file(path) {
         return Err(format!("{} could not be removed: {error}", path.display()));
     }
-    UnixListener::bind(path).map_err(|error| format!("{} bind failed: {error}", path.display()))
+    let listener = UnixListener::bind(path)
+        .map_err(|error| format!("{} bind failed: {error}", path.display()))?;
+    // Chmod after bind as the service ipc socket does; both containers run
+    // as one uid, and the deployment owns the socket directory's mode.
+    if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(path); // leave no socket behind the refused mode
+        return Err(format!("{} chmod failed: {error}", path.display()));
+    }
+    Ok(listener)
 }
 
 struct StopOnDrop<'a>(&'a AtomicBool);
@@ -282,4 +290,41 @@ fn exit_from_i32(code: i32) -> ExitCode {
     u32::try_from(code).map_or(ExitCode::FAILURE, |wide| {
         u8::try_from(wide).map_or(ExitCode::FAILURE, ExitCode::from)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claim_socket;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_socket_file_is_bound_at_mode_0600() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock past the unix epoch")
+            .subsec_nanos();
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "corvette-worker-sock-{}-{nonce}",
+            std::process::id()
+        )));
+        fs::create_dir(&dir.0).expect("temp dir created");
+        let socket = dir.0.join("worker.sock");
+        let _listener = claim_socket(&socket).expect("socket bound");
+        let mode = fs::symlink_metadata(&socket)
+            .expect("socket metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "socket file mode");
+    }
 }
