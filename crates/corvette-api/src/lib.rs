@@ -363,6 +363,12 @@ pub struct MediaLink {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct ClipLinkAnswer {
+    pub url: String,
+    pub still: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct MotionBucket {
     /// Bucket start as Unix seconds, a multiple of `motion_bucket_seconds`.
     pub start: i64,

@@ -1,4 +1,4 @@
-//! Tests the clip-link route against a fixture config server and a Frigate-shaped database.
+//! Tests the clip-link route against a fixture config server and a recording index.
 
 use corvette_api::ErrorBody;
 use corvette_api_server::config::ConfigSource;
@@ -16,8 +16,21 @@ use tokio::task::JoinHandle;
 /// Long enough that every request in one test shares a single config fetch.
 const CACHE_TTL: Duration = Duration::from_mins(5);
 
-/// Frigate's own DDL for the table the footage check reads.
-const RECORDINGS_DDL: &str = r#"CREATE TABLE "recordings" ("id" VARCHAR(30) NOT NULL PRIMARY KEY, "camera" VARCHAR(20) NOT NULL, "path" VARCHAR(255) NOT NULL, "start_time" DATETIME NOT NULL, "end_time" DATETIME NOT NULL, "duration" REAL NOT NULL, "motion" INTEGER)"#;
+/// The recording index's DDL for the table the footage and midpoint reads use.
+const INDEX_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS pieces (
+    camera TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    start_ts INTEGER NOT NULL,
+    end_ts INTEGER NOT NULL,
+    duration_s REAL NOT NULL,
+    path TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    codec TEXT NOT NULL,
+    upload_state TEXT NOT NULL DEFAULT 'local',
+    PRIMARY KEY (camera, seq)
+);
+";
 
 struct TestEnv {
     socket: PathBuf,
@@ -47,7 +60,7 @@ impl TestEnv {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create test directory");
         let socket = dir.join("api.sock");
-        let db_path = dir.join("frigate.db");
+        let db_path = dir.join("index.sqlite");
         let config = Arc::new(ConfigSource::new(config_addr, CACHE_TTL));
         let server = ApiServer::bind(&socket, CONNECTION_TIMEOUT, config, &db_path).expect("bind");
         let server = match clock {
@@ -69,18 +82,26 @@ impl TestEnv {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 
-    /// Creates Frigate's `recordings` table and inserts `(id, camera, start, end)` rows.
-    fn seed(&self, rows: &[(&str, &str, f64, f64)]) {
+    /// Creates the recording index and inserts one piece per `(camera, start_ms, end_ms)` row.
+    fn seed(&self, rows: &[(&str, i64, i64)]) {
         let db = Connection::open(&self.db_path).expect("create test database");
-        db.execute_batch(RECORDINGS_DDL).expect("create recordings");
-        for (id, camera, start, end) in rows {
+        db.execute_batch(INDEX_SCHEMA).expect("create index schema");
+        for (index, (camera, start_ms, end_ms)) in rows.iter().enumerate() {
+            let seq =
+                i64::try_from(index).expect("a fixture holds fewer pieces than an i64 counts");
             db.execute(
-                "INSERT INTO recordings \
-                 (id, camera, path, start_time, end_time, duration, motion) \
-                 VALUES (?, ?, ?, ?, ?, 50.0, NULL)",
-                params![id, camera, format!("/{camera}/{start}.mp4"), start, end],
+                "INSERT INTO pieces \
+                 (camera, seq, start_ts, end_ts, duration_s, path, size_bytes, codec) \
+                 VALUES (?, ?, ?, ?, 4.0, ?, 4096, 'h264')",
+                params![
+                    camera,
+                    seq,
+                    start_ms,
+                    end_ms,
+                    format!("/recordings/{camera}/{seq}.mp4")
+                ],
             )
-            .expect("insert recording");
+            .expect("insert piece");
         }
     }
 
@@ -169,14 +190,16 @@ fn assert_framing(headers: &HashMap<String, String>, body: &[u8]) {
     assert_eq!(declared, body.len(), "Content-Length must match the body");
 }
 
-fn assert_playlist(raw: &[u8], url: &str) {
+/// A link answer: the exact playlist address, plus the range-still address or its absence.
+fn assert_clip_link(raw: &[u8], url: &str, still: Option<&str>) {
     let (status, headers, body) = http_parts(raw);
     assert_eq!(status_code(&status), "200", "status line {status:?}");
     assert_framing(&headers, &body);
+    let still = still.map_or_else(|| "null".to_owned(), |still| format!(r#""{still}""#));
     assert_eq!(
         String::from_utf8_lossy(&body),
-        format!(r#"{{"url":"{url}"}}"#),
-        "body must be the playlist address and nothing else"
+        format!(r#"{{"url":"{url}","still":{still}}}"#),
+        "body must be the playlist address, the still and nothing else"
     );
 }
 
@@ -284,14 +307,15 @@ fn fixture_config() -> String {
 #[tokio::test]
 async fn clip_link_answers_the_playlist_address_for_a_recorded_range() {
     let env = TestEnv::start("playlist").await;
-    env.seed(&[("r1", "front", 1_000.0, 1_500.0)]);
+    env.seed(&[("front", 1_000_000, 1_500_000)]);
 
     let raw = env
         .clip_link("admin", "camera=front&start=1100&end=1400")
         .await;
-    assert_playlist(
+    assert_clip_link(
         &raw,
         "/corvette/api/v1/media/front/start/1096/end/1404/master.m3u8",
+        Some("/corvette/api/v1/media/front/start/1100/end/1400/still.jpg?height=270"),
     );
     env.finish();
 }
@@ -299,14 +323,15 @@ async fn clip_link_answers_the_playlist_address_for_a_recorded_range() {
 #[tokio::test]
 async fn clip_link_pads_the_address_by_four_seconds_on_each_side() {
     let env = TestEnv::start("padding").await;
-    env.seed(&[("r1", "front", 1_000.0, 1_500.0)]);
+    env.seed(&[("front", 1_000_000, 1_500_000)]);
 
     let raw = env
         .clip_link("admin", "camera=front&start=1000&end=1010")
         .await;
-    assert_playlist(
+    assert_clip_link(
         &raw,
         "/corvette/api/v1/media/front/start/996/end/1014/master.m3u8",
+        Some("/corvette/api/v1/media/front/start/1000/end/1010/still.jpg?height=270"),
     );
     env.finish();
 }
@@ -315,13 +340,14 @@ async fn clip_link_pads_the_address_by_four_seconds_on_each_side() {
 async fn clip_link_caps_the_padded_end_at_the_request_moment() {
     for (now, end) in [(1_100.0, "1014"), (1_012.0, "1012"), (1_005.0, "1010")] {
         let env = TestEnv::start_with_clock("tail-cap", now).await;
-        env.seed(&[("r1", "front", 1_000.0, 1_500.0)]);
+        env.seed(&[("front", 1_000_000, 1_500_000)]);
         let raw = env
             .clip_link("admin", "camera=front&start=1000&end=1010")
             .await;
-        assert_playlist(
+        assert_clip_link(
             &raw,
             &format!("/corvette/api/v1/media/front/start/996/end/{end}/master.m3u8"),
+            Some("/corvette/api/v1/media/front/start/1000/end/1010/still.jpg?height=270"),
         );
         env.finish();
     }
@@ -330,14 +356,15 @@ async fn clip_link_caps_the_padded_end_at_the_request_moment() {
 #[tokio::test]
 async fn clip_link_percent_encodes_the_camera_name_in_the_address() {
     let env = TestEnv::start("space-name").await;
-    env.seed(&[("r1", "back yard", 1_000.0, 1_500.0)]);
+    env.seed(&[("back yard", 1_000_000, 1_500_000)]);
 
     let raw = env
         .clip_link("admin", "camera=back%20yard&start=1100&end=1400")
         .await;
-    assert_playlist(
+    assert_clip_link(
         &raw,
         "/corvette/api/v1/media/back%20yard/start/1096/end/1404/master.m3u8",
+        Some("/corvette/api/v1/media/back%20yard/start/1100/end/1400/still.jpg?height=270"),
     );
     env.finish();
 }
@@ -345,7 +372,7 @@ async fn clip_link_percent_encodes_the_camera_name_in_the_address() {
 #[tokio::test]
 async fn clip_link_for_a_camera_outside_the_role_answers_not_found() {
     let env = TestEnv::start("outside-role").await;
-    env.seed(&[("r1", "back", 1_000.0, 1_500.0)]);
+    env.seed(&[("back", 1_000_000, 1_500_000)]);
 
     let raw = env
         .clip_link("frontonly", "camera=back&start=1100&end=1400")
@@ -358,8 +385,8 @@ async fn clip_link_for_a_camera_outside_the_role_answers_not_found() {
 async fn clip_link_answers_the_same_body_for_every_not_found_case() {
     let env = TestEnv::start("same-not-found").await;
     env.seed(&[
-        ("r1", "front", 1_000.0, 1_500.0),
-        ("r2", "back", 1_000.0, 1_500.0),
+        ("front", 1_000_000, 1_500_000),
+        ("back", 1_000_000, 1_500_000),
     ]);
 
     let unknown_camera = env
@@ -393,7 +420,7 @@ async fn clip_link_answers_the_same_body_for_every_not_found_case() {
 #[tokio::test]
 async fn clip_link_overlap_is_half_open_at_both_ends() {
     let env = TestEnv::start("half-open").await;
-    env.seed(&[("r1", "front", 1_000.0, 1_500.0)]);
+    env.seed(&[("front", 1_000_000, 1_500_000)]);
 
     for query in [
         "camera=front&start=1500&end=1600",
@@ -402,13 +429,18 @@ async fn clip_link_overlap_is_half_open_at_both_ends() {
         let raw = env.clip_link("admin", query).await;
         assert_error_shape(&raw, "404", "not_found");
     }
-    for query in [
-        "camera=front&start=1499&end=1600",
-        "camera=front&start=900&end=1001",
+    for (query, url) in [
+        (
+            "camera=front&start=1499&end=1600",
+            "/corvette/api/v1/media/front/start/1495/end/1604/master.m3u8",
+        ),
+        (
+            "camera=front&start=900&end=1001",
+            "/corvette/api/v1/media/front/start/896/end/1005/master.m3u8",
+        ),
     ] {
         let raw = env.clip_link("admin", query).await;
-        let (status, _, _) = http_parts(&raw);
-        assert_eq!(status_code(&status), "200", "status line {status:?}");
+        assert_clip_link(&raw, url, None);
     }
     env.finish();
 }
@@ -416,14 +448,15 @@ async fn clip_link_overlap_is_half_open_at_both_ends() {
 #[tokio::test]
 async fn clip_link_serves_a_camera_that_is_switched_off_when_the_role_may_see_it() {
     let env = TestEnv::start("off-camera").await;
-    env.seed(&[("r1", "living", 1_000.0, 1_500.0)]);
+    env.seed(&[("living", 1_000_000, 1_500_000)]);
 
     let raw = env
         .clip_link("admin", "camera=living&start=1100&end=1400")
         .await;
-    assert_playlist(
+    assert_clip_link(
         &raw,
         "/corvette/api/v1/media/living/start/1096/end/1404/master.m3u8",
+        Some("/corvette/api/v1/media/living/start/1100/end/1400/still.jpg?height=270"),
     );
     env.finish();
 }
@@ -431,15 +464,59 @@ async fn clip_link_serves_a_camera_that_is_switched_off_when_the_role_may_see_it
 #[tokio::test]
 async fn clip_link_uses_the_requested_range_in_the_address_not_the_recording() {
     let env = TestEnv::start("requested-range").await;
-    env.seed(&[("r1", "front", 1_000.0, 5_000.0)]);
+    env.seed(&[("front", 1_000_000, 5_000_000)]);
 
     let raw = env
         .clip_link("admin", "camera=front&start=1250.5&end=1260")
         .await;
-    assert_playlist(
+    assert_clip_link(
         &raw,
         "/corvette/api/v1/media/front/start/1246.5/end/1264/master.m3u8",
+        Some("/corvette/api/v1/media/front/start/1250.5/end/1260/still.jpg?height=270"),
     );
+    env.finish();
+}
+
+#[tokio::test]
+async fn clip_link_still_takes_the_caller_height_and_the_unpadded_range() {
+    let env = TestEnv::start("still-height").await;
+    env.seed(&[("front", 1_000_000, 1_500_000)]);
+
+    assert_clip_link(
+        &env.clip_link("admin", "camera=front&start=1100&end=1400&height=360")
+            .await,
+        "/corvette/api/v1/media/front/start/1096/end/1404/master.m3u8",
+        Some("/corvette/api/v1/media/front/start/1100/end/1400/still.jpg?height=360"),
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn clip_link_omits_the_still_when_no_piece_covers_the_midpoint() {
+    let env = TestEnv::start("still-gap").await;
+    env.seed(&[("front", 1_000_000, 1_100_000)]);
+
+    assert_clip_link(
+        &env.clip_link("admin", "camera=front&start=1000&end=2000")
+            .await,
+        "/corvette/api/v1/media/front/start/996/end/2004/master.m3u8",
+        None,
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn clip_link_refuses_a_malformed_height_before_any_lookup() {
+    let env = TestEnv::refusing("height-before-lookup").await;
+
+    for query in [
+        "camera=front&start=1100&end=1400&height=0",
+        "camera=front&start=1100&end=1400&height=721",
+        "camera=front&start=1100&end=1400&height=2.0",
+        "camera=front&start=1100&end=1400&height=+5",
+    ] {
+        assert_bad_request(&env.clip_link("admin", query).await, query);
+    }
     env.finish();
 }
 
@@ -475,9 +552,13 @@ async fn clip_link_answers_bad_request_for_every_malformed_query() {
         "camera=front&start=1400&end=1400",
         "camera=front&start=1400&end=1100",
         "camera=front&start=0&end=2678400.5",
+        "camera=front&start=1100&end=1400&height=0",
+        "camera=front&start=1100&end=1400&height=721",
+        "camera=front&start=1100&end=1400&height=abc",
+        "camera=front&start=1100&end=1400&height=",
     ];
     let env = TestEnv::start("bad-request").await;
-    env.seed(&[("r1", "front", 1_000.0, 1_500.0)]);
+    env.seed(&[("front", 1_000_000, 1_500_000)]);
 
     for query in BAD_QUERIES {
         assert_bad_request(&env.clip_link("admin", query).await, query);
@@ -498,7 +579,7 @@ async fn clip_link_answers_bad_request_for_every_malformed_query() {
 #[tokio::test]
 async fn clip_link_names_start_and_end_in_its_bad_request_messages() {
     let env = TestEnv::start("bad-request-messages").await;
-    env.seed(&[("r1", "front", 1_000.0, 1_500.0)]);
+    env.seed(&[("front", 1_000_000, 1_500_000)]);
 
     for (query, message) in [
         ("start=1100&end=1400", "missing query parameter `camera`"),
@@ -514,6 +595,10 @@ async fn clip_link_names_start_and_end_in_its_bad_request_messages() {
             "camera=front&start=0&end=2678400.5",
             "`end` is more than 2678400 seconds after `start`",
         ),
+        (
+            "camera=front&start=1100&end=1400&height=0",
+            "`height` must be a whole number from 1 to 720",
+        ),
     ] {
         let raw = env.clip_link("admin", query).await;
         assert_error_shape(&raw, "400", "bad_request");
@@ -527,12 +612,13 @@ async fn clip_link_names_start_and_end_in_its_bad_request_messages() {
 #[tokio::test]
 async fn clip_link_accepts_a_range_of_exactly_thirty_one_days() {
     let env = TestEnv::start("thirty-one-days").await;
-    env.seed(&[("r1", "front", 1_000.0, 3_000_000.0)]);
+    env.seed(&[("front", 1_000_000, 3_000_000_000)]);
 
-    assert_playlist(
+    assert_clip_link(
         &env.clip_link("admin", "camera=front&start=1000&end=2679400")
             .await,
         "/corvette/api/v1/media/front/start/996/end/2679404/master.m3u8",
+        Some("/corvette/api/v1/media/front/start/1000/end/2679400/still.jpg?height=270"),
     );
     assert_error_shape(
         &env.clip_link("admin", "camera=front&start=1000&end=2679400.5")
@@ -546,7 +632,7 @@ async fn clip_link_accepts_a_range_of_exactly_thirty_one_days() {
 #[tokio::test]
 async fn clip_link_keeps_a_plus_sign_in_the_camera_name() {
     let env = TestEnv::start("plus-in-name").await;
-    env.seed(&[("r1", "back yard", 1_000.0, 1_500.0)]);
+    env.seed(&[("back yard", 1_000_000, 1_500_000)]);
 
     assert_error_shape(
         &env.clip_link("admin", "camera=back+yard&start=1100&end=1400")
@@ -554,10 +640,11 @@ async fn clip_link_keeps_a_plus_sign_in_the_camera_name() {
         "404",
         "not_found",
     );
-    assert_playlist(
+    assert_clip_link(
         &env.clip_link("admin", "camera=back%20yard&start=1100&end=1400")
             .await,
         "/corvette/api/v1/media/back%20yard/start/1096/end/1404/master.m3u8",
+        Some("/corvette/api/v1/media/back%20yard/start/1100/end/1400/still.jpg?height=270"),
     );
     env.finish();
 }
@@ -578,7 +665,7 @@ async fn clip_link_reports_a_malformed_query_before_the_config_fetch() {
 #[tokio::test]
 async fn clip_link_with_a_refusing_config_server_answers_config_unavailable() {
     let env = TestEnv::refusing("config-down").await;
-    env.seed(&[("r1", "front", 1_000.0, 1_500.0)]);
+    env.seed(&[("front", 1_000_000, 1_500_000)]);
 
     assert_error_shape(
         &env.clip_link("admin", "camera=front&start=1100&end=1400")

@@ -2,9 +2,9 @@
 
 use crate::activity::{
     check_range, padded_clip_end, padded_clip_start, parse_parameters, parse_timestamp,
-    percent_encode_segment, playlist_link,
+    playlist_link,
 };
-use crate::range_still::piece_covers;
+use crate::range_still::{piece_covers, still_address};
 use crate::recordings::{seconds_number, to_millis};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -20,7 +20,7 @@ const REVIEW_EVENTS_SQL: &str = "SELECT label, box_json, zones_json, first_motio
      AND MAX(COALESCE(end_ts, last_motion_ts), start_ts + 1) > ?2 \
      ORDER BY start_ts, id";
 
-const CLIP_EXISTS_SQL: &str =
+pub(crate) const CLIP_EXISTS_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM pieces WHERE camera = ?1 AND start_ts < ?2 AND end_ts > ?3)";
 
 /// The event-card frame height the UI requests, as fixed by the contract.
@@ -174,11 +174,11 @@ fn snapshot_value(
     if !piece_covers(connection, camera, to_millis(midpoint))? {
         return Ok(Value::Null);
     }
-    Ok(json!({"url": format!(
-        "/corvette/api/v1/media/{}/start/{}/end/{}/still.jpg?height={SNAPSHOT_HEIGHT}",
-        percent_encode_segment(camera),
+    Ok(json!({"url": still_address(
+        camera,
         seconds(start_ms),
-        end_seconds
+        end_seconds,
+        SNAPSHOT_HEIGHT
     )}))
 }
 

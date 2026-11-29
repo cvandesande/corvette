@@ -1,7 +1,7 @@
 //! The identity-gated, read-only API over a Unix socket nginx alone can reach,
 //! so `Remote-User`/`Remote-Role` cannot be spoofed from outside it.
 
-use corvette_api::{ActivityResponse, ErrorBody, Health};
+use corvette_api::{ActivityResponse, ClipLinkAnswer, ErrorBody, Health};
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::future::Future;
@@ -1075,13 +1075,19 @@ async fn clip_link(
     }
     let db_path = db_path.to_path_buf();
     let camera = query.camera.clone();
-    let read = tokio::task::spawn_blocking(move || -> rusqlite::Result<bool> {
+    let (start, end, height) = (query.start, query.end, query.height);
+    let read = tokio::task::spawn_blocking(move || -> rusqlite::Result<(bool, Option<String>)> {
         let connection = database::open_read_only(&db_path)?;
-        clip_link::has_recorded_footage(&connection, &camera, query.start, query.end)
+        let has_footage = clip_link::has_recorded_footage(&connection, &camera, start, end)?;
+        let still = has_footage
+            .then(|| clip_link::midpoint_still(&connection, &camera, start, end, height))
+            .transpose()?
+            .flatten();
+        Ok((has_footage, still))
     })
     .await;
-    let has_footage = match read {
-        Ok(Ok(has_footage)) => has_footage,
+    let (has_footage, still) = match read {
+        Ok(Ok(read)) => read,
         Ok(Err(err)) => {
             log_event("database", "clip-link-read-error", err);
             return database_unavailable();
@@ -1094,15 +1100,19 @@ async fn clip_link(
     if !has_footage {
         return no_footage();
     }
-    // MediaLink is one String field; its derived Serialize never fails.
-    Response::json(
-        "200 OK",
-        serde_json::to_vec(&activity::playlist_link(
+    let answer = ClipLinkAnswer {
+        url: activity::playlist_link(
             &query.camera,
             activity::padded_clip_start(query.start),
             activity::padded_clip_end(query.end, clock()),
-        ))
-        .expect("media link serializes"),
+        )
+        .url,
+        still,
+    };
+    // A `String` and an `Option<String>`; its derived Serialize never fails.
+    Response::json(
+        "200 OK",
+        serde_json::to_vec(&answer).expect("clip link answer serializes"),
     )
 }
 

@@ -1110,12 +1110,15 @@ in the activity answer, or a range a person selects on the timeline. This `clip-
 answers the link that plays a camera's recorded footage for such a range, and the client
 never builds the playlist address itself.
 
-`GET /corvette/api/v1/clip-link?camera=&start=&end=` answers `{"url": "<address>"}`:
+`GET /corvette/api/v1/clip-link?camera=&start=&end=[&height=]` answers
+`{"url": "<address>", "still": "<address>"}`:
 
 - `camera` is required and names one camera.
 - `start` and `end` are required Unix seconds, decimal fractions allowed, finite and not
   negative, with `start < end` and a range of at most 31 days (2678400 s), the bounds of
   the activity route's `after` and `before`.
+- `height` is optional and sizes the issued `still`: a whole number of pixels from 1 to
+  720, default 270, the bounds the range-still route states for it.
 - Names and values are percent-decoded (`+` stays `+`). A missing required parameter, an
   unknown, repeated or value-less parameter, an empty segment (`&&` or a trailing `&`), a
   malformed escape or one that decodes to invalid UTF-8, or a value outside these rules
@@ -1124,26 +1127,36 @@ never builds the playlist address itself.
 The query is checked before the configuration is fetched, so a malformed request answers
 `400` even while the configuration is unavailable.
 
-The answer is `200` with `{"url": "<address>"}` when the caller's role may see the camera
-and recorded footage of the camera overlaps `[start, end)` under "Ranges use half-open
-overlap". The address is the one "A recorded range plays through one playlist route"
-defines, with the camera percent-encoded and the requested range padded as that section
-states, and it has the same shape as the `url` of a review's `media.clip`.
+The answer is `200` with both keys when the caller's role may see the camera and stored
+footage of the camera overlaps `[start, end)` under "Ranges use half-open overlap". That
+footage is the recording index's `pieces` rows — the same read the playlist route answers
+from — so a link is issued only for footage the playlist route serves.
+
+`url` is the address "A recorded range plays through one playlist route" defines, with the
+camera percent-encoded and the requested range padded as that section states, and it has the
+same shape as the `url` of a review's `media.clip`.
+
+`still` is the address "A recorded range answers one still picture" defines over the
+requested range as asked, unpadded, carrying the caller's `height`. Its key is always
+present: it is `null` when no stored piece covers the range midpoint `(start + end) / 2`,
+that section's instant. A `null` `still` beside a `url` says the range plays and has no
+frame to open it with.
 
 A camera that does not exist, a camera the caller's role may not see, and a camera with no
 recorded footage overlapping the range each answer `404` `not_found` with the same `code`
 and `message`, so the route reveals nothing about cameras the caller cannot see. The route
 answers `503` `config_unavailable` under the condition the cameras route states for it: no
 usable configuration copy can be served. It answers `503` `database_unavailable` when the
-recordings cannot be read; the underlying error is logged, not returned.
+recording index cannot be read; the underlying error is logged, not returned.
 
 A link states availability at the moment of the request. Retention can remove footage
 afterwards, and the playlist route's own answers for a range it cannot serve then apply to
 the link.
 
-**Current backing**: recorded footage is what the rows of the backing's recordings table
-describe; a recording file deleted outside Frigate while its row remains is not detected,
-as Frigate does not detect it.
+**Current backing**: the footage answer comes from Corvette's own recording index, not from
+the backing's recordings table. That table kept a row after its file was deleted outside the
+recorder and could issue a link to nothing; an index row describes a piece the recorder wrote
+under the storage root.
 
 The route accepts `GET` only, with the identity rules "Corvette's own API lives under
 `/corvette/api/v1/`" states for every route.

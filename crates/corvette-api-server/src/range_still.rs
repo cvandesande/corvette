@@ -1,6 +1,8 @@
 //! One still frame decoded from recorded footage for the range-still route.
 
-use crate::activity::{MAX_RANGE_SECONDS, parse_parameters, parse_timestamp, percent_decode};
+use crate::activity::{
+    MAX_RANGE_SECONDS, parse_parameters, parse_timestamp, percent_decode, percent_encode_segment,
+};
 use crate::config::ConfigSource;
 use crate::download::camera_name_is_plain;
 use crate::playlist::piece_relative_path;
@@ -70,11 +72,18 @@ pub(crate) fn still_parts(path: &str) -> Option<RangeStillPath<'_>> {
     })
 }
 
-pub(crate) fn parse_height(query: &str) -> Result<u32, String> {
-    let params = parse_parameters(query, &["height"])?;
-    let Some(value) = params.get("height") else {
-        return Ok(still::DEFAULT_HEIGHT);
-    };
+/// The range-still address for one camera range, `height` pixels tall.
+pub(crate) fn still_address(camera: &str, start: f64, end: f64, height: u32) -> String {
+    format!(
+        "{}media/{}/start/{}/end/{}/still.jpg?height={height}",
+        crate::API_PREFIX,
+        percent_encode_segment(camera),
+        start,
+        end,
+    )
+}
+
+pub(crate) fn checked_height(value: &str) -> Result<u32, String> {
     let whole = value
         .bytes()
         .all(|byte| byte.is_ascii_digit())
@@ -86,6 +95,13 @@ pub(crate) fn parse_height(query: &str) -> Result<u32, String> {
             "`height` must be a whole number from 1 to {MAX_HEIGHT}"
         )),
     }
+}
+
+pub(crate) fn parse_height(query: &str) -> Result<u32, String> {
+    let params = parse_parameters(query, &["height"])?;
+    params
+        .get("height")
+        .map_or(Ok(still::DEFAULT_HEIGHT), |value| checked_height(value))
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
