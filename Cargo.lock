@@ -400,7 +400,6 @@ dependencies = [
  "tokio",
 ]
 
-
 [[package]]
 name = "corvette-ncnn"
 version = "0.1.0"
@@ -462,6 +461,7 @@ dependencies = [
  "leptos",
  "leptos_router",
  "serde",
+ "serde_json",
  "wasm-bindgen",
  "web-sys",
 ]
