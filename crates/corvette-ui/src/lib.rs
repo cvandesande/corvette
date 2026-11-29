@@ -10,6 +10,7 @@ mod all_cameras;
 mod api;
 mod calendar;
 mod camera_page;
+mod clip_ladder;
 mod dashboard;
 mod download_offer;
 mod events;
