@@ -22,6 +22,7 @@ pub mod detection_config;
 pub mod download;
 pub mod events;
 pub mod playlist;
+pub mod previews;
 pub mod range_still;
 pub mod rebase;
 pub mod recordings;
@@ -668,11 +669,12 @@ pub enum Route {
     DetectionStatus,
     Events,
     Health,
+    Previews,
     Recordings,
 }
 
 impl Route {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Activity,
         Self::CameraStatus,
         Self::Cameras,
@@ -680,6 +682,7 @@ impl Route {
         Self::DetectionStatus,
         Self::Events,
         Self::Health,
+        Self::Previews,
         Self::Recordings,
     ];
 
@@ -693,6 +696,7 @@ impl Route {
             Self::DetectionStatus => format!("{API_PREFIX}detection/status"),
             Self::Events => format!("{API_PREFIX}events"),
             Self::Health => format!("{API_PREFIX}health"),
+            Self::Previews => format!("{API_PREFIX}previews"),
             Self::Recordings => format!("{API_PREFIX}recordings"),
         }
     }
@@ -736,6 +740,9 @@ async fn route(request: &Request, context: &ConnectionContext) -> Response {
     if let Some(media) = playlist::media_parts(&request.path) {
         return playlist::handle(request, config, index_path, media).await;
     }
+    if let Some((camera, name)) = previews::preview_parts(&request.path) {
+        return previews::bytes(request, config, media_root, camera, name).await;
+    }
     if let Some(segment) = events::review_id_segment(&request.path) {
         return event_detail(request, config, index_path, segment, clock).await;
     }
@@ -773,6 +780,7 @@ async fn route(request: &Request, context: &ConnectionContext) -> Response {
         Route::DetectionStatus => detection::status(config, &request.remote_role, detection).await,
         Route::Events => events_list(request, config, index_path, clock).await,
         Route::Health => health(config, db_path).await,
+        Route::Previews => previews::list(request, config, db_path).await,
         Route::Recordings => recordings(request, config, index_path).await,
     }
 }

@@ -84,7 +84,7 @@ pub(crate) enum Answer {
     NotFound,
 }
 
-enum RangeAnswer {
+pub(crate) enum RangeAnswer {
     Whole,
     Partial { start: usize, end: usize },
     Unsatisfiable,
@@ -602,7 +602,7 @@ const fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
-fn parse_range(header: Option<&str>, length: usize) -> RangeAnswer {
+pub(crate) fn parse_range(header: Option<&str>, length: usize) -> RangeAnswer {
     let Some(header) = header else {
         return RangeAnswer::Whole;
     };

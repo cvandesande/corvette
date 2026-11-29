@@ -1221,6 +1221,68 @@ recordings summary routes; this contract replaces them.
 The route accepts `GET` only, with the identity rules "Corvette's own API lives
 under `/corvette/api/v1/`" states for every route.
 
+## Scrub previews answer as one list and its clip files
+
+A scrub bar draws moving thumbnails from short, low-bitrate preview clips. The
+contract is two routes: the clips covering a range, and each clip's bytes. The
+list reads the backing's `previews` table through the same strictly read-only
+connection as the activity route (`CORVETTE_API_DB_PATH`, default
+`/config/frigate.db`); the bytes come from the media volume mounted at
+`CORVETTE_API_MEDIA_ROOT` (default `/media/frigate`). The routes avoid the
+`/corvette/api/v1/media/` prefix because the deployed nginx answers that prefix
+from the video-on-demand mapping of "nginx-vod mapping remains available".
+
+`GET /corvette/api/v1/previews?camera=&start=&end=` answers
+`{"previews":[{"camera","start","end","url"}, ...]}`:
+
+- `camera` is required and names one camera. `start` and `end` are required
+  Unix seconds, decimal fractions allowed, finite and not negative, with
+  `start <= end` and a span of at most 31 days (2678400 s). A missing,
+  unknown, repeated or value-less parameter, an empty camera, or a value
+  outside these rules answers `400` `bad_request`, checked before any read.
+- A clip overlaps the range when its start is in the range, its end is in the
+  range, or it spans the range — the backing's rule, both bounds inclusive.
+  The answer carries the stored `start` and `end` as Unix seconds, ordered by
+  `start` ascending.
+- Each entry's `url` is built from the stored path's final component only:
+  `/corvette/api/v1/previews/<camera>/<name>.mp4`, the camera name
+  percent-encoded. A row whose stored path does not end
+  `/previews/<camera>/<name>.mp4` with `<name>` matching
+  `^[0-9]+(\.[0-9]+)?-[0-9]+(\.[0-9]+)?\.mp4$` is skipped.
+- A camera the caller's role may not see, and one that does not exist, answer
+  `200` with an empty list: the route never distinguishes them and never
+  answers `404`. An empty list also answers when nothing overlaps.
+- `Cache-Control: no-store`, and beyond `400` only the shared `503`
+  `config_unavailable` and `database_unavailable` the cameras and activity
+  routes state.
+
+`GET /corvette/api/v1/previews/<camera>/<name>.mp4` answers the stored file at
+`<media root>/clips/previews/<camera>/<name>`:
+
+- `<camera>` is percent-decoded and must be a plain directory name (no `/`, no
+  `..`, no leading dot) that the caller's role may see; otherwise the answer
+  is `404` `not_found`, byte-identical to a missing file. `<name>` must match
+  the regex above exactly, as written — a percent escape in it is not a name
+  byte — and anything else answers the same `404`.
+- The joined path is canonicalised and must stay under the media root: a
+  symlink leading outside answers the same `404`.
+- Answers carry `Content-Type: video/mp4` and `Cache-Control: no-store`; a full
+  answer also carries `Accept-Ranges: bytes`. The playlist route's range machinery: `206`
+  with `Content-Range`, or `416` `range_unsatisfiable` with
+  `Content-Range: bytes */<total>`.
+- A malformed percent escape in `<camera>` answers `400` `bad_request`. No usable
+  configuration copy answers `503` `config_unavailable` under the condition the
+  cameras route documents. A file that exists but cannot be read answers `503`
+  `preview_unavailable`; a missing file answers the `404` above.
+
+Both routes accept `GET` only, with the identity rules "Corvette's own API
+lives under `/corvette/api/v1/`" states for every route.
+
+**Current backing**: while Frigate runs, these are Frigate's own preview files
+(`clips/previews/<camera>/<start>-<end>.mp4`) and Frigate's `previews` table.
+Frigate's matching endpoint answered the empty case `404`; this contract
+replaces that with the empty list.
+
 ## Reviews list through `/corvette/api/v1/events`
 
 Two routes together answer Corvette's own review timeline: the list answers

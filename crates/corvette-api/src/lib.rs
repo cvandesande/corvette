@@ -368,6 +368,19 @@ pub struct ClipLinkAnswer {
     pub still: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PreviewEntry {
+    pub camera: String,
+    pub start: f64,
+    pub end: f64,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PreviewList {
+    pub previews: Vec<PreviewEntry>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct MotionBucket {
     /// Bucket start as Unix seconds, a multiple of `motion_bucket_seconds`.
