@@ -34,9 +34,18 @@ const MAX_CACHED_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const JPEG_QUALITY: &str = "2";
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
-// `media.clip`'s half-open overlap check (`events.rs` `CLIP_EXISTS_SQL`) pinned to one millisecond: `at_ms` becomes `[at_ms, at_ms + 1)`.
+// `media.clip`'s half-open overlap check (`events.rs` `CLIP_EXISTS_SQL`) pinned to one millisecond: `at_ms` becomes `[at_ms, at_ms + 1)`; `piece_covers` answers the same predicate as a `bool`.
 const COVERING_PIECE_SQL: &str = "SELECT seq, start_ts, path FROM pieces \
      WHERE camera = ?1 AND start_ts < ?2 AND end_ts > ?3 ORDER BY start_ts, seq LIMIT 1";
+
+pub(crate) fn piece_covers(
+    connection: &rusqlite::Connection,
+    camera: &str,
+    at_ms: i64,
+) -> rusqlite::Result<bool> {
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM ({COVERING_PIECE_SQL}) t)");
+    connection.query_row(&sql, params![camera, at_ms + 1, at_ms], |row| row.get(0))
+}
 
 /// The raw parts of one range-still address; `handle` validates the values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

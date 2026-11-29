@@ -2,12 +2,14 @@
 
 use crate::activity::{
     check_range, padded_clip_end, padded_clip_start, parse_parameters, parse_timestamp,
-    playlist_link,
+    percent_encode_segment, playlist_link,
 };
+use crate::range_still::piece_covers;
 use crate::recordings::{seconds_number, to_millis};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 const REVIEW_ROW_SQL: &str =
     "SELECT camera, severity, start_ts, end_ts, last_activity_ts FROM reviews WHERE id = ?";
@@ -20,6 +22,27 @@ const REVIEW_EVENTS_SQL: &str = "SELECT label, box_json, zones_json, first_motio
 
 const CLIP_EXISTS_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM pieces WHERE camera = ?1 AND start_ts < ?2 AND end_ts > ?3)";
+
+/// The event-card frame height the UI requests, as fixed by the contract.
+const SNAPSHOT_HEIGHT: u32 = 360;
+
+// `REVIEW_EVENTS_SQL`'s membership rule as one query for a page of reviews.
+const PAGE_LABELS_SQL_PREFIX: &str = "SELECT r.id, e.label FROM reviews r JOIN events e ON e.camera = r.camera \
+     AND e.start_ts < COALESCE(r.end_ts, r.last_activity_ts) \
+     AND MAX(COALESCE(e.end_ts, e.last_motion_ts), e.start_ts + 1) > r.start_ts \
+     WHERE r.id IN (";
+const PAGE_LABELS_SQL_SUFFIX: &str = ") ORDER BY r.id, e.start_ts, e.id";
+
+static EMPTY_LABELS: BTreeSet<String> = BTreeSet::new();
+
+struct Review {
+    id: i64,
+    camera: String,
+    severity: String,
+    start_ms: i64,
+    end_ms: Option<i64>,
+    last_activity_ms: i64,
+}
 
 pub(crate) fn review_id_segment(path: &str) -> Option<&str> {
     let prefix = format!("{}events/", crate::API_PREFIX);
@@ -101,6 +124,10 @@ fn seconds(millis: i64) -> f64 {
         .expect("millisecond text is a JSON number")
 }
 
+const fn review_has_begun(start_ms: i64, end_ms: Option<i64>, now_ms: i64) -> bool {
+    end_ms.is_some() || now_ms > start_ms
+}
+
 fn clip_value(
     connection: &Connection,
     camera: &str,
@@ -109,11 +136,13 @@ fn clip_value(
     now_seconds: f64,
 ) -> rusqlite::Result<Value> {
     let now_ms = to_millis(now_seconds);
-    let (overlap_end_ms, url_end_seconds) = match end_ms {
-        Some(end) => (end, padded_clip_end(seconds(end), now_seconds)),
-        None if now_ms > start_ms => (now_ms, now_seconds),
-        None => return Ok(Value::Null),
-    };
+    if !review_has_begun(start_ms, end_ms, now_ms) {
+        return Ok(Value::Null);
+    }
+    let overlap_end_ms = end_ms.unwrap_or(now_ms);
+    let url_end_seconds = end_ms.map_or(now_seconds, |end| {
+        padded_clip_end(seconds(end), now_seconds)
+    });
     let has_footage: bool = connection.query_row(
         CLIP_EXISTS_SQL,
         params![camera, overlap_end_ms, start_ms],
@@ -129,23 +158,84 @@ fn clip_value(
     )))
 }
 
-fn review_value(
+/// `media.snapshot`: a range-still address at the review's midpoint, null unless a piece covers it.
+fn snapshot_value(
     connection: &Connection,
-    id: i64,
     camera: &str,
-    severity: &str,
     start_ms: i64,
     end_ms: Option<i64>,
     now_seconds: f64,
 ) -> rusqlite::Result<Value> {
+    if !review_has_begun(start_ms, end_ms, to_millis(now_seconds)) {
+        return Ok(Value::Null);
+    }
+    let end_seconds = end_ms.map_or(now_seconds, seconds);
+    let midpoint = f64::midpoint(seconds(start_ms), end_seconds);
+    if !piece_covers(connection, camera, to_millis(midpoint))? {
+        return Ok(Value::Null);
+    }
+    Ok(json!({"url": format!(
+        "/corvette/api/v1/media/{}/start/{}/end/{}/still.jpg?height={SNAPSHOT_HEIGHT}",
+        percent_encode_segment(camera),
+        seconds(start_ms),
+        end_seconds
+    )}))
+}
+
+fn review_value(
+    connection: &Connection,
+    review: &Review,
+    labels: &BTreeSet<String>,
+    now_seconds: f64,
+) -> rusqlite::Result<Value> {
     Ok(json!({
-        "id": id,
-        "camera": camera,
-        "severity": severity,
-        "start": seconds_number(start_ms),
-        "end": end_ms.map_or(Value::Null, seconds_number),
-        "media": {"clip": clip_value(connection, camera, start_ms, end_ms, now_seconds)?},
+        "id": review.id,
+        "camera": review.camera,
+        "severity": review.severity,
+        "start": seconds_number(review.start_ms),
+        "end": review.end_ms.map_or(Value::Null, seconds_number),
+        "labels": labels,
+        "media": {
+            "clip": clip_value(
+                connection,
+                &review.camera,
+                review.start_ms,
+                review.end_ms,
+                now_seconds,
+            )?,
+            "snapshot": snapshot_value(
+                connection,
+                &review.camera,
+                review.start_ms,
+                review.end_ms,
+                now_seconds,
+            )?,
+        },
     }))
+}
+
+fn page_labels(
+    connection: &Connection,
+    reviews: &[Review],
+) -> rusqlite::Result<BTreeMap<i64, BTreeSet<String>>> {
+    let mut labels = BTreeMap::new();
+    if reviews.is_empty() {
+        return Ok(labels);
+    }
+    let ids: Vec<i64> = reviews.iter().map(|review| review.id).collect();
+    let sql = format!(
+        "{PAGE_LABELS_SQL_PREFIX}{}{PAGE_LABELS_SQL_SUFFIX}",
+        placeholders(ids.len()),
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(rusqlite::params_from_iter(ids.iter()), |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (id, label) = row?;
+        labels.entry(id).or_default().insert(label);
+    }
+    Ok(labels)
 }
 
 fn stored_json(column: usize, text: &str) -> rusqlite::Result<Value> {
@@ -190,7 +280,7 @@ fn reviews_values(
         format!(" AND severity IN ({})", placeholders(severities.len()))
     });
     let sql = format!(
-        "SELECT id, camera, severity, start_ts, end_ts FROM reviews \
+        "SELECT id, camera, severity, start_ts, end_ts, last_activity_ts FROM reviews \
          WHERE camera IN ({}) AND start_ts < ? AND (end_ts IS NULL OR end_ts > ? \
          OR start_ts >= ?){severity_filter} ORDER BY start_ts, id",
         placeholders(cameras.len()),
@@ -216,22 +306,28 @@ fn reviews_values(
     let mut statement = connection.prepare(&sql)?;
     let mut rows = statement.query(rusqlite::params_from_iter(parameters.iter()))?;
     while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        let camera: String = row.get(1)?;
-        let severity: String = row.get(2)?;
-        let start_ms: i64 = row.get(3)?;
-        let end_ms: Option<i64> = row.get(4)?;
-        reviews.push(review_value(
-            connection,
-            id,
-            &camera,
-            &severity,
-            start_ms,
-            end_ms,
-            now_seconds,
-        )?);
+        reviews.push(Review {
+            id: row.get(0)?,
+            camera: row.get(1)?,
+            severity: row.get(2)?,
+            start_ms: row.get(3)?,
+            end_ms: row.get(4)?,
+            last_activity_ms: row.get(5)?,
+        });
     }
-    Ok(reviews)
+    drop(rows);
+    let labels = page_labels(connection, &reviews)?;
+    reviews
+        .iter()
+        .map(|review| {
+            review_value(
+                connection,
+                review,
+                labels.get(&review.id).unwrap_or(&EMPTY_LABELS),
+                now_seconds,
+            )
+        })
+        .collect()
 }
 
 pub(crate) fn reviews_in_range(
@@ -268,24 +364,26 @@ pub(crate) fn detail_body(
     now_seconds: f64,
 ) -> rusqlite::Result<Option<Vec<u8>>> {
     let row = connection.query_row(REVIEW_ROW_SQL, params![id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, Option<i64>>(3)?,
-            row.get::<_, i64>(4)?,
-        ))
+        Ok(Review {
+            id,
+            camera: row.get(0)?,
+            severity: row.get(1)?,
+            start_ms: row.get(2)?,
+            end_ms: row.get(3)?,
+            last_activity_ms: row.get(4)?,
+        })
     });
-    let Some((camera, severity, start_ms, end_ms, last_activity_ms)) = row.optional()? else {
+    let Some(review) = row.optional()? else {
         return Ok(None);
     };
-    if !cameras.contains(&camera) {
+    if !cameras.contains(&review.camera) {
         return Ok(None);
     }
-    let review_end_ms = end_ms.unwrap_or(last_activity_ms);
+    let review_end_ms = review.end_ms.unwrap_or(review.last_activity_ms);
     let mut events = Vec::new();
+    let mut labels = BTreeSet::new();
     let mut statement = connection.prepare(REVIEW_EVENTS_SQL)?;
-    let mut rows = statement.query(params![camera, start_ms, review_end_ms])?;
+    let mut rows = statement.query(params![review.camera, review.start_ms, review_end_ms])?;
     while let Some(row) = rows.next()? {
         let label: String = row.get(0)?;
         let box_json: String = row.get(1)?;
@@ -297,16 +395,9 @@ pub(crate) fn detail_body(
             "zones": stored_json(2, &zones_json)?,
             "first_motion": first_motion.map_or(Value::Null, seconds_number),
         }));
+        labels.insert(label.clone());
     }
-    let mut review = review_value(
-        connection,
-        id,
-        &camera,
-        &severity,
-        start_ms,
-        end_ms,
-        now_seconds,
-    )?;
+    let mut review = review_value(connection, &review, &labels, now_seconds)?;
     review["events"] = Value::Array(events);
     Ok(Some(
         serde_json::to_vec(&review).expect("review detail serializes"),

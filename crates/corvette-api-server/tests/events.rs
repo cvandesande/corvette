@@ -486,6 +486,99 @@ async fn media_clip_is_null_for_an_open_review_the_index_cannot_reach_yet() {
 }
 
 #[tokio::test]
+async fn list_labels_are_the_detail_members_sorted_and_deduplicated() {
+    let env = TestEnv::start("labels-aggregate").await;
+    env.seed_index(&[]);
+    env.seed_reviews(&[("front", "alert", 1000, Some(1100))]);
+    env.seed_events(&[
+        ("front", "7", "car", 950, Some(1000), Some(960)),
+        ("front", "8", "person", 1010, Some(1050), Some(1020)),
+        ("front", "9", "cat", 1050, Some(1090), Some(1060)),
+        ("front", "10", "person", 1060, Some(1080), Some(1070)),
+    ]);
+
+    let reviews = env.list("admin", "after=0&before=2000").await;
+    assert_eq!(reviews[0]["labels"], json!(["cat", "person"]));
+    let detail = env.detail("admin", 1).await;
+    assert_eq!(detail["events"].as_array().unwrap().len(), 3);
+    assert_eq!(detail["labels"], reviews[0]["labels"]);
+    env.finish();
+}
+
+#[tokio::test]
+async fn media_snapshot_names_the_midpoint_still_when_a_piece_covers_it() {
+    let env = TestEnv::start("snapshot-mid").await;
+    env.seed_index(&[("front", 1040, 1060)]);
+    env.seed_reviews(&[("front", "alert", 1000, Some(1100))]);
+
+    let reviews = env.list("admin", "after=0&before=2000").await;
+    assert_eq!(
+        reviews[0]["media"]["snapshot"],
+        json!({"url": "/corvette/api/v1/media/front/start/1000/end/1100/still.jpg?height=360"})
+    );
+    let detail = env.detail("admin", 1).await;
+    assert_eq!(detail["media"]["snapshot"], reviews[0]["media"]["snapshot"]);
+    env.finish();
+}
+
+#[tokio::test]
+async fn media_snapshot_is_null_when_no_piece_covers_the_midpoint_though_the_clip_exists() {
+    let env = TestEnv::start("snapshot-gap").await;
+    env.seed_index(&[("front", 1000, 1040), ("front", 1060, 1100)]);
+    env.seed_reviews(&[("front", "alert", 1000, Some(1100))]);
+
+    let reviews = env.list("admin", "after=0&before=2000").await;
+    assert_eq!(
+        reviews[0]["media"]["clip"],
+        json!({"url": "/corvette/api/v1/media/front/start/996/end/1104/master.m3u8"})
+    );
+    assert_eq!(reviews[0]["media"]["snapshot"], Value::Null);
+    env.finish();
+}
+
+#[tokio::test]
+async fn media_snapshot_for_an_open_review_uses_the_request_moment_midpoint() {
+    let env = TestEnv::start("snapshot-open").await;
+    env.seed_index(&[("front", 1740, 1760)]);
+    env.seed_reviews(&[("front", "detection", 1500, None)]);
+
+    let reviews = env.list("admin", "after=1450&before=1900").await;
+    assert_eq!(
+        reviews[0]["media"]["snapshot"],
+        json!({"url": "/corvette/api/v1/media/front/start/1500/end/2000/still.jpg?height=360"})
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn media_snapshot_is_null_for_an_open_review_whose_midpoint_no_piece_covers() {
+    let env = TestEnv::start("snapshot-open-gap").await;
+    env.seed_index(&[("front", 1500, 1600)]);
+    env.seed_reviews(&[("front", "detection", 1500, None)]);
+
+    let reviews = env.list("admin", "after=1450&before=1900").await;
+    assert_eq!(
+        reviews[0]["media"]["clip"],
+        json!({"url": "/corvette/api/v1/media/front/start/1496/end/2000/master.m3u8"})
+    );
+    assert_eq!(reviews[0]["media"]["snapshot"], Value::Null);
+    env.finish();
+}
+
+#[tokio::test]
+async fn media_is_null_for_an_open_review_that_starts_at_or_after_the_request_moment() {
+    let env = TestEnv::start("skew-open").await;
+    env.seed_index(&[("front", 2000, 2100)]);
+    env.seed_reviews(&[("front", "detection", 2000, None)]);
+
+    let reviews = env.list("admin", "after=1900&before=2500").await;
+    assert_eq!(review_ids(&reviews), vec![1]);
+    assert_eq!(reviews[0]["media"]["clip"], Value::Null);
+    assert_eq!(reviews[0]["media"]["snapshot"], Value::Null);
+    env.finish();
+}
+
+#[tokio::test]
 async fn the_list_never_answers_a_review_of_a_camera_the_role_cannot_see() {
     let env = TestEnv::start("role-list").await;
     env.seed_index(&[]);

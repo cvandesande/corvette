@@ -381,15 +381,21 @@ async fn corvette_backing_answers_the_activity_shape_from_the_index() {
     let [front, back]: [Value; 2] = reviews.clone().try_into().expect("two reviews");
     assert_eq!(
         review_keys(&front),
-        ["camera", "end", "id", "media", "severity", "start"]
+        [
+            "camera", "end", "id", "labels", "media", "severity", "start"
+        ]
     );
     assert_eq!(front["camera"], json!("front"));
     assert_eq!(front["severity"], json!("alert"));
     assert_eq!(front["start"], json!(50.0));
     assert_eq!(front["end"], json!(70.0));
+    assert_eq!(front["labels"], json!([]));
     assert_eq!(
         front["media"],
-        json!({"clip": {"url": "/corvette/api/v1/media/front/start/46/end/74/master.m3u8"}})
+        json!({
+            "clip": {"url": "/corvette/api/v1/media/front/start/46/end/74/master.m3u8"},
+            "snapshot": {"url": "/corvette/api/v1/media/front/start/50/end/70/still.jpg?height=360"},
+        })
     );
     assert_eq!(back["camera"], json!("back"));
     assert_eq!(back["severity"], json!("detection"));
@@ -397,7 +403,10 @@ async fn corvette_backing_answers_the_activity_shape_from_the_index() {
     assert!(back["end"].is_null());
     assert_eq!(
         back["media"],
-        json!({"clip": {"url": "/corvette/api/v1/media/back/start/86/end/200/master.m3u8"}})
+        json!({
+            "clip": {"url": "/corvette/api/v1/media/back/start/86/end/200/master.m3u8"},
+            "snapshot": {"url": "/corvette/api/v1/media/back/start/90/end/200/still.jpg?height=360"},
+        })
     );
 
     assert_eq!(

@@ -10,7 +10,10 @@ Corvette behavior.
 A review record can outlive its thumbnail, snapshot, or recording, and every
 asset can have a different retention policy. Corvette reports thumbnail,
 snapshot, and playable-clip availability as independent current capabilities.
-An available clip includes its playback URL.
+An available clip includes its playback URL. A review's snapshot capability is
+a recorded piece covering the midpoint of the review — `(start + now) / 2`
+while it is open — and its availability is issued as `media.snapshot` by
+"Reviews list through `/corvette/api/v1/events`".
 
 Clients do not synthesize media URLs from review identifiers or timestamps,
 infer video availability from the presence of a review, or discover
@@ -826,7 +829,8 @@ Corvette's own recording index, through the same reads as `/corvette/api/v1/even
 other value is a configuration error and the server does not start.
 
 Under the `corvette` backing each review is the form the events list route gives: `id` (a
-number), `camera`, `severity`, `start`, `end`, and `media` carrying only `clip`. It has no
+number), `camera`, `severity`, `start`, `end`, `labels`, and `media` carrying `clip` and
+`snapshot`. It has no
 `thumbnail`, and no `objects`, `zones`, `detections`, `sub_labels` or `audio` list:
 Corvette builds no review thumbnail and keeps no per-review summary lists, so a consumer
 must treat `thumbnail` as absent, not as a deletion event. Its severities are `alert` and
@@ -1208,7 +1212,7 @@ is `alert` when any event it holds carries one of the camera's alert labels,
 `detection` otherwise. A review may upgrade to `alert` and never downgrades.
 
 `GET /corvette/api/v1/events?after=&before=&cameras=&severity=` answers
-`{"reviews":[{"id","camera","severity","start","end","media.clip"}, ...]}`:
+`{"reviews":[{"id","camera","severity","start","end","labels","media.clip","media.snapshot"}, ...]}`:
 
 - `after` and `before` are required Unix seconds under the activity route's
   rules: decimal fractions allowed, finite and not negative, `after < before`,
@@ -1226,6 +1230,10 @@ is `alert` when any event it holds carries one of the camera's alert labels,
 - `id` identifies a review in Corvette's index and is stable for one review.
   `start` and `end` are Unix seconds with millisecond precision, `end` null
   while the review is still open.
+- `labels` is the sorted, deduplicated set of the labels of the review's member
+  events — exactly the events "A review answers with its events" lists for that
+  review — so a list row can name the review without a per-review detail
+  request. A review with no member events answers an empty array.
 - Reviews are ordered by `start`, then `id`, the order the activity route
   gives its reviews, so one client reading both answers sees one order.
 
@@ -1245,6 +1253,17 @@ from a stored flag, so footage deleted after the review was recorded shows no
 clip. The URL is the playlist address "A recorded range plays through one
 playlist route" defines, with the four-second padding that section states.
 
+`media.snapshot` follows "Media availability is explicit" the same way: it is
+present as `{"url": ...}` exactly when a recorded piece of the review's camera
+covers the midpoint of the review's own half-open `[start, end)` — an open
+review uses the moment of the request in place of its end, so its midpoint is
+`(start + now) / 2` — and `null` otherwise. Corvette stores no snapshot file;
+the URL names a frame of the recording itself, so this presence test is the
+honest one for the picture it addresses, and like `media.clip` it is computed
+from the recording index at query time, never from a stored flag. The URL is
+the address "A recorded range answers one still picture" defines, over the
+review's own unpadded range with `height=360`, the event-card frame size.
+
 The camera set follows the role rule "Corvette's own API lives under
 `/corvette/api/v1/`" states for the cameras route; a role that may see no
 cameras answers `200` with an empty list without reading the index. An
@@ -1255,10 +1274,10 @@ is opened read-only and never written.
 ## A review answers with its events
 
 `GET /corvette/api/v1/events/<id>` answers the review's own fields — `id`,
-`camera`, `severity`, `start`, `end`, `media` as the list route states them —
-plus `"events": [{"label","box","zones","first_motion"}, ...]`, the events on
-the review's camera whose active span overlaps the review's half-open window,
-ordered by their start then their id:
+`camera`, `severity`, `start`, `end`, `labels`, `media` as the list route
+states them — plus `"events": [{"label","box","zones","first_motion"}, ...]`,
+the events on the review's camera whose active span overlaps the review's
+half-open window, ordered by their start then their id:
 
 - `label` is the detection class of the track.
 - `box` is the track's latest bounding box in detect-frame coordinates.
