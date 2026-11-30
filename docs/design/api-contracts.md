@@ -1023,6 +1023,17 @@ body: a nonzero `Content-Length` on one is the parser's `400`. A duplicated
 `Content-Type` line is `400`, and a body over 262144 bytes is `413` after the `415`
 check. A store read or write failure answers `500` `internal_error`.
 
+> The operator commands run inside the container against the store folder.
+> `corvette-api-server reset-password <user>` reads one line from standard input,
+> refuses it while empty or under the 12-character minimum, replaces that user's
+> stored hash and raises their `session_generation`, ending that user's token
+> sessions exactly as an admin password reset does; it creates no user and an
+> unknown name is refused with the store untouched. `corvette-api-server
+> list-users` prints one `<name> <role>` per user. Both exit `0` on success and
+> print plain non-zero reasons on stderr naming the usage, the store path or the
+> unknown user; neither prints a password or a hash. First-run setup is unaffected
+> because the store is never emptied.
+
 `PUT /corvette/api/v1/auth/roles/{role}` is admin's edit of a role's camera list from
 `{"cameras": ["name", ...]}`, answered back as `200` `{"role","cameras"}`; the edit
 applies to the next request and leaves sessions running. `admin` and `viewer` are fixed

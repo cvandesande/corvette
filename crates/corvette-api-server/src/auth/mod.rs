@@ -7,6 +7,7 @@ pub mod hash;
 pub mod identity;
 pub mod import;
 pub mod rate_limit;
+pub mod recovery;
 pub mod routes;
 pub mod session;
 pub mod store;

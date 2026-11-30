@@ -1,16 +1,19 @@
 //! Entrypoint: binds the Unix socket named by `CORVETTE_API_SOCKET` and serves
-//! until the process is asked to terminate (issue #4 A2, A3).
+//! until the process is asked to terminate (issue #4 A2, A3). The `reset-password`
+//! and `list-users` subcommands act on the stored users before any serving.
 
 use corvette_api_server::activity::{
     ACTIVITY_BACKING_ENV, ActivityBacking, DEFAULT_MEDIA_ROOT, MEDIA_ROOT_ENV,
 };
+use corvette_api_server::auth::hash;
 use corvette_api_server::auth::identity::{
     IDENTITY_ENV, IdentityMode, IdentityState, PREVIOUS_SESSION_KEY_ENV,
 };
 use corvette_api_server::auth::import::{counts_line, import_frigate_users};
 use corvette_api_server::auth::rate_limit::{PROXY_DEPTH_ENV, proxy_depth_from_setting};
+use corvette_api_server::auth::recovery::{self, RecoveryError};
 use corvette_api_server::auth::session::SigningKey;
-use corvette_api_server::auth::store::AUTH_DIR_ENV;
+use corvette_api_server::auth::store::{AUTH_DIR_ENV, StoreError};
 use corvette_api_server::config::{
     CONFIG_ADDR_ENV, ConfigSource, DEFAULT_CACHE_TTL, DEFAULT_CONFIG_ADDR,
 };
@@ -23,6 +26,12 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("reset-password") => return reset_password_command(&args).await,
+        Some("list-users") => return list_users_command(&args),
+        _ => {}
+    }
     let Ok(socket_path) = std::env::var(SOCKET_PATH_ENV) else {
         eprintln!(
             "corvette-api-server: {SOCKET_PATH_ENV} is not set; it must name the Unix socket to listen on"
@@ -115,6 +124,95 @@ async fn main() -> std::process::ExitCode {
 
     server.serve_until(shutdown_signal()).await;
     std::process::ExitCode::SUCCESS
+}
+
+async fn reset_password_command(args: &[String]) -> std::process::ExitCode {
+    if args.len() != 3 {
+        eprintln!("corvette-api-server: reset-password needs one user name");
+        return std::process::ExitCode::from(2);
+    }
+    let user = args[2].as_str();
+    let Some(dir) = auth_dir_or_refuse() else {
+        return std::process::ExitCode::from(2);
+    };
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) => {
+            eprintln!("corvette-api-server: the password read from standard input is empty");
+            return std::process::ExitCode::from(4);
+        }
+        Ok(_) => {}
+        Err(err) => {
+            eprintln!("corvette-api-server: read standard input: {err}");
+            return std::process::ExitCode::from(1);
+        }
+    }
+    let body = line.strip_suffix('\n').unwrap_or(&line);
+    let password = body.strip_suffix('\r').unwrap_or(body);
+    if password.is_empty() {
+        eprintln!("corvette-api-server: the password read from standard input is empty");
+        return std::process::ExitCode::from(4);
+    }
+    if password.chars().count() < hash::MIN_PASSWORD_LEN {
+        eprintln!(
+            "corvette-api-server: password shorter than {} characters",
+            hash::MIN_PASSWORD_LEN
+        );
+        return std::process::ExitCode::from(4);
+    }
+    match recovery::reset_password(Path::new(&dir), user, password).await {
+        Ok(()) => {
+            println!("password updated for {user}");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(err) => report_recovery_error(err),
+    }
+}
+
+fn list_users_command(args: &[String]) -> std::process::ExitCode {
+    if args.len() != 2 {
+        eprintln!("corvette-api-server: list-users takes no arguments");
+        return std::process::ExitCode::from(2);
+    }
+    let Some(dir) = auth_dir_or_refuse() else {
+        return std::process::ExitCode::from(2);
+    };
+    match recovery::list_users(Path::new(&dir)) {
+        Ok(users) => {
+            for user in &users {
+                println!("{} {}", user.name, user.role);
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        Err(err) => report_recovery_error(err),
+    }
+}
+
+fn auth_dir_or_refuse() -> Option<String> {
+    match std::env::var(AUTH_DIR_ENV) {
+        Ok(dir) => Some(dir),
+        Err(_env_not_set) => {
+            eprintln!("corvette-api-server: {AUTH_DIR_ENV} is not set; it names the store folder");
+            None
+        }
+    }
+}
+
+fn report_recovery_error(err: RecoveryError) -> std::process::ExitCode {
+    match err {
+        RecoveryError::NotInitialised(path) => {
+            eprintln!("corvette-api-server: {path} is missing; this command creates no store");
+            std::process::ExitCode::from(2)
+        }
+        RecoveryError::Store(StoreError::NoSuchUser(name)) => {
+            eprintln!("corvette-api-server: no user {name} in the store");
+            std::process::ExitCode::from(3)
+        }
+        other => {
+            eprintln!("corvette-api-server: {other}");
+            std::process::ExitCode::from(1)
+        }
+    }
 }
 
 async fn shutdown_signal() {

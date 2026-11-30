@@ -1,5 +1,8 @@
-//! The `users.toml` credential store: one in-process mutex over every read-modify-write,
-//! files created mode `0600` before content exists, writes landing via temp + fsync + rename + directory sync.
+//! The `users.toml` credential store: one in-process mutex plus one cross-process
+//! file lock over every read-modify-write.
+//!
+//! Files are created mode `0600` before content exists, writes land via
+//! temp + fsync + rename + directory sync.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
@@ -21,6 +24,7 @@ use super::hash::{self, Scheme, Verification};
 pub const AUTH_DIR_ENV: &str = "CORVETTE_AUTH_DIR";
 pub const USER_STORE_FILE: &str = "users.toml";
 pub const SESSION_KEY_FILE: &str = "session.key";
+pub const USER_LOCK_FILE: &str = "users.lock";
 
 /// Covers every read-modify-write of `users.toml`; a poisoned lock only interrupts a write before its rename, so the file stays intact and the lock is reusable.
 static STORE_LOCK: Mutex<()> = Mutex::new(());
@@ -33,6 +37,34 @@ fn lock_store() -> MutexGuard<'static, ()> {
     STORE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Exclusive cross-process lock on `users.lock`, taken after the in-process mutex so
+/// two threads of one process never queue on a flock a sibling thread already holds.
+fn lock_users_file(dir: &Path) -> Result<File, StoreError> {
+    let path = dir.join(USER_LOCK_FILE);
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| StoreError::Io {
+            path: display(&path),
+            reason: e.to_string(),
+        })?;
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(file),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                return Err(StoreError::Io {
+                    path: display(&path),
+                    reason: e.to_string(),
+                });
+            }
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -270,6 +302,7 @@ impl Store {
     pub fn set_role(&self, role: &str, cameras: &[String]) -> Result<(), StoreError> {
         let role = role.to_owned();
         let _guard = lock_store();
+        let _cross = lock_users_file(&self.dir)?;
         let mut doc = self.load()?;
         let Item::Table(auth) = doc.entry("auth").or_insert_with(toml_edit::table) else {
             return Err(self.bad_toml("auth is not a table"));
@@ -338,6 +371,7 @@ impl Store {
         edit: impl FnOnce(&mut ArrayOfTables) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
         let _guard = lock_store();
+        let _cross = lock_users_file(&self.dir)?;
         let mut doc = self.load()?;
         let outcome = {
             let Item::Table(auth) = doc.entry("auth").or_insert_with(toml_edit::table) else {
@@ -864,5 +898,68 @@ mod tests {
             .expect("admin")
             .password
             .clone()
+    }
+
+    fn store_dir_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        for entry in fs::read_dir(dir).expect("store dir") {
+            let path = entry.expect("dir entry").path();
+            let name = path
+                .file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .into_owned();
+            let bytes = fs::read(&path).expect("read file");
+            if name == USER_LOCK_FILE {
+                assert!(bytes.is_empty(), "{USER_LOCK_FILE} stays contentless");
+                continue;
+            }
+            files.insert(name, bytes);
+        }
+        files
+    }
+
+    #[tokio::test]
+    async fn password_reset_of_unknown_name_leaves_the_store_byte_identical() {
+        let dir = scratch("reset-unknown");
+        let store = Store::open(&dir).expect("open");
+        store.create(&sample("admin")).expect("create");
+        let fresh = hash::mint(PASSWORD).await.expect("mint");
+        let before = store_dir_files(&dir);
+        let outcome = store.set_user_password("ghost", &fresh);
+        assert!(
+            matches!(outcome, Err(StoreError::NoSuchUser(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(store_dir_files(&dir), before);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn password_reset_replaces_hash_bumps_generation_keeps_other_rows() {
+        let dir = scratch("reset-row");
+        let store = Store::open(&dir).expect("open");
+        store.create(&sample("admin")).expect("create admin");
+        let mut viewer = sample("viewer1");
+        viewer.role = "viewer".to_owned();
+        viewer.password = "argon2id-placeholder".to_owned();
+        store.create(&viewer).expect("create viewer");
+        let fresh = hash::mint(PASSWORD).await.expect("mint");
+        let updated = store.set_user_password("admin", &fresh).expect("reset");
+        assert_eq!(updated.password, fresh);
+        assert_eq!(updated.session_generation, 1);
+        let users = store.users().expect("users");
+        let kept = users
+            .iter()
+            .find(|u| u.name == "viewer1")
+            .expect("viewer row");
+        assert_eq!(kept.password, "argon2id-placeholder");
+        assert_eq!(kept.session_generation, 0);
+        let mode = fs::metadata(store.path())
+            .expect("store file")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "the reset keeps the store mode");
+        fs::remove_dir_all(dir).expect("cleanup");
     }
 }
