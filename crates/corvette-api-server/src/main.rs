@@ -5,6 +5,7 @@ use corvette_api_server::activity::{
     ACTIVITY_BACKING_ENV, ActivityBacking, DEFAULT_MEDIA_ROOT, MEDIA_ROOT_ENV,
 };
 use corvette_api_server::auth::identity::{IDENTITY_ENV, IdentityMode, IdentityState};
+use corvette_api_server::auth::import::{counts_line, import_frigate_users};
 use corvette_api_server::auth::store::AUTH_DIR_ENV;
 use corvette_api_server::config::{
     CONFIG_ADDR_ENV, ConfigSource, DEFAULT_CACHE_TTL, DEFAULT_CONFIG_ADDR,
@@ -57,6 +58,12 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    if let Some(store) = identity.store() {
+        let frigate_db = Path::new(&db_path);
+        if frigate_db.exists() && store.users().is_ok_and(|users| users.is_empty()) {
+            eprintln!("{}", counts_line(&import_frigate_users(frigate_db, store)));
+        }
+    }
     let config = Arc::new(ConfigSource::new(config_addr, DEFAULT_CACHE_TTL));
     let server = match ApiServer::bind(
         Path::new(&socket_path),

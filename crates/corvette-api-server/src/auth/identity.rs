@@ -94,6 +94,12 @@ impl IdentityState {
         self.store_handle()?.users()
     }
 
+    /// The user store: `Some` in every cookie mode, `None` in headers mode, which opens nothing.
+    #[must_use]
+    pub fn store(&self) -> Option<&Store> {
+        self.store.as_deref()
+    }
+
     fn store_handle(&self) -> Result<&Store, StoreError> {
         self.store.as_deref().ok_or_else(|| {
             StoreError::NotADirectory("no store was opened for this identity mode".to_owned())
@@ -227,6 +233,8 @@ mod tests {
             remote_role: String::new(),
             authorization: Some("Bearer tok1".to_owned()),
             cookie: Some("other=1; corvette_session=tok2".to_owned()),
+            x_forwarded_for: Vec::new(),
+            x_forwarded_proto: None,
             roles_override: None,
         };
         assert_eq!(session_token(&request).as_deref(), Some("tok1"));

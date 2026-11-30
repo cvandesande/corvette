@@ -74,6 +74,9 @@ struct Request {
     remote_role: String,
     authorization: Option<String>,
     cookie: Option<String>,
+    // One entry per `X-Forwarded-For` line in the order they arrived on the wire.
+    x_forwarded_for: Vec<String>,
+    x_forwarded_proto: Option<String>,
     // The store-fed role→camera table this request's identity was verified against.
     roles_override: Option<Arc<std::collections::BTreeMap<String, Vec<String>>>>,
 }
@@ -142,6 +145,7 @@ struct ConnectionContext {
     status_state: Arc<StatusState>,
     range_stills: Arc<range_still::RangeStills>,
     identity: Arc<auth::identity::IdentityState>,
+    login_limiter: Arc<auth::rate_limit::RateLimiter>,
 }
 
 pub struct ApiServer {
@@ -158,6 +162,7 @@ pub struct ApiServer {
     detection: detection::Relay,
     ffmpeg_program: PathBuf,
     identity: Arc<auth::identity::IdentityState>,
+    login_limiter: Arc<auth::rate_limit::RateLimiter>,
 }
 
 impl std::fmt::Debug for ApiServer {
@@ -207,6 +212,7 @@ impl ApiServer {
             detection: detection::Relay::default(),
             ffmpeg_program: PathBuf::from(range_still::DEFAULT_PROGRAM),
             identity: Arc::new(auth::identity::IdentityState::headers()),
+            login_limiter: Arc::new(auth::rate_limit::RateLimiter::new()),
         })
     }
 
@@ -285,6 +291,7 @@ impl ApiServer {
             detection,
             ffmpeg_program,
             identity,
+            login_limiter,
         } = self;
         let context = ConnectionContext {
             timeout: connection_timeout,
@@ -298,6 +305,7 @@ impl ApiServer {
             status_state,
             range_stills: Arc::new(range_still::RangeStills::new(&ffmpeg_program)),
             identity,
+            login_limiter,
         };
         tokio::pin!(shutdown);
         loop {
@@ -538,6 +546,22 @@ fn capture_once(seen: &mut Option<String>, value: &[u8], label: &str) -> Result<
     Ok(())
 }
 
+fn capture_body_length(
+    body_method: bool,
+    body_len: &mut Option<usize>,
+    value: &[u8],
+) -> Result<(), String> {
+    if body_method {
+        if body_len.is_some() {
+            return Err("more than one Content-Length header".to_owned());
+        }
+        *body_len = Some(declared_body_length(value)?);
+    } else if value != b"0" {
+        return Err("Content-Length other than 0 is not accepted".to_owned());
+    }
+    Ok(())
+}
+
 fn parse_request(block: &[u8]) -> Result<Request, String> {
     let mut lines = split_header_lines(block).into_iter();
     let request_line = lines
@@ -557,6 +581,8 @@ fn parse_request(block: &[u8]) -> Result<Request, String> {
     let mut range: Option<String> = None;
     let mut authorization: Option<String> = None;
     let mut cookie: Option<String> = None;
+    let mut x_forwarded_for: Vec<String> = Vec::new();
+    let mut x_forwarded_proto: Option<String> = None;
 
     for line in lines {
         // A leading space or tab is an obs-fold continuation; never accepted.
@@ -576,16 +602,7 @@ fn parse_request(block: &[u8]) -> Result<Request, String> {
             b"transfer-encoding" => {
                 return Err("Transfer-Encoding is not accepted".to_owned());
             }
-            b"content-length" => {
-                if body_method {
-                    if body_len.is_some() {
-                        return Err("more than one Content-Length header".to_owned());
-                    }
-                    body_len = Some(declared_body_length(value)?);
-                } else if value != b"0" {
-                    return Err("Content-Length other than 0 is not accepted".to_owned());
-                }
-            }
+            b"content-length" => capture_body_length(body_method, &mut body_len, value)?,
             b"if-match" => capture_once(&mut if_match, value, "If-Match")?,
             b"content-type" => capture_once(&mut content_type, value, "Content-Type")?,
             b"range" => capture_once(&mut range, value, "Range")?,
@@ -594,6 +611,14 @@ fn parse_request(block: &[u8]) -> Result<Request, String> {
             }
             b"cookie" if cookie.is_none() => {
                 cookie = utf8(value).map(str::to_owned);
+            }
+            b"x-forwarded-for" => {
+                if let Some(text) = utf8(value) {
+                    x_forwarded_for.push(text.to_owned());
+                }
+            }
+            b"x-forwarded-proto" if x_forwarded_proto.is_none() => {
+                x_forwarded_proto = utf8(value).map(str::to_owned);
             }
             b"remote-user" => {
                 user_count += 1;
@@ -634,6 +659,8 @@ fn parse_request(block: &[u8]) -> Result<Request, String> {
         remote_role: remote_role.unwrap_or_default(),
         authorization,
         cookie,
+        x_forwarded_for,
+        x_forwarded_proto,
         roles_override: None,
     })
 }
@@ -649,7 +676,9 @@ fn parse_request_line(line: &[u8]) -> Result<(&str, &str, &str), String> {
     let body_method = matches!(parts[0], "PUT" | "POST");
     let relayed_write_route =
         detection_config::serves(parts[1]) || camera_enabled::serves(parts[1]);
-    if parts[0] != "GET" && !(body_method && target_ok && relayed_write_route) {
+    // The auth routes reach the router with their own methods; every other path keeps GET-only.
+    let auth_route = auth::routes::serves(parts[1]);
+    if parts[0] != "GET" && !(body_method && target_ok && relayed_write_route) && !auth_route {
         return Err(format!("method {} is not GET", parts[0]));
     }
     if parts[2] != "HTTP/1.0" && parts[2] != "HTTP/1.1" {
@@ -751,6 +780,9 @@ enum Resolved {
 }
 
 async fn route(request: &Request, context: &ConnectionContext) -> Response {
+    if let Some(response) = auth::routes::handle_open(request, context).await {
+        return response;
+    }
     match resolve_identity(request, context) {
         Resolved::Anonymous => unauthorized(),
         Resolved::Headered(user) => dispatch(request, &user, context).await,
@@ -767,7 +799,10 @@ async fn route(request: &Request, context: &ConnectionContext) -> Response {
             if let Some(token) = reissued {
                 response.extra.push((
                     Cow::Borrowed("Set-Cookie"),
-                    auth::identity::session_cookie_text(&token, false),
+                    auth::identity::session_cookie_text(
+                        &token,
+                        auth::routes::forwarded_https(&request),
+                    ),
                 ));
             }
             response
@@ -820,6 +855,9 @@ fn resolve_token(request: &Request, context: &ConnectionContext) -> Resolved {
 }
 
 async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) -> Response {
+    if let Some(response) = auth::routes::session_response(request, user, context) {
+        return response;
+    }
     let ConnectionContext {
         detection,
         config,
