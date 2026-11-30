@@ -1041,9 +1041,9 @@ are the same in every mode; only their sources follow the mode.
 The front's identity exception is part of this contract. The two paths that must answer
 before anyone is logged in get the exact-match locations named in
 "Corvette's own API lives under `/corvette/api/v1/`", proxied to the same Unix socket
-with `POST` allowed and a bounded body, and every front location without the identity
-check blanks `Remote-User` and `Remote-Role` so a browser cannot supply them. Every
-front location also forwards `X-Forwarded-For` — appended, so the rightmost entry names
+with `POST` allowed and a bounded body, and every client-reachable front location
+without the identity check blanks `Remote-User` and `Remote-Role` so a browser cannot supply them. Every
+client-reachable front location also forwards `X-Forwarded-For` — appended, so the rightmost entry names
 the caller the front saw — and `X-Forwarded-Proto`. Without the first, the limiter's
 per-client key collapses to one shared bucket and five failed logins from anyone lock
 out every login for the rest of the window, and without the second the cookie's
@@ -1051,6 +1051,44 @@ out every login for the rest of the window, and without the second the cookie's
 cutover front block exists, the deployed `location ^~ /corvette/api/` still answers
 methods other than `GET` and `HEAD` with `403`, so logout and the user and role writes
 cannot reach the service through the front.
+
+The cutover also moves the UI's other two authenticated front routes, `/live/hls/`
+(live view) and `^~ /corvette/api/v1/media/` (recorded playback, answered by the
+front's own vod module), onto Corvette's own session check. A fourth change refits the vod mapping
+lookup `location ^~ /corvette-vod-lookup/` as an internal proxy straight to Frigate's
+`/vod/`, carrying a fixed `Remote-User corvette` and `Remote-Role admin`: no login
+check runs on a mapping subrequest — the lookup worked only while Frigate's login
+filled those headers for the main request — and the fixed role hides no camera
+because playback already proves the user, not the camera, at the front. Frigate's
+own `/api/vod/` stays behind Frigate's login, and the lookup stays internal,
+answering `404` to a client. The two session-checked locations answer identity
+through an
+`auth_request` subrequest served by `location = /corvette-session`, an internal
+location reachable only from `auth_request` and never from a client, which proxies
+`GET /corvette/api/v1/auth/session` to the same Unix socket and carries only
+`Cookie` — the credential that route reads — and `X-Forwarded-Proto`. A `2xx` admits
+the media request, always before any playlist or segment bytes travel; the session
+route's `401` and `403` reach the browser unchanged, and every other status — or an
+unreachable socket — reaches it as `500`. A cookie the session route reissues stays
+inside the subrequest: the page keeps its cookie current through its own calls under
+`/corvette/api/v1/`, which receive the reissue directly, and the cookie's one-year
+`Max-Age` makes the skipped reissue on media requests inconsequential. The live
+location blanks `Remote-User` and `Remote-Role`; the client's `Cookie` and
+`Authorization` still reach the packager unchanged, which reads neither. Frigate's routes (`/api/*`, `/vod/`, `/clips/`, `/stream/`,
+`/recordings/`, `/exports/`, `/ws`, `/live/jsmpeg/`) keep Frigate's login, and so
+does `/live/mse/ws/` — Corvette's own fMP4-over-WebSocket repackager route, unused
+by the UI, which keeps Frigate's login until retired. The service's own socket
+routes enforce the caller's role camera grants when they answer — previews, camera
+still, clip link and the playlist, download and range-still handlers each refuse a
+camera outside the caller's grants (`playlist.rs:191`, `download.rs:42`,
+`range_still.rs:262`, `previews.rs:171`, `lib.rs:1043,1170,1277` in
+`crates/corvette-api-server/src/`). Through the front that coverage is narrower: the
+vod location answers recorded playback itself — its mapping lookup and file reads
+never reach the service — and the session check on `/live/hls/` and on the vod
+location proves the user, not the camera: the session route answers user and role,
+so a signed-in Corvette user reaches every camera's live and recorded playback.
+Per-camera enforcement on these two paths — carried in the vod lookup or moved onto
+the socket — is recorded as a follow-up awaiting scheduling.
 
 Current-backing note: the import that seeds the store reads Frigate's `user` table —
 `username`, `role`, `password_hash` — read-only, at every service start that finds the
@@ -1060,7 +1098,9 @@ nothing simply repeats; imported users keep their passwords, Frigate's
 first successful login. At cutover
 the front's `auth_request` subrequest, `Remote-User` construction and `Set-Cookie`
 replay for this prefix go away: the prefix becomes a plain proxy to the socket, and the
-identity answers come from the routes above.
+identity answers come from the routes above; the same front change moves
+`/live/hls/` and the vod media location onto the session check above and gives the
+vod lookup its own fixed identity.
 
 ## The page's request helpers report failures as text and treat two absences as empty results
 
