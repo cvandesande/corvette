@@ -62,9 +62,11 @@ fn method_allowed(shape: &Shape<'_>, method: &str) -> bool {
     }
 }
 
+// The parser consults this with the raw target, query included: a target carrying a query
+// is not one of these write paths, so a non-GET there keeps the parser's rejection.
 #[must_use]
 pub(crate) fn serves(path: &str) -> bool {
-    classify(path).is_some()
+    !path.contains('?') && classify(path).is_some()
 }
 
 /// Answers what comes before identity: headers-mode inertness, wrong methods, and

@@ -111,6 +111,15 @@ impl Response {
         }
     }
 
+    // A browser keeps the last session cookie it is given, so a refresh must not follow
+    // the cookie a handler set for this very request.
+    fn carries_session_cookie(&self) -> bool {
+        let prefix = format!("{}=", auth::identity::COOKIE_NAME);
+        self.extra
+            .iter()
+            .any(|(header, value)| header == "Set-Cookie" && value.starts_with(&prefix))
+    }
+
     const fn jpeg(body: Vec<u8>) -> Self {
         Self {
             status: Cow::Borrowed("200 OK"),
@@ -799,7 +808,9 @@ async fn route(request: &Request, context: &ConnectionContext) -> Response {
             request.remote_role = role;
             request.roles_override = Some(grants);
             let mut response = dispatch(&request, &user, context).await;
-            if let Some(token) = reissued {
+            if let Some(token) = reissued
+                && !response.carries_session_cookie()
+            {
                 response.extra.push((
                     Cow::Borrowed("Set-Cookie"),
                     auth::identity::session_cookie_text(

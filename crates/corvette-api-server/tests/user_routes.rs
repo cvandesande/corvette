@@ -4,7 +4,7 @@ use corvette_api::{CameraEntry, CameraList, FrigateConfig};
 use corvette_api_server::ApiServer;
 use corvette_api_server::auth::hash;
 use corvette_api_server::auth::identity::{IdentityMode, IdentityState};
-use corvette_api_server::auth::session::SigningKey;
+use corvette_api_server::auth::session::{self, SigningKey};
 use corvette_api_server::auth::store::{Store, User};
 use corvette_api_server::config::ConfigSource;
 use std::collections::{BTreeMap, HashMap};
@@ -1455,4 +1455,229 @@ async fn existing_routes_unchanged() {
         ),
         404
     );
+}
+
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock is after 1970")
+        .as_secs()
+}
+
+// A token whose last refresh is two days old still validates and is due for refresh.
+fn aged_token(server: &TestServer, name: &str) -> String {
+    let user = server.user(name).expect("stored user");
+    let key = SigningKey::load_or_create(&server.store_dir).expect("session key");
+    session::issue(&user, &key, epoch_secs() - 2 * 86_400)
+}
+
+fn session_cookie_lines(raw: &[u8]) -> Vec<String> {
+    let head = &raw[..raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("header separator")];
+    std::str::from_utf8(head)
+        .expect("response head is ASCII")
+        .lines()
+        .filter_map(|line| line.strip_prefix("Set-Cookie: "))
+        .filter(|value| value.starts_with("corvette_session="))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn aged_password_change_response_carries_one_session_cookie() {
+    let server = TestServer::start(IdentityMode::Cookie).await;
+    let aged = aged_token(&server, "staff");
+    let changed = put_json(
+        &server.socket,
+        "/corvette/api/v1/auth/users/staff/password",
+        br#"{"current_password":"correct horse battery staple","password":"another correct horse"}"#,
+        Some(&aged),
+    )
+    .await;
+    assert_eq!(code_of(&changed), 200);
+    let cookies = session_cookie_lines(&changed);
+    assert_eq!(
+        cookies.len(),
+        1,
+        "the handler's cookie is the only session cookie"
+    );
+    let fresh = cookie_token_value(cookies.first().expect("one cookie"));
+    assert_eq!(
+        code_of(
+            &get(
+                &server.socket,
+                "/corvette/api/v1/auth/session",
+                Some(&fresh)
+            )
+            .await
+        ),
+        200,
+        "the acting device stays signed in on its next request"
+    );
+    assert_eq!(
+        code_of(&get(&server.socket, "/corvette/api/v1/auth/session", Some(&aged)).await),
+        401,
+        "the aged cookie is refused after the change"
+    );
+}
+
+#[tokio::test]
+async fn aged_logout_everywhere_response_carries_one_session_cookie() {
+    let server = TestServer::start(IdentityMode::Cookie).await;
+    let aged = aged_token(&server, "staff");
+    let logged = delete_route(
+        &server.socket,
+        "/corvette/api/v1/auth/users/staff/sessions",
+        Some(&aged),
+    )
+    .await;
+    assert_eq!(code_of(&logged), 204);
+    let cookies = session_cookie_lines(&logged);
+    assert_eq!(
+        cookies.len(),
+        1,
+        "the handler's cookie is the only session cookie"
+    );
+    let fresh = cookie_token_value(cookies.first().expect("one cookie"));
+    assert_eq!(
+        code_of(
+            &get(
+                &server.socket,
+                "/corvette/api/v1/auth/session",
+                Some(&fresh)
+            )
+            .await
+        ),
+        200,
+        "the acting device stays signed in on its next request"
+    );
+    assert_eq!(
+        code_of(&get(&server.socket, "/corvette/api/v1/auth/session", Some(&aged)).await),
+        401,
+        "the aged cookie is refused after the generation moved"
+    );
+}
+
+#[tokio::test]
+async fn aged_session_gets_one_cookie_on_ordinary_reads() {
+    let server = TestServer::start(IdentityMode::Cookie).await;
+    let aged = aged_token(&server, "staff");
+    let read = get(&server.socket, "/corvette/api/v1/auth/session", Some(&aged)).await;
+    assert_eq!(code_of(&read), 200);
+    let cookies = session_cookie_lines(&read);
+    assert_eq!(cookies.len(), 1, "the refresh cookie arrives exactly once");
+    let refreshed = cookie_token_value(cookies.first().expect("one cookie"));
+    assert_eq!(
+        code_of(&get(&server.socket, "/corvette/api/v1/cameras", Some(&refreshed)).await),
+        200,
+        "the refreshed cookie authenticates"
+    );
+    let plain = get(&server.socket, "/corvette/api/v1/cameras", Some(&refreshed)).await;
+    assert_eq!(code_of(&plain), 200);
+    assert!(
+        session_cookie_lines(&plain).is_empty(),
+        "a fresh token gets no refresh cookie"
+    );
+}
+
+#[tokio::test]
+async fn every_auth_write_target_with_a_query_is_a_parser_rejection() {
+    let server = TestServer::start(IdentityMode::Cookie).await;
+    let admin = server.admin_cookie().await;
+    let login_refused = post_json(
+        &server.socket,
+        "/corvette/api/v1/auth/login?x=1",
+        &login_body("admin", PASSWORD),
+        None,
+    )
+    .await;
+    assert_eq!(code_of(&login_refused), 400);
+    assert_eq!(
+        json_body(&body_of(&login_refused))["message"],
+        "method POST is not GET"
+    );
+    let query_rows: [(&str, &str, &[u8]); 4] = [
+        (
+            "PUT",
+            "/corvette/api/v1/auth/users/staff",
+            br#"{"role":"admin"}"#,
+        ),
+        (
+            "PUT",
+            "/corvette/api/v1/auth/users/staff/password",
+            br#"{"password":"another correct horse"}"#,
+        ),
+        ("DELETE", "/corvette/api/v1/auth/users/staff/sessions", b""),
+        (
+            "PUT",
+            "/corvette/api/v1/auth/roles/staff",
+            br#"{"cameras":["back"]}"#,
+        ),
+    ];
+    for (method, path, body) in query_rows {
+        let refused = exchange(
+            &server.socket,
+            &request_line(
+                method,
+                &format!("{path}?x=1"),
+                &["Content-Type: application/json"],
+                body,
+            ),
+        )
+        .await;
+        assert_eq!(code_of(&refused), 400, "{method} {path} with a query");
+        let parsed = json_body(&body_of(&refused));
+        assert_eq!(parsed["code"], "bad_request", "{method} {path}");
+        assert_eq!(
+            parsed["message"],
+            format!("method {method} is not GET"),
+            "{method} {path} answers byte for byte like login?x=1"
+        );
+    }
+    let plain_rows: [(&str, &str, &[u8], u16); 4] = [
+        (
+            "PUT",
+            "/corvette/api/v1/auth/users/staff",
+            br#"{"role":"admin"}"#,
+            200,
+        ),
+        (
+            "PUT",
+            "/corvette/api/v1/auth/users/staff/password",
+            br#"{"password":"another correct horse"}"#,
+            200,
+        ),
+        (
+            "DELETE",
+            "/corvette/api/v1/auth/users/staff/sessions",
+            b"",
+            204,
+        ),
+        (
+            "PUT",
+            "/corvette/api/v1/auth/roles/staff",
+            br#"{"cameras":["back"]}"#,
+            200,
+        ),
+    ];
+    let cookie = cookie_header(&admin);
+    for (method, path, body, want) in plain_rows {
+        let raw = exchange(
+            &server.socket,
+            &request_line(
+                method,
+                path,
+                &["Content-Type: application/json", &cookie],
+                body,
+            ),
+        )
+        .await;
+        assert_eq!(
+            code_of(&raw),
+            want,
+            "{method} {path} without a query still works"
+        );
+    }
 }
