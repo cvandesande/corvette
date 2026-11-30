@@ -8,6 +8,7 @@ use corvette_api_server::auth::identity::{
     IDENTITY_ENV, IdentityMode, IdentityState, PREVIOUS_SESSION_KEY_ENV,
 };
 use corvette_api_server::auth::import::{counts_line, import_frigate_users};
+use corvette_api_server::auth::rate_limit::{PROXY_DEPTH_ENV, proxy_depth_from_setting};
 use corvette_api_server::auth::session::SigningKey;
 use corvette_api_server::auth::store::AUTH_DIR_ENV;
 use corvette_api_server::config::{
@@ -53,6 +54,14 @@ async fn main() -> std::process::ExitCode {
             }
         },
     };
+    let proxy_depth = match proxy_depth_from_setting(std::env::var(PROXY_DEPTH_ENV).ok().as_deref())
+    {
+        Ok(depth) => depth,
+        Err(reason) => {
+            eprintln!("corvette-api-server: {reason}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let auth_dir = std::env::var(AUTH_DIR_ENV).ok();
     let identity = match IdentityState::open(auth_identity, auth_dir.as_deref().map(Path::new)) {
         Ok(identity) => identity,
@@ -91,7 +100,8 @@ async fn main() -> std::process::ExitCode {
                 .with_media_root(Path::new(&media_root))
                 .with_index_path(Path::new(&index_path))
                 .with_activity_backing(activity_backing)
-                .with_identity(identity);
+                .with_identity(identity)
+                .with_proxy_depth(proxy_depth);
             match std::env::var(DETECTION_SOCKET_ENV) {
                 Ok(path) => server.with_detection_socket(PathBuf::from(path)),
                 Err(_env_not_set) => server,

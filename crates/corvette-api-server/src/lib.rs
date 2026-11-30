@@ -155,6 +155,7 @@ struct ConnectionContext {
     range_stills: Arc<range_still::RangeStills>,
     identity: Arc<auth::identity::IdentityState>,
     login_limiter: Arc<auth::rate_limit::RateLimiter>,
+    proxy_depth: usize,
 }
 
 pub struct ApiServer {
@@ -172,6 +173,7 @@ pub struct ApiServer {
     ffmpeg_program: PathBuf,
     identity: Arc<auth::identity::IdentityState>,
     login_limiter: Arc<auth::rate_limit::RateLimiter>,
+    proxy_depth: usize,
 }
 
 impl std::fmt::Debug for ApiServer {
@@ -222,6 +224,7 @@ impl ApiServer {
             ffmpeg_program: PathBuf::from(range_still::DEFAULT_PROGRAM),
             identity: Arc::new(auth::identity::IdentityState::headers()),
             login_limiter: Arc::new(auth::rate_limit::RateLimiter::new()),
+            proxy_depth: auth::rate_limit::DEFAULT_PROXY_DEPTH,
         })
     }
 
@@ -280,6 +283,12 @@ impl ApiServer {
     }
 
     #[must_use]
+    pub const fn with_proxy_depth(mut self, proxy_depth: usize) -> Self {
+        self.proxy_depth = proxy_depth;
+        self
+    }
+
+    #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
@@ -301,6 +310,7 @@ impl ApiServer {
             ffmpeg_program,
             identity,
             login_limiter,
+            proxy_depth,
         } = self;
         let context = ConnectionContext {
             timeout: connection_timeout,
@@ -315,6 +325,7 @@ impl ApiServer {
             range_stills: Arc::new(range_still::RangeStills::new(&ffmpeg_program)),
             identity,
             login_limiter,
+            proxy_depth,
         };
         tokio::pin!(shutdown);
         loop {

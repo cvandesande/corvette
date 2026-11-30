@@ -142,7 +142,7 @@ async fn setup_create(request: &Request, context: &ConnectionContext) -> Respons
         Ok(body) => body,
         Err(denial) => return *denial,
     };
-    let client = client_of(request);
+    let client = client_of(request, context.proxy_depth);
     let now = routes::clock_secs(context);
     let (Some(username), Some(password)) = (
         body.get("username").and_then(Value::as_str),
@@ -364,7 +364,7 @@ async fn own_password_change(
     let Ok(caller_user) = caller_record(context, caller) else {
         return forbidden("the identity is not a stored user");
     };
-    let client = client_of(request);
+    let client = client_of(request, context.proxy_depth);
     let now = routes::clock_secs(context);
     if context.login_limiter.check(&client, now) {
         return too_many_requests();
@@ -532,9 +532,9 @@ fn json_body(request: &Request) -> Result<Value, Box<Response>> {
         .map_err(|_| Box::new(bad_request("the body is not valid JSON")))
 }
 
-fn client_of(request: &Request) -> ClientKey {
+fn client_of(request: &Request, proxy_depth: usize) -> ClientKey {
     let forwarded: Vec<&str> = request.x_forwarded_for.iter().map(String::as_str).collect();
-    rate_limit::client_key(&forwarded, rate_limit::DEFAULT_PROXY_DEPTH)
+    rate_limit::client_key(&forwarded, proxy_depth)
 }
 
 fn signed_token(context: &ConnectionContext, user: &User) -> Option<String> {

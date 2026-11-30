@@ -93,7 +93,7 @@ async fn login(request: &Request, context: &ConnectionContext) -> Response {
     };
     let now = clock_secs(context);
     let forwarded: Vec<&str> = request.x_forwarded_for.iter().map(String::as_str).collect();
-    let client = rate_limit::client_key(&forwarded, rate_limit::DEFAULT_PROXY_DEPTH);
+    let client = rate_limit::client_key(&forwarded, context.proxy_depth);
     if context.login_limiter.check(&client, now) {
         let mut response = error_response(
             "429 Too Many Requests",

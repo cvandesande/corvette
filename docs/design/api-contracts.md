@@ -958,9 +958,12 @@ attempts per client per 60-second window, and the sixth and later attempt in a w
 answers `429` `too_many_requests` with `Retry-After: 60`. The limiter is consulted
 after the body is parsed, so it applies to well-formed attempts: a malformed submission
 answers its own `400`, `413` or `415` whatever the bucket holds. The client is the
-rightmost entry of the `X-Forwarded-For` list, counted at depth 1 from the right, with
-all `X-Forwarded-For` header lines read as one comma-separated list in arrival order; a
-missing or unparsable entry lands in a single shared bucket. Counted failures are a
+entry of the `X-Forwarded-For` list at the proxy depth counted from the right (depth 1 is the rightmost entry),
+with all `X-Forwarded-For` header lines read as one comma-separated list in arrival order; a
+missing or unparsable entry lands in a single shared bucket. That depth is the operator
+setting `CORVETTE_AUTH_PROXY_DEPTH`, default 1: below the real proxy chain it counts the
+front's own address and every client behind it shares one bucket, above it a client can
+forge entries that dodge its own bucket or drain another client's. Counted failures are a
 login for an unknown name or with a wrong password, a setup submission with a missing
 field or a name or password failing the shape rules, a wrong `current_password`, and an
 own-password change whose new password is below the minimum.

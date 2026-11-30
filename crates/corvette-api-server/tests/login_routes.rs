@@ -3,6 +3,7 @@
 use corvette_api::{CameraEntry, CameraList, FrigateConfig};
 use corvette_api_server::auth::hash;
 use corvette_api_server::auth::identity::{IdentityMode, IdentityState};
+use corvette_api_server::auth::rate_limit::DEFAULT_PROXY_DEPTH;
 use corvette_api_server::auth::session::{self, SigningKey};
 use corvette_api_server::auth::store::{Store, User};
 use corvette_api_server::config::ConfigSource;
@@ -163,6 +164,10 @@ struct LoginServer {
 
 impl LoginServer {
     async fn start(mode: IdentityMode) -> Self {
+        Self::start_with_depth(mode, DEFAULT_PROXY_DEPTH).await
+    }
+
+    async fn start_with_depth(mode: IdentityMode, proxy_depth: usize) -> Self {
         let dir = unique_dir();
         std::fs::create_dir_all(&dir).expect("temp dir");
         let store_dir = dir.join("auth");
@@ -195,7 +200,8 @@ impl LoginServer {
             &dir.join("absent.db"),
         )
         .expect("bind")
-        .with_identity(IdentityState::open(mode, Some(&store_dir)).expect("identity opens"));
+        .with_identity(IdentityState::open(mode, Some(&store_dir)).expect("identity opens"))
+        .with_proxy_depth(proxy_depth);
         let socket = server.socket_path().to_path_buf();
         let handle = tokio::spawn(server.serve_until(std::future::pending::<()>()));
         Self {
@@ -224,6 +230,48 @@ impl LoginServer {
         self.handle.abort();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+fn start_empty_with_depth(proxy_depth: usize) -> LoginServer {
+    let dir = unique_dir();
+    let store_dir = dir.join("auth");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::create_dir_all(&store_dir).expect("auth dir");
+    let server = ApiServer::bind(
+        &dir.join("api.sock"),
+        CONNECTION_TIMEOUT,
+        login_config(),
+        &dir.join("absent.db"),
+    )
+    .expect("bind")
+    .with_identity(
+        IdentityState::open(IdentityMode::Cookie, Some(&store_dir)).expect("identity opens"),
+    )
+    .with_proxy_depth(proxy_depth);
+    let socket = server.socket_path().to_path_buf();
+    let handle = tokio::spawn(server.serve_until(std::future::pending::<()>()));
+    LoginServer {
+        socket,
+        dir,
+        store: Store::open(&store_dir).expect("store opens"),
+        key: SigningKey::load_or_create(&store_dir).expect("signing key"),
+        handle,
+    }
+}
+
+async fn put_own_password(socket: &Path, body: &[u8], cookie: &str, headers: &[&str]) -> Vec<u8> {
+    let mut all: Vec<&str> = vec!["Content-Type: application/json", cookie];
+    all.extend_from_slice(headers);
+    exchange(
+        socket,
+        &request_line(
+            "PUT",
+            "/corvette/api/v1/auth/users/admin/password",
+            &all,
+            body,
+        ),
+    )
+    .await
 }
 
 fn start_plain() -> LoginServerPlain {
@@ -384,6 +432,132 @@ async fn login_rate_limited_per_ip() {
     )
     .await;
     assert_eq!(http_parts(&two_lines).0, "HTTP/1.0 200 OK");
+    server.finish();
+}
+
+#[tokio::test]
+async fn login_rate_limited_at_depth_two() {
+    let server = LoginServer::start_with_depth(IdentityMode::Cookie, 2).await;
+    let behind = ["X-Forwarded-For: 198.51.100.11, 9.0.0.1"];
+    for _ in 0..5 {
+        let attempt = login(&server.socket, "admin", "a wrong password", &behind).await;
+        assert_eq!(http_parts(&attempt).0, "HTTP/1.0 401 Unauthorized");
+    }
+    let sixth = login(&server.socket, "admin", PASSWORD, &behind).await;
+    assert_eq!(http_parts(&sixth).0, "HTTP/1.0 429 Too Many Requests");
+    let forged_left = login(
+        &server.socket,
+        "admin",
+        PASSWORD,
+        &["X-Forwarded-For: 6.6.6.6, 198.51.100.11, 9.0.0.1"],
+    )
+    .await;
+    assert_eq!(
+        http_parts(&forged_left).0,
+        "HTTP/1.0 429 Too Many Requests",
+        "a forged left entry cannot move the key at depth 2"
+    );
+    let second_client = login(
+        &server.socket,
+        "admin",
+        PASSWORD,
+        &["X-Forwarded-For: 198.51.100.12, 9.0.0.1"],
+    )
+    .await;
+    assert_eq!(
+        http_parts(&second_client).0,
+        "HTTP/1.0 200 OK",
+        "a second client behind the same ingress has its own bucket"
+    );
+    for octet in 1..=5u8 {
+        let lone = format!("X-Forwarded-For: 203.0.113.{octet}");
+        let attempt = login(&server.socket, "admin", "a wrong password", &[&lone]).await;
+        assert_eq!(http_parts(&attempt).0, "HTTP/1.0 401 Unauthorized");
+    }
+    let sixth_lone = "X-Forwarded-For: 203.0.113.6";
+    let shared = login(&server.socket, "admin", PASSWORD, &[sixth_lone]).await;
+    assert_eq!(
+        http_parts(&shared).0,
+        "HTTP/1.0 429 Too Many Requests",
+        "a lone entry at depth 2 falls to the one shared bucket"
+    );
+    server.finish();
+}
+
+#[tokio::test]
+async fn setup_rate_limited_at_depth_two() {
+    let server = start_empty_with_depth(2);
+    let behind = ["X-Forwarded-For: 198.51.100.11, 9.0.0.1"];
+    for _ in 0..5 {
+        let malformed = post_json(
+            &server.socket,
+            "/corvette/api/v1/auth/setup",
+            br#"{"username":"admin"}"#,
+            &behind,
+        )
+        .await;
+        assert_eq!(http_parts(&malformed).0, "HTTP/1.0 400 Bad Request");
+    }
+    let blocked = post_json(
+        &server.socket,
+        "/corvette/api/v1/auth/setup",
+        &login_body("admin", PASSWORD),
+        &behind,
+    )
+    .await;
+    assert_eq!(http_parts(&blocked).0, "HTTP/1.0 429 Too Many Requests");
+    let second_client = post_json(
+        &server.socket,
+        "/corvette/api/v1/auth/setup",
+        &login_body("admin", PASSWORD),
+        &["X-Forwarded-For: 198.51.100.12, 9.0.0.1"],
+    )
+    .await;
+    assert_eq!(
+        http_parts(&second_client).0,
+        "HTTP/1.0 201 Created",
+        "the setup limiter keys on the client, not the ingress"
+    );
+    server.finish();
+}
+
+#[tokio::test]
+async fn own_password_rate_limited_at_depth_two() {
+    let server = LoginServer::start_with_depth(IdentityMode::Cookie, 2).await;
+    let behind = ["X-Forwarded-For: 198.51.100.11, 9.0.0.1"];
+    let entry = login(&server.socket, "admin", PASSWORD, &behind).await;
+    let token = cookie_token_value(&set_cookie(&entry));
+    let cookie = cookie_header(&token);
+    let wrong = br#"{"current_password":"a wrong current one","password":"a longer replacement"}"#;
+    for _ in 0..5 {
+        let attempt = put_own_password(&server.socket, wrong, &cookie, &behind).await;
+        assert_eq!(http_parts(&attempt).0, "HTTP/1.0 403 Forbidden");
+    }
+    let right = format!(r#"{{"current_password":"{PASSWORD}","password":"a longer replacement"}}"#)
+        .into_bytes();
+    let blocked = put_own_password(&server.socket, &right, &cookie, &behind).await;
+    assert_eq!(http_parts(&blocked).0, "HTTP/1.0 429 Too Many Requests");
+    let second_client = login(
+        &server.socket,
+        "admin",
+        PASSWORD,
+        &["X-Forwarded-For: 198.51.100.12, 9.0.0.1"],
+    )
+    .await;
+    let second_token = cookie_token_value(&set_cookie(&second_client));
+    let second_cookie = cookie_header(&second_token);
+    let changed = put_own_password(
+        &server.socket,
+        &right,
+        &second_cookie,
+        &["X-Forwarded-For: 198.51.100.12, 9.0.0.1"],
+    )
+    .await;
+    assert_eq!(
+        http_parts(&changed).0,
+        "HTTP/1.0 200 OK",
+        "the own-password limiter keys on the client, not the ingress"
+    );
     server.finish();
 }
 

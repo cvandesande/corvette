@@ -11,6 +11,25 @@ const MAX_KEYS: usize = 10_000;
 
 pub const DEFAULT_PROXY_DEPTH: usize = 1;
 
+pub const PROXY_DEPTH_ENV: &str = "CORVETTE_AUTH_PROXY_DEPTH";
+
+const MAX_PROXY_DEPTH: usize = 16;
+
+/// # Errors
+/// Names the variable and the accepted range, echoing only the offending text length-limited.
+pub fn proxy_depth_from_setting(value: Option<&str>) -> Result<usize, String> {
+    let Some(text) = value else {
+        return Ok(DEFAULT_PROXY_DEPTH);
+    };
+    text.parse::<usize>()
+        .ok()
+        .filter(|depth| (1..=MAX_PROXY_DEPTH).contains(depth))
+        .ok_or_else(|| {
+            let shown: String = text.chars().take(32).collect();
+            format!("{PROXY_DEPTH_ENV}={shown:?} is not an integer from 1 to {MAX_PROXY_DEPTH}")
+        })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ClientKey {
     Address(IpAddr),
@@ -328,5 +347,27 @@ mod tests {
             client_key(&[huge.as_str(), " 1.2.3.4 "], 1),
             address(1, 2, 3, 4)
         );
+    }
+
+    #[test]
+    fn proxy_depth_setting_accepts_one_to_sixteen_and_names_the_rule_otherwise() {
+        assert_eq!(
+            proxy_depth_from_setting(None).expect("unset"),
+            DEFAULT_PROXY_DEPTH
+        );
+        for good in ["1", "2", "16"] {
+            assert_eq!(
+                proxy_depth_from_setting(Some(good)).expect(good),
+                good.parse::<usize>().expect("digits")
+            );
+        }
+        for bad in ["", "0", "-1", "17", " 2", "2 ", "two", "٢"] {
+            let reason = proxy_depth_from_setting(Some(bad)).expect_err("refused");
+            assert!(reason.contains(PROXY_DEPTH_ENV), "{bad}: {reason}");
+            assert!(reason.contains("1 to 16"), "{bad}: {reason}");
+        }
+        let long = proxy_depth_from_setting(Some(&"9".repeat(200))).expect_err("refused");
+        let echoed = long.split('"').nth(1).expect("echoed text");
+        assert!(echoed.chars().count() <= 32, "echo is length-limited");
     }
 }
