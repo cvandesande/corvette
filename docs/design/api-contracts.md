@@ -661,16 +661,34 @@ nginx sends every request to the prefix through an identity check before forward
 a subrequest to Frigate's `/auth` today — and sets `Remote-User` and `Remote-Role` from
 that response, so a browser cannot supply them. On the authenticated port (8971) the
 check requires a login; on Frigate's internal port (5000) it grants every caller the
-`admin` role, so that port must stay inside the cluster. nginx forwards `GET` and
-`HEAD` and answers any other method with `403`; the service's parser accepts nothing but
-`GET` and answers `400` to anything else, so a `HEAD` request receives `400`. The
+`admin` role, so that port must stay inside the cluster. Two exact-match locations —
+`location = /corvette/api/v1/auth/login` and `location = /corvette/api/v1/auth/setup` —
+answer without that check, so login and first-run setup can serve before anyone is
+logged in; they are the one exception to "adding a route needs no nginx change" and each
+allows `POST` with the same small body limit every other write shares. nginx forwards
+`GET` and `HEAD` and answers any other method with `403`. The service's parser accepts
+`GET` on every path, accepts `PUT` and `POST` on the two relayed write routes — the
+detection-config routes (`/corvette/api/v1/detection/config` and its `validate` and
+`schema` paths) and the camera enable route (`/corvette/api/v1/cameras/{name}/enabled`)
+— and lets any method through on an auth path; anything else receives the parser's
+`400`, `HEAD` included. The router then answers for the auth paths: in the cookie modes
+a recognised auth path given a method it does not accept answers `405`
+`method_not_allowed`, and in `headers` mode the auth routes stay inert and answer as
+any unknown path would. A non-`GET` whose target carries a query string answers that
+parser `400` on every auth path, user and role names included, because a target
+carrying `?` matches no auth route. The
 service has no TCP listener: it binds a Unix socket file in a volume shared only with the
 `frigate` container, where nginx runs, which is what keeps the identity headers
 unspoofable from outside that container.
 
-Identity is required before routing: a request that reaches the service with a missing or
-empty `Remote-User` gets `401` whatever the path, so an unauthenticated caller learns
-nothing about which routes exist.
+Identity is required before routing. The service takes its identity from forwarded
+headers, from a signed session token, or from both under a precedence, per the identity
+mode (see "Login, session and user management under `/corvette/api/v1/auth/`" below),
+and a request that reaches routing with none of the identity its mode accepts gets
+`401` whatever the path. Login, logout and first-run setup answer ahead of this
+requirement, which is why they serve callers who hold no identity. In the cookie modes
+a wrong method on a recognised auth path answers `405` ahead of identity too: which
+auth routes exist is public contract, and identity only decides what they do.
 
 The service bounds the size of a request header block, so one connection cannot grow its
 buffer without bound, and bounds the whole life of a connection, so a peer that stalls
@@ -692,7 +710,9 @@ where `code` is a stable machine value to branch on and `message` describes the 
 
 - `bad_request` (`400`): the request could not be parsed; `message` names the reason,
   including a malformed camera segment or `height` on the still route.
-- `unauthorized` (`401`): no or empty `Remote-User`.
+- `unauthorized` (`401`): a caller with no accepted identity — no non-empty
+  `Remote-User` where the mode reads forwarded identity, and no valid session token
+  where the mode reads the token.
 - `not_found` (`404`): a path under the prefix that names no route, the range-link route
   answering for a camera that does not exist, that the caller's role may not see, or that
   has no recorded footage overlapping the requested range, or the still route answering
@@ -721,6 +741,21 @@ where `code` is a stable machine value to branch on and `message` describes the 
   could not get a usable answer from the detection service; the reason is logged, not
   returned.
 - `unhealthy` (`503`): the health route found failing parts; `message` names each one.
+
+The auth routes answer these further codes in the same shared shape:
+
+- `forbidden` (`403`): an auth write the caller's role may not make, or a caller that
+  is not a stored user.
+- `unsupported_media_type` (`415`): a state-changing auth route without
+  `Content-Type: application/json`.
+- `payload_too_large` (`413`): an auth body over the request-body limit.
+- `gone` (`410`): first-run setup once a user exists.
+- `conflict` (`409`): a created user name that already exists.
+- `method_not_allowed` (`405`): a recognised auth path given a method it does not
+  accept, in the cookie modes.
+- `too_many_requests` (`429`): a login, setup or own-password attempt past the failure
+  limit; carries `Retry-After: 60`.
+- `internal_error` (`500`): the credential store could not be read or written.
 
 The detection configuration routes answer these further codes, in their problem-details
 bodies:
@@ -753,6 +788,9 @@ including the empty role of a request that carries no `Remote-Role` — sees no 
 and a configuration with no `auth.roles` at all grants nothing; a role with an empty
 camera list sees every camera that exists; otherwise the role sees exactly the listed
 cameras that exist — off cameras kept — and a listed name that no camera has is dropped.
+That rule reads the configuration file's `auth.roles`, which is what forwarded identity
+carries; a session-token caller's role and camera grants come from the store, as the
+auth section states.
 **Current backing**: `enabled` is the camera's runtime `enabled` flag in the backing's
 configuration copy, the flag the backing's enable/disable command sets.
 
@@ -793,8 +831,8 @@ The response is
   ongoing), the sorted lists `objects`, `zones`, `detections` (event IDs), `sub_labels`,
   and `audio` from Frigate's review data, and `media: {"thumbnail", "clip"}`. Reviews are
   ordered by `start`, then `id`. Labels pass through verbatim, including Frigate's
-  `-verified` suffix. Per-user review status is not returned: it belongs to a user
-  identity Corvette does not have until issue #30.
+  `-verified` suffix. Per-user review status is not returned; the response carries no
+  per-user state.
 - Each motion entry is `{"start", "level", "cameras"}`, one per 30 s bucket with motion,
   ordered by `start`, with `cameras` sorted; buckets without motion are omitted.
 
@@ -850,8 +888,165 @@ detection ran.
 An unreadable index answers `503` `recording_unavailable`, the events routes' code; the
 Frigate backing answers `503` `database_unavailable` when its store cannot be read.
 
-When Corvette owns login (issue #30), and later its own camera configuration, these
-response shapes stay the same; only their sources change.
+Login is now Corvette's own, defined by the routes below; when Corvette later owns its
+own camera configuration, these response shapes stay the same; only their sources
+change.
+
+## Login, session and user management under `/corvette/api/v1/auth/`
+
+Identity for every route under the prefix follows the identity mode, one of `headers`,
+`headers+cookie` and `cookie`, defaulting to `headers`. The mode arrives in
+`CORVETTE_AUTH_IDENTITY` and an unknown value stops startup; the cookie modes also need
+`CORVETTE_AUTH_DIR` naming the store folder and refuse to start without it. `headers`
+trusts the forwarded `Remote-User` alone and opens no credential store at all: every
+`auth` route is
+then inert, a `GET` to one gets the `401` of an unidentified request or, with forwarded
+identity, today's unknown-path `404`, and any other method gets the parser's `400`
+method answer, exactly as before these routes existed. `headers+cookie` takes a valid
+forwarded identity first and a session token otherwise. `cookie` ignores forwarded
+identity and takes the session token only. Everything below describes the cookie modes.
+
+The session credential is a signed token naming the user, their `session_generation`,
+issue and last-refresh times, expiry, and a digest of their stored password string. It
+is accepted in the `corvette_session` cookie and in `Authorization: Bearer`. Any
+non-empty `Bearer` value is used and the cookie is then not consulted — the scheme name
+matches aside from letter case — so a Bearer that does not verify answers `401` even
+when a valid cookie is also present. Inside one `Cookie` header, the first non-empty
+`corvette_session` pair is the token and an empty pair is skipped; with several `Cookie`
+header lines the first is the one read. The same check runs on every route, so any route
+the caller's role may use also answers to a Bearer request.
+
+A session cookie carries `Path=/; HttpOnly; SameSite=Lax` with a `Max-Age` of the idle
+window, and adds `Secure` exactly when the first `X-Forwarded-Proto` header line reads
+`https` after trimming spaces, letter case aside; a value listing several entries does
+not read as `https`, and later lines are ignored. The idle lifetime is 365 days with no
+absolute cap, and the token is re-issued — new times, new `Set-Cookie` — on the first
+request more than one day after issue or last refresh. A response carries at most one
+`corvette_session` cookie: when the handler issues the cookie itself — login, setup, an
+own-password change, an own "log out everywhere" — the age-based refresh is not added.
+The token is signed with the store folder's key; `CORVETTE_AUTH_PREVIOUS_SESSION_KEY`,
+when set, adds one earlier key that tokens are also verified against, which is the key
+rotation path. Revocation runs through the
+generation and the digest: a password change, a "log out everywhere", or an edited hash
+moves the stored `session_generation` or password digest, and every older token is
+refused from that request on. An own-password change and an own "log out everywhere"
+re-issue the cookie in the response, so the acting device stays signed in while the
+generation move ends that user's other sessions.
+
+Every state-changing auth route — login, logout, setup and every user and role write,
+including the bodiless `DELETE` and the bodiless logout `POST` — requires
+`Content-Type: application/json` and answers `415` `unsupported_media_type` without it.
+On login, logout and setup that check runs for anyone; on a user or role write identity
+resolution — a store read for a token caller — runs first, so an anonymous write answers
+the generic `401` and the `415` sits ahead of the role check and of any store write. A
+`Content-Type` may carry parameters such as `; charset=utf-8`. No cross-site form can
+carry that type, so a form cannot act as these routes. A recognized path with a method
+it does not accept answers `405` `method_not_allowed` in the cookie modes. Errors use
+the shared `{"code", "message"}` shape defined for the prefix.
+
+`POST /corvette/api/v1/auth/login` answers to anyone. The body needs `username` and
+`password` strings; a wrong content type is `415`, a body over the limit `413`
+`payload_too_large`, malformed JSON or a missing string `400`. An unknown user and a
+wrong password answer one identical generic `401` `unauthorized` — an unknown name still
+burns a full hash, so the answers do not separate by timing. A user imported from the
+current backing is verified at that backing's `pbkdf2_sha256` cost until their first
+successful login rehashes to Corvette's own scheme, so their timing can differ from an
+unknown name's. Success is `200` `{"user","role"}` with the session cookie set.
+
+Login, first-run setup and own-password changes share one failure limiter: five failed
+attempts per client per 60-second window, and the sixth and later attempt in a window
+answers `429` `too_many_requests` with `Retry-After: 60`. The limiter is consulted
+after the body is parsed, so it applies to well-formed attempts: a malformed submission
+answers its own `400`, `413` or `415` whatever the bucket holds. The client is the
+rightmost entry of the `X-Forwarded-For` list, counted at depth 1 from the right, with
+all `X-Forwarded-For` header lines read as one comma-separated list in arrival order; a
+missing or unparsable entry lands in a single shared bucket. Counted failures are a
+login for an unknown name or with a wrong password, a setup submission with a missing
+field or a name or password failing the shape rules, a wrong `current_password`, and an
+own-password change whose new password is below the minimum.
+
+`GET /corvette/api/v1/auth/session` answers who-am-I for any accepted identity: `200`
+`{"user","role"}`; a caller without one gets the generic `401`. `POST
+/corvette/api/v1/auth/logout` answers ahead of identity, so anyone holding a cookie —
+or none — gets `204 No Content` with `Set-Cookie: corvette_session=; Path=/; Max-Age=0;
+HttpOnly; SameSite=Lax`, plus `Secure` under the same rule as any session cookie; it
+deletes no server state, because revocation runs through the generation counter.
+
+First-run setup is `GET` and `POST /corvette/api/v1/auth/setup`, public in both
+directions. `GET` answers `200` `{"first_run": true}` while the store holds no user and
+`410` `gone` from the first user on. A well-formed `POST` with `{"username","password"}`
+creates that first admin — role `admin` — and signs them straight in with `201`
+`{"user","role"}` and the session cookie; once a user exists a well-formed `POST`
+answers `410`, and a racing second poster is that loser. A `POST` with a missing field
+or a name or password failing the shape rules answers `400` and counts a limiter failure
+whether or not a user exists. Names are one to 30 ASCII characters, alphanumeric first,
+then alphanumeric or one of `. _ -`, and passwords have a 12-character minimum.
+
+The user routes live under `/corvette/api/v1/auth/users`. `GET` lists users as
+`200` `[{"user","role"}]`, hashes aside, for admins only. Every route needs identity
+first, so an anonymous caller gets the generic `401`. Every write except an own-password
+change and an own `DELETE .../sessions` requires the stored `admin` role and answers
+`403` `forbidden` otherwise; a caller with no row in the store gets `403` on these
+writes too. `POST` creates a user from `{"username","password","role"}`: unknown role
+`400`, short password `400`, name outside the character set `400`, an existing name
+`409` `conflict`, success `201` `{"user","role"}`.
+`PUT /corvette/api/v1/auth/users/{name}` with `{"role"}` edits another user's role —
+`200` on success — while a user editing their own role is `403`, a missing `role` or
+one outside the fixed and configured roles is `400`, demoting the last admin is
+`403`, and an unknown name is `404` `not_found`. `DELETE` the same path removes a
+user with `204`, refusing `403` for the last admin and `404` for an unknown name; an
+admin may delete their own account while another admin remains, and deleting a user
+ends that user's sessions, whose tokens stop verifying.
+`PUT .../{name}/password` changes a password: for one's own name it needs
+`current_password` as well as `password`, and a wrong current password is `403`
+(counted as a limiter failure), while for any other name it is the admin reset with
+`{"password"}` alone and an unknown or out-of-set name is `404`; both answer `200`
+`{"user","role"}`, and because the change moves the generation it signs that user out
+everywhere else. `DELETE .../{name}/sessions` is "log out everywhere": own or admin, it
+raises that user's `session_generation` and answers `204`, re-issuing the acting
+device's own cookie; an unknown or out-of-set name is `404`. Every `DELETE` carries no
+body: a nonzero `Content-Length` on one is the parser's `400`. A duplicated
+`Content-Type` line is `400`, and a body over 262144 bytes is `413` after the `415`
+check. A store read or write failure answers `500` `internal_error`.
+
+`PUT /corvette/api/v1/auth/roles/{role}` is admin's edit of a role's camera list from
+`{"cameras": ["name", ...]}`, answered back as `200` `{"role","cameras"}`; the edit
+applies to the next request and leaves sessions running. `admin` and `viewer` are fixed
+at every camera and editing either is `403`; a role name outside the conservative
+character set is `404`, and a well-formed unknown name creates the role. A missing or
+non-list `cameras` value is `400`; an empty list grants every camera.
+Which role and camera grants apply follows the identity mode: a session-token caller's
+role and grants are the store's — `admin` and `viewer` fixed at every camera, a role
+absent from the stored `auth.roles` seeing no camera — while a `headers`-mode caller and
+a forwarded identity in `headers+cookie` keep the configuration file's `auth.roles` and
+the forwarded `Remote-Role`, so this edit does not reach a forwarded-identity caller and
+`GET /auth/session` echoes that caller's forwarded role. The response shapes of the
+filtered reads and the write routes' `403`-by-role answers elsewhere under the prefix
+are the same in every mode; only their sources follow the mode.
+
+The front's identity exception is part of this contract. The two paths that must answer
+before anyone is logged in get the exact-match locations named in
+"Corvette's own API lives under `/corvette/api/v1/`", proxied to the same Unix socket
+with `POST` allowed and a bounded body, and every front location without the identity
+check blanks `Remote-User` and `Remote-Role` so a browser cannot supply them. Every
+front location also forwards `X-Forwarded-For` — appended, so the rightmost entry names
+the caller the front saw — and `X-Forwarded-Proto`. Without the first, the limiter's
+per-client key collapses to one shared bucket and five failed logins from anyone lock
+out every login for the rest of the window, and without the second the cookie's
+`Secure` is never set. Until that
+cutover front block exists, the deployed `location ^~ /corvette/api/` still answers
+methods other than `GET` and `HEAD` with `403`, so logout and the user and role writes
+cannot reach the service through the front.
+
+Current-backing note: the import that seeds the store reads Frigate's `user` table —
+`username`, `role`, `password_hash` — read-only, at every service start that finds the
+store holding no users while Frigate's database file exists, so an import that adds
+nothing simply repeats; imported users keep their passwords, Frigate's
+`pbkdf2_sha256` strings being parsed and upgraded to Corvette's own hash at each user's
+first successful login. At cutover
+the front's `auth_request` subrequest, `Remote-User` construction and `Set-Cookie`
+replay for this prefix go away: the prefix becomes a plain proxy to the socket, and the
+identity answers come from the routes above.
 
 ## The page's request helpers report failures as text and treat two absences as empty results
 
@@ -1753,8 +1948,8 @@ right closure while the schema is one plain object.
 The body is one JSON object whose single member is the boolean `enabled`, and
 re-applying the state a camera already has answers the same `200`. The route carries
 the same admin gate as the configuration write: a caller whose role is not `admin`
-is answered `403` before anything is forwarded, and a caller without `Remote-User`
-is answered `401`. The API server relays the request to the detection service over
+is answered `403` before anything is forwarded, and a caller without an identity
+(in `headers` mode, without `Remote-User`) is answered `401`. The API server relays the request to the detection service over
 that service's local socket, and the relayed request carries its own auditable
 `Remote-User` naming who switched the camera; the service's answer passes through
 unchanged: `200` `{"camera":"<name>","enabled":<bool>}`, `400` for a body that is
@@ -1781,7 +1976,7 @@ the list shows those configuration values, and an unreadable status shows
   service's body-size bound, 256 KiB; the bound exists so a stalled or oversized writer
   cannot grow the service unboundedly, and is sized for a hand-authored detection
   configuration (tens of cameras).
-- `401` `unauthorized` — no or empty `Remote-User`, exactly as every route today.
+- `401` `unauthorized` — no identity (in `headers` mode, no or empty `Remote-User`), exactly as every route today.
 - `403` `forbidden` — the `PUT` configuration route and the caller's role may not write.
 - `412` `stale_revision` — `If-Match` does not match the current revision; nothing was
   written and nothing was applied; the body carries the current configuration value in
@@ -1844,8 +2039,8 @@ out of band: an operator or their platform performs it, never a route.
 One apply runs this order. The API server performs step 1 and relays; the detection
 service performs steps 3 to 7:
 
-1. authenticate — the `Remote-User` rule "Corvette's own API lives under
-   `/corvette/api/v1/`" states; a role not allowed to write answers `403` here;
+1. authenticate — the identity rule "Corvette's own API lives under
+   `/corvette/api/v1/`" states (the stored role in the cookie modes); a role not allowed to write answers `403` here;
 2. the API server relays the request to the detection service over its socket;
 3. parse and validate the body with the same rule set the dry run uses;
 4. take the service's single apply lock;
@@ -1903,23 +2098,25 @@ API audit-log precedent for mutating APIs backs this entry; that precedent's cit
 
 ## Configuration reads carry no address or credential, and writes need the admin role
 
-The identity rules "Corvette's own API lives under `/corvette/api/v1/`" states stand
-unchanged: nginx runs an identity check (a subrequest to Frigate's `/auth` today) and
-sets `Remote-User` and `Remote-Role` from its response, so a browser cannot supply
-them; a request reaching the service with a missing or empty `Remote-User` gets `401`
-whatever the path. The service itself performs no authentication beyond that check —
+The identity rules "Corvette's own API lives under `/corvette/api/v1/`" states apply:
+nginx runs an identity check (a subrequest to Frigate's `/auth` today) and sets
+`Remote-User` and `Remote-Role` from its response, so a browser cannot supply them, and
 the identity arrives on headers from nginx, unspoofable from outside the `frigate`
 container because the service binds a Unix socket file in a volume shared only with
-that container, where nginx runs — and `Remote-Role` today only filters which cameras
-read routes show (`crates/corvette-api-server/src/lib.rs:514-522`).
+that container, where nginx runs. In the default `headers` mode that check is all the
+authentication there is: a request reaching the service with a missing or empty
+`Remote-User` gets `401` whatever the path, and the role filters which cameras read
+routes show. In the cookie modes the service authenticates its own signed session token
+as the auth section states, so identity no longer arrives only on headers.
 
-A write demands more than a read: a `PUT` whose `Remote-Role` is not `admin` answers
-`403` `forbidden`. The `admin` string is the role value the current backing's identity
-check writes into `Remote-Role`; Corvette's own role names are the human's to set. Two
-changes belong to this contract's implementation: nginx's `location ^~ /corvette/api/`
-block forwards `PUT` and `POST` (it answers `403` to other methods today), and the
-service's request parser accepts them with a bounded body (it accepts `GET` only today,
-`crates/corvette-api-server/src/lib.rs:411`). The proxy also strips any client-supplied `Remote-User` or `Remote-Role`
+A write demands more than a read: a `PUT` from a role that is not `admin` answers
+`403` `forbidden` — the forwarded `Remote-Role` for a forwarded identity, the stored
+role for a session-token caller. The `admin` string is the role value the current
+backing's identity check writes into `Remote-Role`; Corvette's own role names are the
+human's to set. One change remains in this contract's implementation: nginx's
+`location ^~ /corvette/api/` block forwards `PUT` and `POST` (it answers `403` to other
+methods today); the service's request parser already accepts them on these routes with
+a bounded body. The proxy also strips any client-supplied `Remote-User` or `Remote-Role`
 before setting them — a requirement of this contract; UNVERIFIED whether the deployed
 nginx already does, settled by reading the `proxy_set_header` lines of the
 `/corvette/api/` location in the deployed configuration.
