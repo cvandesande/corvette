@@ -26,7 +26,7 @@ static STORE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Mode of the most recent temp file, recorded in `save_atomic` between creation and the content write.
 #[cfg(test)]
-static TEMP_MODE_AT_CREATION: AtomicU32 = AtomicU32::new(0);
+pub(crate) static TEMP_MODE_AT_CREATION: AtomicU32 = AtomicU32::new(0);
 
 fn lock_store() -> MutexGuard<'static, ()> {
     STORE_LOCK
@@ -310,7 +310,7 @@ fn create_at_0600(path: &Path) -> Result<(), StoreError> {
 }
 
 /// Unique temp created mode `0600`, one fsync, rename over the target, then a directory fsync so the entry lands too.
-fn save_atomic(path: &Path, text: &str) -> Result<(), StoreError> {
+pub(crate) fn save_atomic(path: &Path, text: &str) -> Result<(), StoreError> {
     static TEMP_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
     let dir = path.parent().expect("store paths carry their directory");
     let stem = path
