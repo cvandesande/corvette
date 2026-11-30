@@ -10,6 +10,8 @@ use crate::Request;
 
 pub const IDENTITY_ENV: &str = "CORVETTE_AUTH_IDENTITY";
 
+pub const PREVIOUS_SESSION_KEY_ENV: &str = "CORVETTE_AUTH_PREVIOUS_SESSION_KEY";
+
 pub const COOKIE_NAME: &str = "corvette_session";
 
 const IDLE_MAX_AGE_SECONDS: u64 = 365 * 86_400;
@@ -83,6 +85,12 @@ impl IdentityState {
             store: Some(Arc::new(store)),
             keys: Arc::new(vec![key]),
         })
+    }
+
+    #[must_use]
+    pub fn with_previous_key(mut self, key: SigningKey) -> Self {
+        Arc::make_mut(&mut self.keys).push(key);
+        self
     }
 
     #[must_use]

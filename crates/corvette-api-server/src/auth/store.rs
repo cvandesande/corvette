@@ -61,6 +61,7 @@ pub enum StoreError {
     BadToml { path: String, reason: String },
     UserExists(String),
     NoSuchUser(String),
+    LastAdmin,
 }
 
 impl std::fmt::Display for StoreError {
@@ -73,6 +74,7 @@ impl std::fmt::Display for StoreError {
             }
             Self::UserExists(name) => write!(f, "user {name} already exists"),
             Self::NoSuchUser(name) => write!(f, "no user {name} in the store"),
+            Self::LastAdmin => write!(f, "the store must keep at least one admin"),
         }
     }
 }
@@ -145,6 +147,91 @@ impl Store {
                 return Err(StoreError::UserExists(user.name.clone()));
             }
             append(users, &user);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn set_user_role(&self, name: &str, role: &str) -> Result<User, StoreError> {
+        let name = name.to_owned();
+        let role = role.to_owned();
+        self.write(move |users| {
+            let index =
+                index_of(users, &name).ok_or_else(|| StoreError::NoSuchUser(name.clone()))?;
+            let current = table_at(users, index)?
+                .get("role")
+                .and_then(Item::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let admins = users
+                .iter()
+                .filter(|row| row.get("role").and_then(Item::as_str) == Some("admin"))
+                .count();
+            if current == "admin" && role != "admin" && admins < 2 {
+                return Err(StoreError::LastAdmin);
+            }
+            let row = table_at(users, index)?;
+            row.insert("role", value(role.as_str()));
+            user_from(row)
+        })
+    }
+
+    pub(crate) fn set_user_password(&self, name: &str, hash: &str) -> Result<User, StoreError> {
+        let name = name.to_owned();
+        let hash = hash.to_owned();
+        self.write(move |users| {
+            let index =
+                index_of(users, &name).ok_or_else(|| StoreError::NoSuchUser(name.clone()))?;
+            let row = table_at(users, index)?;
+            row.insert("password", value(hash.as_str()));
+            let next = row
+                .get("session_generation")
+                .and_then(Item::as_integer)
+                .unwrap_or(0)
+                .saturating_add(1);
+            row.insert("session_generation", value(next));
+            user_from(row)
+        })
+    }
+
+    pub(crate) fn bump_generation(&self, name: &str) -> Result<User, StoreError> {
+        let name = name.to_owned();
+        self.write(move |users| {
+            let index =
+                index_of(users, &name).ok_or_else(|| StoreError::NoSuchUser(name.clone()))?;
+            let next = table_at(users, index)?
+                .get("session_generation")
+                .and_then(Item::as_integer)
+                .unwrap_or(0)
+                .saturating_add(1);
+            let row = table_at(users, index)?;
+            row.insert("session_generation", value(next));
+            user_from(row)
+        })
+    }
+
+    pub(crate) fn delete_user(&self, name: &str) -> Result<(), StoreError> {
+        let name = name.to_owned();
+        self.write(move |users| {
+            let index =
+                index_of(users, &name).ok_or_else(|| StoreError::NoSuchUser(name.clone()))?;
+            let target_role = table_at(users, index)?
+                .get("role")
+                .and_then(Item::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let admins = users
+                .iter()
+                .filter(|row| row.get("role").and_then(Item::as_str) == Some("admin"))
+                .count();
+            if target_role == "admin" && admins < 2 {
+                return Err(StoreError::LastAdmin);
+            }
+            let mut rows: Vec<Table> = users.iter().cloned().collect();
+            rows.retain(|row| row.get("name").and_then(Item::as_str) != Some(name.as_str()));
+            users.clear();
+            for row in rows {
+                users.push(row);
+            }
             Ok(())
         })
     }

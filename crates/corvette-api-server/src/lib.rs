@@ -677,7 +677,7 @@ fn parse_request_line(line: &[u8]) -> Result<(&str, &str, &str), String> {
     let relayed_write_route =
         detection_config::serves(parts[1]) || camera_enabled::serves(parts[1]);
     // The auth routes reach the router with their own methods; every other path keeps GET-only.
-    let auth_route = auth::routes::serves(parts[1]);
+    let auth_route = auth::routes::serves(parts[1]) || auth::users::serves(parts[1]);
     if parts[0] != "GET" && !(body_method && target_ok && relayed_write_route) && !auth_route {
         return Err(format!("method {} is not GET", parts[0]));
     }
@@ -783,6 +783,9 @@ async fn route(request: &Request, context: &ConnectionContext) -> Response {
     if let Some(response) = auth::routes::handle_open(request, context).await {
         return response;
     }
+    if let Some(response) = auth::users::handle_open(request, context).await {
+        return response;
+    }
     match resolve_identity(request, context) {
         Resolved::Anonymous => unauthorized(),
         Resolved::Headered(user) => dispatch(request, &user, context).await,
@@ -856,6 +859,9 @@ fn resolve_token(request: &Request, context: &ConnectionContext) -> Resolved {
 
 async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) -> Response {
     if let Some(response) = auth::routes::session_response(request, user, context) {
+        return response;
+    }
+    if let Some(response) = auth::users::handle(request, user, context).await {
         return response;
     }
     let ConnectionContext {

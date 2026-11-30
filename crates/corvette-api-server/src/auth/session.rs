@@ -79,6 +79,12 @@ impl SigningKey {
         Ok(Self { bytes })
     }
 
+    /// The key as hex, the shape `session.key` holds and `auth.previous_session_key` carries.
+    #[must_use]
+    pub fn from_hex(text: &str) -> Option<Self> {
+        hex_decode(text.trim()).map(|bytes| Self { bytes })
+    }
+
     /// The key at `dir/session.key`, created at first start with random bytes at mode
     /// `0600` before content exists and stored as hex.
     /// # Errors

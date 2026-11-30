@@ -182,7 +182,7 @@ fn user_and_role(user: &str, role: &str) -> Response {
 }
 
 // An HTML form cannot send this type, so no cross-site form reaches the password check.
-fn content_is_json(request: &Request) -> bool {
+pub(crate) fn content_is_json(request: &Request) -> bool {
     request.content_type.as_deref().is_some_and(|value| {
         value
             .split(';')
@@ -201,6 +201,6 @@ fn internal_error() -> Response {
     )
 }
 
-fn clock_secs(context: &ConnectionContext) -> u64 {
+pub(crate) fn clock_secs(context: &ConnectionContext) -> u64 {
     std::time::Duration::from_secs_f64((context.clock)().max(0.0)).as_secs()
 }

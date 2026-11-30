@@ -4,8 +4,11 @@
 use corvette_api_server::activity::{
     ACTIVITY_BACKING_ENV, ActivityBacking, DEFAULT_MEDIA_ROOT, MEDIA_ROOT_ENV,
 };
-use corvette_api_server::auth::identity::{IDENTITY_ENV, IdentityMode, IdentityState};
+use corvette_api_server::auth::identity::{
+    IDENTITY_ENV, IdentityMode, IdentityState, PREVIOUS_SESSION_KEY_ENV,
+};
 use corvette_api_server::auth::import::{counts_line, import_frigate_users};
+use corvette_api_server::auth::session::SigningKey;
 use corvette_api_server::auth::store::AUTH_DIR_ENV;
 use corvette_api_server::config::{
     CONFIG_ADDR_ENV, ConfigSource, DEFAULT_CACHE_TTL, DEFAULT_CONFIG_ADDR,
@@ -56,6 +59,18 @@ async fn main() -> std::process::ExitCode {
         Err(reason) => {
             eprintln!("corvette-api-server: {reason}");
             return std::process::ExitCode::FAILURE;
+        }
+    };
+    let identity = match std::env::var(PREVIOUS_SESSION_KEY_ENV) {
+        Err(_env_not_set) => identity,
+        Ok(text) => {
+            let Some(key) = SigningKey::from_hex(&text) else {
+                eprintln!(
+                    "corvette-api-server: {PREVIOUS_SESSION_KEY_ENV} must be a signing key as hex; remove it to sign with the stored key alone"
+                );
+                return std::process::ExitCode::FAILURE;
+            };
+            identity.with_previous_key(key)
         }
     };
     if let Some(store) = identity.store() {
