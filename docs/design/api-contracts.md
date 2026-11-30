@@ -933,14 +933,17 @@ refused from that request on. An own-password change and an own "log out everywh
 re-issue the cookie in the response, so the acting device stays signed in while the
 generation move ends that user's other sessions.
 
-Every state-changing auth route — login, logout, setup and every user and role write,
-including the bodiless `DELETE` and the bodiless logout `POST` — requires
-`Content-Type: application/json` and answers `415` `unsupported_media_type` without it.
+Every state-changing route — login, logout, setup and every user and role write
+(including the bodiless `DELETE` and the bodiless logout `POST`), and every relayed
+state-changing write in the cookie modes (the camera enable `POST` and the
+detection-config `PUT`) — requires `Content-Type: application/json` and answers `415`
+`unsupported_media_type` without it.
 On login, logout and setup that check runs for anyone; on a user or role write identity
 resolution — a store read for a token caller — runs first, so an anonymous write answers
-the generic `401` and the `415` sits ahead of the role check and of any store write. A
-`Content-Type` may carry parameters such as `; charset=utf-8`. No cross-site form can
-carry that type, so a form cannot act as these routes. A recognized path with a method
+the generic `401` and the `415` sits ahead of the role check and of any store write
+or relay. A `Content-Type` may carry parameters such as `; charset=utf-8`. No
+cross-site form can carry that type, so a form cannot act as these routes. A recognized
+path with a method
 it does not accept answers `405` `method_not_allowed` in the cookie modes. Errors use
 the shared `{"code", "message"}` shape defined for the prefix.
 
@@ -953,20 +956,28 @@ current backing is verified at that backing's `pbkdf2_sha256` cost until their f
 successful login rehashes to Corvette's own scheme, so their timing can differ from an
 unknown name's. Success is `200` `{"user","role"}` with the session cookie set.
 
-Login, first-run setup and own-password changes share one failure limiter: five failed
-attempts per client per 60-second window, and the sixth and later attempt in a window
-answers `429` `too_many_requests` with `Retry-After: 60`. The limiter is consulted
-after the body is parsed, so it applies to well-formed attempts: a malformed submission
-answers its own `400`, `413` or `415` whatever the bucket holds. The client is the
-entry of the `X-Forwarded-For` list at the proxy depth counted from the right (depth 1 is the rightmost entry),
-with all `X-Forwarded-For` header lines read as one comma-separated list in arrival order; a
-missing or unparsable entry lands in a single shared bucket. That depth is the operator
-setting `CORVETTE_AUTH_PROXY_DEPTH`, default 1: below the real proxy chain it counts the
-front's own address and every client behind it shares one bucket, above it a client can
-forge entries that dodge its own bucket or drain another client's. Counted failures are a
-login for an unknown name or with a wrong password, a setup submission with a missing
-field or a name or password failing the shape rules, a wrong `current_password`, and an
-own-password change whose new password is below the minimum.
+Login, first-run setup and own-password changes share one attempt limiter: five attempts
+per client per 60-second window, and the sixth and later attempt in a window answers `429`
+`too_many_requests` with `Retry-After: 60`. An attempt is counted when it arrives and
+refunded when it succeeds, within the window it was counted in, so attempts still in
+flight count and a burst of simultaneous attempts is refused from the sixth, before it
+takes the password-hashing permit. A setup `POST` answering `410`, and any `500` after
+admission, stay counted. The limiter is consulted after the body is parsed, so it applies
+to well-formed attempts: a malformed login or own-password body answers its own
+`400`, `413` or `415` whatever the bucket holds (an own-password change whose new
+password is below the minimum is counted and answers `400`, or `429` when the bucket is
+full), and a setup submission with a missing
+field or a name or password failing the shape rules answers `400` and is counted. The
+client is the entry of the `X-Forwarded-For` list at the proxy depth counted from the
+right (depth 1 is the rightmost entry), with all `X-Forwarded-For` header lines read as
+one comma-separated list in arrival order; a missing or unparsable entry lands in a single
+shared bucket. That depth is the operator setting `CORVETTE_AUTH_PROXY_DEPTH`, an integer
+from 1 to 16, default 1; any other value stops startup. Below the real proxy chain it
+counts the front's own address and every client behind it shares one bucket, above it a
+client can forge entries that dodge its own bucket or drain another client's. The table
+holds at most 10,000 clients; past that the entry with the earliest window is dropped. A
+stored Argon2id hash asking for more than 64 MiB, 10 passes or 4 lanes is unusable: that
+user's login answers the generic `401`.
 
 `GET /corvette/api/v1/auth/session` answers who-am-I for any accepted identity: `200`
 `{"user","role"}`; a caller without one gets the generic `401`. `POST

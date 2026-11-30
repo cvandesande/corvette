@@ -879,6 +879,11 @@ fn resolve_token(request: &Request, context: &ConnectionContext) -> Resolved {
     }
 }
 
+fn relayed_state_change(request: &Request) -> bool {
+    let writes = matches!(request.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+    writes && (detection_config::is_apply(request) || camera_enabled::serves(&request.path))
+}
+
 async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) -> Response {
     if let Some(response) = auth::routes::session_response(request, user, context) {
         return response;
@@ -898,6 +903,16 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
         range_stills,
         ..
     } = context;
+    if context.identity.mode() != auth::identity::IdentityMode::Headers
+        && relayed_state_change(request)
+        && !auth::routes::content_is_json(request)
+    {
+        return error_response(
+            "415 Unsupported Media Type",
+            "unsupported_media_type",
+            "relayed writes need Content-Type: application/json",
+        );
+    }
     if detection_config::serves(&request.path) {
         return detection_config::forward(request, user, detection).await;
     }

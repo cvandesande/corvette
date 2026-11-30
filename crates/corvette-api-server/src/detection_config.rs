@@ -25,7 +25,7 @@ pub(crate) fn serves(path: &str) -> bool {
         .is_some_and(|rest| matches!(rest, "detection/config" | VALIDATE_SUFFIX | SCHEMA_SUFFIX))
 }
 
-fn is_apply(request: &Request) -> bool {
+pub(crate) fn is_apply(request: &Request) -> bool {
     request.path.strip_prefix(API_PREFIX) == Some("detection/config") && request.method == "PUT"
 }
 
