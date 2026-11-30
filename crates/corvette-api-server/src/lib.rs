@@ -13,6 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
 pub mod activity;
+pub mod auth;
 pub mod camera_enabled;
 pub mod clip_link;
 pub mod config;

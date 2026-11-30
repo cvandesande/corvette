@@ -1,6 +1,7 @@
 aho-corasick
 anyhow
 any_spawner
+argon2
 async-lock
 async-once-cell
 async-trait
@@ -10,7 +11,9 @@ aws-lc-rs
 aws-lc-sys
 base16
 base64
+base64ct
 bitflags
+blake2
 block-buffer
 bstr
 bumpalo
@@ -19,6 +22,7 @@ camino
 cc
 cfg-if
 cmake
+cmov
 codee
 collection_literals
 combine
@@ -53,6 +57,7 @@ corvette-ui-server
 corvette-yolo
 cpufeatures
 crypto-common
+ctutils
 data-encoding
 derive-where
 digest
@@ -130,9 +135,11 @@ once_cell
 openssl-probe
 or_poisoned
 parking
+password-hash
 paste
 pathdiff
 percent-encoding
+phc
 pin-project
 pin-project-internal
 pin-project-lite
