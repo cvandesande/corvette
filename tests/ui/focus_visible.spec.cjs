@@ -400,6 +400,27 @@ test.describe("recording timeline", () => {
   });
 });
 
+test.describe("sign-in form", () => {
+  test("sign-in submit shows the harmonized outline on keyboard focus", async ({ page }) => {
+    await page.route("**/corvette/api/v1/auth/session", (route) =>
+      route.fulfill({ status: 401, json: { code: "unauthorized", message: "no identity" } }),
+    );
+    await page.route("**/corvette/api/v1/auth/setup", (route) =>
+      route.fulfill({ status: 410, json: { code: "gone", message: "users exist" } }),
+    );
+    await page.goto("/");
+
+    const username = page.getByLabel("Username", { exact: true });
+    const password = page.getByLabel("Password", { exact: true });
+    const submit = page.getByRole("button", { name: "Sign in" });
+
+    await tabToFocus(page, password, submit);
+    await expectHarmonizedOutline(submit);
+    await tabToFocus(page, username, password);
+    await expectHarmonizedOutline(password);
+  });
+});
+
 test.describe("selected-event playback", () => {
   test("recording playback's close button shows the harmonized outline on keyboard focus", async ({
     page,

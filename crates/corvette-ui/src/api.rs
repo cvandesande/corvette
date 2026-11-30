@@ -111,6 +111,9 @@ async fn fetch_json_or_absent<T: DeserializeOwned>(
     if response.status() == 404 {
         return Ok(None);
     }
+    if response.status() == 401 {
+        crate::auth::note_unauthorized();
+    }
     if !response.ok() {
         return Err(format!(
             "request {path}: server returned HTTP {}",
@@ -136,6 +139,9 @@ async fn fetch_text(request: RequestBuilder, path: &str) -> Result<String, Strin
         .send()
         .await
         .map_err(|error| format!("request {path}: {error}"))?;
+    if response.status() == 401 {
+        crate::auth::note_unauthorized();
+    }
     if !response.ok() {
         return Err(format!(
             "request {path}: server returned HTTP {}",

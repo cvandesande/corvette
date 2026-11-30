@@ -1616,3 +1616,152 @@ main {
   color: #8fa4a1;
   font-size: 0.95rem;
 }
+
+.chrome-session {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+}
+
+.chrome-link,
+.chrome-logout {
+  padding: 0.45rem 0.75rem;
+  border: 1px solid #3a4848;
+  border-radius: 0.45rem;
+  color: #b8c7c5;
+  background: transparent;
+  font: inherit;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.chrome-link:hover,
+.chrome-logout:hover {
+  color: #f3f8f7;
+  background: #1b2425;
+}
+
+.chrome-link:focus-visible,
+.chrome-logout:focus-visible,
+.auth-card button:focus-visible,
+.auth-card input:focus-visible,
+.auth-card select:focus-visible {
+  outline: 2px solid #69d1ba;
+  outline-offset: -2px;
+}
+
+.auth-main {
+  display: grid;
+  padding: 3rem 2rem;
+  place-items: start center;
+}
+
+.auth-card {
+  width: min(24rem, 100%);
+  padding: 1.5rem;
+  border: 1px solid #293233;
+  border-radius: 0.75rem;
+  background: #161e1f;
+}
+
+.auth-form {
+  display: grid;
+  gap: 0.9rem;
+}
+
+.auth-form h1,
+.auth-form h2 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+
+.auth-form label {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.auth-form label > span {
+  color: #8fa4a1;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.auth-form input,
+.auth-form select {
+  min-height: 2.5rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid #3a4848;
+  border-radius: 0.45rem;
+  color: #dce7e5;
+  background: #12191a;
+}
+
+.auth-form button {
+  padding: 0.65rem 0.85rem;
+  border: 0;
+  border-radius: 0.45rem;
+  color: #0d1715;
+  background: #69d1ba;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.auth-form button[disabled] {
+  color: #7d8c8a;
+  background: #26302f;
+  cursor: default;
+}
+
+.auth-rule {
+  margin: 0;
+  color: #8fa4a1;
+  font-size: 0.85rem;
+}
+
+.auth-error {
+  padding: 0.6rem 0.8rem;
+  margin: 0;
+  border: 1px solid #734f49;
+  border-radius: 0.45rem;
+  color: #f0c6bd;
+  background: #281c1a;
+}
+
+.auth-note {
+  margin: 0;
+  color: #8fa4a1;
+  font-size: 0.9rem;
+}
+
+.user-list {
+  margin: 0 0 1.5rem;
+  padding: 0;
+  list-style: none;
+}
+
+.user-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.75rem;
+  align-items: center;
+  padding: 0.65rem 0;
+  border-bottom: 1px solid #293233;
+}
+
+.user-name {
+  color: #f3f8f7;
+  font-weight: 600;
+}
+
+.user-role {
+  color: #8fa4a1;
+  font-size: 0.85rem;
+}
+
+.user-add {
+  max-width: 24rem;
+  padding: 1rem 0;
+}

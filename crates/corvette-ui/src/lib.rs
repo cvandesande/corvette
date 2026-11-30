@@ -8,6 +8,7 @@
 mod activity;
 mod all_cameras;
 mod api;
+mod auth;
 mod calendar;
 mod camera_page;
 mod clip_ladder;
@@ -28,16 +29,20 @@ mod rotation_fullscreen;
 mod shell;
 mod still_tile;
 mod timeline;
+mod users;
 
 use leptos::prelude::*;
 use leptos_router::components::{Route, Router, Routes};
 use leptos_router::path;
 
+use crate::auth::{FirstRunForm, Gate, LoginForm};
 use crate::camera_page::CameraPage;
 use crate::dashboard::Dashboard;
 use crate::events::EventBrowser;
 use crate::monitor::Monitor;
 use crate::recordings::RecordingBrowser;
+use crate::shell::{Status, StatusGlyph};
+use crate::users::Users;
 
 #[cfg(feature = "split")]
 struct RecordingsRoute;
@@ -50,7 +55,7 @@ pub fn mount() {
 
 #[component]
 #[cfg(not(feature = "split"))]
-fn App() -> impl IntoView {
+fn AppRoutes() -> impl IntoView {
     view! {
         <Router>
             <Routes fallback=|| "Page not found">
@@ -58,6 +63,7 @@ fn App() -> impl IntoView {
                 <Route path=path!("camera/:name") view=CameraPage/>
                 <Route path=path!("events") view=EventBrowser/>
                 <Route path=path!("recordings") view=RecordingBrowser/>
+                <Route path=path!("users") view=Users/>
                 <Route path=path!("monitor") view=Monitor/>
             </Routes>
         </Router>
@@ -66,7 +72,7 @@ fn App() -> impl IntoView {
 
 #[component]
 #[cfg(feature = "split")]
-fn App() -> impl IntoView {
+fn AppRoutes() -> impl IntoView {
     view! {
         <Router>
             <Routes fallback=|| "Page not found">
@@ -77,9 +83,25 @@ fn App() -> impl IntoView {
                     path=path!("recordings")
                     view={leptos_router::Lazy::<RecordingsRoute>::new()}
                 />
+                <Route path=path!("users") view=Users/>
                 <Route path=path!("monitor") view=Monitor/>
             </Routes>
         </Router>
+    }
+}
+
+#[component]
+fn App() -> impl IntoView {
+    let gate = auth::gate_signal();
+    auth::start();
+    view! {
+        {move || match gate.get() {
+            Gate::Checking => view! { <Status heading="Checking the session" detail="Asking Corvette who this browser is." glyph=StatusGlyph::Camera/> }.into_any(),
+            Gate::SignedIn(_) | Gate::FrontSignedIn => view! { <AppRoutes/> }.into_any(),
+            Gate::SignedOut { first_run: true } => view! { <FirstRunForm/> }.into_any(),
+            Gate::SignedOut { first_run: false } => view! { <LoginForm/> }.into_any(),
+            Gate::Unreachable(detail) => view! { <Status heading="Corvette is unreachable" detail=detail glyph=StatusGlyph::Camera/> }.into_any(),
+        }}
     }
 }
 
@@ -101,7 +123,14 @@ const RESERVED_NGINX_PREFIXES: &[&str] = &[
 ];
 
 #[cfg(test)]
-const CLIENT_ROUTES: &[&str] = &["", "events", "recordings", "monitor", "camera/:name"];
+const CLIENT_ROUTES: &[&str] = &[
+    "",
+    "events",
+    "recordings",
+    "monitor",
+    "users",
+    "camera/:name",
+];
 
 #[cfg(test)]
 const KNOWN_TRAILING_SLASH_EXCEPTIONS: &[&str] = &["recordings"];

@@ -19,6 +19,7 @@ pub(crate) fn PageShell(active_path: &'static str, children: Children) -> impl I
                 <span>"Corvette"</span>
             </a>
             <span class="connection-state">"Frigate API"</span>
+            <div class="chrome-session"><crate::auth::ChromeControls/></div>
         </header>
         <div class="app-frame">
             <nav aria-label="Primary navigation">
