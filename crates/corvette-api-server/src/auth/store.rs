@@ -123,6 +123,19 @@ impl Store {
         })
     }
 
+    pub(crate) fn import_all(&self, batch: &[User]) -> Result<bool, StoreError> {
+        let batch = batch.to_vec();
+        self.write(move |users| {
+            if !users.is_empty() {
+                return Ok(false);
+            }
+            for user in &batch {
+                append(users, user);
+            }
+            Ok(true)
+        })
+    }
+
     /// # Errors
     /// `UserExists` when the name is taken; store read/save errors otherwise.
     pub fn create(&self, user: &User) -> Result<(), StoreError> {
