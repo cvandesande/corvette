@@ -123,7 +123,7 @@ async fn derive_phc(password: &str) -> Result<String, HashError> {
 }
 
 /// Check `password` against a stored `$argon2id$...` or Frigate `pbkdf2_sha256$...` string.
-/// A stored string outside those shapes, or a PBKDF2 count outside the bound, answers `Unusable`.
+/// A stored string outside those shapes, or with costs outside the stored bounds, answers `Unusable`.
 pub async fn verify(stored: &str, password: &str) -> Verification {
     let _slot = HashSlot::acquire().await;
     if let Some(rest) = stored.strip_prefix("$argon2id$") {
@@ -134,6 +134,12 @@ pub async fn verify(stored: &str, password: &str) -> Verification {
     }
     Verification::Unusable
 }
+
+// A stored hash names its own cost, so verification caps what a stored string may ask
+// for: at most 64 MiB, 10 passes, and 4 lanes, so no stored hash stalls the hash slot.
+const STORED_M_KIB_MAX: u32 = 65_536;
+const STORED_T_MAX: u32 = 10;
+const STORED_P_MAX: u32 = 4;
 
 fn argon2_context(m_kib: u32, t: u32, p: u32) -> Option<Argon2<'static>> {
     let params = Params::new(m_kib, t, p, Some(HASH_BYTES)).ok()?;
@@ -151,6 +157,9 @@ fn argon2_matches(rest: &str, password: &str) -> Verification {
     let Some((m, t, p)) = parse_costs(costs) else {
         return Verification::Unusable;
     };
+    if m > STORED_M_KIB_MAX || t > STORED_T_MAX || p > STORED_P_MAX {
+        return Verification::Unusable;
+    }
     let (Some(salt), Some(expected)) = (
         b64_decode(salt),
         b64_decode(hash).filter(|d| d.len() == HASH_BYTES),
@@ -270,6 +279,25 @@ mod tests {
 
     fn frigate_vector(iterations: u32) -> String {
         format!("pbkdf2_sha256${iterations}${SALT}$junk")
+    }
+
+    #[tokio::test]
+    async fn stored_argon2_costs_beyond_the_stored_bounds_are_unusable() {
+        let b64 = "AAAAAAAAAAAAAAAAAAAAAA==";
+        let hash = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        for costs in [
+            "m=65537,t=2,p=1",
+            "m=19456,t=11,p=1",
+            "m=19456,t=2,p=5",
+            "m=4294967295,t=4294967295,p=4294967295",
+        ] {
+            let stored = format!("$argon2id$v=19${costs}${b64}${hash}");
+            assert_eq!(
+                verify(&stored, PASSWORD).await,
+                Verification::Unusable,
+                "{costs} must be refused without hashing or panicking"
+            );
+        }
     }
 
     #[tokio::test]

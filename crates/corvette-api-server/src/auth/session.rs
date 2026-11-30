@@ -79,7 +79,7 @@ impl SigningKey {
         Ok(Self { bytes })
     }
 
-    /// The key as hex, the shape `session.key` holds and `auth.previous_session_key` carries.
+    /// Parses a hex key, the shape `session.key` holds and `auth.previous_session_key` carries.
     #[must_use]
     pub fn from_hex(text: &str) -> Option<Self> {
         hex_decode(text.trim()).map(|bytes| Self { bytes })

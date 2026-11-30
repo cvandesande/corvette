@@ -155,9 +155,9 @@ async fn setup_create(request: &Request, context: &ConnectionContext) -> Respons
         context.login_limiter.record_failure(&client, now);
         return bad_request("setup needs a conservative username and a long enough password");
     }
-    if context.login_limiter.check(&client, now) {
+    let Some(reservation) = context.login_limiter.reserve(&client, now) else {
         return too_many_requests();
-    }
+    };
     let Ok(users) = store.users() else {
         return internal_error();
     };
@@ -174,7 +174,10 @@ async fn setup_create(request: &Request, context: &ConnectionContext) -> Respons
         session_generation: 0,
     };
     match store.create_first(&user) {
-        Ok(()) => signed_in(request, context, &user, "201 Created"),
+        Ok(()) => {
+            context.login_limiter.refund(&client, reservation);
+            signed_in(request, context, &user, "201 Created")
+        }
         Err(StoreError::UserExists(_)) => gone(),
         Err(_rejected) => internal_error(),
     }
@@ -366,18 +369,16 @@ async fn own_password_change(
     };
     let client = client_of(request, context.proxy_depth);
     let now = routes::clock_secs(context);
-    if context.login_limiter.check(&client, now) {
+    let Some(reservation) = context.login_limiter.reserve(&client, now) else {
         return too_many_requests();
-    }
+    };
     if password.chars().count() < hash::MIN_PASSWORD_LEN {
-        context.login_limiter.record_failure(&client, now);
         return bad_request("the password is shorter than the minimum");
     }
     if !matches!(
         hash::verify(&caller_user.password, current).await,
         Verification::Matched(_)
     ) {
-        context.login_limiter.record_failure(&client, now);
         return forbidden("the current password is not correct");
     }
     let Some(store) = context.identity.store() else {
@@ -388,7 +389,10 @@ async fn own_password_change(
     };
     match store.set_user_password(caller, &password_hash) {
         // Re-issue for the acting device: its generation just moved.
-        Ok(user) => signed_in(request, context, &user, "200 OK"),
+        Ok(user) => {
+            context.login_limiter.refund(&client, reservation);
+            signed_in(request, context, &user, "200 OK")
+        }
         Err(_rejected) => internal_error(),
     }
 }

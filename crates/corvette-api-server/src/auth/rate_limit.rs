@@ -68,46 +68,74 @@ struct Window {
     started_at: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Reservation {
+    window_started_at: u64,
+}
+
 impl RateLimiter {
-    #[must_use = "a RateLimiter only answers once failures are recorded and checked"]
+    #[must_use = "a RateLimiter only counts once attempts are reserved and refunded"]
     pub fn new() -> Self {
         Self {
             windows: Mutex::new(HashMap::new()),
         }
     }
 
-    /// True when a login for `key` at `now` (epoch seconds) is refused: its window has the failure maximum.
-    pub fn check(&self, key: &ClientKey, now: u64) -> bool {
+    /// Checks and counts one attempt by `key` at `now` (epoch seconds) as one step: while
+    /// the window holds fewer than the failure maximum it counts, and `None` refuses it.
+    pub fn reserve(&self, key: &ClientKey, now: u64) -> Option<Reservation> {
         let mut windows = self.locked();
         Self::evict_expired(&mut windows, now);
-        windows
-            .get(key)
-            .is_some_and(|window| window.failures >= MAX_FAILURES)
+        match windows.get_mut(key) {
+            Some(window) if window.failures >= MAX_FAILURES => None,
+            Some(window) => {
+                window.failures = window.failures.saturating_add(1);
+                Some(Reservation {
+                    window_started_at: window.started_at,
+                })
+            }
+            None => {
+                Self::count_or_insert(&mut windows, key, now);
+                Some(Reservation {
+                    window_started_at: now,
+                })
+            }
+        }
     }
 
-    /// Counts one failed login for `key` at `now` (epoch seconds); a success is simply no call
-    /// here, and past `MAX_KEYS` entries the entry with the earliest window is evicted.
+    /// Returns a reservation's count once its attempt succeeded, only in its own live window, never below zero.
+    pub fn refund(&self, key: &ClientKey, reservation: Reservation) {
+        if let Some(window) = self.locked().get_mut(key)
+            && window.started_at == reservation.window_started_at
+        {
+            window.failures = window.failures.saturating_sub(1);
+        }
+    }
+
     pub fn record_failure(&self, key: &ClientKey, now: u64) {
         let mut windows = self.locked();
         Self::evict_expired(&mut windows, now);
-        if let Some(window) = windows.get_mut(key) {
-            window.failures = window.failures.saturating_add(1);
-        } else {
-            windows.insert(
-                *key,
-                Window {
-                    failures: 1,
-                    started_at: now,
-                },
-            );
-            if windows.len() > MAX_KEYS {
-                let oldest = windows
-                    .iter()
-                    .min_by_key(|(_, window)| window.started_at)
-                    .map(|(key, _)| *key);
-                if let Some(oldest) = oldest {
-                    windows.remove(&oldest);
-                }
+        match windows.get_mut(key) {
+            Some(window) => window.failures = window.failures.saturating_add(1),
+            None => Self::count_or_insert(&mut windows, key, now),
+        }
+    }
+
+    fn count_or_insert(windows: &mut HashMap<ClientKey, Window>, key: &ClientKey, now: u64) {
+        windows.insert(
+            *key,
+            Window {
+                failures: 1,
+                started_at: now,
+            },
+        );
+        if windows.len() > MAX_KEYS {
+            let oldest = windows
+                .iter()
+                .min_by_key(|(_, window)| window.started_at)
+                .map(|(key, _)| *key);
+            if let Some(oldest) = oldest {
+                windows.remove(&oldest);
             }
         }
     }
@@ -152,11 +180,10 @@ mod tests {
         let first = address(192, 0, 2, 7);
         let second = address(198, 51, 100, 8);
         for _ in 0..5 {
-            assert!(!limiter.check(&first, 1000));
-            limiter.record_failure(&first, 1000);
+            assert!(limiter.reserve(&first, 1000).is_some());
         }
-        assert!(limiter.check(&first, 1000));
-        assert!(!limiter.check(&second, 1000));
+        assert!(limiter.reserve(&first, 1000).is_none());
+        assert!(limiter.reserve(&second, 1000).is_some());
     }
 
     #[test]
@@ -165,12 +192,11 @@ mod tests {
         let key = address(192, 0, 2, 9);
         for attempt in 1..=5 {
             assert!(
-                !limiter.check(&key, 500),
+                limiter.reserve(&key, 500).is_some(),
                 "attempt {attempt} is inside the allowance"
             );
-            limiter.record_failure(&key, 500);
         }
-        assert!(limiter.check(&key, 500));
+        assert!(limiter.reserve(&key, 500).is_none());
     }
 
     #[test]
@@ -178,12 +204,46 @@ mod tests {
         let limiter = RateLimiter::new();
         let key = address(192, 0, 2, 11);
         for _ in 0..3 {
-            limiter.record_failure(&key, 2000);
+            limiter.reserve(&key, 2000).expect("reserved");
         }
-        assert!(!limiter.check(&key, 2010));
-        limiter.record_failure(&key, 2020);
-        limiter.record_failure(&key, 2030);
-        assert!(limiter.check(&key, 2040));
+        let success = limiter.reserve(&key, 2010).expect("reserved");
+        limiter.refund(&key, success);
+        limiter.reserve(&key, 2020).expect("reserved");
+        limiter.reserve(&key, 2030).expect("reserved");
+        assert!(limiter.reserve(&key, 2040).is_none());
+    }
+
+    #[test]
+    fn a_refunded_attempt_leaves_its_slot_for_the_next_failure() {
+        let limiter = RateLimiter::new();
+        let key = address(192, 0, 2, 22);
+        for _ in 0..4 {
+            assert!(limiter.reserve(&key, 0).is_some());
+        }
+        let success = limiter.reserve(&key, 0).expect("counted");
+        limiter.refund(&key, success);
+        assert!(limiter.reserve(&key, 10).is_some());
+        assert!(
+            limiter.reserve(&key, 10).is_none(),
+            "the maximum counts five unrefunded attempts"
+        );
+    }
+
+    #[test]
+    fn a_refund_never_touches_a_later_window() {
+        let limiter = RateLimiter::new();
+        let key = address(192, 0, 2, 21);
+        let early = limiter.reserve(&key, 0).expect("first attempt counted");
+        assert_eq!(early.window_started_at, 0);
+        for _ in 0..5 {
+            limiter.reserve(&key, 60).expect("new window attempt");
+        }
+        assert!(limiter.reserve(&key, 60).is_none());
+        limiter.refund(&key, early);
+        assert!(
+            limiter.reserve(&key, 119).is_none(),
+            "a refund from an expired window must not reopen a full window"
+        );
     }
 
     #[test]
@@ -191,24 +251,23 @@ mod tests {
         let limiter = RateLimiter::new();
         let key = address(192, 0, 2, 12);
         for _ in 0..5 {
-            limiter.record_failure(&key, 0);
+            assert!(limiter.reserve(&key, 0).is_some());
         }
-        assert!(limiter.check(&key, 0));
-        assert!(limiter.check(&key, 59));
-        assert!(!limiter.check(&key, 60));
-        for _ in 0..5 {
-            limiter.record_failure(&key, 119);
+        assert!(limiter.reserve(&key, 0).is_none());
+        assert!(limiter.reserve(&key, 59).is_none());
+        assert!(limiter.reserve(&key, 60).is_some());
+        for _ in 1..5 {
+            assert!(limiter.reserve(&key, 60).is_some());
         }
-        assert!(limiter.check(&key, 119));
-        assert!(limiter.check(&key, 178));
-        assert!(!limiter.check(&key, 179));
+        assert!(limiter.reserve(&key, 119).is_none());
+        assert!(limiter.reserve(&key, 180).is_some());
         let late = address(198, 51, 100, 13);
         for _ in 0..4 {
-            limiter.record_failure(&late, 0);
+            assert!(limiter.reserve(&late, 0).is_some());
         }
-        limiter.record_failure(&late, 30);
-        assert!(limiter.check(&late, 59));
-        assert!(!limiter.check(&late, 60));
+        assert!(limiter.reserve(&late, 30).is_some());
+        assert!(limiter.reserve(&late, 59).is_none());
+        assert!(limiter.reserve(&late, 60).is_some());
     }
 
     #[test]
@@ -217,9 +276,9 @@ mod tests {
         assert_eq!(client_key(&["", "  "], PROXY_DEPTH), ClientKey::Shared);
         let limiter = RateLimiter::new();
         for _ in 0..5 {
-            limiter.record_failure(&ClientKey::Shared, 0);
+            limiter.reserve(&ClientKey::Shared, 0).expect("reserved");
         }
-        assert!(limiter.check(&client_key(&[], PROXY_DEPTH), 0));
+        assert!(limiter.reserve(&client_key(&[], PROXY_DEPTH), 0).is_none());
     }
 
     #[test]
@@ -307,7 +366,7 @@ mod tests {
             let flood = 0x0a00_0001_u32 + u32::try_from(offset).unwrap();
             limiter.record_failure(&ClientKey::Address(Ipv4Addr::from(flood).into()), 10);
         }
-        assert!(limiter.check(&victim, 30));
+        assert!(limiter.reserve(&victim, 30).is_none());
     }
 
     #[test]
@@ -321,7 +380,7 @@ mod tests {
             let flood = 0x0a00_0001_u32 + u32::try_from(offset).unwrap();
             limiter.record_failure(&ClientKey::Address(Ipv4Addr::from(flood).into()), 10);
         }
-        assert!(!limiter.check(&victim, 30));
+        assert!(limiter.reserve(&victim, 30).is_some());
     }
 
     #[test]

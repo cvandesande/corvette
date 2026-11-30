@@ -94,7 +94,7 @@ async fn login(request: &Request, context: &ConnectionContext) -> Response {
     let now = clock_secs(context);
     let forwarded: Vec<&str> = request.x_forwarded_for.iter().map(String::as_str).collect();
     let client = rate_limit::client_key(&forwarded, context.proxy_depth);
-    if context.login_limiter.check(&client, now) {
+    let Some(reservation) = context.login_limiter.reserve(&client, now) else {
         let mut response = error_response(
             "429 Too Many Requests",
             "too_many_requests",
@@ -104,7 +104,7 @@ async fn login(request: &Request, context: &ConnectionContext) -> Response {
             .extra
             .push((Cow::Borrowed("Retry-After"), RETRY_AFTER_SECONDS.to_owned()));
         return response;
-    }
+    };
     let Some(store) = context.identity.store() else {
         return internal_error();
     };
@@ -113,14 +113,12 @@ async fn login(request: &Request, context: &ConnectionContext) -> Response {
     };
     let Some(user) = users.into_iter().find(|user| user.name == username) else {
         hash::verify(UNKNOWN_USER_PHC, password).await;
-        context.login_limiter.record_failure(&client, now);
         return unauthorized();
     };
     let Ok(outcome) = store.verify_and_upgrade(&user.name, password).await else {
         return internal_error();
     };
     if !matches!(outcome, hash::Verification::Matched(_)) {
-        context.login_limiter.record_failure(&client, now);
         return unauthorized();
     }
     // Re-read: verification may have rewritten the stored hash; the cookie binds the survivor.
@@ -143,6 +141,7 @@ async fn login(request: &Request, context: &ConnectionContext) -> Response {
     let Some(key) = context.identity.keys().first() else {
         return internal_error();
     };
+    context.login_limiter.refund(&client, reservation);
     let token = session::issue(&issuer, key, now);
     let mut response = user_and_role(&user.name, &user.role);
     response.extra.push((
