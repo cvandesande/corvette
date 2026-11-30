@@ -1,7 +1,7 @@
 //! The relay of the detection routes to the detection service's Unix socket, so the
 //! API server stays the single public door and the service's own answer never appears.
 
-use crate::config::ConfigSource;
+use crate::config::{CameraAccess, ConfigSource};
 use crate::{
     API_PREFIX, Request, Response, activity, bad_request, camera_not_found, config_unavailable,
     error_response, find_header_end, log_event, utf8,
@@ -155,7 +155,10 @@ pub(crate) async fn objects(
         Ok(camera) => camera,
         Err(reason) => return bad_request(&reason),
     };
-    match config.camera_for_role(&request.remote_role, &camera).await {
+    match config
+        .camera_for_role(request.camera_access(), &camera)
+        .await
+    {
         Ok(Some(_)) => {}
         Ok(None) => return camera_not_found(),
         Err(err) => return config_unavailable(&err),
@@ -204,8 +207,12 @@ fn service_camera_entries(body: &[u8]) -> Option<HashMap<String, Value>> {
     Some(entries)
 }
 
-pub(crate) async fn status(config: &ConfigSource, role: &str, relay: &Relay) -> Response {
-    let entries = match config.camera_entries_for_role(role).await {
+pub(crate) async fn status(
+    config: &ConfigSource,
+    access: CameraAccess<'_>,
+    relay: &Relay,
+) -> Response {
+    let entries = match config.camera_entries_for_role(access).await {
         Ok(entries) => entries,
         Err(err) => return config_unavailable(&err),
     };

@@ -188,7 +188,7 @@ pub(crate) async fn validated_bounds(
         return Err(no_footage());
     }
     let allowed = config
-        .allowed_camera_names(&request.remote_role)
+        .allowed_camera_names(request.camera_access())
         .await
         .map_err(|err| config_unavailable(&err))?;
     if !allowed.contains(&camera) {

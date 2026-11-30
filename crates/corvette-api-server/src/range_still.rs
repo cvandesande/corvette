@@ -259,7 +259,7 @@ pub(crate) async fn handle(
     if to_millis(start) > to_millis(end) || end - start > MAX_RANGE_SECONDS {
         return no_footage();
     }
-    let allowed = match config.allowed_camera_names(&request.remote_role).await {
+    let allowed = match config.allowed_camera_names(request.camera_access()).await {
         Ok(allowed) => allowed,
         Err(err) => return config_unavailable(&err),
     };

@@ -384,3 +384,400 @@ async fn a_peer_that_closes_before_the_header_block_ends_gets_no_response() {
     );
     server.finish();
 }
+
+use corvette_api::{CameraEntry, CameraList, FrigateConfig};
+use corvette_api_server::auth::identity::{IdentityMode, IdentityState};
+use corvette_api_server::auth::session::{self, SigningKey};
+use corvette_api_server::auth::store::{AUTH_DIR_ENV, Store, User};
+use std::collections::BTreeMap;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn gate_users() -> Vec<User> {
+    let base = [
+        ("boss", "admin", 0),
+        ("view", "viewer", 0),
+        ("alice", "gate", 0),
+        ("ghosty", "phantom", 0),
+        ("old", "gate", 3),
+    ];
+    base.into_iter()
+        .map(|(name, role, generation)| User {
+            name: name.to_owned(),
+            password: format!("argon2id-placeholder-{name}"),
+            role: role.to_owned(),
+            session_generation: generation,
+        })
+        .collect()
+}
+
+fn gate_config() -> std::sync::Arc<ConfigSource> {
+    let entries = ["back", "front"].iter().map(|name| CameraEntry {
+        name: (*name).to_owned(),
+        display_name: (*name).to_owned(),
+        order: 0,
+        detect_width: 640,
+        detect_height: 480,
+        enabled: true,
+    });
+    let roles = BTreeMap::from([("admin".to_owned(), Vec::new())]);
+    std::sync::Arc::new(ConfigSource::with_config(
+        FrigateConfig::from_camera_entries(entries, roles),
+        "127.0.0.1:1".to_owned(),
+    ))
+}
+
+struct GateServer {
+    socket: PathBuf,
+    dir: PathBuf,
+    key: SigningKey,
+    handle: JoinHandle<()>,
+}
+
+impl GateServer {
+    fn start(mode: IdentityMode) -> Self {
+        let dir = unique_dir();
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store_dir = dir.join("auth");
+        std::fs::create_dir_all(&store_dir).expect("auth dir");
+        let store = Store::open(&store_dir).expect("store opens");
+        for user in gate_users() {
+            store.create(&user).expect("seed user");
+        }
+        store
+            .set_role("gate", &["front".to_owned()])
+            .expect("seed store role");
+        store
+            .set_role("viewer", &["front".to_owned()])
+            .expect("fixed role may sit in the table");
+        let key = SigningKey::load_or_create(&store_dir).expect("signing key");
+        let server = ApiServer::bind(
+            &dir.join("api.sock"),
+            CONNECTION_TIMEOUT,
+            gate_config(),
+            &dir.join("absent.db"),
+        )
+        .expect("bind")
+        .with_identity(IdentityState::open(mode, Some(&store_dir)).expect("identity opens"));
+        let socket = server.socket_path().to_path_buf();
+        let handle = tokio::spawn(server.serve_until(std::future::pending::<()>()));
+        Self {
+            socket,
+            dir,
+            key,
+            handle,
+        }
+    }
+
+    fn token_for(&self, user: &User, age_secs: u64) -> String {
+        session::issue(user, &self.key, unix_now().saturating_sub(age_secs))
+    }
+
+    fn finish(self) {
+        self.handle.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn gate_user(name: &str) -> User {
+    gate_users()
+        .into_iter()
+        .find(|user| user.name == name)
+        .expect("seeded user")
+}
+
+fn cookie_header(token: &str) -> String {
+    format!("Cookie: corvette_session={token}")
+}
+
+fn camera_names(raw: &[u8]) -> Vec<String> {
+    let (status, _, body) = http_parts(raw);
+    let list: CameraList =
+        serde_json::from_slice(&body).unwrap_or_else(|e| panic!("not a camera list {status}: {e}"));
+    list.cameras
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn unauthenticated_blocked_before_routing() {
+    let plain = start_server(CONNECTION_TIMEOUT);
+    let window = GateServer::start(IdentityMode::HeadersCookie);
+    let token_server = GateServer::start(IdentityMode::Cookie);
+    let mut paths = Route::ALL.map(Route::path).to_vec();
+    paths.push("/corvette/api/v1/unknown-path".to_owned());
+    // A forwarded identity is legitimate identity outside cookie mode; only the
+    // cookie mode must refuse it. An empty `Remote-User` is an absent identity.
+    let forged: &[&str] = &["Remote-User: boss", "Remote-Role: admin"];
+    let empty: &[&str] = &["Remote-User:"];
+    let none: &[&str] = &[];
+    let mut first: Option<Vec<u8>> = None;
+    let cases: [(&std::path::Path, &[&[&str]]); 3] = [
+        (plain.socket.as_path(), &[none, empty]),
+        (window.socket.as_path(), &[none, empty]),
+        (token_server.socket.as_path(), &[none, empty, forged]),
+    ];
+    for path in &paths {
+        for (socket, header_cases) in cases {
+            for headers in header_cases {
+                let raw = exchange(socket, &get(path, headers)).await;
+                assert_error_shape(&raw, "401", "unauthorized");
+                let (_, _, body) = http_parts(&raw);
+                match &first {
+                    None => first = Some(body),
+                    Some(wanted) => assert_eq!(&body, wanted, "{path} via {socket:?} differs"),
+                }
+            }
+        }
+    }
+    plain.finish();
+    window.finish();
+    token_server.finish();
+}
+
+#[tokio::test]
+async fn missing_store_volume_refuses_startup() {
+    let missing = unique_dir();
+    let plain = start_server(CONNECTION_TIMEOUT);
+    for mode in [IdentityMode::HeadersCookie, IdentityMode::Cookie] {
+        let refused = IdentityState::open(mode, Some(&missing)).expect_err("missing store");
+        assert!(
+            refused.contains(&missing.display().to_string()),
+            "{mode}: {refused}"
+        );
+        let unnamed = IdentityState::open(mode, None).expect_err("unconfigured store folder");
+        assert!(unnamed.contains(AUTH_DIR_ENV), "{mode}: {unnamed}");
+    }
+    let not_a_directory = unique_dir();
+    std::fs::write(&not_a_directory, b"x").expect("plain file");
+    let refused = IdentityState::open(IdentityMode::Cookie, Some(&not_a_directory))
+        .expect_err("a file is not a store folder");
+    assert!(
+        refused.contains(&not_a_directory.display().to_string()),
+        "{refused}"
+    );
+    std::fs::remove_file(&not_a_directory).expect("remove file");
+    let locked = unique_dir();
+    std::fs::create_dir_all(&locked).expect("create locked dir");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500))
+        .expect("lock the folder");
+    let unwritable = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(locked.join("probe"))
+        .is_err();
+    if unwritable {
+        let refused = IdentityState::open(IdentityMode::Cookie, Some(&locked))
+            .expect_err("unwritable store folder");
+        assert!(refused.contains(&locked.display().to_string()), "{refused}");
+    } else {
+        eprintln!("running as root: an owned folder cannot be made unwritable here");
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+        .expect("unlock for cleanup");
+    std::fs::remove_dir_all(&locked).expect("cleanup locked");
+    IdentityState::open(IdentityMode::Headers, None).expect("headers mode opens nothing");
+    IdentityState::open(IdentityMode::Headers, Some(&missing))
+        .expect("headers mode never looks at the store folder");
+    let response = exchange(&plain.socket, &get("/corvette/api/v1/cameras", &[])).await;
+    assert_error_shape(&response, "401", "unauthorized");
+    plain.finish();
+}
+
+#[tokio::test]
+async fn auth_routes_inert_in_headers_mode() {
+    let server = start_server(CONNECTION_TIMEOUT);
+    let unknown = exchange(
+        &server.socket,
+        &get("/corvette/api/v1/unknown-path", &["Remote-User: alice"]),
+    )
+    .await;
+    assert_error_shape(&unknown, "404", "not_found");
+    for auth_path in [
+        "/corvette/api/v1/auth/setup",
+        "/corvette/api/v1/auth/login",
+        "/corvette/api/v1/auth/session",
+    ] {
+        let inert = exchange(&server.socket, &get(auth_path, &["Remote-User: alice"])).await;
+        assert_error_shape(&inert, "404", "not_found");
+        let (_, _, body) = http_parts(&inert);
+        let (_, _, wanted) = http_parts(&unknown);
+        assert_eq!(body, wanted, "{auth_path} answers like an unknown path");
+        let anonymous = exchange(&server.socket, &get(auth_path, &[])).await;
+        assert_error_shape(&anonymous, "401", "unauthorized");
+    }
+    assert!(
+        !server.dir.join("users.toml").exists(),
+        "headers mode never opens the store"
+    );
+    server.finish();
+}
+
+#[tokio::test]
+async fn both_identity_sources_active() {
+    let window = GateServer::start(IdentityMode::HeadersCookie);
+    let cookie = cookie_header(&window.token_for(&gate_user("alice"), 0));
+    let both = exchange(
+        &window.socket,
+        &get(
+            "/corvette/api/v1/cameras",
+            &["Remote-User: bob", "Remote-Role: admin", &cookie],
+        ),
+    )
+    .await;
+    assert_eq!(
+        camera_names(&both),
+        ["back", "front"],
+        "a forwarded identity wins"
+    );
+    let alone = exchange(&window.socket, &get("/corvette/api/v1/cameras", &[&cookie])).await;
+    assert_eq!(
+        camera_names(&alone),
+        ["front"],
+        "a store role sees its listed cameras"
+    );
+    let bearer = exchange(
+        &window.socket,
+        &get(
+            "/corvette/api/v1/cameras",
+            &[&format!(
+                "Authorization: Bearer {}",
+                window.token_for(&gate_user("alice"), 0)
+            )],
+        ),
+    )
+    .await;
+    assert_eq!(
+        camera_names(&bearer),
+        ["front"],
+        "the token is accepted as a bearer value"
+    );
+    let empty_header = exchange(
+        &window.socket,
+        &get("/corvette/api/v1/cameras", &["Remote-User:", &cookie]),
+    )
+    .await;
+    assert_eq!(
+        camera_names(&empty_header),
+        ["front"],
+        "an empty forwarded identity is treated as absent and the token decides"
+    );
+    let token_mode = GateServer::start(IdentityMode::Cookie);
+    let token_mode_cookie = cookie_header(&token_mode.token_for(&gate_user("alice"), 0));
+    let forged_both = exchange(
+        &token_mode.socket,
+        &get(
+            "/corvette/api/v1/cameras",
+            &["Remote-User: bob", "Remote-Role: admin", &token_mode_cookie],
+        ),
+    )
+    .await;
+    assert_eq!(
+        camera_names(&forged_both),
+        ["front"],
+        "the cookie mode ignores forwarded identity headers"
+    );
+    window.finish();
+    token_mode.finish();
+}
+
+#[tokio::test]
+async fn cookie_role_feeds_allowed_cameras() {
+    let server = GateServer::start(IdentityMode::Cookie);
+    for (name, expected) in [
+        ("alice", vec!["front".to_owned()]),
+        ("view", vec!["back".to_owned(), "front".to_owned()]),
+        ("boss", vec!["back".to_owned(), "front".to_owned()]),
+        ("ghosty", vec![]),
+    ] {
+        let token = server.token_for(&gate_user(name), 0);
+        let raw = exchange(
+            &server.socket,
+            &get("/corvette/api/v1/cameras", &[&cookie_header(&token)]),
+        )
+        .await;
+        assert_eq!(camera_names(&raw), expected, "cameras for user {name}");
+    }
+    server.finish();
+}
+
+#[tokio::test]
+async fn expired_and_tampered_cookie_refused_in_gate() {
+    let server = GateServer::start(IdentityMode::Cookie);
+    let alice = gate_user("alice");
+    let working = server.token_for(&alice, 0);
+    let ok = exchange(
+        &server.socket,
+        &get("/corvette/api/v1/cameras", &[&cookie_header(&working)]),
+    )
+    .await;
+    assert_eq!(camera_names(&ok), ["front"], "the working cookie signs in");
+    let mut tampered: Vec<char> = working.chars().collect();
+    let last = tampered.len() - 1;
+    tampered[last] = if tampered[last] == 'a' { 'b' } else { 'a' };
+    let mut rotated = alice.clone();
+    rotated.password.push('x');
+    let stale = gate_user("old");
+    let mut stale_token_user = stale.clone();
+    stale_token_user.session_generation -= 1;
+    let refused = vec![
+        server.token_for(&alice, 400 * 86_400),
+        tampered.into_iter().collect(),
+        session::issue(&rotated, &server.key, unix_now()),
+        session::issue(&stale_token_user, &server.key, unix_now()),
+        "not.a.real.token".to_owned(),
+    ];
+    for token in refused {
+        let raw = exchange(
+            &server.socket,
+            &get("/corvette/api/v1/cameras", &[&cookie_header(&token)]),
+        )
+        .await;
+        assert_error_shape(&raw, "401", "unauthorized");
+    }
+    server.finish();
+}
+
+#[tokio::test]
+async fn reissued_token_attached_to_response() {
+    let server = GateServer::start(IdentityMode::Cookie);
+    let alice = gate_user("alice");
+    let aged = server.token_for(&alice, 2 * 86_400);
+    let raw = exchange(
+        &server.socket,
+        &get("/corvette/api/v1/cameras", &[&cookie_header(&aged)]),
+    )
+    .await;
+    let (status, headers, _) = http_parts(&raw);
+    assert!(status.ends_with("200 OK"), "{status}");
+    let set_cookie = headers
+        .get("set-cookie")
+        .expect("an aged token comes back re-issued")
+        .clone();
+    assert!(
+        set_cookie.starts_with("corvette_session=")
+            && set_cookie.ends_with("; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000"),
+        "{set_cookie}"
+    );
+    let issued =
+        set_cookie["corvette_session=".len()..set_cookie.find(';').expect("attributes")].to_owned();
+    assert_ne!(issued, aged, "the re-issued token is a new token");
+    let fresh = server.token_for(&alice, 0);
+    let raw = exchange(
+        &server.socket,
+        &get("/corvette/api/v1/cameras", &[&cookie_header(&fresh)]),
+    )
+    .await;
+    let (_, headers, _) = http_parts(&raw);
+    assert!(
+        !headers.contains_key("set-cookie"),
+        "a token younger than the refresh age is answered without a cookie"
+    );
+    server.finish();
+}

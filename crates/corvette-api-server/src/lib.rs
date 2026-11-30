@@ -60,6 +60,7 @@ pub(crate) fn log_event(unit: &str, event: &str, detail: impl std::fmt::Display)
     eprintln!("corvette-api-server unit=\"{unit}\" event={event} detail=\"{detail}\"");
 }
 
+#[derive(Clone)]
 struct Request {
     method: String,
     path: String,
@@ -71,6 +72,19 @@ struct Request {
     range: Option<String>,
     remote_user: Option<String>,
     remote_role: String,
+    authorization: Option<String>,
+    cookie: Option<String>,
+    // The store-fed role→camera table this request's identity was verified against.
+    roles_override: Option<Arc<std::collections::BTreeMap<String, Vec<String>>>>,
+}
+
+impl Request {
+    fn camera_access(&self) -> config::CameraAccess<'_> {
+        config::CameraAccess {
+            role: &self.remote_role,
+            grants: self.roles_override.as_deref(),
+        }
+    }
 }
 
 struct Response {
@@ -127,6 +141,7 @@ struct ConnectionContext {
     clock: Clock,
     status_state: Arc<StatusState>,
     range_stills: Arc<range_still::RangeStills>,
+    identity: Arc<auth::identity::IdentityState>,
 }
 
 pub struct ApiServer {
@@ -142,6 +157,7 @@ pub struct ApiServer {
     status_state: Arc<StatusState>,
     detection: detection::Relay,
     ffmpeg_program: PathBuf,
+    identity: Arc<auth::identity::IdentityState>,
 }
 
 impl std::fmt::Debug for ApiServer {
@@ -190,6 +206,7 @@ impl ApiServer {
             status_state: Arc::new(StatusState::default()),
             detection: detection::Relay::default(),
             ffmpeg_program: PathBuf::from(range_still::DEFAULT_PROGRAM),
+            identity: Arc::new(auth::identity::IdentityState::headers()),
         })
     }
 
@@ -242,6 +259,12 @@ impl ApiServer {
     }
 
     #[must_use]
+    pub fn with_identity(mut self, identity: auth::identity::IdentityState) -> Self {
+        self.identity = Arc::new(identity);
+        self
+    }
+
+    #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
@@ -261,6 +284,7 @@ impl ApiServer {
             status_state,
             detection,
             ffmpeg_program,
+            identity,
         } = self;
         let context = ConnectionContext {
             timeout: connection_timeout,
@@ -273,6 +297,7 @@ impl ApiServer {
             clock,
             status_state,
             range_stills: Arc::new(range_still::RangeStills::new(&ffmpeg_program)),
+            identity,
         };
         tokio::pin!(shutdown);
         loop {
@@ -530,6 +555,8 @@ fn parse_request(block: &[u8]) -> Result<Request, String> {
     let mut if_match: Option<String> = None;
     let mut content_type: Option<String> = None;
     let mut range: Option<String> = None;
+    let mut authorization: Option<String> = None;
+    let mut cookie: Option<String> = None;
 
     for line in lines {
         // A leading space or tab is an obs-fold continuation; never accepted.
@@ -562,6 +589,12 @@ fn parse_request(block: &[u8]) -> Result<Request, String> {
             b"if-match" => capture_once(&mut if_match, value, "If-Match")?,
             b"content-type" => capture_once(&mut content_type, value, "Content-Type")?,
             b"range" => capture_once(&mut range, value, "Range")?,
+            b"authorization" if authorization.is_none() => {
+                authorization = utf8(value).map(str::to_owned);
+            }
+            b"cookie" if cookie.is_none() => {
+                cookie = utf8(value).map(str::to_owned);
+            }
             b"remote-user" => {
                 user_count += 1;
                 if remote_user.is_none() {
@@ -599,6 +632,9 @@ fn parse_request(block: &[u8]) -> Result<Request, String> {
         range,
         remote_user,
         remote_role: remote_role.unwrap_or_default(),
+        authorization,
+        cookie,
+        roles_override: None,
     })
 }
 
@@ -703,7 +739,87 @@ impl Route {
     }
 }
 
+enum Resolved {
+    Headered(String),
+    Tokened {
+        user: String,
+        role: String,
+        reissued: Option<String>,
+        grants: Arc<std::collections::BTreeMap<String, Vec<String>>>,
+    },
+    Anonymous,
+}
+
 async fn route(request: &Request, context: &ConnectionContext) -> Response {
+    match resolve_identity(request, context) {
+        Resolved::Anonymous => unauthorized(),
+        Resolved::Headered(user) => dispatch(request, &user, context).await,
+        Resolved::Tokened {
+            user,
+            role,
+            reissued,
+            grants,
+        } => {
+            let mut request = request.clone();
+            request.remote_role = role;
+            request.roles_override = Some(grants);
+            let mut response = dispatch(&request, &user, context).await;
+            if let Some(token) = reissued {
+                response.extra.push((
+                    Cow::Borrowed("Set-Cookie"),
+                    auth::identity::session_cookie_text(&token, false),
+                ));
+            }
+            response
+        }
+    }
+}
+
+/// Headers mode trusts the forwarded identity alone. In the parallel window a valid
+/// forwarded identity wins and otherwise the store-backed token is checked; in
+/// cookie mode the forwarded headers are ignored and only the token counts.
+fn resolve_identity(request: &Request, context: &ConnectionContext) -> Resolved {
+    let mode = context.identity.mode();
+    if mode == auth::identity::IdentityMode::Headers {
+        return auth::identity::header_identity(request)
+            .map_or(Resolved::Anonymous, Resolved::Headered);
+    }
+    if mode == auth::identity::IdentityMode::HeadersCookie
+        && let Some(user) = auth::identity::header_identity(request)
+    {
+        return Resolved::Headered(user);
+    }
+    resolve_token(request, context)
+}
+
+fn resolve_token(request: &Request, context: &ConnectionContext) -> Resolved {
+    let Some(token) = auth::identity::session_token(request) else {
+        return Resolved::Anonymous;
+    };
+    let Ok(users) = context.identity.users() else {
+        return Resolved::Anonymous;
+    };
+    let Ok(grants) = context.identity.camera_grants() else {
+        return Resolved::Anonymous;
+    };
+    let now = Duration::from_secs_f64((context.clock)().max(0.0)).as_secs();
+    match auth::session::verify(&token, &users, context.identity.keys(), now) {
+        auth::session::Verdict::Valid { user, reissued } => {
+            let Some(found) = users.iter().find(|candidate| candidate.name == user) else {
+                return Resolved::Anonymous;
+            };
+            Resolved::Tokened {
+                user,
+                role: found.role.clone(),
+                reissued,
+                grants,
+            }
+        }
+        _ => Resolved::Anonymous,
+    }
+}
+
+async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) -> Response {
     let ConnectionContext {
         detection,
         config,
@@ -716,13 +832,6 @@ async fn route(request: &Request, context: &ConnectionContext) -> Response {
         range_stills,
         ..
     } = context;
-    let Some(user) = request
-        .remote_user
-        .as_deref()
-        .filter(|user| !user.is_empty())
-    else {
-        return unauthorized();
-    };
     if detection_config::serves(&request.path) {
         return detection_config::forward(request, user, detection).await;
     }
@@ -771,14 +880,16 @@ async fn route(request: &Request, context: &ConnectionContext) -> Response {
                 config,
                 status_state,
                 index_path,
-                &request.remote_role,
+                request.camera_access(),
                 clock,
             )
             .await
         }
-        Route::Cameras => cameras(config, &request.remote_role, detection).await,
+        Route::Cameras => cameras(config, request.camera_access(), detection).await,
         Route::ClipLink => clip_link(request, config, db_path, clock).await,
-        Route::DetectionStatus => detection::status(config, &request.remote_role, detection).await,
+        Route::DetectionStatus => {
+            detection::status(config, request.camera_access(), detection).await
+        }
         Route::Events => events_list(request, config, index_path, clock).await,
         Route::Health => health(config, db_path).await,
         Route::Previews => previews::list(request, config, db_path).await,
@@ -786,9 +897,13 @@ async fn route(request: &Request, context: &ConnectionContext) -> Response {
     }
 }
 
-async fn cameras(config: &ConfigSource, role: &str, detection: &detection::Relay) -> Response {
+async fn cameras(
+    config: &ConfigSource,
+    access: config::CameraAccess<'_>,
+    detection: &detection::Relay,
+) -> Response {
     match config
-        .camera_list_json(role, camera_enabled::camera_flags(detection).await)
+        .camera_list_json(access, camera_enabled::camera_flags(detection).await)
         .await
     {
         Ok(body) => Response::json("200 OK", body),
@@ -800,10 +915,10 @@ async fn camera_status(
     config: &ConfigSource,
     status_state: &StatusState,
     index_path: &Path,
-    role: &str,
+    access: config::CameraAccess<'_>,
     clock: &Clock,
 ) -> Response {
-    let entries = match config.camera_entries_for_role(role).await {
+    let entries = match config.camera_entries_for_role(access).await {
         Ok(entries) => entries,
         Err(err) => return config_unavailable(&err),
     };
@@ -844,7 +959,7 @@ async fn recordings(request: &Request, config: &ConfigSource, index_path: &Path)
         Ok(query) => query,
         Err(reason) => return bad_request(&reason),
     };
-    let allowed = match config.allowed_camera_names(&request.remote_role).await {
+    let allowed = match config.allowed_camera_names(request.camera_access()).await {
         Ok(cameras) => cameras,
         Err(err) => return config_unavailable(&err),
     };
@@ -899,7 +1014,7 @@ async fn events_list(
         Ok(query) => query,
         Err(reason) => return bad_request(&reason),
     };
-    let mut cameras = match config.allowed_camera_names(&request.remote_role).await {
+    let mut cameras = match config.allowed_camera_names(request.camera_access()).await {
         Ok(cameras) => cameras,
         Err(err) => return config_unavailable(&err),
     };
@@ -936,7 +1051,7 @@ async fn event_detail(
     let Ok(id) = segment.parse::<i64>() else {
         return review_not_found();
     };
-    let cameras = match config.allowed_camera_names(&request.remote_role).await {
+    let cameras = match config.allowed_camera_names(request.camera_access()).await {
         Ok(cameras) => cameras,
         Err(err) => return config_unavailable(&err),
     };
@@ -970,7 +1085,10 @@ async fn still_picture(
         Ok(height) => height,
         Err(reason) => return bad_request(&reason),
     };
-    let entry = match config.camera_for_role(&request.remote_role, &camera).await {
+    let entry = match config
+        .camera_for_role(request.camera_access(), &camera)
+        .await
+    {
         Ok(Some(entry)) => entry,
         Ok(None) => return camera_not_found(),
         Err(err) => return config_unavailable(&err),
@@ -1005,7 +1123,7 @@ async fn activity(
         Ok(query) => query,
         Err(reason) => return bad_request(&reason),
     };
-    let mut cameras = match config.allowed_camera_names(&request.remote_role).await {
+    let mut cameras = match config.allowed_camera_names(request.camera_access()).await {
         Ok(cameras) => cameras,
         Err(err) => return config_unavailable(&err),
     };
@@ -1075,7 +1193,7 @@ async fn clip_link(
         Ok(query) => query,
         Err(reason) => return bad_request(&reason),
     };
-    let allowed = match config.allowed_camera_names(&request.remote_role).await {
+    let allowed = match config.allowed_camera_names(request.camera_access()).await {
         Ok(cameras) => cameras,
         Err(err) => return config_unavailable(&err),
     };

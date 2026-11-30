@@ -94,6 +94,22 @@ impl FrigateConfig {
             .collect()
     }
 
+    /// The cameras `role` may see, ordered as [`Self::camera_entries_for_role_including_off`], with grants read from `roles` instead of the configuration's own `auth.roles`.
+    #[must_use]
+    pub fn camera_entries_for_role_with_grants(
+        self,
+        role: &str,
+        roles: &BTreeMap<String, Vec<String>>,
+    ) -> Vec<CameraEntry> {
+        let entries = Self::camera_entries_in_dashboard_order(self.cameras);
+        let names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+        let allowed = allowed_cameras(role, roles, &names);
+        entries
+            .into_iter()
+            .filter(|entry| allowed.contains(&entry.name.as_str()))
+            .collect()
+    }
+
     fn camera_entries_in_dashboard_order(
         cameras: BTreeMap<String, FrigateCamera>,
     ) -> Vec<CameraEntry> {
@@ -595,6 +611,24 @@ mod tests {
     #[test]
     fn camera_entries_for_role_grants_nothing_to_a_role_absent_from_roles() {
         assert!(role_entries(ROLE_CAMERA_CONFIG, "auditor").is_empty());
+    }
+
+    #[test]
+    fn role_grants_from_a_plain_table_replace_the_configs_own_roles() {
+        let config = serde_json::from_str::<FrigateConfig>(ROLE_CAMERA_CONFIG)
+            .expect("Frigate config should deserialize");
+        let grants = BTreeMap::from([("auditor".to_owned(), vec!["side_door".to_owned()])]);
+        let granted = config
+            .clone()
+            .camera_entries_for_role_with_grants("auditor", &grants);
+        let with_grants: Vec<&str> = granted.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(with_grants, ["side_door"]);
+        assert!(
+            config
+                .camera_entries_for_role_including_off("auditor")
+                .is_empty(),
+            "the absent role still sees nothing through its own table",
+        );
     }
 
     #[test]

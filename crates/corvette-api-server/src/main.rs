@@ -4,6 +4,8 @@
 use corvette_api_server::activity::{
     ACTIVITY_BACKING_ENV, ActivityBacking, DEFAULT_MEDIA_ROOT, MEDIA_ROOT_ENV,
 };
+use corvette_api_server::auth::identity::{IDENTITY_ENV, IdentityMode, IdentityState};
+use corvette_api_server::auth::store::AUTH_DIR_ENV;
 use corvette_api_server::config::{
     CONFIG_ADDR_ENV, ConfigSource, DEFAULT_CACHE_TTL, DEFAULT_CONFIG_ADDR,
 };
@@ -37,6 +39,24 @@ async fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             }
         };
+    let auth_identity = match std::env::var(IDENTITY_ENV) {
+        Err(_env_not_set) => IdentityMode::Headers,
+        Ok(value) => match IdentityMode::parse(&value) {
+            Ok(mode) => mode,
+            Err(reason) => {
+                eprintln!("corvette-api-server: {reason}");
+                return std::process::ExitCode::FAILURE;
+            }
+        },
+    };
+    let auth_dir = std::env::var(AUTH_DIR_ENV).ok();
+    let identity = match IdentityState::open(auth_identity, auth_dir.as_deref().map(Path::new)) {
+        Ok(identity) => identity,
+        Err(reason) => {
+            eprintln!("corvette-api-server: {reason}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let config = Arc::new(ConfigSource::new(config_addr, DEFAULT_CACHE_TTL));
     let server = match ApiServer::bind(
         Path::new(&socket_path),
@@ -48,7 +68,8 @@ async fn main() -> std::process::ExitCode {
             let server = server
                 .with_media_root(Path::new(&media_root))
                 .with_index_path(Path::new(&index_path))
-                .with_activity_backing(activity_backing);
+                .with_activity_backing(activity_backing)
+                .with_identity(identity);
             match std::env::var(DETECTION_SOCKET_ENV) {
                 Ok(path) => server.with_detection_socket(PathBuf::from(path)),
                 Err(_env_not_set) => server,

@@ -168,7 +168,7 @@ pub(crate) async fn list(request: &Request, config: &ConfigSource, db_path: &Pat
         Ok(query) => query,
         Err(reason) => return bad_request(&reason),
     };
-    let allowed = match config.allowed_camera_names(&request.remote_role).await {
+    let allowed = match config.allowed_camera_names(request.camera_access()).await {
         Ok(cameras) => cameras,
         Err(err) => return config_unavailable(&err),
     };
@@ -208,7 +208,7 @@ pub(crate) async fn bytes(
         Ok(camera) => camera,
         Err(reason) => return bad_request(&reason),
     };
-    let allowed = match config.allowed_camera_names(&request.remote_role).await {
+    let allowed = match config.allowed_camera_names(request.camera_access()).await {
         Ok(cameras) => cameras,
         Err(err) => return config_unavailable(&err),
     };

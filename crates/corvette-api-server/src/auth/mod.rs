@@ -4,5 +4,9 @@
 //! password hashes; the hashing and store primitives here are the only writers.
 
 pub mod hash;
+pub mod identity;
+pub mod import;
+pub mod rate_limit;
+pub mod routes;
 pub mod session;
 pub mod store;

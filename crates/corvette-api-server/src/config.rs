@@ -4,6 +4,7 @@
 use crate::camera_enabled::StatusFlags;
 use crate::{find_header_end, log_event, split_at_byte, split_header_lines, trim_spaces, utf8};
 use corvette_api::{CameraEntry, FrigateConfig};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -17,6 +18,12 @@ pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(10);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub struct CameraAccess<'a> {
+    pub role: &'a str,
+    pub grants: Option<&'a BTreeMap<String, Vec<String>>>,
+}
 
 /// The same text serves the log line and the caller's error body.
 #[derive(Debug)]
@@ -74,13 +81,10 @@ impl ConfigSource {
     /// Cameras the status names take its answer; an unreadable status shows every camera off.
     pub(crate) async fn camera_list_json(
         &self,
-        role: &str,
+        access: CameraAccess<'_>,
         status: StatusFlags,
     ) -> Result<Vec<u8>, ConfigFetchError> {
-        let mut cameras = self
-            .config()
-            .await?
-            .camera_entries_for_role_including_off(role);
+        let mut cameras = self.role_entries(access).await?;
         match status {
             StatusFlags::NoSocket => {}
             StatusFlags::Unreadable => {
@@ -103,13 +107,12 @@ impl ConfigSource {
 
     pub(crate) async fn camera_for_role(
         &self,
-        role: &str,
+        access: CameraAccess<'_>,
         name: &str,
     ) -> Result<Option<CameraEntry>, ConfigFetchError> {
         Ok(self
-            .config()
+            .role_entries(access)
             .await?
-            .camera_entries_for_role_including_off(role)
             .into_iter()
             .find(|entry| entry.name == name))
     }
@@ -126,12 +129,11 @@ impl ConfigSource {
 
     pub(crate) async fn allowed_camera_names(
         &self,
-        role: &str,
+        access: CameraAccess<'_>,
     ) -> Result<Vec<String>, ConfigFetchError> {
         Ok(self
-            .config()
+            .role_entries(access)
             .await?
-            .camera_entries_for_role_including_off(role)
             .into_iter()
             .map(|entry| entry.name)
             .collect())
@@ -139,12 +141,20 @@ impl ConfigSource {
 
     pub(crate) async fn camera_entries_for_role(
         &self,
-        role: &str,
+        access: CameraAccess<'_>,
     ) -> Result<Vec<CameraEntry>, ConfigFetchError> {
-        Ok(self
-            .config()
-            .await?
-            .camera_entries_for_role_including_off(role))
+        self.role_entries(access).await
+    }
+
+    async fn role_entries(
+        &self,
+        access: CameraAccess<'_>,
+    ) -> Result<Vec<CameraEntry>, ConfigFetchError> {
+        let config = self.config().await?;
+        Ok(match access.grants {
+            Some(table) => config.camera_entries_for_role_with_grants(access.role, table),
+            None => config.camera_entries_for_role_including_off(access.role),
+        })
     }
 
     async fn config(&self) -> Result<FrigateConfig, ConfigFetchError> {

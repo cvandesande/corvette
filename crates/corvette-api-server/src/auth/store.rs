@@ -13,7 +13,8 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(test)]
 use std::sync::atomic::AtomicU32;
 
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
+use std::collections::BTreeMap;
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, value};
 
 use super::hash::{self, Scheme, Verification};
 
@@ -133,6 +134,57 @@ impl Store {
             append(users, &user);
             Ok(())
         })
+    }
+
+    /// The `auth.roles` table, role name to camera list; absent reads empty.
+    /// # Errors
+    /// `BadToml` when `auth.roles` or an entry of it has the wrong shape.
+    pub fn roles(&self) -> Result<BTreeMap<String, Vec<String>>, StoreError> {
+        let doc = self.load()?;
+        match doc.get("auth").and_then(|auth| auth.get("roles")) {
+            None | Some(Item::None) => Ok(BTreeMap::new()),
+            Some(Item::Table(table)) => table
+                .iter()
+                .map(|(name, entry)| {
+                    let listed = entry
+                        .as_array()
+                        .ok_or_else(|| self.bad_toml("auth.roles entry is not a camera list"))?;
+                    let cameras = listed
+                        .iter()
+                        .map(|camera| {
+                            camera.as_str().map(str::to_owned).ok_or_else(|| {
+                                self.bad_toml("auth.roles camera entry is not a string")
+                            })
+                        })
+                        .collect::<Result<Vec<String>, StoreError>>()?;
+                    Ok((name.to_owned(), cameras))
+                })
+                .collect(),
+            Some(_) => Err(self.bad_toml("auth.roles is not a table")),
+        }
+    }
+
+    /// Record `role`'s camera list; an empty list means every camera.
+    /// # Errors
+    /// Store read/save errors.
+    pub fn set_role(&self, role: &str, cameras: &[String]) -> Result<(), StoreError> {
+        let role = role.to_owned();
+        let _guard = lock_store();
+        let mut doc = self.load()?;
+        let Item::Table(auth) = doc.entry("auth").or_insert_with(toml_edit::table) else {
+            return Err(self.bad_toml("auth is not a table"));
+        };
+        let Item::Table(roles) = auth.entry("roles").or_insert_with(toml_edit::table) else {
+            return Err(self.bad_toml("auth.roles is not a table"));
+        };
+        let mut list = Array::new();
+        for camera in cameras {
+            list.push(camera.clone());
+        }
+        roles.insert(&role, Item::Value(list.into()));
+        auth.set_implicit(true);
+        save_atomic(&self.path(), &doc.to_string())?;
+        Ok(())
     }
 
     /// # Errors
@@ -417,6 +469,89 @@ mod tests {
         assert_eq!(
             mode, 0o600,
             "temp must carry 0600 from creation, not from a later chmod"
+        );
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn roles_round_trip_through_the_store_file() {
+        let dir = scratch("roles");
+        let store = Store::open(&dir).expect("open");
+        assert!(store.roles().expect("absent table").is_empty());
+        store.create(&sample("admin")).expect("create user");
+        store
+            .set_role(
+                "worker",
+                &["front".to_owned(), "back".to_owned(), "gone".to_owned()],
+            )
+            .expect("set role");
+        store.set_role("wide", &[]).expect("set empty role");
+        store
+            .set_role("worker", &["front".to_owned()])
+            .expect("role is replaced not appended");
+        let reopened = Store::open(&dir).expect("reopen");
+        let roles = reopened.roles().expect("roles after reopen");
+        assert_eq!(
+            roles.get("worker").map(Vec::as_slice),
+            Some(&["front".to_owned()][..])
+        );
+        assert_eq!(roles.get("wide"), Some(&Vec::new()));
+        assert_eq!(roles.get("ghost"), None);
+        assert_eq!(
+            reopened.users().expect("users").len(),
+            1,
+            "roles write keeps users"
+        );
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn roles_wrong_shapes_answer_bad_toml() {
+        let dir = scratch("roles-shapes");
+        let store = Store::open(&dir).expect("open");
+        let cases = [
+            "[auth]\nroles = \"front\"\n",
+            "[auth]\n[auth.roles]\nworker = \"front\"\n",
+            "[auth]\n[auth.roles]\nworker = [3]\n",
+            "[auth]\n[auth.roles]\nworker = [\"front\"]\nworker_extra = 4\n",
+        ];
+        for text in cases {
+            fs::write(store.path(), text).expect("plant shape");
+            let outcome = store.roles();
+            let Err(StoreError::BadToml { .. }) = outcome else {
+                panic!("{text:?} must refuse, got {outcome:?}");
+            };
+        }
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn roles_write_stays_at_mode_0600_and_survives_a_user_write() {
+        let dir = scratch("roles-mode");
+        let store = Store::open(&dir).expect("open");
+        store
+            .set_role("worker", &["front".to_owned()])
+            .expect("set role before any user");
+        store.create(&sample("admin")).expect("create");
+        let mode = fs::metadata(store.path())
+            .expect("store file")
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "roles row must not widen the store mode"
+        );
+        let roles = store.roles().expect("roles");
+        assert_eq!(
+            roles.get("worker").map(Vec::as_slice),
+            Some(&["front".to_owned()][..])
+        );
+        store.create(&sample("second")).expect("create second");
+        let roles = store.roles().expect("roles after user write");
+        assert_eq!(
+            roles.get("worker").map(Vec::as_slice),
+            Some(&["front".to_owned()][..])
         );
         fs::remove_dir_all(dir).expect("cleanup");
     }
