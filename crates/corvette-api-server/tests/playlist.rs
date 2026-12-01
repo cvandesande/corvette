@@ -1195,3 +1195,47 @@ async fn playlist_piece_failure_log_child() {
     assert_error(&raw, "503", "recording_unavailable");
     env.finish();
 }
+
+#[tokio::test]
+async fn a_planned_range_answers_identically_after_a_piece_file_is_deleted() {
+    let env = TestEnv::start("cached-replan").await;
+    seed_three_contiguous(&env);
+    let first = env
+        .media("admin", "front", "1000", "1012", "index.m3u8")
+        .await;
+    assert_eq!(status_code(&http_parts(&first).0), "200");
+    std::fs::remove_file(env.root.join(piece_relative("front", 1, 1_004_000)))
+        .expect("remove the second piece file");
+    let second = env
+        .media("admin", "front", "1000", "1012", "index.m3u8")
+        .await;
+    assert_eq!(
+        second, first,
+        "the replanned range reads no piece files, so the answer is byte-identical"
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn a_malformed_piece_answers_the_error_every_time_until_its_bytes_are_fixed() {
+    let env = TestEnv::start("malformed-not-cached").await;
+    env.open_index();
+    env.seed_piece("front", 0, 1_000_000, 1_004_000, &[0_u8; 16]);
+    let piece_path = env.root.join(piece_relative("front", 0, 1_000_000));
+    for _ in 0..2 {
+        let raw = env
+            .media("admin", "front", "1000", "1004", "index.m3u8")
+            .await;
+        assert_error(&raw, "503", "recording_unavailable");
+    }
+    std::fs::write(
+        &piece_path,
+        fixture_piece(&default_init_spec(), &[TICKS_4S]).bytes,
+    )
+    .expect("repair the piece file");
+    let fixed = env
+        .media("admin", "front", "1000", "1004", "index.m3u8")
+        .await;
+    assert_eq!(status_code(&http_parts(&fixed).0), "200");
+    env.finish();
+}

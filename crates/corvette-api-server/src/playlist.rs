@@ -2,7 +2,7 @@
 
 use crate::activity::{MAX_RANGE_SECONDS, parse_timestamp, percent_decode};
 use crate::config::ConfigSource;
-use crate::rebase::{self, FragmentPart, PieceParts, Timeline};
+use crate::rebase::{self, FragmentPart, InitFingerprint, PieceParts, Timeline};
 use crate::recordings::to_millis;
 use crate::{
     Request, Response, bad_request, config_unavailable, error_response, log_event, no_footage,
@@ -10,10 +10,12 @@ use crate::{
 };
 use rusqlite::{Connection, Row, params};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 const MAX_INIT_BYTES: u64 = 1024 * 1024;
 const MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
@@ -285,6 +287,43 @@ pub(crate) fn answer_response(answer: Answer, camera: &str) -> Response {
     }
 }
 
+const MAX_CACHED_PIECE_FINGERPRINTS: usize = 100_000;
+
+static PIECE_FINGERPRINTS: LazyLock<Mutex<HashMap<(PathBuf, i64), InitFingerprint>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cached_fingerprint(path: &Path, size_bytes: i64) -> Option<InitFingerprint> {
+    PIECE_FINGERPRINTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(path.to_path_buf(), size_bytes))
+        .cloned()
+}
+
+fn store_fingerprint(path: &Path, size_bytes: i64, fingerprint: &InitFingerprint) {
+    let mut cache = PIECE_FINGERPRINTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    // Clearing beats per-entry eviction: every lost entry costs one re-read.
+    if cache.len() >= MAX_CACHED_PIECE_FINGERPRINTS {
+        cache.clear();
+    }
+    cache.insert((path.to_path_buf(), size_bytes), fingerprint.clone());
+}
+
+/// The piece's `rebase` fingerprint: the cached one when known, else read,
+/// computed and cached. A piece's init bytes are immutable once its `pieces`
+/// row exists, so entries never go stale; errors are not cached.
+fn piece_fingerprint(path: &Path, size_bytes: i64) -> Result<InitFingerprint, PieceRead> {
+    if let Some(fingerprint) = cached_fingerprint(path, size_bytes) {
+        return Ok(fingerprint);
+    }
+    let init = read_init_prefix(path)?;
+    let fingerprint = rebase::fingerprint(&init).map_err(|_| PieceRead::Malformed)?;
+    store_fingerprint(path, size_bytes, &fingerprint);
+    Ok(fingerprint)
+}
+
 fn plan_range(
     connection: &Connection,
     root: &Path,
@@ -316,12 +355,10 @@ fn plan_range(
         let relative = piece_relative_path(&row.path, camera)
             .ok_or(PlanError::PieceUnreadable { seq: row.seq })?;
         let path = root.join(relative);
-        let init = read_init_prefix(&path).map_err(|err| match err {
+        let fingerprint = piece_fingerprint(&path, row.size_bytes).map_err(|err| match err {
             PieceRead::Unreadable => PlanError::PieceUnreadable { seq: row.seq },
             PieceRead::Malformed => PlanError::PieceMalformed { seq: row.seq },
         })?;
-        let fingerprint =
-            rebase::fingerprint(&init).map_err(|_| PlanError::PieceMalformed { seq: row.seq })?;
         // `Timeline::push` sums fragment durations; one synthetic fragment carries
         // the row's rounded duration, so no fragment is read while planning.
         let parts = PieceParts {
@@ -665,4 +702,40 @@ fn plain_u64(text: &str) -> Option<u64> {
     (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| text.parse::<u64>().ok())
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        InitFingerprint, MAX_CACHED_PIECE_FINGERPRINTS, PIECE_FINGERPRINTS, cached_fingerprint,
+        store_fingerprint,
+    };
+    use std::path::PathBuf;
+    use std::sync::PoisonError;
+
+    #[test]
+    fn a_store_over_the_bound_clears_the_map_and_the_newest_key_still_answers() {
+        let fingerprint = InitFingerprint {
+            sample_entry_fourcc: *b"avc1",
+            width: 1,
+            height: 1,
+            codec_config: Vec::new(),
+            timescale: 90_000,
+        };
+        for index in 0..MAX_CACHED_PIECE_FINGERPRINTS {
+            let path = PathBuf::from(format!("/piece-{index}.mp4"));
+            store_fingerprint(&path, 1, &fingerprint);
+        }
+        let newest = PathBuf::from("/newest.mp4");
+        store_fingerprint(&newest, 1, &fingerprint);
+        assert_eq!(
+            PIECE_FINGERPRINTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            1,
+            "the store over the bound cleared the map"
+        );
+        assert!(cached_fingerprint(&newest, 1).is_some());
+    }
 }
