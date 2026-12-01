@@ -77,7 +77,10 @@ fn base_args(dir: &Path) -> Vec<String> {
 fn spawn_nvr(dir: &Path, extra_args: &[&str], drain_hold_ms: Option<u64>) -> Child {
     let mut command = Command::new(BIN);
     command
-        .env(corvette_api_server::SOCKET_PATH_ENV, dir.join("api.sock"))
+        .env(
+            corvette_nvr::api_server::SOCKET_PATH_ENV,
+            dir.join("api.sock"),
+        )
         .env_remove(corvette_media_bridge::record_config::CAMERA_TOML_PATH_ENV_VAR)
         .env_remove("CORVETTE_DETECTION_SOCKET")
         .env_remove("CORVETTE_IPC_SOCKET")
@@ -386,7 +389,10 @@ fn a_missing_config_flag_refuses_naming_the_flag() {
     args.remove(0);
     args.remove(0);
     let output = Command::new(BIN)
-        .env(corvette_api_server::SOCKET_PATH_ENV, dir.join("api.sock"))
+        .env(
+            corvette_nvr::api_server::SOCKET_PATH_ENV,
+            dir.join("api.sock"),
+        )
         .env_remove(corvette_media_bridge::record_config::CAMERA_TOML_PATH_ENV_VAR)
         .env_remove("CORVETTE_DETECTION_SOCKET")
         .env_remove("CORVETTE_IPC_SOCKET")
@@ -414,7 +420,10 @@ fn an_invalid_camera_file_refuses_without_quoting_a_line() {
     let dir = temp_dir("badfile");
     fs::write(dir.join("config.toml"), "not valid toml = =\n").unwrap();
     let output = Command::new(BIN)
-        .env(corvette_api_server::SOCKET_PATH_ENV, dir.join("api.sock"))
+        .env(
+            corvette_nvr::api_server::SOCKET_PATH_ENV,
+            dir.join("api.sock"),
+        )
         .env_remove(corvette_media_bridge::record_config::CAMERA_TOML_PATH_ENV_VAR)
         .env_remove("CORVETTE_DETECTION_SOCKET")
         .env_remove("CORVETTE_IPC_SOCKET")

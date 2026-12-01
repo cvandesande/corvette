@@ -1,6 +1,7 @@
 //! One process running the API server, the media bridge and the detection service under one ordered drain.
 #![forbid(unsafe_code)]
 
+pub mod api_server;
 pub mod api_source;
 pub mod bridge_source;
 pub mod mqtt;
@@ -12,7 +13,7 @@ use std::future::Future;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use corvette_api_server::ApiServer;
+use crate::api_server::ApiServer;
 use corvette_media_bridge::shutdown::BridgeExit;
 use corvette_media_bridge::{config, record_role, shutdown};
 use tokio::sync::watch;

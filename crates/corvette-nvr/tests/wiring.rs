@@ -1,9 +1,9 @@
 //! Starts the three components with the smallest local fakes and proves the stop handle ends all three and releases their sockets.
 //! Each crate's richer helpers live inside its own tests directory and are not reusable from another crate, so the fakes here are minimal.
 
-use corvette_api_server::config::{ConfigSource, DEFAULT_CACHE_TTL};
-use corvette_api_server::{ApiServer, CONNECTION_TIMEOUT};
 use corvette_media_bridge::config::{CameraSpec, Config};
+use corvette_nvr::api_server::config::{ConfigSource, DEFAULT_CACHE_TTL};
+use corvette_nvr::api_server::{ApiServer, CONNECTION_TIMEOUT};
 use corvette_nvr::{Components, Outcome, run, wait_flag};
 use std::fs;
 use std::net::{IpAddr, SocketAddr};

@@ -346,19 +346,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "corvette-api-server"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "aws-lc-rs",
- "corvette-api",
- "rusqlite",
- "serde_json",
- "tokio",
- "toml_edit",
-]
-
-[[package]]
 name = "corvette-detect"
 version = "0.1.0"
 dependencies = [
@@ -440,15 +427,18 @@ dependencies = [
 name = "corvette-nvr"
 version = "0.1.0"
 dependencies = [
+ "argon2",
+ "aws-lc-rs",
  "corvette-api",
- "corvette-api-server",
  "corvette-detect",
  "corvette-detect-service",
  "corvette-media-bridge",
  "corvette-nvr",
  "libc",
+ "rusqlite",
  "serde_json",
  "tokio",
+ "toml_edit",
 ]
 
 [[package]]

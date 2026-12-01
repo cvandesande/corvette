@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::api_server::still::DEFAULT_HEIGHT;
 use crate::mqtt::discovery::escape;
 use crate::mqtt::service::StateUpdate;
-use corvette_api_server::still::DEFAULT_HEIGHT;
 use corvette_media_bridge::review_transitions::{ReviewChange, ReviewReceiver, ReviewTransition};
 use tokio::sync::mpsc;
 
@@ -249,7 +249,7 @@ fn handle_review(review: &ReviewTransition, effects: &mut ReviewEffects<'_>) {
     effects.runtime.spawn_blocking(move || {
         let picture = fetch_runtime.block_on(tokio::time::timeout(
             FETCH_TIMEOUT,
-            corvette_api_server::still::fetch_still(&addr, &camera, DEFAULT_HEIGHT),
+            crate::api_server::still::fetch_still(&addr, &camera, DEFAULT_HEIGHT),
         ));
         let reported = match picture {
             Ok(Ok(jpeg)) => Done::Ready {

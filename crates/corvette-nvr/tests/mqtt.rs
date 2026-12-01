@@ -114,7 +114,10 @@ impl Harness {
         let child = ProcessGuard {
             child: Some(
                 Command::new(BIN)
-                    .env(corvette_api_server::SOCKET_PATH_ENV, dir.join("api.sock"))
+                    .env(
+                        corvette_nvr::api_server::SOCKET_PATH_ENV,
+                        dir.join("api.sock"),
+                    )
                     .env_remove(corvette_media_bridge::record_config::CAMERA_TOML_PATH_ENV_VAR)
                     .env_remove("CORVETTE_DETECTION_SOCKET")
                     .env_remove("CORVETTE_IPC_SOCKET")
@@ -409,7 +412,10 @@ fn an_mqtt_tls_table_refuses_naming_the_key_and_never_a_value() {
         "\n[mqtt]\nenabled = true\nhost = \"127.0.0.1\"\nport = 1883\n[mqtt.tls]\nca_file = \"/canary/ca.pem\"\n",
     );
     let mut child = Command::new(BIN)
-        .env(corvette_api_server::SOCKET_PATH_ENV, dir.join("api.sock"))
+        .env(
+            corvette_nvr::api_server::SOCKET_PATH_ENV,
+            dir.join("api.sock"),
+        )
         .env_remove(corvette_media_bridge::record_config::CAMERA_TOML_PATH_ENV_VAR)
         .env_remove("CORVETTE_DETECTION_SOCKET")
         .env_remove("CORVETTE_IPC_SOCKET")
