@@ -13,6 +13,9 @@ use crate::media::{RecordingClip, RecordingRange};
 /// The poster height the player asks the clip-link route for.
 const CLIP_STILL_HEIGHT: u32 = 720;
 
+/// How long a failed clip-link ask blocks re-asking the same range.
+const FAILED_ASK_RETRY_MS: f64 = 10_000.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TimelineView {
     start_time: f64,
@@ -717,6 +720,20 @@ impl PlaybackControl {
     }
 }
 
+/// A range whose last clip-link ask failed, with the wall-clock ms of that failure.
+#[derive(Clone)]
+struct FailedAsk {
+    range: RecordingRange,
+    failed_at_ms: f64,
+}
+
+/// Whether a fresh ask for `range` must be skipped because the same range failed recently.
+fn failed_ask_blocks(range: &RecordingRange, failure: Option<&FailedAsk>, now_ms: f64) -> bool {
+    failure.is_some_and(|failure| {
+        failure.range == *range && now_ms - failure.failed_at_ms < FAILED_ASK_RETRY_MS
+    })
+}
+
 /// One clip-link request per retained span, asked the first time that span is the source.
 #[derive(Clone, Copy)]
 struct FullQualityFetch {
@@ -725,6 +742,7 @@ struct FullQualityFetch {
     uses_preview: RwSignal<bool>,
     clip_link: RwSignal<Option<AppliedClipLink>>,
     fetch_key: StoredValue<Option<RecordingRange>>,
+    failed_ask: StoredValue<Option<FailedAsk>>,
     starts_after_load: RwSignal<bool>,
     playback_error: RwSignal<Option<String>>,
 }
@@ -757,12 +775,20 @@ impl FullQualityFetch {
         if asked.as_ref() == Some(&range) || answered {
             return;
         }
+        let now_ms = js_sys::Date::now();
+        if self
+            .failed_ask
+            .with_value(|failure| failed_ask_blocks(&range, failure.as_ref(), now_ms))
+        {
+            return;
+        }
         self.fetch_key.set_value(Some(range.clone()));
         let camera = range.camera.clone();
         let (start, end) = (range.start_time, range.end_time);
         let (
             clip_link,
             fetch_key,
+            failed_ask,
             starts_after_load,
             playback_error,
             sources,
@@ -771,6 +797,7 @@ impl FullQualityFetch {
         ) = (
             self.clip_link,
             self.fetch_key,
+            self.failed_ask,
             self.starts_after_load,
             self.playback_error,
             self.sources,
@@ -816,9 +843,14 @@ impl FullQualityFetch {
                 return;
             }
             if let Some(link) = answered {
+                failed_ask.set_value(None);
                 clip_link.set(Some(link));
             } else {
                 fetch_key.set_value(None);
+                failed_ask.set_value(Some(FailedAsk {
+                    range,
+                    failed_at_ms: js_sys::Date::now(),
+                }));
                 starts_after_load.set(false);
                 playback_error.set(Some("The recording is not available.".to_owned()));
             }
@@ -852,7 +884,6 @@ pub(crate) fn TimelinePlayer(
     let tracks_playback = RwSignal::new(false);
     let ladder_failed = RwSignal::new(false);
     let ladder = StoredValue::new_local(None::<ClipLadder>);
-    let fetch_key = StoredValue::new(None::<RecordingRange>);
     let seek = SeekReconciler {
         video,
         sources,
@@ -893,7 +924,8 @@ pub(crate) fn TimelinePlayer(
         selected_time,
         uses_preview,
         clip_link,
-        fetch_key,
+        fetch_key: StoredValue::new(None::<RecordingRange>),
+        failed_ask: StoredValue::new(None::<FailedAsk>),
         starts_after_load,
         playback_error,
     };
@@ -1498,5 +1530,74 @@ mod tests {
         assert_eq!(source.url, "/media/front/start/96/end/204/master.m3u8");
         assert!(source.playlist);
         assert!((source.start_time - 96.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_failed_ask_blocks_the_same_range_until_the_retry_window_passes() {
+        let range = RecordingRange {
+            camera: "front".to_owned(),
+            start_time: 100.0,
+            end_time: 120.0,
+        };
+        let failure = FailedAsk {
+            range: range.clone(),
+            failed_at_ms: 1_000.0,
+        };
+
+        for (elapsed_ms, blocked) in [
+            (0.0, true),
+            (9_999.9, true),
+            (FAILED_ASK_RETRY_MS, false),
+            (FAILED_ASK_RETRY_MS + 1.0, false),
+        ] {
+            assert_eq!(
+                failed_ask_blocks(&range, Some(&failure), failure.failed_at_ms + elapsed_ms),
+                blocked,
+                "{elapsed_ms} ms after the failure",
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_ask_blocks_neighbouring_ranges_not_at_all() {
+        let failure = FailedAsk {
+            range: RecordingRange {
+                camera: "front".to_owned(),
+                start_time: 100.0,
+                end_time: 120.0,
+            },
+            failed_at_ms: 1_000.0,
+        };
+        for other in [
+            RecordingRange {
+                camera: "back".to_owned(),
+                start_time: 100.0,
+                end_time: 120.0,
+            },
+            RecordingRange {
+                camera: "front".to_owned(),
+                start_time: 100.0,
+                end_time: 121.0,
+            },
+        ] {
+            assert!(
+                !failed_ask_blocks(&other, Some(&failure), failure.failed_at_ms),
+                "{} {}..{} is not blocked",
+                other.camera,
+                other.start_time,
+                other.end_time,
+            );
+        }
+    }
+
+    #[test]
+    fn a_range_with_no_remembered_failure_can_be_asked() {
+        let range = RecordingRange {
+            camera: "front".to_owned(),
+            start_time: 100.0,
+            end_time: 120.0,
+        };
+
+        assert!(!failed_ask_blocks(&range, None, 0.0));
     }
 }
