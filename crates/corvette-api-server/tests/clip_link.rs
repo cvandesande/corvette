@@ -32,10 +32,18 @@ CREATE TABLE IF NOT EXISTS pieces (
 );
 ";
 
+/// A backing database with its own tables: a handler reading it instead of the
+/// index fails instead of passing on seeded rows.
+fn seed_frigate_database(path: &Path) {
+    let db = Connection::open(path).expect("create backing database");
+    db.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, camera TEXT);")
+        .expect("create backing schema");
+}
+
 struct TestEnv {
     socket: PathBuf,
     dir: PathBuf,
-    db_path: PathBuf,
+    index_path: PathBuf,
     handle: JoinHandle<()>,
 }
 
@@ -60,9 +68,13 @@ impl TestEnv {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create test directory");
         let socket = dir.join("api.sock");
-        let db_path = dir.join("index.sqlite");
+        let db_path = dir.join("frigate.db");
+        let index_path = dir.join("index.sqlite");
+        seed_frigate_database(&db_path);
         let config = Arc::new(ConfigSource::new(config_addr, CACHE_TTL));
-        let server = ApiServer::bind(&socket, CONNECTION_TIMEOUT, config, &db_path).expect("bind");
+        let server = ApiServer::bind(&socket, CONNECTION_TIMEOUT, config, &db_path)
+            .expect("bind")
+            .with_index_path(&index_path);
         let server = match clock {
             Some(now) => server.with_clock(move || now),
             None => server,
@@ -72,7 +84,7 @@ impl TestEnv {
         Self {
             socket,
             dir,
-            db_path,
+            index_path,
             handle,
         }
     }
@@ -84,7 +96,7 @@ impl TestEnv {
 
     /// Creates the recording index and inserts one piece per `(camera, start_ms, end_ms)` row.
     fn seed(&self, rows: &[(&str, i64, i64)]) {
-        let db = Connection::open(&self.db_path).expect("create test database");
+        let db = Connection::open(&self.index_path).expect("create test index");
         db.execute_batch(INDEX_SCHEMA).expect("create index schema");
         for (index, (camera, start_ms, end_ms)) in rows.iter().enumerate() {
             let seq =

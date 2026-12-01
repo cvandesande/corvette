@@ -967,7 +967,7 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
             .await
         }
         Route::Cameras => cameras(config, request.camera_access(), detection).await,
-        Route::ClipLink => clip_link(request, config, db_path, clock).await,
+        Route::ClipLink => clip_link(request, config, index_path, clock).await,
         Route::DetectionStatus => {
             detection::status(config, request.camera_access(), detection).await
         }
@@ -1267,7 +1267,7 @@ async fn activity(
 async fn clip_link(
     request: &Request,
     config: &ConfigSource,
-    db_path: &Path,
+    index_path: &Path,
     clock: &Clock,
 ) -> Response {
     let query = match clip_link::ClipLinkQuery::parse(&request.query) {
@@ -1281,11 +1281,11 @@ async fn clip_link(
     if !allowed.contains(&query.camera) {
         return no_footage();
     }
-    let db_path = db_path.to_path_buf();
+    let index_path = index_path.to_path_buf();
     let camera = query.camera.clone();
     let (start, end, height) = (query.start, query.end, query.height);
     let read = tokio::task::spawn_blocking(move || -> rusqlite::Result<(bool, Option<String>)> {
-        let connection = database::open_read_only(&db_path)?;
+        let connection = database::open_read_only(&index_path)?;
         let has_footage = clip_link::has_recorded_footage(&connection, &camera, start, end)?;
         let still = has_footage
             .then(|| clip_link::midpoint_still(&connection, &camera, start, end, height))
