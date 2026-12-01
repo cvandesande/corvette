@@ -10,7 +10,6 @@ members = [
     "crates/corvette-detect-worker",
     "crates/corvette-media-bridge",
     "crates/corvette-motion",
-    "crates/corvette-mqtt",
     "crates/corvette-nvr",
     "crates/corvette-ncnn",
     "crates/corvette-rtsp-client",

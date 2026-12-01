@@ -13,7 +13,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use crate::packet::{self, Connect, LastWill, Packet, Publish, QoS, Subscribe, Subscription};
+use crate::mqtt::packet::{self, Connect, LastWill, Packet, Publish, QoS, Subscribe, Subscription};
 
 /// Publish queue depth: bounded so an unreachable broker stalls no caller.
 const PUBLISH_QUEUE: usize = 1024;

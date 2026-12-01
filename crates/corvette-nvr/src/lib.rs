@@ -3,6 +3,7 @@
 
 pub mod api_source;
 pub mod bridge_source;
+pub mod mqtt;
 pub mod mqtt_source;
 pub mod review_publisher;
 
@@ -24,7 +25,7 @@ pub struct Components {
     pub detect_args: Vec<OsString>,
     pub detect_env_socket: Option<OsString>,
     pub detect_env_ipc_socket: Option<OsString>,
-    pub mqtt: Option<corvette_mqtt::service::ServiceSettings>,
+    pub mqtt: Option<crate::mqtt::service::ServiceSettings>,
 }
 
 impl std::fmt::Debug for Components {
@@ -192,7 +193,7 @@ fn spawn_detection(
 }
 
 struct MqttRun {
-    service: corvette_mqtt::service::ServiceHandle,
+    service: crate::mqtt::service::ServiceHandle,
     feed: Option<tokio::task::JoinHandle<()>>,
     enabled: tokio::task::JoinHandle<()>,
     review: Option<review_publisher::ReviewPublisher>,
@@ -213,7 +214,7 @@ impl MqttRun {
 }
 
 fn start_mqtt(
-    settings: Option<corvette_mqtt::service::ServiceSettings>,
+    settings: Option<crate::mqtt::service::ServiceSettings>,
     handle: Option<&corvette_detect_service::DetectionHandle>,
     reviews: Option<corvette_media_bridge::review_transitions::ReviewReceiver>,
     backing_addr: &str,
@@ -237,7 +238,7 @@ fn start_mqtt(
         reviews.map(|receiver| review_publisher::spawn(receiver, updates_tx.clone(), backing_addr));
     let enabled = mqtt_source::spawn_enabled_feed(handle, updates_tx);
     Some(MqttRun {
-        service: corvette_mqtt::service::Service::start(settings, control, updates_rx),
+        service: crate::mqtt::service::Service::start(settings, control, updates_rx),
         feed,
         enabled,
         review,

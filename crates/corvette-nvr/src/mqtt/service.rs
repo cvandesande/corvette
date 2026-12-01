@@ -12,9 +12,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Interval, interval, sleep_until, timeout};
 
-use crate::client::{self, Client, ClientEvent, InboundMessage};
-use crate::discovery::{self, Config};
-use crate::packet::{LastWill, QoS, Subscription};
+use crate::mqtt::client::{self, Client, ClientEvent, InboundMessage};
+use crate::mqtt::discovery::{self, Config};
+use crate::mqtt::packet::{LastWill, QoS, Subscription};
 
 /// At most one birth republish may run per this window.
 const BIRTH_COOLDOWN: Duration = Duration::from_secs(30);

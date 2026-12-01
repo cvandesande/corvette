@@ -12,7 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
 
-use crate::packet::{self, Connect, Packet, Publish, QoS, Subscribe};
+use crate::mqtt::packet::{self, Connect, Packet, Publish, QoS, Subscribe};
 
 const MAX_PACKET: usize = 1024 * 1024;
 const READ_CHUNK: usize = 8192;

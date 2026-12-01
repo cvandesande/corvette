@@ -6,8 +6,8 @@ use std::fmt::Display;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use corvette_mqtt::client::{Client, ClientEvent, InboundMessage, PublishResult, Settings};
-use corvette_mqtt::packet::QoS;
+use corvette_nvr::mqtt::client::{Client, ClientEvent, InboundMessage, PublishResult, Settings};
+use corvette_nvr::mqtt::packet::QoS;
 use tokio::time::{Instant, timeout};
 
 const CONNECT_WAIT: Duration = Duration::from_secs(10);

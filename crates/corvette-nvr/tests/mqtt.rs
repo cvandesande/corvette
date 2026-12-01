@@ -1,10 +1,10 @@
 //! The MQTT service in the live process against the fake broker: birth and discovery, a set topic reaching the toggle, the `[mqtt.tls]` refusal, and an unreachable broker.
 //! Every child is held by a Drop guard that kills and waits, so nothing outlives the test.
 
-use corvette_mqtt::fake_broker::FakeBroker;
-use corvette_mqtt::fake_broker::Record;
-use corvette_mqtt::packet::QoS;
-use corvette_mqtt::service::{CameraControl, ControlError};
+use corvette_nvr::mqtt::fake_broker::FakeBroker;
+use corvette_nvr::mqtt::fake_broker::Record;
+use corvette_nvr::mqtt::packet::QoS;
+use corvette_nvr::mqtt::service::{CameraControl, ControlError};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt as _;
@@ -370,7 +370,7 @@ async fn an_accepted_off_neither_counts_a_failed_control_nor_republishes_state()
     settings.cameras[0].enabled = true;
     let control = Arc::new(FakeControl::default());
     let (_updates_tx, updates_rx) = tokio::sync::mpsc::channel(8);
-    let service = corvette_mqtt::service::Service::start(
+    let service = corvette_nvr::mqtt::service::Service::start(
         settings,
         Arc::clone(&control) as Arc<dyn CameraControl>,
         updates_rx,
@@ -501,7 +501,7 @@ async fn the_production_service_calls_the_control_as_user_mqtt() {
         .expect("enabled");
     let control = Arc::new(FakeControl::default());
     let (_updates_tx, updates_rx) = tokio::sync::mpsc::channel(8);
-    let service = corvette_mqtt::service::Service::start(
+    let service = corvette_nvr::mqtt::service::Service::start(
         settings,
         Arc::clone(&control) as Arc<dyn CameraControl>,
         updates_rx,

@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::mqtt::discovery::escape;
+use crate::mqtt::service::StateUpdate;
 use corvette_api_server::still::DEFAULT_HEIGHT;
 use corvette_media_bridge::review_transitions::{ReviewChange, ReviewReceiver, ReviewTransition};
-use corvette_mqtt::discovery::escape;
-use corvette_mqtt::service::StateUpdate;
 use tokio::sync::mpsc;
 
 const RECV_TICK: Duration = Duration::from_millis(500);

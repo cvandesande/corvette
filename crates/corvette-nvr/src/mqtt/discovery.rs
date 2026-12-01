@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use crate::service::CameraInfo;
+use crate::mqtt::service::CameraInfo;
 
 pub(crate) struct Config {
     pub(crate) topic: String,

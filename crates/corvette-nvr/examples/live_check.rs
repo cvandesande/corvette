@@ -6,8 +6,8 @@ use std::fmt::Display;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use corvette_mqtt::client::{Client, ClientEvent, PublishResult, Settings};
-use corvette_mqtt::packet::{LastWill, QoS};
+use corvette_nvr::mqtt::client::{Client, ClientEvent, PublishResult, Settings};
+use corvette_nvr::mqtt::packet::{LastWill, QoS};
 use tokio::time::timeout;
 
 const AVAILABILITY: &str = "corvette-livecheck/availability";

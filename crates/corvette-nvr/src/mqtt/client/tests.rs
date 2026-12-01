@@ -1,6 +1,6 @@
 use super::*;
-use crate::fake_broker::FakeBroker;
-use crate::packet::QoS;
+use crate::mqtt::fake_broker::FakeBroker;
+use crate::mqtt::packet::QoS;
 use std::future::pending;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;

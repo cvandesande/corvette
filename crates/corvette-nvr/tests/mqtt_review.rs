@@ -2,8 +2,8 @@
 //! Every thread and listener is held by a guard so nothing outlives the test.
 
 use corvette_media_bridge::review_transitions::{ReviewChange, ReviewTransition, review_channel};
-use corvette_mqtt::fake_broker::{FakeBroker, Record};
-use corvette_mqtt::service::{CameraControl, ControlError, ServiceSettings, StateUpdate};
+use corvette_nvr::mqtt::fake_broker::{FakeBroker, Record};
+use corvette_nvr::mqtt::service::{CameraControl, ControlError, ServiceSettings, StateUpdate};
 use corvette_nvr::review_publisher;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -66,7 +66,7 @@ async fn start_service(
     max_snapshot_bytes: usize,
 ) -> (
     mpsc::Sender<StateUpdate>,
-    corvette_mqtt::service::ServiceHandle,
+    corvette_nvr::mqtt::service::ServiceHandle,
 ) {
     let settings = ServiceSettings {
         prefix: PREFIX.to_owned(),
@@ -76,11 +76,11 @@ async fn start_service(
         stats_interval: Duration::from_hours(1),
         max_snapshot_bytes,
         event_qos: 0,
-        broker: corvette_mqtt::client::Settings {
+        broker: corvette_nvr::mqtt::client::Settings {
             broker_addr: broker.addr(),
             ..Default::default()
         },
-        cameras: vec![corvette_mqtt::service::CameraInfo {
+        cameras: vec![corvette_nvr::mqtt::service::CameraInfo {
             name: "front".to_owned(),
             display_name: "Front".to_owned(),
             enabled: true,
@@ -88,7 +88,7 @@ async fn start_service(
     };
     let (updates_tx, updates_rx) = mpsc::channel(256);
     let service =
-        corvette_mqtt::service::Service::start(settings, Arc::new(QuietControl), updates_rx);
+        corvette_nvr::mqtt::service::Service::start(settings, Arc::new(QuietControl), updates_rx);
     poll(CONNECT_BUDGET, || {
         broker
             .record()

@@ -1,7 +1,7 @@
 use super::*;
-use crate::client::Settings;
-use crate::fake_broker::FakeBroker;
-use crate::packet::{Publish, QoS};
+use crate::mqtt::client::Settings;
+use crate::mqtt::fake_broker::FakeBroker;
+use crate::mqtt::packet::{Publish, QoS};
 use std::sync::Mutex;
 use tokio::time::{Duration, sleep, timeout};
 
