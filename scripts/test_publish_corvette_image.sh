@@ -6,6 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="${PUBLISH_SCRIPT:-$ROOT/scripts/publish_corvette_image.sh}"
 CHECK_SCRIPT="${CHECK_SCRIPT:-$ROOT/scripts/check_corvette_oci_layout.sh}"
 unset CORVETTE_PUSH_CONFIRM
+unset CORVETTE_IMAGE_TAG_SUFFIX
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf "$SCRATCH"' EXIT
 mkdir -p "$SCRATCH/bin" "$SCRATCH/repo/scripts" "$SCRATCH/repo/docker" "$SCRATCH/stubmembers"
@@ -221,6 +222,38 @@ elif ! grep -qF 'no usable digest' "$SCRATCH/$name.err"; then
   problem="stderr lacked [no usable digest]: $(tr '\n' ' ' <"$SCRATCH/$name.err")"
 elif [ -e "$DIGEST_LOG_PATH" ]; then
   problem="digest log exists after a malformed digest"
+fi
+report "$name" "$problem"
+name=suffix_unset_keeps_date_only_tag
+run_case "$name" env -u CORVETTE_IMAGE_TAG_SUFFIX "$SCRATCH_SCRIPT" --push
+refused "$name" 'refusing to push' "CORVETTE_PUSH_CONFIRM=$TAG"
+name=suffix_b_appears_in_the_tag
+run_case "$name" env CORVETTE_IMAGE_TAG_SUFFIX=b "$SCRATCH_SCRIPT" --push
+refused "$name" 'refusing to push' "CORVETTE_PUSH_CONFIRM=$REPOSITORY:${TODAY}b"
+name=date_only_confirmation_is_refused_while_suffix_is_set
+run_case "$name" env CORVETTE_IMAGE_TAG_SUFFIX=b "CORVETTE_PUSH_CONFIRM=$TAG" \
+  "$SCRATCH_SCRIPT" --push
+refused "$name" 'refusing to push'
+name=uppercase_suffix_is_refused_before_any_build
+run_case "$name" env CORVETTE_IMAGE_TAG_SUFFIX=B "$SCRATCH_SCRIPT" --push
+problem=""
+if [ "$rc" -ne 2 ]; then
+  problem="exit $rc, want 2; stderr: $(tr '\n' ' ' <"$SCRATCH/$name.err")"
+elif ! grep -qF 'CORVETTE_IMAGE_TAG_SUFFIX' "$SCRATCH/$name.err"; then
+  problem="stderr lacked the suffix name: $(tr '\n' ' ' <"$SCRATCH/$name.err")"
+elif [ -s "$SCRATCH/podman.log" ]; then
+  problem="podman.log was not empty: $(cat "$SCRATCH/podman.log")"
+fi
+report "$name" "$problem"
+name=too_long_suffix_is_refused_before_any_build
+run_case "$name" env CORVETTE_IMAGE_TAG_SUFFIX=abcdefghi "$SCRATCH_SCRIPT" --push
+problem=""
+if [ "$rc" -ne 2 ]; then
+  problem="exit $rc, want 2; stderr: $(tr '\n' ' ' <"$SCRATCH/$name.err")"
+elif ! grep -qF 'CORVETTE_IMAGE_TAG_SUFFIX' "$SCRATCH/$name.err"; then
+  problem="stderr lacked the suffix name: $(tr '\n' ' ' <"$SCRATCH/$name.err")"
+elif [ -s "$SCRATCH/podman.log" ]; then
+  problem="podman.log was not empty: $(cat "$SCRATCH/podman.log")"
 fi
 report "$name" "$problem"
 if [ "$failed" -ne 0 ]; then

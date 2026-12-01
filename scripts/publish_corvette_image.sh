@@ -8,7 +8,12 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 DOCKERFILE="$REPO/docker/Dockerfile.corvette"
 OCI_DEST="$REPO/out/corvette.oci"
 IMAGE_REPOSITORY="docker.io/cvandesande/corvette"
-TAG="$IMAGE_REPOSITORY:$(date -u +%Y%m%d)"
+tag_suffix="${CORVETTE_IMAGE_TAG_SUFFIX:-}"
+if [[ ! "$tag_suffix" =~ ^[a-z0-9]{0,8}$ ]]; then
+  echo "publish_corvette_image: invalid CORVETTE_IMAGE_TAG_SUFFIX: $tag_suffix (allowed: up to 8 lowercase letters or digits)" >&2
+  exit 2
+fi
+TAG="$IMAGE_REPOSITORY:$(date -u +%Y%m%d)$tag_suffix"
 DIGEST_LOG="$REPO/.agents/issue-1/evidence/corvette-digest.txt"
 
 push_requested=0
