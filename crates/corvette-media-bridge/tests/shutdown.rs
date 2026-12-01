@@ -133,9 +133,16 @@ fn send_sigterm_and_expect_zero(child: &mut std::process::Child) {
     if let Ok(Some(status)) = child.try_wait() {
         panic!("the bridge exited before the signal: {status}");
     }
-    // SAFETY: the pid belongs to the child process this test spawned and owns.
-    let sent = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-    assert_eq!(sent, 0, "sending SIGTERM to the bridge process");
+    // kill is a shell builtin on this host, so the signal goes through /bin/sh.
+    let delivered = std::process::Command::new("/bin/sh")
+        .args(["-c", "kill -TERM \"$0\""])
+        .arg(child.id().to_string())
+        .status()
+        .expect("the signal-delivering shell runs");
+    assert!(
+        delivered.success(),
+        "the shell reported SIGTERM was delivered"
+    );
     let started = std::time::Instant::now();
     loop {
         let polled = child.try_wait().expect("child status readable");
