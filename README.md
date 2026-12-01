@@ -16,11 +16,7 @@ is pinned to `FRIGATE_VERSION`, and nothing there is pinned to a Rust toolchain.
 The planned Rust NVR assumes ncnn is usable from Rust with Vulkan. That
 assumption rests on ncnn's **C** API, which is narrower than the
 C++ API the Python detector uses -- it covers the entire inference path but has
-no GPU enumeration at all. See `docs/ncnn-spike.md` for the result.
-
-```
-scripts/run_spike.sh                 # build, benchmark, and check device selection
-```
+no GPU enumeration at all. See `docs/ncnn-spike.md` for the spike's findings.
 
 ## Building
 
@@ -32,7 +28,7 @@ paths -- rustup reads it directly, `flake.nix` feeds it to rust-overlay, and
 nix develop                          # toolchain + ncnn
 make check                           # format, lint, and test everything
 make serve-ui                        # port-forward Frigate and serve the UI
-nix build .#ncnn-spike               # or .#ncnn for the pinned ncnn alone
+nix build .#ncnn                     # the pinned ncnn alone
 docker build -f docker/Dockerfile.spike --target lint .   # clippy + rustfmt gate
 ```
 
@@ -79,9 +75,8 @@ matches `^[^@]+@sha256:[0-9a-f]{64}$` -- a bare tag is never accepted.
 | `crates/corvette-ui` | Leptos client-side UI, built as split WebAssembly with Cargo Leptos |
 | `crates/corvette-ui-server` | static fallback and Frigate/go2rtc proxies used by local UI development |
 | `crates/ncnn-sys` | raw FFI over ncnn's C API, plus `csrc/c_api_ext.cpp` -- the GPU enumeration the C API is missing |
-| `crates/ncnn-spike` | the benchmark/parity binary |
-| `docker/Dockerfile.spike` | builds ncnn from source with `NCNN_VULKAN=ON`, then the Rust binary |
-| `scripts/` | the benchmark and device-selection harness |
+| `docker/Dockerfile.spike` | builds ncnn from source with `NCNN_VULKAN=ON`; `--target lint` is the clippy + rustfmt gate |
+| `scripts/` | image publishing, check, and development helpers |
 | `Makefile` | the repository-wide local and CI check entry point |
 | `flake.nix` | pinned toolchain, a Vulkan-enabled ncnn, and a dev shell |
 | `docs/design` | architecture and API contracts |
@@ -93,9 +88,7 @@ MIT, in `LICENSE`.
 
 ncnn is BSD-3-Clause, which is attribution-only, so linking it carries no
 further obligation -- but a redistributed binary has to carry the notice. The
-spike image ships it under `/usr/share/licenses/`. Note that the container build
-links glslang (Apache-2.0 and others) *into* `libncnn.so`, so that image carries
-both notices; the Nix build leaves glslang as separate libraries.
+Nix build links glslang (Apache-2.0 and others) as separate libraries.
 
 **Models are not covered by any of this.** Nothing here ships model weights, and
 neither does `frigate-vulkan` -- both gitignore `models/`. Ultralytics' YOLOv9

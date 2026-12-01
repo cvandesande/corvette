@@ -45,7 +45,7 @@
 17.2 72 419 crates/rtsp-restream/tests/x3_server.rs
 36.7 11 30 docker/Dockerfile.api-server
 66.7 4 6 docker/Dockerfile.site
-26.1 18 69 docker/Dockerfile.spike
+7.5 3 40 docker/Dockerfile.spike
 45.5 20 44 scripts/check_no_go2rtc.sh
 35.8 67 187 scripts/check_no_mutation.sh
 45.5 15 33 scripts/check_no_trailing_slash_hrefs.sh
@@ -53,7 +53,6 @@
 14.9 11 74 scripts/run_g2_fmp4_ws_browser_check.sh
 14.1 11 78 scripts/run_g3_hls_browser_check.sh
 25.3 156 616 scripts/run_nginx_parity.sh
-10.8 4 37 scripts/run_spike.sh
 16.3 14 86 scripts/run_u1_live_view_browser_check.sh
 # SAFETY counts
 9	crates/corvette-ncnn/src/net.rs

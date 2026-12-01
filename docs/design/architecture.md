@@ -117,7 +117,7 @@ The two diagrams below show the workspace's real path dependencies; an arrow poi
 what it uses. The `rtsp-restream` to `corvette-rtsp-client` edge exists only as a dev-dependency, so
 that crate's tests can drive a mock camera. Outside the runtime image, `corvette-detect-tools`
 builds against `corvette-detect`, `corvette-detect-proto` and `corvette-motion`, and uses
-`corvette-detect-worker` and `corvette-ncnn` in its tests; `ncnn-spike` uses `corvette-ncnn`.
+`corvette-detect-worker` and `corvette-ncnn` in its tests.
 
 ```mermaid
 flowchart LR
@@ -179,7 +179,6 @@ flowchart LR
 | corvette-ui | The browser UI: dashboard, camera and expanded views, activity, monitor wall | wasm bundle | browser, served through nginx | shipped, separate site image |
 | corvette-ui-server | Development server: starts nginx with the routes the UI needs while developing | corvette-ui-server | developer machine | dev only |
 | corvette-yolo | Model support: input normalisation and OpenCV-compatible non-maximum suppression | — | detection (inside worker and corvette-track) | shipped |
-| ncnn-spike | Developer spike that drove the complete inference path through ncnn's C API from Rust | ncnn-spike | developer machine (Dockerfile.spike) | spike, not shipped |
 | ncnn-sys | Raw FFI over ncnn's C API plus the GPU enumeration it is missing | — | detection (inside corvette-ncnn) | shipped |
 | rtsp-restream | Embeddable RTSP restream server: five methods, TCP-interleaved, against a caller-supplied stream provider | — | media (inside corvette-media-bridge) | shipped |
 
@@ -209,7 +208,7 @@ The replacement order follows the dependency and risk boundaries:
 5. Retire Frigate and move nginx ownership into Corvette.
 
 The ncnn work was proved early because every server-side phase depends on it. The [ncnn
-spike](../ncnn-spike.md) drives the complete inference path through ncnn's C API with output
+spike](../ncnn-spike.md) drove the complete inference path through ncnn's C API with output
 identical to the Python binding.
 
 ## Media boundary

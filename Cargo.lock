@@ -1241,13 +1241,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ncnn-spike"
-version = "0.1.0"
-dependencies = [
- "corvette-ncnn",
-]
-
-[[package]]
 name = "ncnn-sys"
 version = "0.1.0"
 dependencies = [

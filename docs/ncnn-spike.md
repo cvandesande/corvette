@@ -1,5 +1,7 @@
 # ncnn-from-Rust spike
 
+The spike crate was removed on 2026-12-01; this page is the record of its findings.
+
 **The assumption holds.** ncnn's C API drives the detector's entire inference
 path from Rust on Vulkan, and produces output **bitwise identical** to the
 Python detector on the same input, at the same speed. The one gap -- GPU

@@ -53,7 +53,7 @@
           };
         in
         rec {
-          default = ncnn-spike;
+          default = corvette-detect-worker;
 
           # Built from source rather than taken from nixpkgs: nixpkgs is on an
           # older tag, and this one has been soaked. System glslang, so no
@@ -95,25 +95,6 @@
               patchelf --add-rpath ${pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader ]} \
                 "$(readlink -f $out/lib/libncnn.so)"
             '';
-          };
-
-          ncnn-spike = rustPlatform.buildRustPackage {
-            pname = "ncnn-spike";
-            version = "0.1.0";
-            src = self;
-            inherit cargoLock;
-            buildInputs = [
-              ncnn
-              pkgs.vulkan-loader
-            ];
-            # build.rs compiles csrc/c_api_ext.cpp against these headers and
-            # records an rpath, so the binary needs no wrapper.
-            env.NCNN_DIR = "${ncnn}";
-            meta = {
-              description = "Runs the frigate-vulkan detector's inference path through ncnn's C API from Rust";
-              mainProgram = "ncnn-spike";
-              platforms = systems;
-            };
           };
 
           corvette-detect-worker = rustPlatform.buildRustPackage {

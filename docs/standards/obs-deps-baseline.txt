@@ -126,7 +126,6 @@ md-5
 memchr
 minimal-lexical
 mio
-ncnn-spike
 ncnn-sys
 next_tuple
 nom
