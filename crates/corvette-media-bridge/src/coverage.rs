@@ -10,6 +10,7 @@ struct CameraCoverage {
     intervals: Vec<(i64, i64)>,
     open: bool,
     anchor: i64,
+    processed_through: Option<i64>,
 }
 
 impl Default for CameraCoverage {
@@ -18,6 +19,7 @@ impl Default for CameraCoverage {
             intervals: Vec::new(),
             open: false,
             anchor: i64::MIN,
+            processed_through: None,
         }
     }
 }
@@ -53,6 +55,11 @@ impl Coverage {
 
     fn apply_advance(cameras: &mut HashMap<String, CameraCoverage>, camera: &str, through_ms: i64) {
         let state = cameras.entry(camera.to_owned()).or_default();
+        state.processed_through = Some(
+            state
+                .processed_through
+                .map_or(through_ms, |seen| seen.max(through_ms)),
+        );
         if through_ms <= state.anchor {
             return;
         }
@@ -89,6 +96,16 @@ impl Coverage {
             }
             state.open = false;
         }
+    }
+
+    /// The highest time any [`Self::advance`] proved this camera processed through, or `None` before its first advance; a loss does not lower it.
+    #[must_use]
+    pub fn processed_through(&self, camera: &str) -> Option<i64> {
+        self.cameras
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(camera)
+            .and_then(|state| state.processed_through)
     }
 
     #[must_use]
@@ -187,6 +204,19 @@ mod tests {
     fn a_camera_never_advanced_is_not_covered() {
         let coverage = Coverage::new();
         assert!(!coverage.is_covered("front", 0, 10 * S));
+    }
+
+    #[test]
+    fn processed_through_is_the_highest_advance_and_a_loss_does_not_lower_it() {
+        let coverage = Coverage::new();
+        assert_eq!(coverage.processed_through("front"), None);
+        coverage.advance("front", 12 * S);
+        coverage.advance("front", 10 * S);
+        coverage.advance("front", 13 * S);
+        assert_eq!(coverage.processed_through("front"), Some(13 * S));
+        coverage.mark_lost("front", 12 * S);
+        assert_eq!(coverage.processed_through("front"), Some(13 * S));
+        assert_eq!(coverage.processed_through("back"), None);
     }
 
     #[test]

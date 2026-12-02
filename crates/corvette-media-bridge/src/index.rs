@@ -1417,4 +1417,64 @@ mod tests {
             "the rejected row ends the interval, so the next advance opens a new one"
         );
     }
+
+    fn rs_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("source directory readable") {
+            let path = entry.expect("source entry readable").path();
+            if path.is_dir() {
+                rs_files(&path, found);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    fn sources_insert_rows(file_name: &str, text: &str) -> bool {
+        const WRITERS: [&str; 3] = ["index.rs", "recovery.rs", "staging_move.rs"];
+        !WRITERS.contains(&file_name) && text.contains("index.insert(")
+    }
+
+    #[test]
+    fn only_the_writer_paths_insert_piece_rows() {
+        let mut files = Vec::new();
+        rs_files(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .as_ref(),
+            &mut files,
+        );
+        for path in &files {
+            let name = path.file_name().expect("a file name").to_string_lossy();
+            let text = std::fs::read_to_string(path).expect("source file readable");
+            assert!(
+                !sources_insert_rows(&name, &text),
+                "{name} inserts piece rows outside the writer paths"
+            );
+        }
+        assert!(
+            files
+                .iter()
+                .any(|path| path.file_name().is_some_and(|n| n == "recovery.rs")
+                    && std::fs::read_to_string(path)
+                        .expect("recovery source readable")
+                        .contains("index.insert(")),
+            "the rule must be able to see a real caller to police it"
+        );
+    }
+
+    #[test]
+    fn the_insert_rule_flags_a_planted_caller() {
+        assert!(sources_insert_rows(
+            "smuggler.rs",
+            "fn sneak(index: &mut Index) { index.insert(&row); }"
+        ));
+        assert!(!sources_insert_rows(
+            "reader.rs",
+            "fn peek(index: &Index) -> u64 { index.piece_count() }"
+        ));
+        assert!(!sources_insert_rows(
+            "recovery.rs",
+            "fn reindex(index: &mut Index) { index.insert(&row); }"
+        ));
+    }
 }

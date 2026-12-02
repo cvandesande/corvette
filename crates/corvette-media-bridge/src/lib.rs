@@ -19,6 +19,7 @@ pub mod review_transitions;
 pub mod reviews;
 pub mod rtp_clock;
 pub mod shutdown;
+pub mod staging_move;
 pub mod supervise;
 pub mod utc;
 pub mod ws_repackager;
