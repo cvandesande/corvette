@@ -1,6 +1,7 @@
 //! Review items: per-camera aggregation of event activity, the cutoff sweep and restart persistence.
 
 use corvette_detect_proto::{TrackFrame, TrackInfo};
+use corvette_media_bridge::coverage::Coverage;
 use corvette_media_bridge::event_consumer::EventWriter;
 use corvette_media_bridge::index::{
     self, EventWrite, Index, IndexWrite, PIECE_CHANNEL_CAPACITY, ReviewActivity,
@@ -28,7 +29,7 @@ fn rig(name: &str) -> (PathBuf, SyncSender<IndexWrite>, JoinHandle<Index>) {
         &[("front".to_owned(), 4u32), ("back".to_owned(), 4u32)],
     )
     .expect("index opens");
-    let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY);
+    let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY, Coverage::new());
     (root, sender, handle)
 }
 
@@ -230,11 +231,12 @@ async fn the_consumer_leaves_a_preexisting_open_review_open_until_the_sweep_clos
     let dir = temp_root("startup-open-sock");
     let socket = dir.join("reviews.sock");
     let _ = std::fs::remove_file(&socket);
-    let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY);
+    let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY, Coverage::new());
     tokio::spawn(corvette_media_bridge::event_consumer::run(
         socket.clone(),
         sender.clone(),
         EventWriter::new(review_all()),
+        Coverage::new(),
         0,
         || 30_000,
         std::time::Duration::from_millis(50),
@@ -356,7 +358,7 @@ fn a_reused_track_id_after_a_consumer_restart_extends_the_open_item() {
         first_motion: Some(10.0),
         last_seen: 10.0,
     });
-    let (event_writes, review_activity) = writer.apply(&frame, 10_000);
+    let (event_writes, review_activity, _) = writer.apply(&frame, 10_000);
     assert_eq!(
         event_writes.len(),
         1,
@@ -441,7 +443,7 @@ fn an_end_line_sets_review_activity_to_its_bridge_arrival_time() {
         first_motion: Some(BRIDGE_SECONDS),
         last_seen: BRIDGE_SECONDS,
     });
-    let (event_writes, review_activity) = writer.apply(&start, BRIDGE_MS);
+    let (event_writes, review_activity, _) = writer.apply(&start, BRIDGE_MS);
     for event in event_writes {
         sender.send(IndexWrite::Event(event)).expect("queued");
     }
@@ -450,7 +452,7 @@ fn an_end_line_sets_review_activity_to_its_bridge_arrival_time() {
             review_activity.expect("the open line is activity"),
         ))
         .expect("queued");
-    let (end_writes, end_activity) = writer.apply(
+    let (end_writes, end_activity, _) = writer.apply(
         &TrackFrame::End {
             camera: "front".to_owned(),
             track_id: "7".to_owned(),
@@ -512,7 +514,7 @@ fn a_line_dated_an_hour_ahead_is_used_at_the_bridge_clock_and_closes_by_its_cuto
         first_motion: Some(ahead),
         last_seen: ahead,
     });
-    let (event_writes, review_activity) = writer.apply(&line, BRIDGE_MS);
+    let (event_writes, review_activity, _) = writer.apply(&line, BRIDGE_MS);
     assert_eq!(event_writes.len(), 1);
     match &event_writes[0] {
         EventWrite::Open {
@@ -570,7 +572,7 @@ fn an_older_dated_line_never_moves_activity_or_motion_backwards() {
                         line: TrackFrame,
                         bridge: i64,
                         sender: &SyncSender<IndexWrite>| {
-        let (event_writes, review_activity) = writer.apply(&line, bridge);
+        let (event_writes, review_activity, _) = writer.apply(&line, bridge);
         assert!(!event_writes.is_empty(), "the line wrote an event row");
         for event in event_writes {
             sender.send(IndexWrite::Event(event)).expect("queued");
@@ -629,7 +631,7 @@ fn a_line_at_or_behind_the_bridge_clock_is_stored_exactly_as_received() {
         first_motion: Some(BRIDGE_SECONDS - 5.0),
         last_seen: BRIDGE_SECONDS - 5.0,
     });
-    let (event_writes, review_activity) = writer.apply(&line, BRIDGE_MS);
+    let (event_writes, review_activity, _) = writer.apply(&line, BRIDGE_MS);
     match &event_writes[0] {
         EventWrite::Open { last_motion_ts, .. } => assert_eq!(
             *last_motion_ts,

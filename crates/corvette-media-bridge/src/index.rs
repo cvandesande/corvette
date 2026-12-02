@@ -1,5 +1,6 @@
 //! The recording index: the sole `SQLite` writer, the per-camera sequence counter, and the range queries playback asks.
 
+use crate::coverage::Coverage;
 use crate::record_config::MAX_PIECE_SPAN_MS;
 use crate::review_transitions::{self, ReviewChange, ReviewSink, ReviewTransition};
 use crate::reviews;
@@ -135,6 +136,11 @@ pub enum IndexWrite {
     Sweep {
         now_ms: i64,
         alert_labels: HashMap<String, Vec<String>>,
+    },
+    /// What one `alive` line proved: detection covered this camera's frames through `through_ms` on the frame-time clock.
+    CoverageAdvance {
+        camera: String,
+        through_ms: i64,
     },
 }
 
@@ -1118,7 +1124,8 @@ impl Index {
     }
 }
 
-fn apply_write(index: &mut Index, write: IndexWrite) {
+/// A failed write ends the writing camera's coverage at the write's own time.
+pub(crate) fn apply_write(index: &mut Index, coverage: &Coverage, write: IndexWrite) {
     match write {
         IndexWrite::Piece(row) => {
             if index.insert(&row).is_err() {
@@ -1126,23 +1133,38 @@ fn apply_write(index: &mut Index, write: IndexWrite) {
                     "corvette-media-bridge: index insert failed camera={} seq={}",
                     row.camera, row.seq
                 );
+                coverage.mark_lost(&row.camera, row.end_ms);
             }
         }
         IndexWrite::Event(event) => {
             if let Err(source) = index.apply_event_write(&event) {
                 eprintln!("corvette-media-bridge: event write failed: {source}");
+                match &event {
+                    EventWrite::Open {
+                        camera, start_ts, ..
+                    } => coverage.mark_lost(camera, *start_ts),
+                    EventWrite::Refresh {
+                        camera,
+                        last_motion_ts,
+                        ..
+                    } => coverage.mark_lost(camera, *last_motion_ts),
+                    EventWrite::Close { camera, end_ts, .. } => coverage.mark_lost(camera, *end_ts),
+                }
             }
         }
         IndexWrite::Review(activity) => {
             if let Err(source) = index.apply_review_activity(&activity) {
                 eprintln!("corvette-media-bridge: review write failed: {source}");
+                coverage.mark_lost(&activity.camera, activity.activity_ts);
             }
         }
         IndexWrite::Motion { camera, second } => {
             if let Err(source) = index.insert_motion(&camera, second) {
                 eprintln!("corvette-media-bridge: motion tick failed: {source}");
+                coverage.mark_lost(&camera, second.saturating_mul(1000));
             }
         }
+        IndexWrite::CoverageAdvance { camera, through_ms } => coverage.advance(&camera, through_ms),
         IndexWrite::Sweep {
             now_ms,
             alert_labels,
@@ -1165,10 +1187,11 @@ fn apply_write(index: &mut Index, write: IndexWrite) {
     }
 }
 
-/// Hands the index to a writer thread fed by the returned sender; it returns the index once the sender is dropped and the channel drains.
+/// Hands the index to a writer thread fed by the returned sender; it returns the index once the sender is dropped and the channel drains. The thread owns the only application of `coverage` advances and marks `coverage` lost whenever a write fails.
 pub fn spawn_writer(
     index: Index,
     capacity: usize,
+    coverage: Coverage,
 ) -> (
     std::sync::mpsc::SyncSender<IndexWrite>,
     std::thread::JoinHandle<Index>,
@@ -1177,7 +1200,7 @@ pub fn spawn_writer(
     let handle = std::thread::spawn(move || {
         let mut index = index;
         while let Ok(write) = receiver.recv() {
-            apply_write(&mut index, write);
+            apply_write(&mut index, &coverage, write);
         }
         index
     });
@@ -1220,6 +1243,7 @@ pub fn spawn_writer_with_expiry(
     index: Index,
     capacity: usize,
     wiring: ExpiryWiring,
+    coverage: Coverage,
 ) -> (
     std::sync::mpsc::SyncSender<IndexWrite>,
     std::thread::JoinHandle<Index>,
@@ -1232,7 +1256,7 @@ pub fn spawn_writer_with_expiry(
         let mut free_unreadable = false;
         loop {
             match receiver.recv_timeout(EXPIRY_TICK) {
-                Ok(write) => apply_write(&mut index, write),
+                Ok(write) => apply_write(&mut index, &coverage, write),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -1309,5 +1333,34 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM motion", [], |row| row.get(0))
             .expect("motion readable");
         assert_eq!(rows, 1, "the (camera, second) key dedupes the tick");
+    }
+
+    #[test]
+    fn a_failed_piece_write_ends_the_cameras_coverage() {
+        let root =
+            std::env::temp_dir().join(format!("corvette-index-coverage-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("temp root created");
+        let mut index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
+            .expect("index opens");
+        let coverage = Coverage::new();
+        coverage.advance("front", 1_780_000_001_000);
+        coverage.advance("front", 1_780_000_002_000);
+        let row = PieceRow {
+            camera: "front".to_owned(),
+            seq: 9,
+            start_ms: 1_780_000_001_000,
+            end_ms: 1_780_000_002_000,
+            duration_s: 1.0,
+            path: "recordings/front/x.mp4".to_owned(),
+            size_bytes: 1,
+            codec: "h264".to_owned(),
+        };
+        apply_write(&mut index, &coverage, IndexWrite::Piece(row.clone()));
+        apply_write(&mut index, &coverage, IndexWrite::Piece(row));
+        coverage.advance("front", 1_780_000_003_000);
+        assert!(
+            !coverage.is_covered("front", 1_780_000_001_000, 1_780_000_003_000),
+            "the rejected row ends the interval, so the next advance opens a new one"
+        );
     }
 }

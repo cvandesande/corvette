@@ -1,6 +1,7 @@
 //! The events table and its consumer: the schema upgrade, the label filter, the moved-at-least-once rule, the refresh throttle, the cutoff sweep and the socket reconnect.
 
 use corvette_detect_proto::{TrackFrame, TrackInfo, encode_track_line};
+use corvette_media_bridge::coverage::Coverage;
 use corvette_media_bridge::event_consumer::EventWriter;
 use corvette_media_bridge::index::{self, EventWrite, Index, IndexWrite, PIECE_CHANNEL_CAPACITY};
 use corvette_media_bridge::record_config::Review;
@@ -22,7 +23,7 @@ fn rig(name: &str) -> (PathBuf, SyncSender<IndexWrite>, JoinHandle<Index>) {
     let root = temp_root(name);
     let index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
         .expect("index opens");
-    let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY);
+    let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY, Coverage::new());
     (root, sender, handle)
 }
 
@@ -383,6 +384,7 @@ async fn the_consumer_dials_again_after_the_socket_closes() {
         socket.clone(),
         sender.clone(),
         writer,
+        Coverage::new(),
         0,
         epoch_ms,
         std::time::Duration::from_millis(50),
@@ -445,6 +447,7 @@ async fn fixture_lines_over_a_socket_open_filter_and_close_events() {
         socket.clone(),
         sender.clone(),
         writer,
+        Coverage::new(),
         0,
         epoch_ms,
         std::time::Duration::from_millis(50),
@@ -696,11 +699,12 @@ async fn the_consumer_leaves_a_preexisting_open_row_open_until_the_sweep_passes_
     let dir = temp_root("startup-open-sock");
     let socket = dir.join("events.sock");
     let _ = std::fs::remove_file(&socket);
-    let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY);
+    let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY, Coverage::new());
     tokio::spawn(corvette_media_bridge::event_consumer::run(
         socket.clone(),
         sender.clone(),
         EventWriter::new(review_all()),
+        Coverage::new(),
         1,
         || 30_000,
         std::time::Duration::from_millis(50),
@@ -785,6 +789,7 @@ async fn motion_ticks_write_one_row_per_camera_second_clamped_to_the_bridge_cloc
         socket.clone(),
         sender.clone(),
         writer,
+        Coverage::new(),
         0,
         || BASE_EPOCH_MS,
         std::time::Duration::from_millis(50),

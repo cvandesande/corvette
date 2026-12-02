@@ -1,3 +1,4 @@
+use corvette_media_bridge::coverage::Coverage;
 use corvette_media_bridge::index::{self, Index, IndexError, IndexWrite, PieceRow};
 use std::path::{Path, PathBuf};
 
@@ -217,7 +218,8 @@ fn writer_thread_inserts_rows_and_returns_the_index() {
     let seq1 = index.next_seq("front").expect("seq 1 handed");
     let seq2 = index.next_seq("front").expect("seq 2 handed");
 
-    let (sender, handle) = index::spawn_writer(index, index::PIECE_CHANNEL_CAPACITY);
+    let (sender, handle) =
+        index::spawn_writer(index, index::PIECE_CHANNEL_CAPACITY, Coverage::new());
     sender
         .send(IndexWrite::Piece(piece("front", seq1, 0, 1000)))
         .expect("first row sent");

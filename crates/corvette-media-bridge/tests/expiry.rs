@@ -575,7 +575,12 @@ fn the_writer_thread_runs_the_expiry_pass_when_the_clock_passes_the_hour() {
     // capacity 0: the first send returns only once the writer thread has
     // started, so the clock advance below always follows the thread's own
     // first clock read.
-    let (sender, writer) = corvette_media_bridge::index::spawn_writer_with_expiry(index, 0, wiring);
+    let (sender, writer) = corvette_media_bridge::index::spawn_writer_with_expiry(
+        index,
+        0,
+        wiring,
+        corvette_media_bridge::coverage::Coverage::new(),
+    );
 
     sender
         .send(corvette_media_bridge::index::IndexWrite::Piece(PieceRow {

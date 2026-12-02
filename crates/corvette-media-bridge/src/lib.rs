@@ -1,4 +1,5 @@
 pub mod config;
+pub mod coverage;
 pub mod disk_free;
 pub mod event_consumer;
 pub mod expiry;

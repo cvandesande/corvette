@@ -1,5 +1,6 @@
 //! Review transitions out of the writer: one message per committed change, never a block, and nothing for a refresh that changes no row value.
 
+use corvette_media_bridge::coverage::Coverage;
 use corvette_media_bridge::index::{
     self, DETECTION_EVENT_CUTOFF_MS, EventWrite, Index, IndexWrite, PIECE_CHANNEL_CAPACITY,
     ReviewActivity,
@@ -42,7 +43,7 @@ fn rig(
     .expect("index opens");
     let (sink, receiver) = review_channel();
     index.attach_review_sink(sink.clone());
-    let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY);
+    let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY, Coverage::new());
     (root, sink, receiver, sender, handle)
 }
 
@@ -339,7 +340,7 @@ fn a_full_channel_drops_counts_and_the_writer_keeps_committing() {
     let mut index = Index::open(&root.join("index.sqlite"), &cameras).expect("index opens");
     let (sink, receiver) = review_channel();
     index.attach_review_sink(sink.clone());
-    let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY);
+    let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY, Coverage::new());
     for camera in &cameras {
         let mut item = activity(&camera.0, T0, false);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -390,7 +391,7 @@ fn no_sink_means_no_transitions_and_unchanged_rows() {
     let root = temp_root("none");
     let index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
         .expect("index opens");
-    let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY);
+    let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY, Coverage::new());
     sender.send(activity("front", T0, false)).expect("queued");
     sender
         .send(activity("front", T0 + DETECTION_EVENT_CUTOFF_MS + 1, true))

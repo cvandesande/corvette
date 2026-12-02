@@ -1,6 +1,7 @@
 //! The events route over HTTP: chunk reading on an in-memory stream, head validation, fault and EOF redials, kept open-track state across redials, the sweep on a stalled stream, the kept write half, and the index end-to-end on a temp directory.
 
 use corvette_detect_proto::{TrackFrame, TrackInfo, encode_track_line};
+use corvette_media_bridge::coverage::Coverage;
 use corvette_media_bridge::event_consumer::{self, EventWriter, StreamOutcome};
 use corvette_media_bridge::index::{EventWrite, Index, IndexWrite, PIECE_CHANNEL_CAPACITY};
 use corvette_media_bridge::record_config::Review;
@@ -31,7 +32,7 @@ fn rig(name: &str) -> (PathBuf, SyncSender<IndexWrite>, JoinHandle<Index>) {
     let index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
         .expect("index opens");
     let (sender, handle) =
-        corvette_media_bridge::index::spawn_writer(index, PIECE_CHANNEL_CAPACITY);
+        corvette_media_bridge::index::spawn_writer(index, PIECE_CHANNEL_CAPACITY, Coverage::new());
     (root, sender, handle)
 }
 
@@ -140,7 +141,14 @@ async fn chunked_frames_over_an_in_memory_stream_open_and_close_a_track() {
     let (tx, rx) = std::sync::mpsc::sync_channel(64);
     let pumping = tokio::spawn(async move {
         let mut writer = EventWriter::new(review_all());
-        event_consumer::pump_events_http(client, &tx, &mut writer, &epoch_ms).await
+        event_consumer::pump_events_http(
+            client,
+            &tx,
+            &mut writer,
+            &mut event_consumer::FeedHealth::new(Coverage::new()),
+            &epoch_ms,
+        )
+        .await
     });
     let mut request = Vec::new();
     let mut chunk = [0_u8; 1024];
@@ -189,6 +197,7 @@ async fn a_chunk_over_the_line_limit_faults_and_the_consumer_redials() {
         socket.clone(),
         sender.clone(),
         EventWriter::new(review_all()),
+        Coverage::new(),
         0,
         epoch_ms,
         BACKOFF,
@@ -221,7 +230,14 @@ async fn an_over_cap_size_line_ending_in_crlf_faults_and_forwards_nothing() {
     let (tx, rx) = std::sync::mpsc::sync_channel(64);
     let pumping = tokio::spawn(async move {
         let mut writer = EventWriter::new(review_all());
-        event_consumer::pump_events_http(client, &tx, &mut writer, &epoch_ms).await
+        event_consumer::pump_events_http(
+            client,
+            &tx,
+            &mut writer,
+            &mut event_consumer::FeedHealth::new(Coverage::new()),
+            &epoch_ms,
+        )
+        .await
     });
     server.write_all(HEAD).await.expect("head written");
     let frame = start_frame("one");
@@ -250,7 +266,14 @@ async fn a_zero_padded_size_line_over_the_cap_faults_instead_of_parsing_small() 
     let (tx, rx) = std::sync::mpsc::sync_channel(64);
     let pumping = tokio::spawn(async move {
         let mut writer = EventWriter::new(review_all());
-        event_consumer::pump_events_http(client, &tx, &mut writer, &epoch_ms).await
+        event_consumer::pump_events_http(
+            client,
+            &tx,
+            &mut writer,
+            &mut event_consumer::FeedHealth::new(Coverage::new()),
+            &epoch_ms,
+        )
+        .await
     });
     server.write_all(HEAD).await.expect("head written");
     let mut announced = "0".repeat(16_437).into_bytes();
@@ -280,6 +303,7 @@ async fn a_close_mid_chunk_discards_the_partial_line_and_the_consumer_redials() 
         socket.clone(),
         sender.clone(),
         EventWriter::new(review_all()),
+        Coverage::new(),
         0,
         epoch_ms,
         BACKOFF,
@@ -334,6 +358,7 @@ async fn an_open_track_survives_a_redial_so_the_second_stream_closes_it() {
         socket.clone(),
         sender.clone(),
         EventWriter::new(review_all()),
+        Coverage::new(),
         0,
         epoch_ms,
         BACKOFF,
@@ -375,6 +400,7 @@ async fn the_consumer_keeps_its_write_half_open_while_the_stream_is_wanted() {
         socket.clone(),
         sender.clone(),
         EventWriter::new(review_all()),
+        Coverage::new(),
         0,
         epoch_ms,
         BACKOFF,
@@ -415,6 +441,7 @@ async fn the_sweep_keeps_running_while_the_stream_stalls() {
         socket.clone(),
         tx,
         EventWriter::new(review_all()),
+        Coverage::new(),
         0,
         epoch_ms,
         BACKOFF,
@@ -451,6 +478,7 @@ async fn index_rows_open_and_close_across_a_server_restart_on_a_temp_directory()
         socket.clone(),
         sender.clone(),
         EventWriter::new(review_all()),
+        Coverage::new(),
         0,
         epoch_ms,
         BACKOFF,

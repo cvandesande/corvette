@@ -1,5 +1,6 @@
 //! Turns the camera TOML's recording intent into a running recorder.
 
+use crate::coverage::Coverage;
 use crate::event_consumer::{self, EventWriter};
 use crate::expiry::{self, ExpiryError};
 use crate::index::{self, Index, IndexError, IndexWrite, PIECE_CHANNEL_CAPACITY, SeqAllocator};
@@ -113,9 +114,16 @@ pub struct RecordingRuntime {
     review: HashMap<String, Review>,
     open_events: i64,
     review_transitions: Mutex<Option<ReviewReceiver>>,
+    coverage: Coverage,
 }
 
 impl RecordingRuntime {
+    /// The covered time ranges detection proves, shared with the index writer thread and every events consumer of this runtime.
+    #[must_use]
+    pub fn coverage(&self) -> Coverage {
+        self.coverage.clone()
+    }
+
     /// Starts an events consumer on `transport` writing into this runtime's index writer; the contract comments live on [`event_consumer::run`] and [`event_consumer::run_http`].
     #[must_use]
     pub fn spawn_event_consumer(
@@ -135,6 +143,7 @@ impl RecordingRuntime {
                             socket,
                             runtime.rows.clone(),
                             writer,
+                            runtime.coverage.clone(),
                             runtime.open_events,
                             PieceRecorder::wall_clock_ms,
                             event_consumer::EVENT_RECONNECT_BACKOFF,
@@ -146,6 +155,7 @@ impl RecordingRuntime {
                             socket,
                             runtime.rows.clone(),
                             writer,
+                            runtime.coverage.clone(),
                             runtime.open_events,
                             PieceRecorder::wall_clock_ms,
                             event_consumer::EVENT_RECONNECT_BACKOFF,
@@ -375,6 +385,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
     let seqs = index.allocator();
     let (review_sink, review_transitions) = review_transitions::review_channel();
     index.attach_review_sink(review_sink);
+    let coverage = Coverage::new();
     let (rows, writer) = index::spawn_writer_with_expiry(
         index,
         PIECE_CHANNEL_CAPACITY,
@@ -387,6 +398,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
             recording_cameras: cameras.len(),
             free_space: Box::new(crate::disk_free::free_bytes),
         },
+        coverage.clone(),
     );
     Ok(Some(RecordingRuntime {
         seqs,
@@ -398,6 +410,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         review,
         open_events,
         review_transitions: Mutex::new(Some(review_transitions)),
+        coverage,
     }))
 }
 
