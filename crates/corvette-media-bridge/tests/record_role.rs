@@ -704,3 +704,84 @@ fn a_silent_feed_closes_the_open_piece_once_and_recording_resumes_at_a_keyframe(
     drop(index);
     cleanup(&root);
 }
+
+#[test]
+fn events_mode_refuses_to_start_when_staging_is_not_a_tmpfs() {
+    let root = fresh_root("staging-refuse");
+    let mut camera = camera_record("cam-refuse", true, 4);
+    camera.gating.mode = RecordMode::Events;
+    let mut record = config(vec![camera], Some(root.clone()));
+    let disk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    assert!(disk.is_dir(), "target is the disk case");
+    let cases: [(&str, Option<PathBuf>); 3] = [
+        ("no staging path at all", None),
+        ("a path on a disk filesystem", Some(disk)),
+        (
+            "a path that cannot be statted",
+            Some(PathBuf::from("/corvette-no-such-staging-dir")),
+        ),
+    ];
+    for (case, staging) in cases {
+        record.storage.staging_path = staging;
+        let error = record_role::prepare(&record).expect_err("events must refuse");
+        assert!(
+            error.to_string().contains("storage.staging.path"),
+            "the refusal for {case} must name storage.staging.path: {error}"
+        );
+    }
+    assert!(!root.join("recordings").exists(), "prepares nothing");
+    cleanup(&root);
+}
+
+#[test]
+fn events_mode_refuses_a_staging_symlink_resolving_onto_the_block_disk() {
+    let root = fresh_root("staging-symlink");
+    let mut camera = camera_record("cam-link", true, 4);
+    camera.gating.mode = RecordMode::Events;
+    let mut record = config(vec![camera], Some(root.clone()));
+    let disk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    assert!(disk.is_dir(), "target is the block-disk target");
+    let link =
+        PathBuf::from("/dev/shm").join(format!("corvette-record-role-link-{}", std::process::id()));
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&disk, &link).expect("symlink to the disk target created");
+    record.storage.staging_path = Some(link.clone());
+    let error = record_role::prepare(&record)
+        .expect_err("a symlink off tmpfs onto the block disk must refuse");
+    assert!(
+        error.to_string().contains("storage.staging.path"),
+        "the refusal must name storage.staging.path: {error}"
+    );
+    assert!(!root.join("recordings").exists(), "prepares nothing");
+    std::fs::remove_file(&link).expect("symlink removed");
+    cleanup(&root);
+}
+
+#[test]
+fn events_mode_starts_and_captures_into_a_tmpfs_staging_path() {
+    let root = fresh_root("staging-shm");
+    let staging =
+        PathBuf::from("/dev/shm").join(format!("corvette-record-role-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).expect("staging created on tmpfs");
+    let mut camera = camera_record("cam-shm", true, 4);
+    camera.gating.mode = RecordMode::Events;
+    let mut record = config(vec![camera], Some(root.clone()));
+    record.storage.staging_path = Some(staging.clone());
+    let runtime = record_role::prepare(&record)
+        .expect("a tmpfs staging path starts events mode")
+        .expect("a recording camera prepares");
+    let mut recorder = runtime.recorder_for("cam-shm").expect("the camera records");
+    push_video(&mut recorder, 10);
+    let staged: Vec<PathBuf> = std::fs::read_dir(staging.join("cam-shm"))
+        .expect("the open capture sits in the staging camera directory")
+        .map(|entry| entry.expect("readable entry").path())
+        .collect();
+    assert_eq!(staged.len(), 1, "one open capture file in staging");
+    assert!(staged[0].to_string_lossy().ends_with(".mp4.part"));
+    assert!(part_files(&root).is_empty(), "nothing in .part");
+    drop(recorder);
+    join_writer(runtime);
+    cleanup(&root);
+    std::fs::remove_dir_all(&staging).expect("staging removed");
+}

@@ -3,7 +3,7 @@
 use crate::event_consumer::{self, EventWriter};
 use crate::expiry::{self, ExpiryError};
 use crate::index::{self, Index, IndexError, IndexWrite, PIECE_CHANNEL_CAPACITY, SeqAllocator};
-use crate::record_config::{RecordConfig, Review};
+use crate::record_config::{RecordConfig, RecordMode, Review};
 use crate::recorder::{PieceRecorder, RecorderSettings};
 use crate::recovery::{self, RecoveryError};
 use crate::review_transitions::{self, ReviewReceiver};
@@ -11,7 +11,7 @@ use crate::supervise::{self, Supervised, log_event};
 use corvette_rtsp_client::client::Client;
 use corvette_rtsp_client::depacketize::Frame as ClientFrame;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 use std::sync::{Mutex, PoisonError};
@@ -25,10 +25,26 @@ pub const WATCHDOG_SILENCE: Duration = Duration::from_secs(3);
 #[derive(Debug)]
 pub enum RecordSetupError {
     MissingBlockPath,
-    CreateRoot { source: std::io::Error },
-    Index { source: IndexError },
-    Scan { source: RecoveryError },
-    Expiry { source: ExpiryError },
+    StagingPathRequired,
+    StagingNotTmpfs {
+        path: PathBuf,
+    },
+    StagingUnreachable {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    CreateRoot {
+        source: std::io::Error,
+    },
+    Index {
+        source: IndexError,
+    },
+    Scan {
+        source: RecoveryError,
+    },
+    Expiry {
+        source: ExpiryError,
+    },
 }
 
 impl std::fmt::Display for RecordSetupError {
@@ -37,6 +53,22 @@ impl std::fmt::Display for RecordSetupError {
             Self::MissingBlockPath => {
                 write!(f, "storage.block.path is required when a camera records")
             }
+            Self::StagingPathRequired => {
+                write!(
+                    f,
+                    "storage.staging.path is required when a camera records in events mode"
+                )
+            }
+            Self::StagingNotTmpfs { path } => write!(
+                f,
+                "storage.staging.path {} is not on a tmpfs; events mode refuses to start without a memory-backed staging directory",
+                path.display()
+            ),
+            Self::StagingUnreachable { path, source } => write!(
+                f,
+                "storage.staging.path {} cannot be checked for a tmpfs: {source}",
+                path.display()
+            ),
             Self::CreateRoot { source } => {
                 write!(
                     f,
@@ -59,8 +91,10 @@ impl std::fmt::Display for RecordSetupError {
 impl std::error::Error for RecordSetupError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::MissingBlockPath => None,
-            Self::CreateRoot { source } => Some(source),
+            Self::MissingBlockPath | Self::StagingPathRequired | Self::StagingNotTmpfs { .. } => {
+                None
+            }
+            Self::StagingUnreachable { source, .. } | Self::CreateRoot { source } => Some(source),
             Self::Index { source } => Some(source),
             Self::Scan { source } => Some(source),
             Self::Expiry { source } => Some(source),
@@ -74,6 +108,7 @@ pub struct RecordingRuntime {
     rows: SyncSender<IndexWrite>,
     writer: JoinHandle<Index>,
     root: PathBuf,
+    staging_dirs: HashMap<String, PathBuf>,
     piece_seconds: HashMap<String, u32>,
     review: HashMap<String, Review>,
     open_events: i64,
@@ -137,6 +172,7 @@ impl RecordingRuntime {
                 camera: camera.to_owned(),
                 root: self.root.clone(),
                 piece_seconds,
+                staging: self.staging_dirs.get(camera).cloned(),
             },
             self.seqs.clone(),
             self.rows.clone(),
@@ -197,6 +233,61 @@ impl RecordingRuntime {
     }
 }
 
+/// The `statfs(2)` tmpfs magic; ramfs is deliberately absent because it has no size limit to check staging use against.
+const TMPFS_MAGIC: u64 = 0x0102_1994;
+
+/// True when `path`'s filesystem is tmpfs, the only backing events-mode staging accepts; the operating-system error when `path` cannot be statted.
+fn is_on_tmpfs(path: &Path) -> std::io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `c_path` is a valid NUL-terminated C string and `stat` is writable, aligned storage of the exact size `statfs` fills; the value is read only after the call returned zero.
+    let stat = unsafe {
+        if libc::statfs(c_path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        stat.assume_init()
+    };
+    Ok(u64::try_from(stat.f_type).is_ok_and(|magic| magic == TMPFS_MAGIC))
+}
+
+/// The staging directory per events-mode recording camera, empty when no recording camera gates to events; a refused path names `storage.staging.path`.
+fn staging_dirs_for(record: &RecordConfig) -> Result<HashMap<String, PathBuf>, RecordSetupError> {
+    let events_cameras: Vec<String> = record
+        .cameras
+        .iter()
+        .filter(|camera| camera.records() && camera.gating.mode == RecordMode::Events)
+        .map(|camera| camera.name.clone())
+        .collect();
+    let mut staging_dirs: HashMap<String, PathBuf> = HashMap::new();
+    if events_cameras.is_empty() {
+        return Ok(staging_dirs);
+    }
+    let Some(staging_path) = &record.storage.staging_path else {
+        return Err(RecordSetupError::StagingPathRequired);
+    };
+    match is_on_tmpfs(staging_path) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(RecordSetupError::StagingNotTmpfs {
+                path: staging_path.clone(),
+            });
+        }
+        Err(source) => {
+            return Err(RecordSetupError::StagingUnreachable {
+                path: staging_path.clone(),
+                source,
+            });
+        }
+    }
+    for camera in events_cameras {
+        staging_dirs.insert(camera, staging_path.clone());
+    }
+    Ok(staging_dirs)
+}
+
 /// Runs one record pass for `name` on a freshly built recorder, up to a closed feed or a stop signal.
 pub async fn record_task(
     runtime: Arc<RecordingRuntime>,
@@ -225,6 +316,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
     let Some(block_path) = &record.storage.block_path else {
         return Err(RecordSetupError::MissingBlockPath);
     };
+    let staging_dirs = staging_dirs_for(record)?;
     let root = block_path.clone();
     std::fs::create_dir_all(root.join("recordings"))
         .map_err(|source| RecordSetupError::CreateRoot { source })?;
@@ -301,6 +393,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         rows,
         writer,
         root,
+        staging_dirs,
         piece_seconds: cameras.into_iter().collect(),
         review,
         open_events,

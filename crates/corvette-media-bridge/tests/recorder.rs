@@ -65,6 +65,7 @@ fn rig(
             camera: camera.to_owned(),
             root: root.clone(),
             piece_seconds,
+            staging: None,
         },
         seqs,
         sender,
@@ -404,6 +405,7 @@ fn two_cameras_sharing_an_allocator_never_repeat_a_pair() {
             camera: "alpha".to_owned(),
             root: root.clone(),
             piece_seconds: 4,
+            staging: None,
         },
         seqs.clone(),
         alpha_tx,
@@ -414,6 +416,7 @@ fn two_cameras_sharing_an_allocator_never_repeat_a_pair() {
             camera: "beta".to_owned(),
             root: root.clone(),
             piece_seconds: 4,
+            staging: None,
         },
         seqs.clone(),
         beta_tx,
@@ -697,4 +700,112 @@ fn a_backward_step_of_ten_seconds_closes_at_the_previous_frame_like_a_forward_on
     }
     assert!(part_files(&root).is_empty());
     cleanup(&root);
+}
+
+fn staging_rig(
+    test: &str,
+    camera: &str,
+) -> (PathBuf, PathBuf, PieceRecorder, Receiver<IndexWrite>) {
+    let base =
+        std::env::temp_dir().join(format!("corvette-recorder-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("block");
+    let staging = base.join("staging");
+    std::fs::create_dir_all(&root).expect("block root created");
+    std::fs::create_dir_all(&staging).expect("staging created");
+    let index =
+        Index::open(&base.join("index.sqlite"), &[(camera.to_owned(), 4)]).expect("index opens");
+    let (sender, rows) = sync_channel(8);
+    let clock = AtomicI64::new(CLOCK_BASE);
+    let recorder = PieceRecorder::new(
+        RecorderSettings {
+            camera: camera.to_owned(),
+            root,
+            piece_seconds: 4,
+            staging: Some(staging.clone()),
+        },
+        index.allocator(),
+        sender,
+        Box::new(move || clock.fetch_add(CLOCK_STEP, Ordering::SeqCst)),
+    );
+    drop(index);
+    (base, staging, recorder, rows)
+}
+
+fn staged_files(staging: &Path, camera: &str) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(staging.join(camera))
+        .expect("the staging camera directory exists")
+        .map(|entry| entry.expect("readable entry").path())
+        .collect();
+    files.sort();
+    files
+}
+
+fn count_all_paths(dir: &Path) -> usize {
+    let mut count = 0;
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(current) = dirs.pop() {
+        if let Ok(entries) = std::fs::read_dir(&current) {
+            for entry in entries.flatten() {
+                count += 1;
+                if entry.path().is_dir() {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn events_mode_pieces_finish_in_staging_named_by_their_span_and_the_block_root_stays_empty() {
+    let (base, staging, mut recorder, rows) = staging_rig("events", "cam-events");
+    push_video(&mut recorder, 450, 150);
+    assert_eq!(count_all_paths(&base.join("block")), 0, "block root empty");
+    assert_eq!(
+        staged_files(&staging, "cam-events").len(),
+        3,
+        "two closed, one capturing"
+    );
+    recorder.finish();
+    assert!(drain(&rows).is_empty(), "staged pieces offer no rows");
+    assert_eq!(count_all_paths(&base.join("block")), 0, "root still empty");
+    let staged = staged_files(&staging, "cam-events");
+    assert_eq!(staged.len(), 3, "every piece finished in staging");
+    assert!(staged.iter().all(|p| p.extension().is_some()), "no parts");
+    for (index, path) in staged.iter().enumerate() {
+        let stem = path.file_stem().expect("a named piece").to_string_lossy();
+        let fields: Vec<&str> = stem.split('-').collect();
+        assert_eq!(fields.len(), 3, "{stem} names start, sequence and end");
+        let start_ms: i64 = fields[0].parse().expect("start milliseconds");
+        let seq: u64 = fields[1].parse().expect("sequence");
+        let end_ms: i64 = fields[2].parse().expect("end milliseconds");
+        assert_eq!(seq, u64::try_from(index).expect("index fits") + 1);
+        let expected_start = CLOCK_BASE + i64::try_from(index).expect("fits") * CLOCK_STEP;
+        assert_eq!(start_ms, expected_start);
+        let bytes = std::fs::read(path).expect("staged piece readable");
+        let facts = piece_walk::walk(&bytes).expect("staged piece parses");
+        assert_eq!(facts.duration_ms, end_ms - start_ms, "named span is real");
+    }
+    std::fs::remove_dir_all(&base).expect("temp base removed");
+}
+
+#[test]
+fn an_unwritable_staging_directory_abandons_the_piece_and_the_recorder_continues() {
+    use std::os::unix::fs::PermissionsExt;
+    let (base, staging, mut recorder, rows) = staging_rig("staging-ro", "cam-ro");
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o500))
+        .expect("staging sealed against writes");
+    push_video(&mut recorder, 40, 150);
+    recorder.finish();
+    assert!(drain(&rows).is_empty(), "the abandoned piece offers no row");
+    assert_eq!(count_all_paths(&base.join("block")), 0);
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700))
+        .expect("staging reopened");
+    push_video(&mut recorder, 40, 150);
+    recorder.finish();
+    assert!(drain(&rows).is_empty(), "staged pieces offer no rows");
+    let resumed = staged_files(&staging, "cam-ro").len();
+    assert_eq!(resumed, 1, "the next keyframe resumed staging");
+    std::fs::remove_dir_all(&base).expect("temp base removed");
 }

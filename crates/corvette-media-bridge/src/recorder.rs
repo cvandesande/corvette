@@ -1,4 +1,4 @@
-//! Turns one camera's frame stream into the stored-piece tree: fragments land in a `.part` file, and a closed piece is synced and renamed into the visible tree before its index row is offered.
+//! Turns one camera's frame stream into the stored-piece tree: fragments land in a `.part` file, and a closed piece is synced and renamed into the visible tree before its index row is offered; with `staging` set that tree is the memory staging directory and no row is offered.
 
 use crate::fmp4::{Fragmenter, InitSegmentTracker};
 use crate::index::{IndexWrite, PieceRow, SeqAllocator};
@@ -17,6 +17,8 @@ pub struct RecorderSettings {
     pub camera: String,
     pub root: PathBuf,
     pub piece_seconds: u32,
+    /// The events-mode staging tree: the capture file and the finished piece live there and reach no index row.
+    pub staging: Option<PathBuf>,
 }
 
 struct OpenPiece {
@@ -116,7 +118,7 @@ impl PieceRecorder {
         if let Err(error) = piece.file.write_all(&fragment.bytes) {
             let OpenPiece { part_path, .. } = piece;
             abandon_part(&part_path);
-            self.note_write_failure(format_args!("write: {error}"));
+            self.note_write_failure(format_args!("write {}: {error}", part_path.display()));
             return;
         }
         piece.ticks += u64::from(fragment.duration_ticks);
@@ -161,7 +163,10 @@ impl PieceRecorder {
             return;
         };
         let start_ms = (self.clock)();
-        let part_dir = self.settings.root.join("recordings/.part");
+        let part_dir = match &self.settings.staging {
+            Some(dir) => dir.join(camera),
+            None => self.settings.root.join("recordings/.part"),
+        };
         let part_path = part_dir.join(format!("{camera}-{seq}.mp4.part"));
         let opened = (|| -> std::io::Result<File> {
             fs::create_dir_all(&part_dir)?;
@@ -170,10 +175,13 @@ impl PieceRecorder {
             file.write_all(&fragment.bytes)?;
             Ok(file)
         })();
-        let Ok(file) = opened else {
-            abandon_part(&part_path);
-            self.note_write_failure("start");
-            return;
+        let file = match opened {
+            Ok(file) => file,
+            Err(error) => {
+                abandon_part(&part_path);
+                self.note_write_failure(format_args!("start {}: {error}", part_path.display()));
+                return;
+            }
         };
         self.open = Some(OpenPiece {
             part_path,
@@ -200,29 +208,46 @@ impl PieceRecorder {
             codec,
             ..
         } = piece;
-        let parts = utc_parts(start_ms);
-        let date = format!("{:04}-{:02}-{:02}", parts.year, parts.month, parts.day);
-        let hour = format!("{:02}", parts.hour);
+        let span_ms = ticks.saturating_mul(1_000) / u64::from(VIDEO_CLOCK_RATE_HZ);
+        let duration_ms = i64::try_from(span_ms).expect("a piece's millisecond span fits i64");
         let camera = &self.settings.camera;
-        let final_path = self
-            .settings
-            .root
-            .join("recordings")
-            .join(camera)
-            .join(&date)
-            .join(&hour)
-            .join(format!("{start_ms}-{seq}.mp4"));
-        if close_and_move(file, &part_path, &final_path).is_err() {
+        let (final_path, block_tree) = if let Some(dir) = &self.settings.staging {
+            let end_ms = start_ms.saturating_add(duration_ms);
+            (
+                dir.join(camera)
+                    .join(format!("{start_ms}-{seq}-{end_ms}.mp4")),
+                None,
+            )
+        } else {
+            let parts = utc_parts(start_ms);
+            let date = format!("{:04}-{:02}-{:02}", parts.year, parts.month, parts.day);
+            let hour = format!("{:02}", parts.hour);
+            let path = self
+                .settings
+                .root
+                .join("recordings")
+                .join(camera)
+                .join(&date)
+                .join(&hour)
+                .join(format!("{start_ms}-{seq}.mp4"));
+            (path, Some((date, hour)))
+        };
+        if let Err((step, error)) = close_and_move(file, &part_path, &final_path) {
             abandon_part(&part_path);
-            self.note_write_failure("close");
+            self.note_write_failure(format_args!(
+                "close {step} {} -> {}: {error}",
+                part_path.display(),
+                final_path.display()
+            ));
             return;
         }
         if self.write_blocked {
             log_event(camera, "record-resumed", "");
             self.write_blocked = false;
         }
-        let span_ms = ticks.saturating_mul(1_000) / u64::from(VIDEO_CLOCK_RATE_HZ);
-        let duration_ms = i64::try_from(span_ms).expect("a piece's millisecond span fits i64");
+        let Some((date, hour)) = block_tree else {
+            return;
+        };
         let row = PieceRow {
             camera: camera.clone(),
             seq,
@@ -256,15 +281,19 @@ fn abandon_part(part_path: &Path) {
     let _ = fs::remove_file(part_path);
 }
 
-fn close_and_move(mut file: File, part_path: &Path, final_path: &Path) -> std::io::Result<()> {
-    file.flush()?;
-    file.sync_all()?;
+fn close_and_move(
+    mut file: File,
+    part_path: &Path,
+    final_path: &Path,
+) -> Result<(), (&'static str, std::io::Error)> {
+    file.flush().map_err(|source| ("flush", source))?;
+    file.sync_all().map_err(|source| ("sync", source))?;
     drop(file);
     let final_dir = final_path
         .parent()
         .expect("a piece's final path always names a directory component");
-    fs::create_dir_all(final_dir)?;
-    fs::rename(part_path, final_path)
+    fs::create_dir_all(final_dir).map_err(|source| ("mkdir", source))?;
+    fs::rename(part_path, final_path).map_err(|source| ("rename", source))
 }
 
 /// Reads the `stsd` sample-entry fourcc, the same field `crate::piece_walk::walk` reads, so a row's codec matches what the stored file itself declares.
@@ -341,6 +370,7 @@ mod tests {
                 camera: "streak".to_owned(),
                 root: dir.clone(),
                 piece_seconds: 4,
+                staging: None,
             },
             index.allocator(),
             rows,
