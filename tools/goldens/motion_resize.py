@@ -35,7 +35,7 @@ congruential generator the Rust test reimplements: state = seed, and for each
 byte state = (state * 1664525 + 1013904223) mod 2**32 and the byte is
 state >> 24, row-major.
 
-Writes the fixture read by crates/corvette-motion/tests/resize.rs: one line
+Writes the fixture read by crates/corvette-nvr/tests/resize.rs: one line
 per case, "<sw> <sh> <dw> <dh> <seed> <hex>", the destination's dw * dh bytes
 as lower-case hex, rows top to bottom.
 """
@@ -45,7 +45,7 @@ from pathlib import Path
 import cv2
 import numpy
 
-OUT = Path(__file__).resolve().parents[2] / "crates/corvette-motion/tests/fixtures/resize_cases.txt"
+OUT = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/resize_cases.txt"
 
 CASES = [
     (704, 576, 122, 100),

@@ -3,11 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use crate::detect::Config;
+use crate::detect::resolve_mqtt_password;
 use crate::detect_service::{DetectionHandle, EnabledOutcome, EventStream};
 use crate::mqtt::client;
 use crate::mqtt::service::{CameraControl, CameraInfo, ControlError, ServiceSettings, StateUpdate};
-use corvette_detect::Config;
-use corvette_detect::resolve_mqtt_password;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
@@ -206,9 +206,9 @@ async fn forward_enabled(
 #[cfg(test)]
 mod tests {
     use super::{Occupancy, forward_enabled, settings};
+    use crate::detect::Config;
     use crate::detect_service::EnabledOutcome;
     use crate::mqtt::service::StateUpdate;
-    use corvette_detect::Config;
     use tokio::sync::{broadcast, mpsc};
 
     const BASE: &str = "worker_socket = \"/tmp/w.sock\"\nlabels = \"/tmp/l.txt\"\ndeadline_ms = 5000\n\n[[cameras]]\nname = \"front\"\ndisplay = \"Front Door\"\nenabled = false\nwidth = 640\nheight = 480\nfps = 5\n\n";

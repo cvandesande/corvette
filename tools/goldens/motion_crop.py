@@ -24,12 +24,12 @@ reimplement: state = seed, and for each byte state = (state * 636413622384679300
 1442695040888963407) mod 2**64 and the byte is state >> 33, row-major. A frame is the
 packed I420 bytes of a frame of the given width and height: height * 3 // 2 rows.
 
-Writes crates/corvette-motion/tests/fixtures/crop_pad_cases.txt: one case per line,
+Writes crates/corvette-nvr/tests/fixtures/crop_pad_cases.txt: one case per line,
 "<width> <height> <seed> <x1> <y1> <x2> <y2> <size> <fnv> <hex>", the canvas's 64-bit
 FNV-1a hash in 16 lower-case hex digits and the whole canvas as hex when size <= 16
 (else "-"); the last lines are "<raises> <width> <height> <x1> <y1> <x2> <y2>" for the
 probed geometries Frigate raised on, observed against the seed-1 frame. Writes
-crates/corvette-motion/tests/fixtures/i420_rgb_cases.txt: "<side> <kind> <a> <b> <c>
+crates/corvette-nvr/tests/fixtures/i420_rgb_cases.txt: "<side> <kind> <a> <b> <c>
 <fnv> <hex>", kind seed (canvas from seed a) or flat (Y byte a, U byte b, V byte c), the
 conversion's FNV-1a and its hex when side <= 8.
 """
@@ -52,7 +52,7 @@ IMAGE_FIRST = 365
 IMAGE_LAST = 491
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURES = REPO / "crates/corvette-motion/tests/fixtures"
+FIXTURES = REPO / "crates/corvette-nvr/tests/fixtures"
 
 
 def blob_hash(data):

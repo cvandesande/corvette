@@ -1,4 +1,4 @@
-"""Goldens for corvette_track::ObjectTracker: the per-frame object state that
+"""Goldens for corvette_nvr::track::ObjectTracker: the per-frame object state that
 Frigate v0.17.2's own NorfairTracker.match_and_update leaves when run on a
 static camera, driven through the real norfair 2.3.0 Tracker over 150 seeded
 scenarios.
@@ -51,7 +51,7 @@ patched so `import norfair` succeeds, exactly as in track_update.py; the
 shell's numpy 2.x is newer than norfair's declared numpy 1.x pin and every
 recorded field comes from the real norfair objects running on this numpy.
 
-Fixture crates/corvette-track/tests/fixtures/object_tracker_cases.txt: #
+Fixture crates/corvette-nvr/tests/fixtures/object_tracker_cases.txt: #
 header lines first (title, source, seed, versions, counts, floors, notes),
 then 150 scenario blocks:
 
@@ -100,7 +100,7 @@ if len(sys.argv) != 3:
 FRIGATE_DIR = sys.argv[1]
 SRC = Path(sys.argv[2]).resolve()
 NORFAIR_PACKAGE = SRC / "norfair"
-FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-track/tests/fixtures/object_tracker_cases.txt"
+FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/object_tracker_cases.txt"
 SDIST_SHA256 = "8331c7fb2290fe92e9cd73877d43b0a5134fafd8846082002a9b545845d2a79c"
 TREE_SHA256 = "e8626859af72d20d25705e3563f2a6d3f7ae410476e4adaae106c0672bb0d5be"
 SEED = 20261161

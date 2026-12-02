@@ -13,7 +13,7 @@ lines 270 to 284 (get_min_region_size) and lines 446 to 458 (get_cluster_region)
 each range asserted at its first and last text and executed unchanged in one
 namespace defining math and ModelConfig.
 
-Fixture crates/corvette-motion/tests/fixtures/region_cases.txt, one case per line:
+Fixture crates/corvette-nvr/tests/fixtures/region_cases.txt, one case per line:
 
     min <model_width> <model_height> <result>
     region <frame_width> <frame_height> <x1> <y1> <x2> <y2> <floor> <margin> <rx1> <ry1> <rx2> <ry2>
@@ -24,7 +24,7 @@ draws use a linear congruential rule: state = seed; each draw state = (state *
 6364136223846793005 + 1442695040888963407) mod 2**64, value = state >> 33, and
 randint(lo, hi) = lo + value % (hi - lo + 1).
 
-Fixture crates/corvette-motion/tests/fixtures/cluster_cases.txt, one case per line
+Fixture crates/corvette-nvr/tests/fixtures/cluster_cases.txt, one case per line
 (box is x1 y1 x2 y2):
 
     inside <box1> <box2> <0|1>
@@ -37,7 +37,7 @@ functions box_inside, area, get_cluster_boundary and get_cluster_candidates are
 extracted from object.py 313-317 and 376-443 and from image.py 719-720 of the same
 revision and run unchanged in the same namespace.
 
-Fixture crates/corvette-motion/tests/fixtures/region_float_cases.txt, one case per
+Fixture crates/corvette-nvr/tests/fixtures/region_float_cases.txt, one case per
 line (floats written with Python's repr, which reads back bit-exact):
 
     fregion <frame_width> <frame_height> <floor> <margin> <xmin> <ymin> <xmax> <ymax> <rx1> <ry1> <rx2> <ry2>
@@ -59,9 +59,9 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURE = REPO / "crates/corvette-motion/tests/fixtures/region_cases.txt"
-FIXTURE2 = REPO / "crates/corvette-motion/tests/fixtures/cluster_cases.txt"
-FIXTURE3 = REPO / "crates/corvette-motion/tests/fixtures/region_float_cases.txt"
+FIXTURE = REPO / "crates/corvette-nvr/tests/fixtures/region_cases.txt"
+FIXTURE2 = REPO / "crates/corvette-nvr/tests/fixtures/cluster_cases.txt"
+FIXTURE3 = REPO / "crates/corvette-nvr/tests/fixtures/region_float_cases.txt"
 IMAGE_BLOB = "ea9fb0a0a7f166d7b145c6c3af9941de673aebe3"
 OBJECT_BLOB = "b8f41e2c3214c22980f5227055aad348c9d6cd10"
 SEED = 20261116

@@ -149,7 +149,7 @@ def add_mask(mask: str, mask_img: np.ndarray):
     )
     cv2.fillPoly(mask_img, pts=[contour], color=(0))
 
-Writes the fixture crates/corvette-motion/tests/detector.rs reads: a first line
+Writes the fixture crates/corvette-nvr/tests/detector.rs reads: a first line
 "counts object N1 flash N2 masked N3 flat N4 random N5", then for each sequence
 a line "sequence <kind> <index> <frame_width> <frame_height> <setting>
 <threshold> <lightning> <improve_contrast> <contour_area> <frame_alpha>
@@ -214,7 +214,7 @@ sys.path.insert(0, sys.argv[1])
 import cv2
 import numpy as np
 
-OUT = Path(__file__).resolve().parents[2] / "crates/corvette-motion/tests/fixtures/detector_cases.txt"
+OUT = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/detector_cases.txt"
 
 MOTION_PATH = "frigate/motion/improved_motion.py"
 MOTION_BLOB = "b081d37919541e6d1f95762ce084abde81774038"

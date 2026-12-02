@@ -28,7 +28,7 @@ reimplement: state = seed, and for each byte state = (state * 636413622384679300
 1442695040888963407) mod 2**64 and the byte is state >> 33, row-major. A frame is the
 packed I420 bytes of a frame of the given width and height: height * 3 // 2 rows.
 
-Writes crates/corvette-motion/tests/fixtures/tensor_cases.txt: one case per line,
+Writes crates/corvette-nvr/tests/fixtures/tensor_cases.txt: one case per line,
 "<class> <frame_w> <frame_h> <seed> <x1> <y1> <x2> <y2> <model_w> <model_h> <fnv>
 <hex>", class exact (the Rust port must match byte for byte: no resize or the exact
 2-times shrink) or tolerant (the wheel's SIMD vertical kernel may differ from its
@@ -53,7 +53,7 @@ FRIGATE_DIR = sys.argv[2]
 HEX_LIMIT = 12288
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURE = REPO / "crates/corvette-motion/tests/fixtures/tensor_cases.txt"
+FIXTURE = REPO / "crates/corvette-nvr/tests/fixtures/tensor_cases.txt"
 
 
 def blob_hash(data):

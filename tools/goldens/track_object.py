@@ -1,4 +1,4 @@
-"""Goldens for corvette_track::Track: the full state the real norfair 2.3.0
+"""Goldens for corvette_nvr::track::Track: the full state the real norfair 2.3.0
 TrackedObject and the id counting of _TrackedObjectFactory show after every
 new, step and hit of 300 seeded scenarios of one to three objects sharing one
 id source, so the Rust port can be checked field for field and operation for
@@ -38,7 +38,7 @@ OptimizedKalmanFilterFactory(R=r, Q=q), past_detections_length, None, None)
 directly; the extra arguments (point-counter maximum, threshold, period) keep
 their defaults or fixed values and touch no recorded field.
 
-Fixture crates/corvette-track/tests/fixtures/object_cases.txt, # header lines
+Fixture crates/corvette-nvr/tests/fixtures/object_cases.txt, # header lines
 first (sources, seed, numpy, the Frigate note, counts, floors), then 300
 blocks:
 
@@ -73,7 +73,7 @@ if len(sys.argv) != 2:
 
 SRC = Path(sys.argv[1]).resolve()
 NORFAIR_PACKAGE = SRC / "norfair"
-FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-track/tests/fixtures/object_cases.txt"
+FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/object_cases.txt"
 SDIST_SHA256 = "8331c7fb2290fe92e9cd73877d43b0a5134fafd8846082002a9b545845d2a79c"
 TREE_SHA256 = "e8626859af72d20d25705e3563f2a6d3f7ae410476e4adaae106c0672bb0d5be"
 SEED = 20261127

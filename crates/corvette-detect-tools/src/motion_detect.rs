@@ -1,10 +1,10 @@
-//! Runs `corvette_motion::MotionDetector` over a raw luma file, one text line per picture.
+//! Runs `corvette_nvr::motion::MotionDetector` over a raw luma file, one text line per picture.
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::process::ExitCode;
 
-use corvette_motion::{
+use corvette_nvr::motion::{
     Decision, Image, MotionDetector, MotionSettings, Plane, Shape, motion_keep_mask,
 };
 

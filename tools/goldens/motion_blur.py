@@ -62,7 +62,7 @@ bytes come from a seeded linear congruential generator the Rust test
 reimplements: state = seed, and for each byte state = (state * 1664525 +
 1013904223) mod 2**32 and the byte is state >> 24, row-major.
 
-Writes the fixture read by crates/corvette-motion/tests/blur.rs: one line per
+Writes the fixture read by crates/corvette-nvr/tests/blur.rs: one line per
 record, first field the kind. "weights <outer_hex> <centre_hex>" first: the
 kernel weights' float64 bit patterns as 16-digit lower-case hex. "seeded <sw>
 <sh> <seed> <out_hex>": a seeded sw by sh picture, the blurred bytes as hex.
@@ -78,7 +78,7 @@ import numpy
 import scipy.ndimage
 import scipy.ndimage._filters
 
-OUT = Path(__file__).resolve().parents[2] / "crates/corvette-motion/tests/fixtures/blur_cases.txt"
+OUT = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/blur_cases.txt"
 
 SEEDED = [
     (122, 100),

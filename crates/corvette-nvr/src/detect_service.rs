@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use corvette_detect::{
+use crate::detect::{
     CameraChannels, CameraPlan, CameraRecipe, CameraStartup, CameraThreadSettings, Config,
     DEFAULT_POLICY, EventFeed, ServiceState, SharedLink, StreamAddress, Supervised, ToggleService,
     WorkerLink, revision, serve, serve_track_events, stream_address,
@@ -25,7 +25,7 @@ use tokio::sync::{oneshot, watch};
 
 mod handle;
 
-pub use corvette_detect::{EnabledOutcome, EventStream, ToggleError};
+pub use crate::detect::{EnabledOutcome, EventStream, ToggleError};
 pub use handle::DetectionHandle;
 
 const USAGE: &str = "\
@@ -483,7 +483,7 @@ fn prepare(
         format!("path={} revision={revision}", options.config.display()),
     );
     if let Ok(meta) = fs::metadata(&options.config)
-        && corvette_detect::mode_readable_beyond_owner(meta.mode())
+        && crate::detect::mode_readable_beyond_owner(meta.mode())
     {
         log_event(
             "service",
@@ -1051,7 +1051,7 @@ fn usage_error(message: &str) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::ServeShutdownGuard;
-    use corvette_detect::{EventFeed, ServiceState};
+    use crate::detect::{EventFeed, ServiceState};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 

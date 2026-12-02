@@ -1,4 +1,4 @@
-"""Goldens for corvette_track::distance: the float64 values of Frigate's own
+"""Goldens for corvette_nvr::track::distance: the float64 values of Frigate's own
 distance function (frigate/track/norfair_tracker.py lines 41 to 71 at v0.17.2,
 executed unchanged through frigate_distance) and the float32 cells norfair
 2.3.0 ScalarDistance.get_distances builds from them, label gate included, plus
@@ -32,7 +32,7 @@ the numpy 1.x pin norfair declares; the bits depend on it only through
 np.linalg.norm's dot, whose summation order this build records in the header.
 Division-by-zero warnings are expected and suppressed.
 
-Fixture crates/corvette-track/tests/fixtures/distance_cases.txt, # header lines
+Fixture crates/corvette-nvr/tests/fixtures/distance_cases.txt, # header lines
 first (sources, numpy and BLAS, the norm note, the seed, counts, floors), one
 case per line after them:
 
@@ -66,7 +66,7 @@ if len(sys.argv) != 3:
 FRIGATE_DIR = sys.argv[1]
 SRC = Path(sys.argv[2]).resolve()
 NORFAIR_PACKAGE = SRC / "norfair"
-FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-track/tests/fixtures/distance_cases.txt"
+FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/distance_cases.txt"
 FRIGATE_FILE = "frigate/track/norfair_tracker.py"
 FRIGATE_BLOB = "84a0f390a3742ab6dc5a339a1b54480570280110"
 SDIST_SHA256 = "8331c7fb2290fe92e9cd73877d43b0a5134fafd8846082002a9b545845d2a79c"

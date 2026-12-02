@@ -52,7 +52,7 @@ blob 1c29831bca209e63dc7e06a2d0f83fa986fc3f98, lines 125 to 127, 132 and 134 to
         ret = um.true_divide(
                 ret, rcount, out=ret, casting='unsafe', subok=False)
 
-Writes the fixture read by crates/corvette-motion/tests/contrast_history.rs:
+Writes the fixture read by crates/corvette-nvr/tests/contrast_history.rs:
 one line per record, first field the kind. "counts 6 830" first. "sequence
 <mode> <sw> <sh> <frames>" starts a sequence and the next <frames> lines are
 its frames, in order, each sequence starting from a fresh history. "frame <seed>
@@ -75,7 +75,7 @@ from pathlib import Path
 
 import numpy as np
 
-OUT = Path(__file__).resolve().parents[2] / "crates/corvette-motion/tests/fixtures/contrast_history_cases.txt"
+OUT = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/contrast_history_cases.txt"
 
 SEQUENCES = [
     ("hex", 8, 6, 140, 1000, 37, 120, 2, 53, 130, 11, 5),

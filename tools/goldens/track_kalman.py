@@ -1,4 +1,4 @@
-"""Goldens for corvette_track::kalman::Kalman: the position, velocity and
+"""Goldens for corvette_nvr::track::kalman::Kalman: the position, velocity and
 covariance bits the real norfair 2.3.0 OptimizedKalmanFilter (norfair/filter.py
 lines 148 to 227) produces under Frigate's tracker usage — predict, then update
 with every coordinate measured — so a Rust port can be checked bit for bit.
@@ -28,7 +28,7 @@ elementwise IEEE double add, multiply or divide, so the bits do not depend on
 it. Sequences whose reference state or final covariance becomes non-finite are
 excluded and counted as nonfinite_excluded (expected 0).
 
-Fixture crates/corvette-track/tests/fixtures/kalman_cases.txt, # header lines
+Fixture crates/corvette-nvr/tests/fixtures/kalman_cases.txt, # header lines
 first (sources, seed, counts, floors), one case per line after them:
 
     kalman <n> r <hex16> q <hex16> init <h> <h> <h> <h> ops <op> <op> ... => <state> <state> ... cov <h>,<h>...(12)
@@ -56,7 +56,7 @@ if len(sys.argv) != 2:
 
 SRC = Path(sys.argv[1]).resolve()
 NORFAIR_PACKAGE = SRC / "norfair"
-FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-track/tests/fixtures/kalman_cases.txt"
+FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/kalman_cases.txt"
 SDIST_SHA256 = "8331c7fb2290fe92e9cd73877d43b0a5134fafd8846082002a9b545845d2a79c"
 TREE_SHA256 = "e8626859af72d20d25705e3563f2a6d3f7ae410476e4adaae106c0672bb0d5be"
 SEED = 20261118

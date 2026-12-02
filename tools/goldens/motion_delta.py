@@ -81,7 +81,7 @@ The bytes are what cv2 4.13.0 of the goldens shell writes, the version printed
 by versions.py; the deployed pin, OpenCV 4.11.0, was read at the lines quoted
 above, not run.
 
-Writes the fixture read by crates/corvette-motion/tests/delta.rs: one line per
+Writes the fixture read by crates/corvette-nvr/tests/delta.rs: one line per
 record, the first field the kind, the first line "counts 120 90 27 36 71"
 holding the numbers of absdiff, threshold, dilate, sparse and point records,
 which follow in that order. The mode field is "hex" when the record's picture
@@ -112,7 +112,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-OUT = Path(__file__).resolve().parents[2] / "crates/corvette-motion/tests/fixtures/delta_cases.txt"
+OUT = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/delta_cases.txt"
 
 ABSDIFF_SHAPES = [
     (1, 1),

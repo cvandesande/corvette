@@ -119,21 +119,21 @@ fn secret_lookup(name: &str) -> Option<String> {
 
 /// Reads the camera file once with the loader's message; a parse failure becomes the
 /// path plus a rule, so no startup refusal quotes a line of the file.
-fn load_camera_file(path: &Path) -> Result<corvette_detect::Config, String> {
+fn load_camera_file(path: &Path) -> Result<corvette_nvr::detect::Config, String> {
     let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|error| format!("{} is not valid UTF-8: {error}", path.display()))?;
-    corvette_detect::Config::from_toml(text).map_err(|error| match error {
-        corvette_detect::ConfigError::Syntax { .. } => {
+    corvette_nvr::detect::Config::from_toml(text).map_err(|error| match error {
+        corvette_nvr::detect::ConfigError::Syntax { .. } => {
             format!("{}: invalid TOML", path.display())
         }
-        corvette_detect::ConfigError::Field { .. } => {
+        corvette_nvr::detect::ConfigError::Field { .. } => {
             format!("{}: {error}", path.display())
         }
     })
 }
 
-fn api_server(camera_file: &corvette_detect::Config) -> Option<ApiServer> {
+fn api_server(camera_file: &corvette_nvr::detect::Config) -> Option<ApiServer> {
     let Ok(socket_path) = std::env::var(SOCKET_PATH_ENV) else {
         eprintln!(
             "corvette-nvr: {SOCKET_PATH_ENV} is not set; it must name the Unix socket to listen on"

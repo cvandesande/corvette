@@ -1,4 +1,4 @@
-"""Goldens for corvette_track::match_greedy: the greedy pair selection norfair
+"""Goldens for corvette_nvr::track::match_greedy: the greedy pair selection norfair
 2.3.0 Tracker.match_dets_and_objs (norfair/tracker.py lines 352 to 385) performs
 and the split into matched pairs, unmatched candidates and unmatched objects that
 Tracker._update_objects_in_place (lines 286 to 350) returns, for seeded float32
@@ -33,7 +33,7 @@ passed to norfair as Python ints, as Frigate does. Every draw runs under
 np.errstate(all="ignore") and with warnings suppressed; NaN tables are expected
 to raise ValueError from norfair and are recorded as matcherr lines.
 
-Fixture crates/corvette-track/tests/fixtures/match_cases.txt, # header lines
+Fixture crates/corvette-nvr/tests/fixtures/match_cases.txt, # header lines
 first (sources, seed, numpy, the Frigate threshold note, counts, floors), one
 case per line after them:
 
@@ -65,7 +65,7 @@ if len(sys.argv) != 2:
 
 SRC = Path(sys.argv[1]).resolve()
 NORFAIR_PACKAGE = SRC / "norfair"
-FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-track/tests/fixtures/match_cases.txt"
+FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/match_cases.txt"
 SDIST_SHA256 = "8331c7fb2290fe92e9cd73877d43b0a5134fafd8846082002a9b545845d2a79c"
 TREE_SHA256 = "e8626859af72d20d25705e3563f2a6d3f7ae410476e4adaae106c0672bb0d5be"
 SEED = 20261126

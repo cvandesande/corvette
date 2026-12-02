@@ -1,4 +1,4 @@
-"""Goldens for corvette_track::Scores: the score history, median score, top
+"""Goldens for corvette_nvr::track::Scores: the score history, median score, top
 score and confirmed flag of a followed object that Frigate v0.17.2's own score
 lines leave after every step of 300 seeded scenarios of seen and predicted
 frames. The reference is frigate/track/tracked_object.py at v0.17.2, git blob
@@ -14,7 +14,7 @@ Run command:
 
     cd /home/cvandesande/github/corvette && timeout 300 nix develop .#goldens --command python3 -I tools/goldens/track_score.py /home/cvandesande/github/frigate
 
-Fixture crates/corvette-track/tests/fixtures/score_cases.txt: # header lines
+Fixture crates/corvette-nvr/tests/fixtures/score_cases.txt: # header lines
 first (title, source, seed, counts, floors, the float note), then 300 blocks:
 
     scenario <n> threshold <repr> initial <k> <repr>...
@@ -41,7 +41,7 @@ if len(sys.argv) != 2:
     sys.exit("usage: track_score.py <Frigate checkout directory>")
 
 FRIGATE_DIR = sys.argv[1]
-FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-track/tests/fixtures/score_cases.txt"
+FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/score_cases.txt"
 FRIGATE_FILE = "frigate/track/tracked_object.py"
 FRIGATE_BLOB = "a95221bbdff834edd8c0cb0d153b7ff92f3d06ca"
 SEED = 20261129

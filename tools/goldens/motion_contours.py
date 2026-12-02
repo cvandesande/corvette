@@ -98,7 +98,7 @@ double cv::contourArea( InputArray _contour, bool oriented )
     return a00;
 }
 
-Writes the fixture read by crates/corvette-motion/tests/contours.rs: a first
+Writes the fixture read by crates/corvette-nvr/tests/contours.rs: a first
 line "counts hand N1 noise N2 dilated N3 nested N4 small N5 heights N6 levels
 N7" with the number of records of each kind, then one line per record, the
 kinds in that order:
@@ -139,7 +139,7 @@ sys.path.insert(0, sys.argv[1])
 import cv2
 import numpy as np
 
-OUT = Path(__file__).resolve().parents[2] / "crates/corvette-motion/tests/fixtures/contours_cases.txt"
+OUT = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/contours_cases.txt"
 
 NOISE = (100, 177)
 SMALL_DENSITY = [0.15, 0.3, 0.5, 0.7]

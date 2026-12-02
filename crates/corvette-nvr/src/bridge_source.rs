@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
-use corvette_detect::{
+use crate::detect::{
     CameraConfig, Config, StreamAddressError, StreamKind, StreamSource, resolve_stream_credentials,
 };
 use corvette_media_bridge::config::{CameraSpec, Config as BridgeConfig};
@@ -167,7 +167,7 @@ fn producer_label(camera: &str, kind: StreamKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use corvette_detect::{CameraSource, MediaConfig};
+    use crate::detect::{CameraSource, MediaConfig};
     use std::path::PathBuf;
     use std::time::Duration;
 

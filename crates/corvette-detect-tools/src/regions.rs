@@ -3,7 +3,7 @@
 use std::io::{BufWriter, Read, Write};
 use std::process::ExitCode;
 
-use corvette_motion::{Region, RegionBuilder, Shape, SizeGrid, min_region_size};
+use corvette_nvr::motion::{Region, RegionBuilder, Shape, SizeGrid, min_region_size};
 
 use crate::Failure;
 use crate::args::Flags;

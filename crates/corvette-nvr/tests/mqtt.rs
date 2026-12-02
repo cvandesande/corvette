@@ -360,7 +360,7 @@ async fn an_http_route_toggle_republishes_the_retained_state() {
 async fn an_accepted_off_neither_counts_a_failed_control_nor_republishes_state() {
     let broker = FakeBroker::start().expect("the fake broker binds");
     let (host, port) = broker_host_port(&broker);
-    let file = corvette_detect::Config::from_toml(
+    let file = corvette_nvr::detect::Config::from_toml(
         &format!(
             "worker_socket = \"/tmp/w.sock\"\nlabels = \"/tmp/l.txt\"\ndeadline_ms = 5000\n\n[[cameras]]\nname = \"front\"\nenabled = false\nwidth = 640\nheight = 480\nfps = 5\n{}",
             mqtt_tail(&host, port)
@@ -495,7 +495,7 @@ impl CameraControl for FakeControl {
 async fn the_production_service_calls_the_control_as_user_mqtt() {
     let broker = FakeBroker::start().expect("the fake broker binds");
     let (host, port) = broker_host_port(&broker);
-    let file = corvette_detect::Config::from_toml(
+    let file = corvette_nvr::detect::Config::from_toml(
         &format!(
             "worker_socket = \"/tmp/w.sock\"\nlabels = \"/tmp/l.txt\"\ndeadline_ms = 5000\n\n[[cameras]]\nname = \"front\"\nenabled = false\nwidth = 640\nheight = 480\nfps = 5\n{}",
             mqtt_tail(&host, port)

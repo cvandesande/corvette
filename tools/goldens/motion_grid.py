@@ -14,7 +14,7 @@ to 213 (get_region_from_grid) and lines 461 to 492 (get_startup_regions); each r
 asserted at its first and last text and executed unchanged in one namespace defining
 np and Any.
 
-Fixture crates/corvette-motion/tests/fixtures/grid_cases.txt, one case per line
+Fixture crates/corvette-nvr/tests/fixtures/grid_cases.txt, one case per line
 (floats written with Python's repr, which Rust's f64 parse reads back exactly; no
 tabs):
 
@@ -47,7 +47,7 @@ import numpy as np
 from typing import Any
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURE = REPO / "crates/corvette-motion/tests/fixtures/grid_cases.txt"
+FIXTURE = REPO / "crates/corvette-nvr/tests/fixtures/grid_cases.txt"
 IMAGE_BLOB = "ea9fb0a0a7f166d7b145c6c3af9941de673aebe3"
 OBJECT_BLOB = "b8f41e2c3214c22980f5227055aad348c9d6cd10"
 SEED5 = 20261120

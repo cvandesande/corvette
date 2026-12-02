@@ -1,4 +1,4 @@
-"""Goldens for corvette_track::ZoneSet: the current zones and entered zones a
+"""Goldens for corvette_nvr::track::ZoneSet: the current zones and entered zones a
 tracked object holds after every frame, produced by Frigate v0.17.2's own zone
 section of TrackedObject.update, executed unchanged apart from one Corvette
 decision. References, each blob-checked here from the checkout given as the
@@ -31,7 +31,7 @@ collection):
 
     cd /home/cvandesande/github/corvette && timeout 300 nix develop .#goldens --command env LD_LIBRARY_PATH=<libz.so.1 directory>:<libgcc_s.so.1 directory> python3 -I tools/goldens/track_zones.py <Frigate checkout directory> <wheel directory>
 
-Fixture crates/corvette-track/tests/fixtures/zones_cases.txt: # header lines
+Fixture crates/corvette-nvr/tests/fixtures/zones_cases.txt: # header lines
 then scenario/zone/frame/forget/end blocks as the Rust test parses: zone
 lines `zone <n> inertia <i> labels <k> [label]... (poly <n> <x,y>... |
 rel <n> <hexx:hexy>... pixel <m> <x,y>...)` where relative coordinates are 16
@@ -66,7 +66,7 @@ import cv2
 assert cv2.__version__ == "4.11.0", cv2.__version__
 
 FRIGATE_DIR = sys.argv[1]
-FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-track/tests/fixtures/zones_cases.txt"
+FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/zones_cases.txt"
 SEED = 20261131
 LABELS = ["person", "car", "dog", "truck", "bicycle", "cat"]
 FRAME_SIZES = [(64, 48), (40, 30), (96, 72), (120, 80), (21, 17), (32, 24)]
@@ -340,7 +340,7 @@ def main():
         run_scenario(index, KINDS[(index - 1) % len(KINDS)], out, stats)
     for name, floor in FLOORS.items():
         assert stats[name] >= floor, f"floor {name} not met: {stats[name]} < {floor}"
-    header = ["# zones cases: zone membership replay, corvette_track::ZoneSet",
+    header = ["# zones cases: zone membership replay, corvette_nvr::track::ZoneSet",
               "# source frigate/track/tracked_object.py blob a95221bbdff834edd8c0cb0d153b7ff92f3d06ca",
               "# source frigate/config/camera/zone.py blob 7df1a1f25f4d27345d91077c5f075b659bcefff3 at v0.17.2",
               "# change self.zone_presence[name] = zone_score - 1 replaced by self.zone_presence[name] = 0",

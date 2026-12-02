@@ -83,7 +83,7 @@ lines 911 to 943, copied verbatim (create_mask makes the camera pictures):
         )
         cv2.fillPoly(mask_img, pts=[contour], color=(0))
 
-Writes the fixture crates/corvette-motion/tests/shrink.rs reads: a first line
+Writes the fixture crates/corvette-nvr/tests/shrink.rs reads: a first line
 "counts camera 3 edge 6 pixel 1167 random 100 wide 12 large 2", then one line
 per case, the kinds in the header's order:
 
@@ -129,7 +129,7 @@ sys.path.insert(0, sys.argv[1])
 import cv2
 import numpy as np
 
-OUT = Path(__file__).resolve().parents[2] / "crates/corvette-motion/tests/fixtures/shrink_cases.txt"
+OUT = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/shrink_cases.txt"
 MOTION_PATH = "frigate/motion/improved_motion.py"
 MOTION_BLOB = "b081d37919541e6d1f95762ce084abde81774038"
 IMAGE_PATH = "frigate/util/image.py"

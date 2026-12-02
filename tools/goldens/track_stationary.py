@@ -1,4 +1,4 @@
-"""Goldens for corvette_track::Stationary: the motionless count, position
+"""Goldens for corvette_nvr::track::Stationary: the motionless count, position
 change count, position envelope, position lists and box history that Frigate
 v0.17.2's own stationary lines leave after every step of 160 seeded motion
 scenarios. The reference is four Frigate files at v0.17.2, each blob-checked
@@ -21,7 +21,7 @@ Run command:
 
     cd /home/cvandesande/github/corvette && timeout 300 nix develop .#goldens --command python3 -I tools/goldens/track_stationary.py /home/cvandesande/github/frigate
 
-Fixture crates/corvette-track/tests/fixtures/stationary_cases.txt: # header
+Fixture crates/corvette-nvr/tests/fixtures/stationary_cases.txt: # header
 lines first (title, source, seed, python and numpy versions, counts, floors,
 float note), then 160 blocks:
 
@@ -51,7 +51,7 @@ if len(sys.argv) != 2:
     sys.exit("usage: track_stationary.py <Frigate checkout directory>")
 
 FRIGATE_DIR = sys.argv[1]
-FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-track/tests/fixtures/stationary_cases.txt"
+FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/stationary_cases.txt"
 SEED = 20261130
 SCENARIOS = 160
 LABELS = ["person", "person", "person", "dog", "car", "truck", "bicycle", "package", "waste_bin", "license_plate"]

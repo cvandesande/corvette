@@ -22,7 +22,7 @@ The first-pass-only header counts (first_pass_drop_above, large_nms_drop) are
 counting aids computed by calling cv2.dnn.NMSBoxes with the group form of
 object.py 501-538; every written expectation comes from the whole function.
 
-Fixture crates/corvette-track/tests/fixtures/reduce_cases.txt, # header lines
+Fixture crates/corvette-nvr/tests/fixtures/reduce_cases.txt, # header lines
 first (the cv2 line, the source blobs, the seed, the counts), one case per
 line after them:
 
@@ -58,7 +58,7 @@ import cv2
 assert cv2.__version__ == "4.11.0", cv2.__version__
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURE = REPO / "crates/corvette-track/tests/fixtures/reduce_cases.txt"
+FIXTURE = REPO / "crates/corvette-nvr/tests/fixtures/reduce_cases.txt"
 OBJECT_BLOB = "b8f41e2c3214c22980f5227055aad348c9d6cd10"
 IMAGE_BLOB = "ea9fb0a0a7f166d7b145c6c3af9941de673aebe3"
 CONST_BLOB = "41c24f08741e83a886250459dfb5bcb0cdee79a6"

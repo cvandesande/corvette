@@ -20,7 +20,7 @@ Source bytes come from a seeded linear congruential generator the Rust tests
 reimplement: state = seed, and for each byte state = (state * 6364136223846793005 +
 1442695040888963407) mod 2**64 and the byte is state >> 33, row-major.
 
-Writes crates/corvette-motion/tests/fixtures/resize_rgb_cases.txt: one case per line,
+Writes crates/corvette-nvr/tests/fixtures/resize_rgb_cases.txt: one case per line,
 "<class> <src_w> <src_h> <dst_w> <dst_h> <kind> <seed> <fnv> <hex>", class exact (the
 Rust port must match byte for byte) or tolerant (the wheel's SIMD vertical kernel may
 differ from its scalar code by one level on a small part of the output); kind seed
@@ -39,7 +39,7 @@ import numpy as np
 assert cv2.__version__ == "4.11.0", cv2.__version__
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURE = REPO / "crates/corvette-motion/tests/fixtures/resize_rgb_cases.txt"
+FIXTURE = REPO / "crates/corvette-nvr/tests/fixtures/resize_rgb_cases.txt"
 HEX_LIMIT = 12288
 
 

@@ -346,18 +346,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "corvette-detect"
-version = "0.1.0"
-dependencies = [
- "corvette-detect-proto",
- "corvette-motion",
- "corvette-track",
- "serde_json",
- "tokio",
- "toml_edit",
-]
-
-[[package]]
 name = "corvette-detect-proto"
 version = "0.1.0"
 
@@ -365,11 +353,10 @@ version = "0.1.0"
 name = "corvette-detect-tools"
 version = "0.1.0"
 dependencies = [
- "corvette-detect",
  "corvette-detect-proto",
  "corvette-detect-worker",
- "corvette-motion",
  "corvette-ncnn",
+ "corvette-nvr",
  "serde_json",
 ]
 
@@ -404,10 +391,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "corvette-motion"
-version = "0.1.0"
-
-[[package]]
 name = "corvette-ncnn"
 version = "0.1.0"
 dependencies = [
@@ -421,10 +404,10 @@ dependencies = [
  "argon2",
  "aws-lc-rs",
  "corvette-api",
- "corvette-detect",
  "corvette-detect-proto",
  "corvette-media-bridge",
  "corvette-nvr",
+ "corvette-yolo",
  "libc",
  "rusqlite",
  "serde_json",
@@ -452,13 +435,6 @@ dependencies = [
  "aws-lc-rs",
  "httparse",
  "percent-encoding",
-]
-
-[[package]]
-name = "corvette-track"
-version = "0.1.0"
-dependencies = [
- "corvette-yolo",
 ]
 
 [[package]]

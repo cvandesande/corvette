@@ -86,7 +86,7 @@ oracle returns for every frame: the boxes, the motion fraction, the
 calibrating flag and the average weight, in Python's int() truncation, float
 multiplication and true division.
 
-Writes the fixture read by crates/corvette-motion/tests/decision.rs. One
+Writes the fixture read by crates/corvette-nvr/tests/decision.rs. One
 header line "counts scale ... filter ... fraction ... states ... random ..."
 holds the number of sequences per kind; the kinds appear in that order. Each
 sequence is one line "sequence <kind> <frame_width> <frame_height>
@@ -107,7 +107,7 @@ import random
 import struct
 from pathlib import Path
 
-OUT = Path(__file__).resolve().parents[2] / "crates/corvette-motion/tests/fixtures/decision_cases.txt"
+OUT = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/decision_cases.txt"
 
 SCALE_GEOMETRIES = [
     (1280, 720, 100),

@@ -16,12 +16,12 @@ frame_shape is (height, width); the gray copy of the brightness plane is
 frame_height rows tall and frame_height * frame_shape[1] // frame_shape[0]
 columns wide. The Rust side calls that pair's width the motion width.
 
-Writes the fixture read by crates/corvette-motion/tests/shape.rs.
+Writes the fixture read by crates/corvette-nvr/tests/shape.rs.
 """
 
 from pathlib import Path
 
-OUT = Path(__file__).resolve().parents[2] / "crates/corvette-motion/tests/fixtures/shape_cases.txt"
+OUT = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/shape_cases.txt"
 
 CASES = [
     (704, 576, 100),

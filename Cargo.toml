@@ -2,17 +2,14 @@
 resolver = "3"
 members = [
     "crates/corvette-api",
-    "crates/corvette-detect",
     "crates/corvette-detect-proto",
     "crates/corvette-detect-tools",
     "crates/corvette-detect-worker",
     "crates/corvette-media-bridge",
-    "crates/corvette-motion",
     "crates/corvette-nvr",
     "crates/corvette-ncnn",
     "crates/corvette-rtsp-client",
     "crates/corvette-s3",
-    "crates/corvette-track",
     "crates/corvette-ui",
     "crates/corvette-ui-server",
     "crates/corvette-yolo",

@@ -67,7 +67,7 @@ and add_mask), copied verbatim:
         )
         cv2.fillPoly(mask_img, pts=[contour], color=(0))
 
-Writes the fixture crates/corvette-motion/tests/polygon.rs reads: a first line
+Writes the fixture crates/corvette-nvr/tests/polygon.rs reads: a first line
 "counts camera 3 edge N2 overlap N3 random N4" with the number of cases of each
 kind, then one line per case, the kinds in the header's order:
 
@@ -112,7 +112,7 @@ sys.path.insert(0, sys.argv[1])
 import cv2
 import numpy as np
 
-OUT = Path(__file__).resolve().parents[2] / "crates/corvette-motion/tests/fixtures/polygon_cases.txt"
+OUT = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/polygon_cases.txt"
 
 IMAGE_PATH = "frigate/util/image.py"
 IMAGE_BLOB = "ea9fb0a0a7f166d7b145c6c3af9941de673aebe3"

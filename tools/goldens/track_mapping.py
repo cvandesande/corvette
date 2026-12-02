@@ -21,7 +21,7 @@ clamps others); Frigate's edges are saturated at +-2**29 and area and ratio
 recomputed from the saturated edges (with no edge saturated the recomputation
 is asserted against Frigate's own area and ratio).
 
-Fixture crates/corvette-track/tests/fixtures/mapping_cases.txt, # header
+Fixture crates/corvette-nvr/tests/fixtures/mapping_cases.txt, # header
 lines first (source blobs, strict filter settings, counts), one case per line:
 
     case <n> region <x_min> <y_min> <x_max> <y_max> frame <width> <height> box <hex> <hex> <hex> <hex> mask <rects|-> => skipped
@@ -52,7 +52,7 @@ warnings.simplefilter("ignore", RuntimeWarning)
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURE = REPO / "crates/corvette-track/tests/fixtures/mapping_cases.txt"
+FIXTURE = REPO / "crates/corvette-nvr/tests/fixtures/mapping_cases.txt"
 VIDEO_BLOB = "38a39740410422ca3d9dae8ea8d42728f514cb87"
 OBJECT_BLOB = "b8f41e2c3214c22980f5227055aad348c9d6cd10"
 SEED = 20261122

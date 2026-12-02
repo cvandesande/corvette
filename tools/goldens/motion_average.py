@@ -107,7 +107,7 @@ Reference: the opencv repository, path modules/imgproc/CMakeLists.txt, tag
 
 ocv_add_dispatched_file(accum SSE4_1 AVX AVX2)
 
-Writes the fixture read by crates/corvette-motion/tests/average.rs: one line
+Writes the fixture read by crates/corvette-nvr/tests/average.rs: one line
 per record, the first field average, and the first line "counts 216". Nine
 shapes, each with four seeded sequences that start from a new all-zero average
 and run six frames; the alpha of a sequence and the seed, low and span of a
@@ -151,7 +151,7 @@ assert cv2.ipp.useIPP(), "the wheel must run with IPP enabled"
 IPP_LINES = [line for line in cv2.getBuildInformation().splitlines() if "Intel IPP:" in line]
 assert IPP_LINES and "2021.12.0" in IPP_LINES[0], IPP_LINES
 
-OUT = Path(__file__).resolve().parents[2] / "crates/corvette-motion/tests/fixtures/average_cases.txt"
+OUT = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/average_cases.txt"
 
 SHAPES = [
     (1, 1),

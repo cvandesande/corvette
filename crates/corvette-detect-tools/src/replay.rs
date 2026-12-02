@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use corvette_detect::{Area, Labels, ReplayConfig, SegmentName, replay_segment};
+use corvette_nvr::detect::{Area, Labels, ReplayConfig, SegmentName, replay_segment};
 
 use crate::Failure;
 use crate::args::Flags;

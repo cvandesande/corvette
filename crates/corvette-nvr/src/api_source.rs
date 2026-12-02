@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::detect::{AccessConfig, CameraConfig, Config};
 use corvette_api::{CameraEntry, FrigateConfig};
-use corvette_detect::{AccessConfig, CameraConfig, Config};
 
 /// File cameras become list entries with their label, order, detection
 /// size and boot value, and `[access] roles` becomes the role map.

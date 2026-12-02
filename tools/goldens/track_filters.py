@@ -11,7 +11,7 @@ blob b8f41e2c3214c22980f5227055aad348c9d6cd10, lines 216 to 267
 (is_object_filtered); line 216 and line 267 are asserted and the range is
 executed unchanged in one namespace.
 
-Fixture crates/corvette-track/tests/fixtures/filter_cases.txt, one case per
+Fixture crates/corvette-nvr/tests/fixtures/filter_cases.txt, one case per
 line (floats written with Python's repr, which Rust's f64 parse reads back
 exactly; scores are 32-bit values and Rust parses them as f32; no tabs):
 
@@ -61,7 +61,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURE = REPO / "crates/corvette-track/tests/fixtures/filter_cases.txt"
+FIXTURE = REPO / "crates/corvette-nvr/tests/fixtures/filter_cases.txt"
 OBJECT_BLOB = "b8f41e2c3214c22980f5227055aad348c9d6cd10"
 SEED = 20261121
 OLD_TOTAL = 3000

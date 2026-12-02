@@ -1,4 +1,4 @@
-"""Goldens for corvette_track::Tracker: the exact state after every frame of 120
+"""Goldens for corvette_nvr::track::Tracker: the exact state after every frame of 120
 seeded scenarios driven through the real norfair 2.3.0 Tracker.update with
 Frigate v0.17.2's own frigate_distance — after each update, whether it raised,
 then every track in list order (label, hit counter, age, initializing flag,
@@ -40,7 +40,7 @@ default static tracker and (3.0, 4.0, 0.2) for the default PTZ tracker
 v0.17.2). Half of the scenarios use one of those four settings; the other half
 draw the settings and the filter parameters at random.
 
-Fixture crates/corvette-track/tests/fixtures/tracker_cases.txt, # header lines
+Fixture crates/corvette-nvr/tests/fixtures/tracker_cases.txt, # header lines
 first (sources, seed, numpy, the Frigate note, counts, floors), then 120
 blocks:
 
@@ -77,7 +77,7 @@ if len(sys.argv) != 3:
 FRIGATE_DIR = sys.argv[1]
 SRC = Path(sys.argv[2]).resolve()
 NORFAIR_PACKAGE = SRC / "norfair"
-FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-track/tests/fixtures/tracker_cases.txt"
+FIXTURE = Path(__file__).resolve().parents[2] / "crates/corvette-nvr/tests/fixtures/tracker_cases.txt"
 FRIGATE_FILE = "frigate/track/norfair_tracker.py"
 FRIGATE_BLOB = "84a0f390a3742ab6dc5a339a1b54480570280110"
 SDIST_SHA256 = "8331c7fb2290fe92e9cd73877d43b0a5134fafd8846082002a9b545845d2a79c"

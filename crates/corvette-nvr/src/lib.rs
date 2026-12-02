@@ -4,10 +4,13 @@
 pub mod api_server;
 pub mod api_source;
 pub mod bridge_source;
+pub mod detect;
 pub mod detect_service;
+pub mod motion;
 pub mod mqtt;
 pub mod mqtt_source;
 pub mod review_publisher;
+pub mod track;
 
 use std::ffi::OsString;
 use std::future::Future;
