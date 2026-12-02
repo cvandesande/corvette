@@ -1,4 +1,4 @@
-use crate::{EnabledOutcome, EventFeed, EventStream, ToggleError, ToggleService};
+use crate::detect_service::{EnabledOutcome, EventFeed, EventStream, ToggleError, ToggleService};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 

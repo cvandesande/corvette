@@ -4,6 +4,7 @@
 pub mod api_server;
 pub mod api_source;
 pub mod bridge_source;
+pub mod detect_service;
 pub mod mqtt;
 pub mod mqtt_source;
 pub mod review_publisher;
@@ -173,14 +174,14 @@ fn spawn_detection(
     detect_stop_rx: watch::Receiver<bool>,
 ) -> (
     tokio::sync::mpsc::Receiver<ExitCode>,
-    tokio::sync::oneshot::Receiver<corvette_detect_service::DetectionHandle>,
+    tokio::sync::oneshot::Receiver<crate::detect_service::DetectionHandle>,
 ) {
     let (done_tx, done_rx) = tokio::sync::mpsc::channel(1);
     let (detect_ready_tx, detect_ready_rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let secret_lookup =
             |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
-        let code = corvette_detect_service::run_until_with_ready(
+        let code = crate::detect_service::run_until_with_ready(
             &detect_args,
             detect_env_socket.as_deref(),
             detect_env_ipc_socket.as_deref(),
@@ -216,7 +217,7 @@ impl MqttRun {
 
 fn start_mqtt(
     settings: Option<crate::mqtt::service::ServiceSettings>,
-    handle: Option<&corvette_detect_service::DetectionHandle>,
+    handle: Option<&crate::detect_service::DetectionHandle>,
     reviews: Option<corvette_media_bridge::review_transitions::ReviewReceiver>,
     backing_addr: &str,
 ) -> Option<MqttRun> {

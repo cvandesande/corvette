@@ -1,7 +1,6 @@
 //! Entrypoint: reads the camera file once, owns the process's one signal handler, and hands every component's configuration to the library wiring.
 #![forbid(unsafe_code)]
 
-use corvette_detect_service::Invocation;
 use corvette_media_bridge::record_role::RecordingRuntime;
 use corvette_nvr::api_server::activity::{
     ACTIVITY_BACKING_ENV, ActivityBacking, DEFAULT_MEDIA_ROOT, MEDIA_ROOT_ENV,
@@ -11,6 +10,7 @@ use corvette_nvr::api_server::database::{DB_PATH_ENV, DEFAULT_DB_PATH};
 use corvette_nvr::api_server::detection::DETECTION_SOCKET_ENV;
 use corvette_nvr::api_server::recordings::{DEFAULT_INDEX_PATH, INDEX_PATH_ENV};
 use corvette_nvr::api_server::{ApiServer, CONNECTION_TIMEOUT, SOCKET_PATH_ENV};
+use corvette_nvr::detect_service::Invocation;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -24,14 +24,14 @@ async fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let env_socket = std::env::var_os("CORVETTE_DETECTION_SOCKET");
     let env_ipc_socket = std::env::var_os("CORVETTE_IPC_SOCKET");
-    let camera_path = match corvette_detect_service::parse(
+    let camera_path = match corvette_nvr::detect_service::parse(
         &args,
         env_socket.as_deref(),
         env_ipc_socket.as_deref(),
     ) {
         Ok(Invocation::Serve(options)) => options.config.clone(),
         Ok(Invocation::Help | Invocation::Probe { .. }) | Err(_) => {
-            return corvette_detect_service::run(
+            return corvette_nvr::detect_service::run(
                 &args,
                 env_socket.as_deref(),
                 env_ipc_socket.as_deref(),

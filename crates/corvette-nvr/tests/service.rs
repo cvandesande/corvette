@@ -1,4 +1,4 @@
-use corvette_detect_service::run_until;
+use corvette_nvr::detect_service::run_until;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};

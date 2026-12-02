@@ -39,7 +39,7 @@ COPY docs/design/detection-config.schema.json docs/design/detection-config.schem
 RUN cargo build --release --locked --bin corvette-detect-worker --bin corvette-detect-service
 
 FROM rust-builder AS lint
-RUN cargo clippy --locked --all-targets --all-features -p corvette-detect-worker -p corvette-ncnn -p corvette-yolo -p corvette-detect-proto -p ncnn-sys -p corvette-detect-service -p corvette-detect -- -D warnings \
+RUN cargo clippy --locked --all-targets --all-features -p corvette-detect-worker -p corvette-ncnn -p corvette-yolo -p corvette-detect-proto -p ncnn-sys -p corvette-nvr -p corvette-detect -- -D warnings \
     && cargo fmt --all --check
 
 FROM ${DEBIAN_IMAGE} AS runtime

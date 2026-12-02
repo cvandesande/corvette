@@ -362,15 +362,6 @@ name = "corvette-detect-proto"
 version = "0.1.0"
 
 [[package]]
-name = "corvette-detect-service"
-version = "0.1.0"
-dependencies = [
- "corvette-detect",
- "corvette-detect-proto",
- "tokio",
-]
-
-[[package]]
 name = "corvette-detect-tools"
 version = "0.1.0"
 dependencies = [
@@ -431,7 +422,7 @@ dependencies = [
  "aws-lc-rs",
  "corvette-api",
  "corvette-detect",
- "corvette-detect-service",
+ "corvette-detect-proto",
  "corvette-media-bridge",
  "corvette-nvr",
  "libc",

@@ -1,7 +1,7 @@
 // Tests may unwrap, expect and index: `docs/standards/STYLE.md` states
 // "Tests may unwrap, expect and index", and the crate lints do not forbid them.
 use corvette_detect_proto::{HEADER_LEN, Reply, Request, Row, parse_header};
-use corvette_detect_service::{DetectionHandle, ToggleError, run_until_with_ready};
+use corvette_nvr::detect_service::{DetectionHandle, ToggleError, run_until_with_ready};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read as _, Write as _};

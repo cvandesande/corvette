@@ -1,4 +1,4 @@
-use corvette_detect_service::{DEFAULT_IPC_SOCKET, Invocation, Options, parse};
+use corvette_nvr::detect_service::{DEFAULT_IPC_SOCKET, Invocation, Options, parse};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::time::Duration;

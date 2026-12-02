@@ -9,7 +9,7 @@ fn main() -> ExitCode {
     let env_ipc_socket = std::env::var_os("CORVETTE_IPC_SOCKET");
     let secret_lookup =
         |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
-    corvette_detect_service::run(
+    corvette_nvr::detect_service::run(
         &args,
         env_socket.as_deref(),
         env_ipc_socket.as_deref(),

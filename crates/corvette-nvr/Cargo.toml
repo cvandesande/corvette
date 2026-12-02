@@ -11,7 +11,6 @@ argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] } #
 aws-lc-rs = { version = "1.18.0", default-features = false, features = ["aws-lc-sys"] } # PBKDF2 verify, constant-time compare, salt fill
 corvette-api = { path = "../corvette-api" }
 corvette-detect = { path = "../corvette-detect" }
-corvette-detect-service = { path = "../corvette-detect-service" }
 corvette-media-bridge = { path = "../corvette-media-bridge" }
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
 serde_json = "1.0.149"
@@ -22,6 +21,7 @@ toml_edit = "0.25.13" # users.toml read-modify-write, same engine the cameras fi
 fake-broker = []
 
 [dev-dependencies]
+corvette-detect-proto = { path = "../corvette-detect-proto" }
 corvette-nvr = { path = ".", features = ["fake-broker"] }
 libc = "0.2.189" # sending SIGTERM to the process under test
 tokio = { version = "1.53.1", features = ["net", "rt-multi-thread", "sync", "time", "io-util", "macros", "test-util"] }

@@ -1,5 +1,4 @@
 //! The detection service process: argument parsing, startup order and the serve loops over the status socket and the ipc socket.
-#![forbid(unsafe_code)]
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
