@@ -4,7 +4,10 @@
 
 use corvette_media_bridge::index::Index;
 use corvette_media_bridge::piece_walk;
-use corvette_media_bridge::record_config::{self, CameraRecord, RecordConfig, Storage, Streams};
+use corvette_media_bridge::record_config::{
+    self, CameraRecord, Gating, RecordConfig, RecordKeep, RecordMode, Storage, Streams,
+    WhenDetectionDown,
+};
 use corvette_media_bridge::record_role;
 use corvette_media_bridge::recorder::PieceRecorder;
 use corvette_media_bridge::shutdown;
@@ -47,6 +50,14 @@ fn camera_record(name: &str, record_enabled: bool, piece_seconds: u32) -> Camera
         piece_seconds,
         retention_days: 7,
         event_retention_days: 30,
+        gating: Gating {
+            mode: RecordMode::All,
+            keep: RecordKeep::Detections,
+            keep_motion: false,
+            pre_roll_seconds: 5,
+            when_detection_down: WhenDetectionDown::Keep,
+            gate_enforce: false,
+        },
         streams: Streams {
             main: true,
             sub: false,
@@ -61,6 +72,8 @@ const fn config(cameras: Vec<CameraRecord>, block_path: Option<PathBuf>) -> Reco
         storage: Storage {
             block_path,
             retention_enforce: false,
+            staging_path: None,
+            staging_max_mb: 640,
         },
         warnings: Vec::new(),
     }

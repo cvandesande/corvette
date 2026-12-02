@@ -1,7 +1,9 @@
 //! A stop signal must end the process cleanly: the open piece is finalized and
 //! its index row committed, and the real binary exits zero within the deadline.
 
-use corvette_media_bridge::record_config::{CameraRecord, RecordConfig, Storage, Streams};
+use corvette_media_bridge::record_config::{
+    CameraRecord, Gating, RecordConfig, RecordKeep, RecordMode, Storage, Streams, WhenDetectionDown,
+};
 use corvette_media_bridge::{record_role, shutdown};
 use corvette_rtsp_client::depacketize::{Codec, Frame as ClientFrame};
 use std::path::{Path, PathBuf};
@@ -51,6 +53,14 @@ fn recording_config(root: &Path) -> RecordConfig {
             piece_seconds: 4,
             retention_days: 7,
             event_retention_days: 30,
+            gating: Gating {
+                mode: RecordMode::All,
+                keep: RecordKeep::Detections,
+                keep_motion: false,
+                pre_roll_seconds: 5,
+                when_detection_down: WhenDetectionDown::Keep,
+                gate_enforce: false,
+            },
             streams: Streams {
                 main: true,
                 sub: false,
@@ -60,6 +70,8 @@ fn recording_config(root: &Path) -> RecordConfig {
         storage: Storage {
             block_path: Some(root.to_path_buf()),
             retention_enforce: false,
+            staging_path: None,
+            staging_max_mb: 640,
         },
         warnings: Vec::new(),
     }

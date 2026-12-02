@@ -71,6 +71,16 @@ pub const CAMERA_KEYS: &[&str] = &[
     "area",
     "source",
 ];
+const RECORD_KEYS: &[&str] = &[
+    "mode",
+    "keep",
+    "keep_motion",
+    "pre_roll_seconds",
+    "when_detection_down",
+    "gate_enforce",
+];
+const STORAGE_KEYS: &[&str] = &["staging"];
+const STAGING_KEYS: &[&str] = &["path", "max_mb"];
 pub const REQUIRED_CAMERA_KEYS: &[&str] = &["name", "width", "height", "fps"];
 pub const AREA_KEYS: &[&str] = &["name", "polygon", "pad_pixels"];
 pub const REQUIRED_AREA_KEYS: &[&str] = &["name", "polygon"];
@@ -336,8 +346,11 @@ impl Config {
             base: "",
             link: dotted,
         };
-        reject_unknown(root, at, CONFIG_KEYS, &mut out);
+        reject_unknown(root, at, &file_config_keys(), &mut out);
         require_present(root, at, REQUIRED_CONFIG_KEYS, &mut out);
+        if let Some(storage) = root.get("storage") {
+            storage_at(storage, "storage", &mut out);
+        }
         let worker_socket = text_at(root, at, "worker_socket", &mut out).map(PathBuf::from);
         let labels = text_at(root, at, "labels", &mut out).map(PathBuf::from);
         let deadline = integer_at(
@@ -538,7 +551,7 @@ fn camera_at(
 ) -> Option<CameraConfig> {
     let object = object_at(value, base, out)?;
     let at = Locator { base, link: dotted };
-    reject_unknown(object, at, CAMERA_KEYS, out);
+    reject_unknown(object, at, &file_camera_keys(), out);
     require_present(object, at, REQUIRED_CAMERA_KEYS, out);
     let mut name = text_at(object, at, "name", out).map(str::to_owned);
     if name.as_deref() == Some("") {
@@ -593,6 +606,9 @@ fn camera_at(
     let source = object.get("source").map_or(Some(None), |source| {
         Some(source_at(source, &source_base, out))
     });
+    if let Some(record) = object.get("record") {
+        record_at(record, &dotted(base, "record"), out);
+    }
     if let Some(name) = &name
         && !names.insert(name.clone())
     {
@@ -1256,6 +1272,53 @@ fn object_at<'v>(
             None
         }
     }
+}
+
+/// The root keys of the camera file: the served keys plus the recorder's `storage`
+/// table, which loads without validation — the record parser owns those rules.
+fn file_config_keys() -> Vec<&'static str> {
+    let mut keys = CONFIG_KEYS.to_vec();
+    keys.push("storage");
+    keys
+}
+
+/// A camera table's keys: the served keys plus the recorder's `record` table.
+fn file_camera_keys() -> Vec<&'static str> {
+    let mut keys = CAMERA_KEYS.to_vec();
+    keys.push("record");
+    keys
+}
+
+/// Accepts the recorder's `storage` table and its `staging` subtable by name only.
+fn storage_at(value: &Value, base: &str, out: &mut Vec<Violation>) {
+    let Some(object) = object_at(value, base, out) else {
+        return;
+    };
+    reject_unknown(object, Locator { base, link: dotted }, STORAGE_KEYS, out);
+    let Some(staging) = object.get("staging") else {
+        return;
+    };
+    let staging_base = dotted(base, "staging");
+    let Some(staging) = object_at(staging, &staging_base, out) else {
+        return;
+    };
+    reject_unknown(
+        staging,
+        Locator {
+            base: &staging_base,
+            link: dotted,
+        },
+        STAGING_KEYS,
+        out,
+    );
+}
+
+/// Accepts one camera's `record` table by name only.
+fn record_at(value: &Value, base: &str, out: &mut Vec<Violation>) {
+    let Some(object) = object_at(value, base, out) else {
+        return;
+    };
+    reject_unknown(object, Locator { base, link: dotted }, RECORD_KEYS, out);
 }
 
 fn reject_unknown(

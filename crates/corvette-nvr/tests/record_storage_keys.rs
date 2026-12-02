@@ -1,0 +1,133 @@
+use corvette_media_bridge::record_config::{self, RecordKeep, RecordMode, WhenDetectionDown};
+use corvette_nvr::detect::{Config, SCHEMA_JSON};
+
+const TWO_CAMERAS: &str = r#"# Detection settings for the house, edited by hand.
+worker_socket = "/run/detect.sock"
+labels = "labels.txt"
+deadline_ms = 10000
+
+# the back yard camera
+[[cameras]]
+name = "back"
+width = 704
+height = 576
+# detect rate
+fps = 5 # five frames a second
+enabled = false
+confirm_threshold = 0.7
+
+[cameras.area]
+name = "Back-Detection-Area"
+polygon = [[0.04, 0.43], [0.53, 0.25], [0.85, 0.38]]
+pad_pixels = 16
+
+# the front door camera
+[[cameras]]
+name = "front"
+width = 640
+height = 480
+fps = 2
+enabled = false
+"#;
+
+const NEW_TABLES: &str = "
+[cameras.record]
+mode = \"events\"
+keep = \"alerts\"
+keep_motion = true
+pre_roll_seconds = 10
+when_detection_down = \"drop\"
+gate_enforce = true
+
+[storage.staging]
+path = \"/mnt/staging\"
+max_mb = 1024
+";
+
+const SERVED_BEFORE: &str = "{\"cameras\":[{\"area\":{\"name\":\"Back-Detection-Area\",\"pad_pixels\":16,\"polygon\":[[0.04,0.43],[0.53,0.25],[0.85,0.38]]},\"confirm_threshold\":0.7,\"enabled\":false,\"fps\":5,\"height\":576,\"name\":\"back\",\"width\":704},{\"confirm_threshold\":0.7,\"enabled\":false,\"fps\":2,\"height\":480,\"name\":\"front\",\"width\":640}],\"deadline_ms\":10000,\"labels\":\"labels.txt\",\"worker_socket\":\"/run/detect.sock\"}";
+
+fn served_bytes(text: &str) -> Vec<u8> {
+    let config = Config::from_toml(text).expect("the detection parser accepts the file");
+    serde_json::to_vec(&config.to_value()).expect("the served value serializes")
+}
+
+#[test]
+fn one_toml_with_every_new_key_loads_in_both_parsers() {
+    let text = format!("{TWO_CAMERAS}{NEW_TABLES}");
+    let record = record_config::parse(&text).expect("the record parser accepts the new keys");
+    let front = &record.cameras[1];
+    assert_eq!(front.gating.mode, RecordMode::Events);
+    assert_eq!(front.gating.keep, RecordKeep::Alerts);
+    assert!(front.gating.keep_motion);
+    assert_eq!(front.gating.pre_roll_seconds, 10);
+    assert_eq!(front.gating.when_detection_down, WhenDetectionDown::Drop);
+    assert!(front.gating.gate_enforce);
+    assert_eq!(
+        record.storage.staging_path,
+        Some(std::path::PathBuf::from("/mnt/staging"))
+    );
+    assert_eq!(record.storage.staging_max_mb, 1024);
+    Config::from_toml(&text).expect("the detection parser accepts the same file");
+}
+
+#[test]
+fn absent_new_keys_stay_at_defaults_in_both_parsers() {
+    let record = record_config::parse(TWO_CAMERAS).expect("defaults parse in the record parser");
+    let back = &record.cameras[0];
+    assert_eq!(back.gating.mode, RecordMode::All);
+    assert_eq!(back.gating.keep, RecordKeep::Detections);
+    assert!(!back.gating.keep_motion);
+    assert_eq!(back.gating.pre_roll_seconds, 5);
+    assert_eq!(back.gating.when_detection_down, WhenDetectionDown::Keep);
+    assert!(!back.gating.gate_enforce);
+    assert_eq!(record.storage.staging_max_mb, 640);
+    assert_eq!(record.storage.staging_path, None);
+    Config::from_toml(TWO_CAMERAS).expect("defaults parse in the detection parser");
+}
+
+#[test]
+fn detection_accepts_values_the_record_parser_refuses() {
+    let text = format!("{TWO_CAMERAS}{NEW_TABLES}")
+        .replace("pre_roll_seconds = 10", "pre_roll_seconds = 500");
+    record_config::parse(&text).expect_err("the record parser validates the value");
+    Config::from_toml(&text).expect("the detection parser validates nothing there");
+}
+
+#[test]
+fn detection_refuses_an_unknown_key_under_the_new_tables() {
+    let in_staging = format!("{TWO_CAMERAS}{NEW_TABLES}")
+        .replace("[storage.staging]", "[storage.staging]\nbogus = 1");
+    let error = Config::from_toml(&in_staging).expect_err("staging takes only its two keys");
+    assert!(
+        error.to_string().contains("storage.staging.bogus"),
+        "{error} must name the key"
+    );
+    let in_record = format!("{TWO_CAMERAS}{NEW_TABLES}")
+        .replace("gate_enforce = true", "gate_enforce = true\nbogus = 1");
+    let error = Config::from_toml(&in_record).expect_err("record takes only its six keys");
+    assert!(
+        error.to_string().contains("cameras[1].record.bogus"),
+        "{error} must name the key"
+    );
+}
+
+#[test]
+fn the_served_view_is_byte_identical_with_the_new_tables_present() {
+    assert_eq!(served_bytes(TWO_CAMERAS), SERVED_BEFORE.as_bytes());
+    assert_eq!(
+        served_bytes(&format!("{TWO_CAMERAS}{NEW_TABLES}")),
+        SERVED_BEFORE.as_bytes()
+    );
+}
+
+#[test]
+fn the_served_schema_holds_no_record_or_staging_keys() {
+    assert!(
+        !SCHEMA_JSON.contains("record"),
+        "the schema must stay as served"
+    );
+    assert!(
+        !SCHEMA_JSON.contains("staging"),
+        "the schema must stay as served"
+    );
+}

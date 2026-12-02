@@ -1,4 +1,6 @@
-use corvette_media_bridge::record_config::{self, CAMERA_TOML_PATH_ENV_VAR, RecordConfigError};
+use corvette_media_bridge::record_config::{
+    self, CAMERA_TOML_PATH_ENV_VAR, RecordConfigError, RecordKeep, RecordMode, WhenDetectionDown,
+};
 use std::path::PathBuf;
 
 #[test]
@@ -157,6 +159,85 @@ fn each_bad_setting_is_refused_naming_camera_and_key() {
 }
 
 #[test]
+fn each_bad_new_setting_is_refused_naming_camera_and_key() {
+    let refusals: &[(&str, &str, &str)] = &[
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.record]\nmode = \"motion\"\n",
+            "front",
+            "record.mode",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.record]\nmode = 2\n",
+            "front",
+            "record.mode",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.record]\nkeep = \"motion\"\n",
+            "front",
+            "record.keep",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.record]\nkeep_motion = \"yes\"\n",
+            "front",
+            "record.keep_motion",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.record]\npre_roll_seconds = 61\n",
+            "front",
+            "record.pre_roll_seconds",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.record]\npre_roll_seconds = -1\n",
+            "front",
+            "record.pre_roll_seconds",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.record]\nwhen_detection_down = \"maybe\"\n",
+            "front",
+            "record.when_detection_down",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.record]\ngate_enforce = 1\n",
+            "front",
+            "record.gate_enforce",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n\n[storage.staging]\npath = \"cache\"\n",
+            "file",
+            "storage.staging.path",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n\n[storage.staging]\npath = \"\"\n",
+            "file",
+            "storage.staging.path",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n\n[storage.staging]\nmax_mb = 15\n",
+            "file",
+            "storage.staging.max_mb",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n\n[storage.staging]\nmax_mb = 65537\n",
+            "file",
+            "storage.staging.max_mb",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n\n[storage.staging]\nmax_mb = \"640\"\n",
+            "file",
+            "storage.staging.max_mb",
+        ),
+    ];
+    for (text, camera, key) in refusals {
+        let error = record_config::parse(text)
+            .err()
+            .unwrap_or_else(|| panic!("expected a refusal, got Ok, for: {text}"))
+            .to_string();
+        assert!(error.contains(camera), "{error} must name {camera}");
+        assert!(error.contains(key), "{error} must name {key}");
+    }
+}
+
+#[test]
 fn record_config_is_absent_when_the_env_var_is_unset() {
     if std::env::var_os(CAMERA_TOML_PATH_ENV_VAR).is_none() {
         assert!(
@@ -283,4 +364,86 @@ fn bad_review_lists_are_refused_naming_camera_and_key() {
         assert_eq!(named_camera, *camera);
         assert_eq!(named_key, *key);
     }
+}
+
+#[test]
+fn every_new_record_and_staging_key_loads_with_its_value() {
+    let text = r#"
+[[cameras]]
+name = "front"
+
+[cameras.source.main]
+host = "127.0.0.1"
+
+[cameras.record]
+mode = "events"
+keep = "alerts"
+keep_motion = true
+pre_roll_seconds = 10
+when_detection_down = "drop"
+gate_enforce = true
+
+[storage.block]
+path = "/srv/corvette"
+
+[storage.staging]
+path = "/mnt/staging"
+max_mb = 1024
+"#;
+    let config = record_config::parse(text).expect("the new keys parse");
+
+    let front = &config.cameras[0];
+    assert_eq!(front.gating.mode, RecordMode::Events);
+    assert_eq!(front.gating.keep, RecordKeep::Alerts);
+    assert!(front.gating.keep_motion);
+    assert_eq!(front.gating.pre_roll_seconds, 10);
+    assert_eq!(front.gating.when_detection_down, WhenDetectionDown::Drop);
+    assert!(front.gating.gate_enforce);
+    assert_eq!(
+        config.storage.staging_path,
+        Some(PathBuf::from("/mnt/staging"))
+    );
+    assert_eq!(config.storage.staging_max_mb, 1024);
+}
+
+#[test]
+fn absent_new_record_and_staging_keys_use_their_defaults() {
+    let text = r#"
+[[cameras]]
+name = "front"
+
+[cameras.source.main]
+host = "127.0.0.1"
+
+[storage.block]
+path = "/srv/corvette"
+"#;
+    let config = record_config::parse(text).expect("defaults parse");
+
+    let front = &config.cameras[0];
+    assert_eq!(front.gating.mode, RecordMode::All);
+    assert_eq!(front.gating.keep, RecordKeep::Detections);
+    assert!(!front.gating.keep_motion);
+    assert_eq!(front.gating.pre_roll_seconds, 5);
+    assert_eq!(front.gating.when_detection_down, WhenDetectionDown::Keep);
+    assert!(!front.gating.gate_enforce);
+    assert_eq!(config.storage.staging_max_mb, 640);
+    assert_eq!(config.storage.staging_path, None);
+}
+
+#[test]
+fn events_without_a_staging_path_is_refused_naming_both_keys() {
+    let text = "[[cameras]]\nname = \"front\"\n\n[cameras.record]\nmode = \"events\"\n";
+    let error = record_config::parse(text)
+        .expect_err("events needs a staging path")
+        .to_string();
+    assert!(error.contains("front"), "{error} must name the camera");
+    assert!(
+        error.contains("record.mode"),
+        "{error} must name record.mode"
+    );
+    assert!(
+        error.contains("storage.staging.path"),
+        "{error} must name storage.staging.path"
+    );
 }

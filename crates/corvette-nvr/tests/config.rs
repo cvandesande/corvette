@@ -883,10 +883,11 @@ fn validate_all_fills_found_and_allowed_for_ranges_and_unknown_keys() {
     assert_eq!(unknown.len(), 1);
     assert_eq!(unknown[0].rule, "unknown key");
     assert_eq!(unknown[0].found, Some(serde_json::json!(7)));
-    let names: Vec<serde_json::Value> = CAMERA_KEYS
+    let mut names: Vec<serde_json::Value> = CAMERA_KEYS
         .iter()
         .map(|key| serde_json::json!(*key))
         .collect();
+    names.push(serde_json::json!("record"));
     assert_eq!(unknown[0].allowed, Some(serde_json::Value::Array(names)));
     let nested = Config::validate_all(&one_camera(&serde_json::json!({"extra": [7]})))
         .expect_err("unknown array value");

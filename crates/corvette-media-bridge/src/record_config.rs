@@ -14,6 +14,11 @@ const MAX_PIECE_SECONDS: u32 = 60;
 /// The longest a piece can run: the recorder closes at the first keyframe at or after the cut, so twice the 60-second `record.piece_seconds` parse ceiling bounds every storable piece.
 pub const MAX_PIECE_SPAN_MS: u32 = MAX_PIECE_SECONDS * 2_000;
 const MAX_RETENTION_DAYS: u32 = 3650;
+const DEFAULT_PRE_ROLL_SECONDS: u32 = 5;
+const MAX_PRE_ROLL_SECONDS: u32 = 60;
+const MIN_STAGING_MAX_MB: u32 = 16;
+const MAX_STAGING_MAX_MB: u32 = 65536;
+const DEFAULT_STAGING_MAX_MB: u32 = 640;
 pub const DEFAULT_ALERT_LABELS: [&str; 2] = ["person", "car"];
 
 fn default_alert_labels() -> Vec<String> {
@@ -44,8 +49,44 @@ pub struct CameraRecord {
     pub piece_seconds: u32,
     pub retention_days: u32,
     pub event_retention_days: u32,
+    pub gating: Gating,
     pub streams: Streams,
     pub review: Review,
+}
+
+/// What the gating decisions use: whether to gate at all, what a gate keeps, and for how long.
+#[derive(Debug, Clone)]
+pub struct Gating {
+    pub mode: RecordMode,
+    pub keep: RecordKeep,
+    pub keep_motion: bool,
+    pub pre_roll_seconds: u32,
+    pub when_detection_down: WhenDetectionDown,
+    pub gate_enforce: bool,
+}
+
+/// What a camera writes: every piece to disk, or only pieces around events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecordMode {
+    #[default]
+    All,
+    Events,
+}
+
+/// Which review rows decide that footage is kept: alerts and detections, or alerts only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecordKeep {
+    #[default]
+    Detections,
+    Alerts,
+}
+
+/// What staged footage does while detection is down: wait, or drop without proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WhenDetectionDown {
+    #[default]
+    Keep,
+    Drop,
 }
 
 /// Which labels a camera turns into events and which of those count as alerts.
@@ -75,6 +116,8 @@ impl CameraRecord {
 pub struct Storage {
     pub block_path: Option<PathBuf>,
     pub retention_enforce: bool,
+    pub staging_path: Option<PathBuf>,
+    pub staging_max_mb: u32,
 }
 
 #[derive(Debug)]
@@ -202,12 +245,50 @@ pub fn parse(text: &str) -> Result<RecordConfig, RecordConfigError> {
             )),
         },
         retention_enforce: bool_at(root, "storage.retention_enforce", false, "file")?,
+        staging_path: match lookup(root, "storage.staging.path", "file")? {
+            None => None,
+            Some(item) => Some(PathBuf::from(
+                item.as_str()
+                    .filter(|path| Path::new(path).is_absolute())
+                    .ok_or_else(|| {
+                        field(
+                            "file",
+                            "storage.staging.path",
+                            "expected a non-empty absolute path",
+                        )
+                    })?,
+            )),
+        },
+        staging_max_mb: match int_at(root, "storage.staging.max_mb", "file")? {
+            None => DEFAULT_STAGING_MAX_MB,
+            Some(value) => u32::try_from(value)
+                .ok()
+                .filter(|mb| (MIN_STAGING_MAX_MB..=MAX_STAGING_MAX_MB).contains(mb))
+                .ok_or_else(|| {
+                    field(
+                        "file",
+                        "storage.staging.max_mb",
+                        "expected an integer in 16 to 65536",
+                    )
+                })?,
+        },
     };
     if cameras.iter().any(CameraRecord::records) && storage.block_path.is_none() {
         return Err(field(
             "file",
             "storage.block.path",
             "required when a camera records",
+        ));
+    }
+    if storage.staging_path.is_none()
+        && let Some(events) = cameras
+            .iter()
+            .find(|camera| camera.gating.mode == RecordMode::Events)
+    {
+        return Err(field(
+            &events.name,
+            "record.mode",
+            "events requires storage.staging.path",
         ));
     }
     Ok(RecordConfig {
@@ -285,6 +366,7 @@ fn camera_from(
                 )
             })?,
     };
+    let gating = gating_at(table, &name)?;
     let alert_labels =
         string_array_at(table, "review.alert_labels", &name)?.unwrap_or_else(default_alert_labels);
     let detection_labels = string_array_at(table, "review.detection_labels", &name)?;
@@ -295,6 +377,7 @@ fn camera_from(
         piece_seconds,
         retention_days,
         event_retention_days,
+        gating,
         streams: Streams {
             main: has_stream(table, "main"),
             sub: has_stream(table, "sub"),
@@ -303,6 +386,49 @@ fn camera_from(
             alert_labels,
             detection_labels,
         },
+    })
+}
+
+/// Parses one camera's `record` gating keys; an absent key takes its default.
+fn gating_at(table: &Table, name: &str) -> Result<Gating, RecordConfigError> {
+    let mode = match choice_at(table, "record.mode", name, &["all", "events"])? {
+        None => RecordMode::default(),
+        Some("events") => RecordMode::Events,
+        Some(_) => RecordMode::All,
+    };
+    let keep = match choice_at(table, "record.keep", name, &["detections", "alerts"])? {
+        None => RecordKeep::default(),
+        Some("alerts") => RecordKeep::Alerts,
+        Some(_) => RecordKeep::Detections,
+    };
+    let keep_motion = bool_at(table, "record.keep_motion", false, name)?;
+    let pre_roll_seconds = match int_at(table, "record.pre_roll_seconds", name)? {
+        None => DEFAULT_PRE_ROLL_SECONDS,
+        Some(value) => u32::try_from(value)
+            .ok()
+            .filter(|seconds| *seconds <= MAX_PRE_ROLL_SECONDS)
+            .ok_or_else(|| {
+                field(
+                    name,
+                    "record.pre_roll_seconds",
+                    "expected an integer in 0 to 60",
+                )
+            })?,
+    };
+    let when_detection_down =
+        match choice_at(table, "record.when_detection_down", name, &["keep", "drop"])? {
+            None => WhenDetectionDown::default(),
+            Some("drop") => WhenDetectionDown::Drop,
+            Some(_) => WhenDetectionDown::Keep,
+        };
+    let gate_enforce = bool_at(table, "record.gate_enforce", false, name)?;
+    Ok(Gating {
+        mode,
+        keep,
+        keep_motion,
+        pre_roll_seconds,
+        when_detection_down,
+        gate_enforce,
     })
 }
 
@@ -375,6 +501,31 @@ fn string_array_at(
         values.push(value.to_owned());
     }
     Ok(Some(values))
+}
+
+/// Reads one optional string key that must be one of `allowed`.
+fn choice_at<'a>(
+    table: &'a Table,
+    path: &str,
+    camera: &str,
+    allowed: &[&str],
+) -> Result<Option<&'a str>, RecordConfigError> {
+    let Some(item) = lookup(table, path, camera)? else {
+        return Ok(None);
+    };
+    let text = item
+        .as_str()
+        .ok_or_else(|| field(camera, path, "expected a string"))?;
+    if !allowed.contains(&text) {
+        let options = allowed
+            .iter()
+            .map(|option| format!("\"{option}\""))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let rule = format!("expected {options}");
+        return Err(field(camera, path, &rule));
+    }
+    Ok(Some(text))
 }
 
 fn has_stream(camera: &Table, stream: &str) -> bool {
