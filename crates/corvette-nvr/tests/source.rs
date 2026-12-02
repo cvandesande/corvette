@@ -63,7 +63,8 @@ async fn a_child_that_exits_is_started_again_and_its_next_stream_is_read() {
     assert!(matches!(error, SourceError::Ended));
     let frame = next(&mut source).await.expect("restarted child frame");
     assert_eq!(b"abcdefghijkl".as_slice(), frame.data.as_slice());
-    assert_eq!(0, frame.index);
+    // The frame number counts frames, not children: the restarted child continues 0 and 1.
+    assert_eq!(2, frame.index);
     assert!(source.status().starts >= 2);
 }
 

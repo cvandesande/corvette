@@ -1,9 +1,9 @@
 use corvette_detect_proto::{Row, TrackFrame, decode_track_line};
 use corvette_nvr::detect::{
-    CameraEntry, CameraHandle, CameraObjects, CameraRunner, CandidateStage, Decode, EventFeed,
-    Frame, FrameObjects, FrameSpec, Infer, Labels, LivePipeline, ObjectStage, ServiceState,
-    StepEnd, TRACK_EVENTS_ACCEPT_BACKOFF, TRACK_EVENTS_MAX_SUBSCRIBERS, TrackAccept, TrackedObject,
-    frame_slot, objects_answer, serve, serve_track_events,
+    CameraChannels, CameraEntry, CameraHandle, CameraHealth, CameraObjects, CameraRunner,
+    CandidateStage, Decode, EventFeed, Frame, FrameObjects, FrameSpec, Infer, Labels, LivePipeline,
+    ObjectStage, ServiceState, StepEnd, TRACK_EVENTS_ACCEPT_BACKOFF, TRACK_EVENTS_MAX_SUBSCRIBERS,
+    TrackAccept, TrackedObject, frame_slot, objects_answer, serve, serve_track_events,
 };
 use corvette_nvr::motion::{MotionSettings, Shape, SizeGrid};
 use corvette_nvr::track::{
@@ -68,6 +68,8 @@ async fn read_lines(stream: &mut UnixStream) -> Vec<Vec<u8>> {
 fn decode_lines(lines: &[Vec<u8>]) -> Vec<TrackFrame> {
     lines
         .iter()
+        // Once-a-second `alive` lines share the stream but are not track frames.
+        .filter(|line| line.get(2) != Some(&b'a'))
         .map(|line| decode_track_line(line).expect("each received line decodes"))
         .collect()
 }
@@ -119,8 +121,16 @@ async fn serve_bound(tag: &str, receiver: watch::Receiver<CameraObjects>) -> (Pa
     let (path, dir) = temp_socket(tag);
     let listener = UnixListener::bind(&path).unwrap();
     let feed = Arc::new(EventFeed::new());
-    feed.spawn_publishers(vec![("front".to_owned(), receiver)]);
+    let (health_tx, health_rx) = watch::channel(CameraHealth::default());
+    feed.spawn_publishers(vec![(
+        "front".to_owned(),
+        receiver,
+        health_rx,
+        CameraChannels::new(),
+    )]);
     tokio::spawn(async move {
+        // The publisher ends when the health sender closes, so this task holds it open while the server runs.
+        let _health_tx = health_tx;
         let () = serve_track_events(listener, feed).await;
     });
     tokio::time::sleep(TICK).await;
@@ -422,8 +432,16 @@ async fn serve_front_state(handle: &CameraHandle) -> (PathBuf, PathBuf, [SocketD
     let (events_path, events_dir) = temp_socket("none");
     let events_listener = UnixListener::bind(&events_path).unwrap();
     let events_feed = Arc::new(EventFeed::new());
-    events_feed.spawn_publishers(vec![("front".to_owned(), objects_rx)]);
+    let (health_tx, health_rx) = watch::channel(CameraHealth::default());
+    events_feed.spawn_publishers(vec![(
+        "front".to_owned(),
+        objects_rx,
+        health_rx,
+        CameraChannels::new(),
+    )]);
     tokio::spawn(async move {
+        // A closed health sender ends the publisher, so the server task keeps it open.
+        let _health_tx = health_tx;
         let () = serve_track_events(events_listener, events_feed).await;
     });
     let service_state = ServiceState::new(vec![(
@@ -606,7 +624,13 @@ async fn a_failed_accept_is_logged_retried_and_acceptance_keeps_working() {
     };
     let accepted = Arc::clone(&fake.accepted);
     let feed = Arc::new(EventFeed::new());
-    feed.spawn_publishers(vec![("front".to_owned(), receiver)]);
+    let (_health_tx, health_rx) = watch::channel(CameraHealth::default());
+    feed.spawn_publishers(vec![(
+        "front".to_owned(),
+        receiver,
+        health_rx,
+        CameraChannels::new(),
+    )]);
     tokio::spawn(serve_track_events(fake, feed));
     tokio::time::sleep(TRACK_EVENTS_ACCEPT_BACKOFF * 3).await;
     let mut client = accepted

@@ -1,6 +1,7 @@
-use corvette_detect_proto::{TrackFrame, encode_track_line};
+use corvette_detect_proto::{TrackFrame, decode_track_line};
 use corvette_nvr::detect::{
-    CameraObjects, EventFeed, FrameObjects, ServiceState, serve, serve_track_events,
+    CameraChannels, CameraHealth, CameraObjects, EventFeed, FrameObjects, ServiceState, serve,
+    serve_track_events,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,17 +33,31 @@ fn tick_frame(second: u64) -> FrameObjects {
     }
 }
 
-fn tick_line(second: u64) -> Vec<u8> {
-    encode_track_line(&TrackFrame::Motion {
+fn motion(second: u64) -> TrackFrame {
+    TrackFrame::Motion {
         camera: "front".to_owned(),
         second,
-    })
+    }
 }
 
-async fn serve_pair(tag: &str) -> (PathBuf, PathBuf, watch::Sender<CameraObjects>) {
+async fn serve_pair(
+    tag: &str,
+) -> (
+    PathBuf,
+    PathBuf,
+    watch::Sender<CameraObjects>,
+    watch::Sender<CameraHealth>,
+) {
     let feed = Arc::new(EventFeed::new());
     let (sender, receiver) = watch::channel(CameraObjects::Cleared);
-    feed.spawn_publishers(vec![("front".to_owned(), receiver)]);
+    // A closed health sender ends the publisher, so the sender outlives this function like CameraChannels' does.
+    let (health_tx, health_rx) = watch::channel(CameraHealth::default());
+    feed.spawn_publishers(vec![(
+        "front".to_owned(),
+        receiver,
+        health_rx,
+        CameraChannels::new(),
+    )]);
     let ipc = temp_socket(&format!("{tag}-ipc"));
     let ipc_listener = UnixListener::bind(&ipc).unwrap();
     tokio::spawn(serve(
@@ -55,7 +70,7 @@ async fn serve_pair(tag: &str) -> (PathBuf, PathBuf, watch::Sender<CameraObjects
     let track_listener = UnixListener::bind(&track).unwrap();
     tokio::spawn(serve_track_events(track_listener, Arc::clone(&feed)));
     tokio::time::sleep(Duration::from_millis(50)).await;
-    (ipc, track, sender)
+    (ipc, track, sender, health_tx)
 }
 
 async fn request_events(path: &Path) -> (UnixStream, Vec<u8>) {
@@ -115,7 +130,7 @@ fn split_lines(body: &[u8]) -> Vec<Vec<u8>> {
 
 #[tokio::test]
 async fn the_http_stream_and_the_socket_subscriber_receive_the_same_lines_one_line_per_chunk() {
-    let (ipc, track, sender) = serve_pair("parity").await;
+    let (ipc, track, sender, _health_tx) = serve_pair("parity").await;
     let mut track_stream = UnixStream::connect(&track).await.unwrap();
     let (mut http_stream, head) = request_events(&ipc).await;
     let head = String::from_utf8_lossy(&head).into_owned();
@@ -125,7 +140,6 @@ async fn the_http_stream_and_the_socket_subscriber_receive_the_same_lines_one_li
     assert!(head.contains("Cache-Control: no-store"), "head: {head}");
     assert!(!head.contains("Connection: close"), "head: {head}");
 
-    let expected: Vec<Vec<u8>> = (100..103).map(tick_line).collect();
     for second in 100..103 {
         sender
             .send(CameraObjects::Frame(tick_frame(second)))
@@ -134,21 +148,26 @@ async fn the_http_stream_and_the_socket_subscriber_receive_the_same_lines_one_li
     }
     let socket_body = read_body(&mut track_stream).await;
     let http_body = read_body(&mut http_stream).await;
+    let socket_lines: Vec<Vec<u8>> = split_lines(&socket_body);
+    let got: Vec<TrackFrame> = socket_lines
+        .iter()
+        .map(|line| decode_track_line(&line[..line.len() - 1]).expect("a track line"))
+        .collect();
     assert_eq!(
-        split_lines(&socket_body),
-        expected,
+        got,
+        (100..103).map(motion).collect::<Vec<TrackFrame>>(),
         "the socket line stream"
     );
     assert_eq!(
         decode_chunks(&http_body),
-        expected,
+        socket_lines,
         "each line is exactly one chunk and the bodies are byte-identical"
     );
 }
 
 #[tokio::test]
 async fn a_late_subscriber_receives_only_the_lines_after_its_registration() {
-    let (ipc, _track, sender) = serve_pair("late").await;
+    let (ipc, _track, sender, _health_tx) = serve_pair("late").await;
     sender.send(CameraObjects::Frame(tick_frame(100))).unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     let (mut late_stream, head) = request_events(&ipc).await;
@@ -156,16 +175,21 @@ async fn a_late_subscriber_receives_only_the_lines_after_its_registration() {
     sender.send(CameraObjects::Frame(tick_frame(101))).unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     let body = read_body(&mut late_stream).await;
+    let chunks = decode_chunks(&body);
+    let got: Vec<TrackFrame> = chunks
+        .iter()
+        .map(|line| decode_track_line(&line[..line.len() - 1]).expect("a track line"))
+        .collect();
     assert_eq!(
-        decode_chunks(&body),
-        vec![tick_line(101)],
+        got,
+        vec![motion(101)],
         "no replay of the line sent before registration"
     );
 }
 
 #[tokio::test]
 async fn the_seventeenth_stream_gets_503_and_a_closed_read_half_frees_the_slot() {
-    let (ipc, _track, _sender) = serve_pair("limit").await;
+    let (ipc, _track, _sender, _health_tx) = serve_pair("limit").await;
     let mut held_streams = Vec::new();
     for _ in 0..16 {
         let (stream, head) = request_events(&ipc).await;

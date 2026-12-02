@@ -1,20 +1,24 @@
-//! Track-event subscriber socket: per-camera publishers read the frame watch channel and push `start`, `update`, `end` and `motion` lines to every accepted connection; the service never reads from a subscriber.
+//! Track-event subscriber socket: per-camera publishers read the frame watch channel and push `start`, `update`, `end`, `motion` and once-a-second `alive` lines to every accepted connection; the service never reads from a subscriber.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use corvette_detect_proto::{TrackFrame, TrackInfo, encode_track_line};
+use corvette_detect_proto::{
+    AliveLine, AliveState, TrackFrame, TrackInfo, encode_alive_line, encode_track_line,
+};
 use tokio::io::AsyncWriteExt;
 use tokio::net::unix::SocketAddr;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, watch};
 
+use crate::detect::camera_runner::CameraHealth;
+use crate::detect::camera_thread::CameraChannels;
 use crate::detect::log_event;
-use crate::detect::object_stage::CameraObjects;
+use crate::detect::object_stage::{CameraObjects, FrameObjects};
 
 // Bound on one subscriber's queued lines; start and end lines enqueue past this bound instead of dropping.
 pub const TRACK_EVENTS_QUEUE_LINES: usize = 256;
@@ -26,6 +30,9 @@ pub const TRACK_EVENTS_MAX_SUBSCRIBERS: usize = 16;
 const MAX_EVENT_STREAMS: usize = 16;
 pub const TRACK_EVENTS_ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const CLOCK_SECONDS_MAX: f64 = 4_000_000_000.0;
+const ALIVE_INTERVAL: Duration = Duration::from_secs(1);
+// Three seconds without a processed frame ends an `ok` claim, matching the three seconds of silence a consumer already treats as uncovered.
+const HEALTH_STALE_AFTER: Duration = Duration::from_secs(3);
 
 type Subscribers = Arc<Mutex<Vec<Arc<Subscriber>>>>;
 
@@ -198,19 +205,36 @@ impl EventFeed {
         }
     }
 
-    /// Spawns one publisher task per camera; each publishes that camera's frames until its objects sender is dropped, and closes its own open tracks when the camera-stopped value arrives. Call inside the runtime that should own the tasks.
+    /// Spawns one publisher task per camera; each publishes that camera's frames and one `alive` line per second until its objects sender is dropped, and closes its own open tracks when the camera-stopped value arrives. Call inside the runtime that should own the tasks.
     pub fn spawn_publishers(
         self: &Arc<Self>,
-        cameras: Vec<(String, watch::Receiver<CameraObjects>)>,
+        cameras: Vec<(
+            String,
+            watch::Receiver<CameraObjects>,
+            watch::Receiver<CameraHealth>,
+            CameraChannels,
+        )>,
     ) {
-        for (camera, objects) in cameras {
-            tokio::spawn(publish(camera, objects, Arc::clone(self)));
+        for (camera, objects, health, channels) in cameras {
+            tokio::spawn(publish(camera, objects, health, channels, Arc::clone(self)));
         }
     }
 
-    fn push(&self, frame: &TrackFrame) {
-        broadcast(&self.sockets, frame);
-        broadcast(&self.streams, frame);
+    /// Broadcasts one encoded track line with its caller-assigned sequence number.
+    fn push(&self, frame: &TrackFrame, sequence: u64) {
+        let droppable = matches!(frame, TrackFrame::Update(_) | TrackFrame::Motion { .. });
+        self.broadcast_encoded(droppable, encode_track_line(frame, sequence));
+    }
+
+    /// Broadcasts one `alive` line; each line re-proves the camera, so a stale one is droppable like an update line and a lost one shows as a sequence gap.
+    fn push_alive(&self, alive: &AliveLine) {
+        self.broadcast_encoded(true, encode_alive_line(alive));
+    }
+
+    fn broadcast_encoded(&self, droppable: bool, bytes: Vec<u8>) {
+        let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+        broadcast(&self.sockets, &bytes, droppable);
+        broadcast(&self.streams, &bytes, droppable);
     }
 
     fn admit_socket(&self) -> Result<Arc<Subscriber>, u64> {
@@ -278,15 +302,13 @@ fn close_all_in(subscribers: &Subscribers) {
     }
 }
 
-fn broadcast(subscribers: &Subscribers, frame: &TrackFrame) {
-    let droppable = matches!(frame, TrackFrame::Update(_) | TrackFrame::Motion { .. });
-    let bytes: Arc<[u8]> = Arc::from(encode_track_line(frame).into_boxed_slice());
+fn broadcast(subscribers: &Subscribers, bytes: &Arc<[u8]>, droppable: bool) {
     let targets: Vec<Arc<Subscriber>> = subscribers
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     for subscriber in targets {
-        subscriber.push(Arc::clone(&bytes), droppable);
+        subscriber.push(Arc::clone(bytes), droppable);
     }
 }
 
@@ -359,87 +381,162 @@ pub async fn serve_track_events<L: TrackAccept + Send + 'static>(
 async fn publish(
     camera: String,
     mut objects: watch::Receiver<CameraObjects>,
+    mut health: watch::Receiver<CameraHealth>,
+    channels: CameraChannels,
     feed: Arc<EventFeed>,
 ) {
     let mut lines: HashMap<String, LineState> = HashMap::new();
     let mut tick_second: Option<u64> = None;
+    // Sequence is assigned as each line is produced, before any subscriber queue can drop it, so a drop shows to a consumer as a gap.
+    let mut sequence: u64 = 0;
+    let mut next_sequence = || {
+        sequence = sequence.saturating_add(1);
+        sequence
+    };
+    let mut alive =
+        tokio::time::interval_at(tokio::time::Instant::now() + ALIVE_INTERVAL, ALIVE_INTERVAL);
+    // Each processed frame re-sends health; a gap in those sends is the only sign of a wedged runner.
+    let mut last_processed: Option<Instant> = None;
     loop {
-        if objects.changed().await.is_err() {
-            return;
-        }
-        let known = match &*objects.borrow_and_update() {
-            CameraObjects::Frame(known) => known.clone(),
-            CameraObjects::Cleared => continue,
-            CameraObjects::Stopped => {
-                // The camera ended without a per-frame end list; this publisher owns the open set, so it ends every open line, sorted by track id for a stable order.
-                let mut ended: Vec<&String> = lines.keys().collect();
-                ended.sort();
-                for track_id in ended {
-                    feed.push(&TrackFrame::End {
-                        camera: camera.clone(),
-                        track_id: track_id.clone(),
-                    });
+        tokio::select! {
+            changed = health.changed() => {
+                if changed.is_err() {
+                    return;
                 }
-                lines.clear();
-                continue;
+                last_processed = Some(Instant::now());
+            }
+            changed = objects.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let known = match &*objects.borrow_and_update() {
+                    CameraObjects::Frame(known) => known.clone(),
+                    CameraObjects::Cleared => continue,
+                    CameraObjects::Stopped => {
+                        // The camera ended without a per-frame end list; this publisher owns the open set, so it ends every open line, sorted by track id for a stable order.
+                        let mut ended: Vec<&String> = lines.keys().collect();
+                        ended.sort();
+                        for track_id in ended {
+                            feed.push(
+                                &TrackFrame::End {
+                                    camera: camera.clone(),
+                                    track_id: track_id.clone(),
+                                },
+                                next_sequence(),
+                            );
+                        }
+                        lines.clear();
+                        continue;
+                    }
+                };
+                publish_frame_value(
+                    &camera,
+                    &known,
+                    &mut lines,
+                    &mut tick_second,
+                    &feed,
+                    &mut next_sequence,
+                );
+            }
+            _ = alive.tick() => {
+                // The slot's live arrival count, because a wedged runner stops refreshing the health value the slot count would otherwise sit behind.
+                let produced_through = channels
+                    .produced_through_now()
+                    .unwrap_or(health.borrow().produced_through);
+                let processing = last_processed.is_some_and(|at| at.elapsed() < HEALTH_STALE_AFTER);
+                let state = match &*objects.borrow() {
+                    CameraObjects::Frame(_) if processing => AliveState::Ok,
+                    CameraObjects::Frame(_)
+                    | CameraObjects::Cleared
+                    | CameraObjects::Stopped => AliveState::Unavailable,
+                };
+                let reported = health.borrow();
+                feed.push_alive(&AliveLine {
+                    camera: camera.clone(),
+                    sequence: next_sequence(),
+                    second: reported.window_second,
+                    produced_through,
+                    processed_through: reported.processed_through,
+                    processed_in_second: reported.processed_in_window,
+                    skipped_from_ms: reported.skipped_from_ms,
+                    skipped_to_ms: reported.skipped_to_ms,
+                    state,
+                });
+            }
+        }
+    }
+}
+
+/// Pushes one frame value's `motion`, `end`, and `start`/`update` lines; each line carries its own sequence number.
+fn publish_frame_value(
+    camera: &str,
+    known: &FrameObjects,
+    lines: &mut HashMap<String, LineState>,
+    tick_second: &mut Option<u64>,
+    feed: &EventFeed,
+    next_sequence: &mut impl FnMut() -> u64,
+) {
+    if known.motion_triggered {
+        // The bound matches the consumer's millisecond clamp, so the frame time always converts.
+        let bounded = known.frame_time.clamp(0.0, CLOCK_SECONDS_MAX);
+        let second = Duration::from_secs_f64(bounded).as_secs();
+        if tick_second.is_none_or(|sent| second > sent) {
+            *tick_second = Some(second);
+            feed.push(
+                &TrackFrame::Motion {
+                    camera: camera.to_owned(),
+                    second,
+                },
+                next_sequence(),
+            );
+        }
+    }
+    for ended in &known.ended {
+        if lines.remove(ended).is_some() {
+            feed.push(
+                &TrackFrame::End {
+                    camera: camera.to_owned(),
+                    track_id: ended.clone(),
+                },
+                next_sequence(),
+            );
+        }
+    }
+    for object in &known.objects {
+        if !object.confirmed {
+            continue;
+        }
+        let (first_motion, started) = match lines.get_mut(&object.id) {
+            None => {
+                lines.insert(
+                    object.id.clone(),
+                    LineState {
+                        first_motion: None,
+                        first_centre: centre(object.bounds),
+                    },
+                );
+                (None, false)
+            }
+            Some(state) => {
+                note_travel(state, object.bounds, known.frame_time);
+                (state.first_motion, true)
             }
         };
-        if known.motion_triggered {
-            // The bound matches the consumer's millisecond clamp, so the frame time always converts.
-            let bounded = known.frame_time.clamp(0.0, CLOCK_SECONDS_MAX);
-            let second = Duration::from_secs_f64(bounded).as_secs();
-            if tick_second.is_none_or(|sent| second > sent) {
-                tick_second = Some(second);
-                feed.push(&TrackFrame::Motion {
-                    camera: camera.clone(),
-                    second,
-                });
-            }
-        }
-        for ended in &known.ended {
-            if lines.remove(ended).is_some() {
-                feed.push(&TrackFrame::End {
-                    camera: camera.clone(),
-                    track_id: ended.clone(),
-                });
-            }
-        }
-        for object in &known.objects {
-            if !object.confirmed {
-                continue;
-            }
-            let (first_motion, started) = match lines.get_mut(&object.id) {
-                None => {
-                    lines.insert(
-                        object.id.clone(),
-                        LineState {
-                            first_motion: None,
-                            first_centre: centre(object.bounds),
-                        },
-                    );
-                    (None, false)
-                }
-                Some(state) => {
-                    note_travel(state, object.bounds, known.frame_time);
-                    (state.first_motion, true)
-                }
-            };
-            let info = TrackInfo {
-                camera: camera.clone(),
-                track_id: object.id.clone(),
-                label: object.label.clone(),
-                bounds: object.bounds,
-                zones: object.zones_entered.clone(),
-                first_motion,
-                last_seen: object.last_seen,
-            };
-            let frame = if started {
-                TrackFrame::Update(info)
-            } else {
-                TrackFrame::Start(info)
-            };
-            feed.push(&frame);
-        }
+        let info = TrackInfo {
+            camera: camera.to_owned(),
+            track_id: object.id.clone(),
+            label: object.label.clone(),
+            bounds: object.bounds,
+            zones: object.zones_entered.clone(),
+            first_motion,
+            last_seen: object.last_seen,
+        };
+        let frame = if started {
+            TrackFrame::Update(info)
+        } else {
+            TrackFrame::Start(info)
+        };
+        feed.push(&frame, next_sequence());
     }
 }
 
@@ -469,6 +566,7 @@ async fn pump(mut stream: UnixStream, subscriber: Arc<Subscriber>, feed: Arc<Eve
 mod tests {
     use super::*;
     use crate::detect::object_stage::{FrameObjects, TrackedObject};
+    use corvette_detect_proto::{decode_alive_line, track_line_sequence};
     use std::sync::PoisonError;
 
     fn queued_lines(subscriber: &Subscriber) -> Vec<String> {
@@ -512,13 +610,32 @@ mod tests {
         }
     }
 
+    fn health_channel() -> (watch::Sender<CameraHealth>, watch::Receiver<CameraHealth>) {
+        watch::channel(CameraHealth::default())
+    }
+
+    fn alive_lines(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .filter(|line| line.starts_with("1\ta\t"))
+            .cloned()
+            .collect()
+    }
+
     #[tokio::test]
     async fn triggered_frames_emit_at_most_one_motion_tick_per_camera_per_second() {
         let subscriber = Arc::new(Subscriber::new(61));
         let feed = Arc::new(EventFeed::new());
         feed.sockets.lock().unwrap().push(Arc::clone(&subscriber));
         let (sender, receiver) = watch::channel(CameraObjects::Cleared);
-        tokio::spawn(publish("front".to_owned(), receiver, feed));
+        let (_health_tx, health_rx) = health_channel();
+        tokio::spawn(publish(
+            "front".to_owned(),
+            receiver,
+            health_rx,
+            CameraChannels::new(),
+            feed,
+        ));
         for time in [100.5, 100.9, 101.2] {
             sender
                 .send(CameraObjects::Frame(motion_frame(time, true)))
@@ -527,7 +644,7 @@ mod tests {
         }
         assert_eq!(
             wait_for_lines(&subscriber, 2).await,
-            vec!["1\tm\tfront\t100\n", "1\tm\tfront\t101\n"],
+            vec!["1\tm\tfront\t100\t1\n", "1\tm\tfront\t101\t2\n"],
             "one tick per wall-clock second, none for a second already ticked"
         );
     }
@@ -538,7 +655,14 @@ mod tests {
         let feed = Arc::new(EventFeed::new());
         feed.sockets.lock().unwrap().push(Arc::clone(&subscriber));
         let (sender, receiver) = watch::channel(CameraObjects::Cleared);
-        tokio::spawn(publish("front".to_owned(), receiver, feed));
+        let (_health_tx, health_rx) = health_channel();
+        tokio::spawn(publish(
+            "front".to_owned(),
+            receiver,
+            health_rx,
+            CameraChannels::new(),
+            feed,
+        ));
         for time in [100.5, 101.2] {
             sender
                 .send(CameraObjects::Frame(motion_frame(time, false)))
@@ -558,21 +682,31 @@ mod tests {
         for index in 0..=TRACK_EVENTS_QUEUE_LINES {
             subscriber.push(Arc::from(format!("boundary-{index}").into_bytes()), false);
         }
-        broadcast(&subscribers, &TrackFrame::Start(start_info()));
-        broadcast(
-            &subscribers,
-            &TrackFrame::Motion {
-                camera: "front".to_owned(),
-                second: 100,
-            },
+        let start: Arc<[u8]> =
+            Arc::from(encode_track_line(&TrackFrame::Start(start_info()), 1).into_boxed_slice());
+        let motion: Arc<[u8]> = Arc::from(
+            encode_track_line(
+                &TrackFrame::Motion {
+                    camera: "front".to_owned(),
+                    second: 100,
+                },
+                2,
+            )
+            .into_boxed_slice(),
         );
-        broadcast(
-            &subscribers,
-            &TrackFrame::End {
-                camera: "front".to_owned(),
-                track_id: "7".to_owned(),
-            },
+        let end: Arc<[u8]> = Arc::from(
+            encode_track_line(
+                &TrackFrame::End {
+                    camera: "front".to_owned(),
+                    track_id: "7".to_owned(),
+                },
+                3,
+            )
+            .into_boxed_slice(),
         );
+        broadcast(&subscribers, &start, false);
+        broadcast(&subscribers, &motion, true);
+        broadcast(&subscribers, &end, false);
         let (dropped, queued, texts) = {
             let state = subscriber.lock_queue();
             (
@@ -724,24 +858,37 @@ mod tests {
         let feed = Arc::new(EventFeed::new());
         feed.sockets.lock().unwrap().push(Arc::clone(&subscriber));
         let (sender, receiver) = watch::channel(CameraObjects::Cleared);
-        tokio::spawn(publish("front".to_owned(), receiver, feed));
-        let line_start = |id: &str| {
-            String::from_utf8_lossy(&encode_track_line(&TrackFrame::Start(TrackInfo {
-                camera: "front".to_owned(),
-                track_id: id.to_owned(),
-                label: "person".to_owned(),
-                bounds: [0.1, 0.2, 0.3, 0.4],
-                zones: Vec::new(),
-                first_motion: None,
-                last_seen: 1.0,
-            })))
+        let (_health_tx, health_rx) = health_channel();
+        tokio::spawn(publish(
+            "front".to_owned(),
+            receiver,
+            health_rx,
+            CameraChannels::new(),
+            feed,
+        ));
+        let line_start = |id: &str, sequence: u64| {
+            String::from_utf8_lossy(&encode_track_line(
+                &TrackFrame::Start(TrackInfo {
+                    camera: "front".to_owned(),
+                    track_id: id.to_owned(),
+                    label: "person".to_owned(),
+                    bounds: [0.1, 0.2, 0.3, 0.4],
+                    zones: Vec::new(),
+                    first_motion: None,
+                    last_seen: 1.0,
+                }),
+                sequence,
+            ))
             .into_owned()
         };
-        let line_end = |id: &str| {
-            String::from_utf8_lossy(&encode_track_line(&TrackFrame::End {
-                camera: "front".to_owned(),
-                track_id: id.to_owned(),
-            }))
+        let line_end = |id: &str, sequence: u64| {
+            String::from_utf8_lossy(&encode_track_line(
+                &TrackFrame::End {
+                    camera: "front".to_owned(),
+                    track_id: id.to_owned(),
+                },
+                sequence,
+            ))
             .into_owned()
         };
         for track_id in ["7", "8"] {
@@ -771,12 +918,129 @@ mod tests {
         assert_eq!(
             wait_for_lines(&subscriber, 4).await,
             vec![
-                line_start("7"),
-                line_start("8"),
-                line_end("7"),
-                line_end("8"),
+                line_start("7", 1),
+                line_start("8", 2),
+                line_end("7", 3),
+                line_end("8", 4),
             ],
             "both open tracks end once, in track-id order"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_dropped_to_a_slow_reader_shows_as_a_gap_in_delivered_sequence_numbers() {
+        let subscriber = Arc::new(Subscriber::new(70));
+        let feed = Arc::new(EventFeed::new());
+        feed.sockets.lock().unwrap().push(Arc::clone(&subscriber));
+        let (sender, receiver) = watch::channel(CameraObjects::Cleared);
+        let (_health_tx, health_rx) = health_channel();
+        tokio::spawn(publish(
+            "front".to_owned(),
+            receiver,
+            health_rx,
+            CameraChannels::new(),
+            feed,
+        ));
+
+        sender
+            .send(CameraObjects::Frame(motion_frame(100.5, true)))
+            .expect("frame published");
+        let first = subscriber.next_bytes().await.expect("the tick line");
+        assert_eq!(track_line_sequence(&first), Some(1), "the consumer kept up");
+
+        // The reader stops draining: the queue fills with non-droppable lines, and each further tick at the bound evicts the oldest queued tick before taking its own place.
+        for _ in 0..TRACK_EVENTS_QUEUE_LINES - 1 {
+            subscriber.push(Arc::from(b"blocker".as_slice()), false);
+        }
+        for (time, expect_sequence) in [(101.5, 2u64), (102.5, 3), (103.5, 4)] {
+            sender
+                .send(CameraObjects::Frame(motion_frame(time, true)))
+                .expect("frame published");
+            for _ in 0..100 {
+                if subscriber
+                    .lock_queue()
+                    .lines
+                    .iter()
+                    .any(|line| track_line_sequence(&line.bytes) == Some(expect_sequence))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        let queued: Vec<u64> = subscriber
+            .lock_queue()
+            .lines
+            .iter()
+            .filter_map(|line| track_line_sequence(&line.bytes))
+            .collect();
+        assert_eq!(
+            queued,
+            vec![4],
+            "the ticks at sequences 2 and 3 were dropped before delivery, so the stream jumps 1 to 4"
+        );
+    }
+
+    #[tokio::test]
+    async fn after_a_cleared_value_the_alive_line_is_unavailable_and_advances_nothing() {
+        let subscriber = Arc::new(Subscriber::new(71));
+        let feed = Arc::new(EventFeed::new());
+        feed.sockets.lock().unwrap().push(Arc::clone(&subscriber));
+        let (sender, receiver) = watch::channel(CameraObjects::Cleared);
+        let (health_tx, health_rx) = health_channel();
+        tokio::spawn(publish(
+            "front".to_owned(),
+            receiver,
+            health_rx,
+            CameraChannels::new(),
+            feed,
+        ));
+        health_tx
+            .send(CameraHealth {
+                window_second: 5,
+                processed_in_window: 4,
+                skipped_from_ms: 900,
+                skipped_to_ms: 950,
+                produced_through: 10,
+                processed_through: 9,
+            })
+            .expect("health published");
+        sender
+            .send(CameraObjects::Frame(motion_frame(5.4, false)))
+            .expect("frame published");
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let last_alive = alive_lines(&queued_lines(&subscriber))
+            .pop()
+            .expect("an alive line");
+        let body = last_alive.as_bytes();
+        let ok_alive = decode_alive_line(&body[..body.len() - 1]).expect("alive decodes");
+        assert_eq!(ok_alive.state, AliveState::Ok);
+        assert_eq!(ok_alive.processed_through, 9);
+
+        sender
+            .send(CameraObjects::Cleared)
+            .expect("cleared published");
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let last_alive = alive_lines(&queued_lines(&subscriber))
+            .pop()
+            .expect("a later alive line");
+        let body = last_alive.as_bytes();
+        let down_alive = decode_alive_line(&body[..body.len() - 1]).expect("alive decodes");
+        assert_eq!(
+            down_alive.state,
+            AliveState::Unavailable,
+            "a cleared camera reports unavailable"
+        );
+        assert_eq!(
+            (
+                down_alive.processed_through,
+                down_alive.produced_through,
+                down_alive.processed_in_second
+            ),
+            (9, 10, 4),
+            "the cleared value advances nothing"
         );
     }
 

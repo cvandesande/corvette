@@ -21,5 +21,6 @@ pub use header::{DecodeError, Header, HeaderError, Kind, parse_header};
 pub use reply::{EncodeError, ErrorCode, Reply, Row};
 pub use request::Request;
 pub use track_events::{
-    LINE_VERSION, LineError, TrackFrame, TrackInfo, decode_track_line, encode_track_line,
+    AliveLine, AliveState, LINE_VERSION, LineError, TrackFrame, TrackInfo, decode_alive_line,
+    decode_track_line, encode_alive_line, encode_track_line, track_line_sequence,
 };

@@ -320,6 +320,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn occupancy_reads_sequenced_lines_and_passes_the_alive_line_by() {
+        let mut occupancy = Occupancy::default();
+        let start = b"1\ts\tfront\tt1\tperson\t0\t0\t1\t1\t-\t-\t1\t4\n";
+        let alive = b"1\ta\tfront\t5\t10\t9\t4\t0\t0\tok\t5\n";
+        let end = b"1\te\tfront\tt1\t6\n";
+        assert_eq!(
+            occupancy.apply(start),
+            Some(StateUpdate::Occupancy {
+                camera: "front".to_owned(),
+                occupied: true,
+            })
+        );
+        assert_eq!(
+            occupancy.apply(alive),
+            None,
+            "the occupancy reader has no use for the health line"
+        );
+        assert_eq!(
+            occupancy.apply(end),
+            Some(StateUpdate::Occupancy {
+                camera: "front".to_owned(),
+                occupied: false,
+            })
+        );
+    }
+
     #[tokio::test]
     async fn each_applied_enabled_change_reaches_the_state_queue() {
         let (event_tx, event_rx) = broadcast::channel::<EnabledOutcome>(4);

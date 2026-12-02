@@ -107,9 +107,9 @@ fn epoch_ms() -> i64 {
 async fn send_frames_over(listener: &tokio::net::UnixListener, frames: &[TrackFrame]) {
     use tokio::io::AsyncWriteExt;
     let (mut stream, _) = listener.accept().await.expect("connection accepted");
-    for frame in frames {
+    for (index, frame) in frames.iter().enumerate() {
         stream
-            .write_all(&encode_track_line(frame))
+            .write_all(&encode_track_line(frame, index as u64 + 1))
             .await
             .expect("line written");
     }
@@ -793,10 +793,13 @@ async fn motion_ticks_write_one_row_per_camera_second_clamped_to_the_bridge_cloc
 
     let second = BASE_EPOCH_MS / 1_000;
     let tick = |tick_second: i64| {
-        encode_track_line(&TrackFrame::Motion {
-            camera: "front".to_owned(),
-            second: u64::try_from(tick_second).expect("positive second"),
-        })
+        encode_track_line(
+            &TrackFrame::Motion {
+                camera: "front".to_owned(),
+                second: u64::try_from(tick_second).expect("positive second"),
+            },
+            1,
+        )
     };
     let mut bytes: Vec<u8> = Vec::new();
     bytes.extend(tick(second));

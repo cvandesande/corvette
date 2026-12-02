@@ -9,6 +9,7 @@ use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 
 use crate::detect::camera_plan::{CameraPlan, PlanError, StreamAddress};
+use crate::detect::camera_runner::CameraHealth;
 use crate::detect::camera_thread::{
     CameraChannels, CameraThreadSettings, CameraThreads, JoinReport, ProducerPlan, StartError,
     ThreadEnd,
@@ -421,12 +422,24 @@ impl ServiceState {
     }
 
     #[must_use]
-    pub fn camera_object_receivers(&self) -> Vec<(String, watch::Receiver<CameraObjects>)> {
+    pub fn camera_object_receivers(
+        &self,
+    ) -> Vec<(
+        String,
+        watch::Receiver<CameraObjects>,
+        watch::Receiver<CameraHealth>,
+        CameraChannels,
+    )> {
         self.camera_slots()
             .into_iter()
             .filter_map(|slot| {
                 let channels = slot.channels.as_ref()?;
-                Some((slot.name.clone(), channels.objects_receiver()))
+                Some((
+                    slot.name.clone(),
+                    channels.objects_receiver(),
+                    channels.health_receiver(),
+                    channels.clone(),
+                ))
             })
             .collect()
     }

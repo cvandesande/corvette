@@ -40,14 +40,13 @@ impl std::fmt::Display for SourceError {
 
 impl std::error::Error for SourceError {}
 
-/// A handle that stops a frame source and wakes a blocked reader, usable from any thread.
+/// A handle that ends the supervised child so a blocked [`FrameSource::next_frame`] returns, usable from any thread.
 #[derive(Clone, Debug)]
 pub struct SourceStopper {
     supervisor: SupervisedStopper,
 }
 
 impl SourceStopper {
-    /// Ends the supervised child, so a blocked [`FrameSource::next_frame`] returns.
     pub fn stop(&self) {
         self.supervisor.stop();
     }
@@ -63,6 +62,8 @@ pub struct FrameSource {
     clock: FrameClock,
     reader: Option<FrameReader<ChildStdout>>,
     reported_failures: u64,
+    // Number assigned to the next frame out of any child, continuing across restarts so every frame consumes a distinct number before any slot can replace it; this is the frame numbering the alive line reports.
+    number_next: u64,
 }
 
 async fn read_next(
@@ -114,6 +115,7 @@ impl FrameSource {
             clock,
             reader: None,
             reported_failures: 0,
+            number_next: 0,
         }
     }
 
@@ -133,7 +135,11 @@ impl FrameSource {
                 biased;
                 result = read_next(reader), if reader.is_some() => {
                     match result {
-                        Ok(Some(frame)) => return Ok(frame),
+                        Ok(Some(mut frame)) => {
+                            frame.index = self.number_next;
+                            self.number_next = self.number_next.saturating_add(1);
+                            return Ok(frame);
+                        }
                         Ok(None) => {
                             *reader = None;
                             return Err(SourceError::Ended);

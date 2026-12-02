@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use crate::detect::camera_events::transition_event;
+use crate::detect::camera_thread::CameraChannels;
 use crate::detect::candidate_stage::Infer;
 use crate::detect::frame_slot::{SlotEvent, SlotReceiver};
 use crate::detect::live_pipeline::{FrameOutcome, LiveError, LivePipeline, PipelineCounters};
@@ -38,6 +39,23 @@ pub struct CameraStatus {
 pub struct CameraHandle {
     pub status: watch::Receiver<CameraStatus>,
     pub objects: watch::Receiver<CameraObjects>,
+}
+
+/// Frame progress the runner publishes for the track-line publisher to report on; latest-value, replaced on every processed frame.
+///
+/// Written by the runner thread and read by the publisher at its own pace, so a late read describes an earlier window; a `Cleared` publish writes nothing here, so processed counters hold while the camera is down.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CameraHealth {
+    /// Whole wall-clock second the `*_in_window` fields describe.
+    pub window_second: u64,
+    pub processed_in_window: u64,
+    /// Bounds of the skipped span within the window; `0,0` when nothing was skipped.
+    pub skipped_from_ms: u64,
+    pub skipped_to_ms: u64,
+    /// Highest frame number produced since this camera's threads started; a decode-child restart continues the numbering, a camera restart begins it again.
+    pub produced_through: u64,
+    /// Frame number of the most recent frame the pipeline processed.
+    pub processed_through: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,6 +101,9 @@ pub struct CameraRunner<'a, E: Infer> {
     runner_restarts: u32,
     status: watch::Sender<CameraStatus>,
     objects: watch::Sender<CameraObjects>,
+    health_tx: watch::Sender<CameraHealth>,
+    health: CameraHealth,
+    last_frame: Option<(u64, u64)>,
     window: RateWindow,
     timings: Option<LinkTimings>,
     log_unit: Option<String>,
@@ -112,6 +133,7 @@ impl<'a, E: Infer> CameraRunner<'a, E> {
         };
         let (status, status_rx) = watch::channel(initial);
         let (objects, objects_rx) = watch::channel(CameraObjects::Cleared);
+        let (health_tx, _health_rx) = watch::channel(CameraHealth::default());
         let arrived_at_start = slot.arrived();
         (
             Self {
@@ -122,6 +144,9 @@ impl<'a, E: Infer> CameraRunner<'a, E> {
                 runner_restarts: 0,
                 status,
                 objects,
+                health_tx,
+                health: CameraHealth::default(),
+                last_frame: None,
                 window: RateWindow::new(Instant::now(), 0, arrived_at_start),
                 timings: None,
                 log_unit: None,
@@ -143,16 +168,12 @@ impl<'a, E: Infer> CameraRunner<'a, E> {
         self
     }
 
-    /// Publishes the waiting status once on these channels; every status this runner publishes carries `restarts`.
+    /// Publishes the waiting status once on the camera's channels, which outlive every thread; every status this runner publishes carries `restarts`.
     #[must_use]
-    pub fn publishing_to(
-        mut self,
-        status: watch::Sender<CameraStatus>,
-        objects: watch::Sender<CameraObjects>,
-        restarts: u32,
-    ) -> Self {
-        self.status = status;
-        self.objects = objects;
+    pub fn publishing_to(mut self, channels: &CameraChannels, restarts: u32) -> Self {
+        self.status = channels.status.clone();
+        self.objects = channels.objects.clone();
+        self.health_tx = channels.health.clone();
         self.runner_restarts = restarts;
         self.publish(CameraState::WaitingForFrames);
         self
@@ -180,6 +201,8 @@ impl<'a, E: Infer> CameraRunner<'a, E> {
                                 log_event(unit, event, detail);
                             }
                         }
+                        let time_ms = u64::try_from(frame.time.as_millis()).unwrap_or(u64::MAX);
+                        self.observe(frame.index, time_ms);
                         let _ = self.objects.send_replace(CameraObjects::Frame(objects));
                         self.publish(CameraState::Running);
                         Ok(StepEnd::Frame)
@@ -208,6 +231,32 @@ impl<'a, E: Infer> CameraRunner<'a, E> {
                 }
             }
         }
+    }
+
+    /// Accounts one processed frame into the health window the track-line publisher reads.
+    fn observe(&mut self, index: u64, time_ms: u64) {
+        let second = time_ms / 1_000;
+        if self.last_frame.is_none() || self.health.window_second != second {
+            self.health.window_second = second;
+            self.health.processed_in_window = 0;
+            self.health.skipped_from_ms = 0;
+            self.health.skipped_to_ms = 0;
+        }
+        if let Some((previous_index, previous_ms)) = self.last_frame
+            && index > previous_index.saturating_add(1)
+        {
+            if self.health.skipped_from_ms == 0 || previous_ms < self.health.skipped_from_ms {
+                self.health.skipped_from_ms = previous_ms;
+            }
+            if time_ms > self.health.skipped_to_ms {
+                self.health.skipped_to_ms = time_ms;
+            }
+        }
+        self.health.processed_in_window = self.health.processed_in_window.saturating_add(1);
+        self.health.processed_through = self.health.processed_through.max(index);
+        self.health.produced_through = self.slot.arrived().saturating_sub(1);
+        self.last_frame = Some((index, time_ms));
+        let _ = self.health_tx.send_replace(self.health);
     }
 
     fn record_gap(&mut self) -> StepEnd {

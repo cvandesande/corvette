@@ -78,19 +78,20 @@ fn now_seconds() -> f64 {
 fn start_frame(track_id: &str) -> Vec<u8> {
     // Times track the wall clock so the startup sweep of the sweep interval leaves the row open.
     let now_seconds = now_seconds();
-    encode_track_line(&TrackFrame::Start(track(
-        "person",
-        track_id,
-        Some(now_seconds),
-        now_seconds,
-    )))
+    encode_track_line(
+        &TrackFrame::Start(track("person", track_id, Some(now_seconds), now_seconds)),
+        1,
+    )
 }
 
 fn end_frame(track_id: &str) -> Vec<u8> {
-    encode_track_line(&TrackFrame::End {
-        camera: "front".to_owned(),
-        track_id: track_id.to_owned(),
-    })
+    encode_track_line(
+        &TrackFrame::End {
+            camera: "front".to_owned(),
+            track_id: track_id.to_owned(),
+        },
+        1,
+    )
 }
 
 /// Drives one handshake like the service does and hands back the connection; the bridge's request bytes are checked here once per test.

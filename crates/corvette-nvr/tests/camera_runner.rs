@@ -1,11 +1,14 @@
 // Tests may unwrap, expect and index: `docs/standards/STYLE.md` states
 // "Tests may unwrap, expect and index", and the crate lints do not forbid them.
-use corvette_detect_proto::{HEADER_LEN, Reply, Request, Row, TENSOR_BYTES, parse_header};
+use corvette_detect_proto::{
+    AliveLine, AliveState, HEADER_LEN, Reply, Request, Row, TENSOR_BYTES, decode_alive_line,
+    parse_header,
+};
 use corvette_nvr::detect::{
-    CameraHandle, CameraObjects, CameraRunner, CameraState, CameraStatus, CandidateStage,
-    DEFAULT_POLICY, Decode, EngineError, Frame, FrameSpec, Infer, Labels, LiveError, LivePipeline,
-    ObjectStage, PipelineCounters, RegionStage, RegionStageSettings, RunnerError, SharedLink,
-    StepEnd, WorkerLink, frame_slot,
+    CameraChannels, CameraObjects, CameraRunner, CameraState, CandidateStage, DEFAULT_POLICY,
+    Decode, EngineError, EventFeed, EventStream, Frame, FrameSpec, Infer, Labels, LiveError,
+    LivePipeline, ObjectStage, RegionStage, RegionStageSettings, RunnerError, SharedLink, StepEnd,
+    WorkerLink, frame_slot,
 };
 use corvette_nvr::motion::{MotionSettings, Shape, SizeGrid};
 use corvette_nvr::track::{IdSource, ObjectFilter, ObjectFilters, TrackerSettings, ZoneSet};
@@ -17,7 +20,6 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
 
 const WIDTH: usize = 160;
 const HEIGHT: usize = 120;
@@ -491,29 +493,10 @@ fn a_completed_window_publishes_more_arrivals_than_the_pipeline_processed() {
     );
 }
 
-fn initial_status() -> CameraStatus {
-    CameraStatus {
-        state: CameraState::WaitingForFrames,
-        counters: PipelineCounters::default(),
-        source_gaps: 0,
-        frames_dropped: 0,
-        runner_restarts: 0,
-        fps_in_tenths: 0,
-        fps_processed_tenths: 0,
-        worker_ms: 0,
-        roundtrip_ms: 0,
-        lock_wait_ms: 0,
-    }
-}
-
 #[test]
 fn a_restarted_runner_publishes_on_the_cameras_own_channels() {
-    let (status_tx, status_rx) = watch::channel(initial_status());
-    let (objects_tx, objects_rx) = watch::channel(CameraObjects::Cleared);
-    let mut handle = CameraHandle {
-        status: status_rx,
-        objects: objects_rx,
-    };
+    let channels = CameraChannels::new();
+    let mut handle = channels.handle();
     let (sender, receiver) = frame_slot();
     let first_receiver = receiver.clone();
     // A regression that keeps run() from ending on its own closes the slot here, so the test fails instead of hanging.
@@ -525,7 +508,7 @@ fn a_restarted_runner_publishes_on_the_cameras_own_channels() {
 
     let (pipeline, _cells) = pipeline_with(true);
     let (runner, _unused) = CameraRunner::new(first_receiver, pipeline, Duration::from_secs(1));
-    let runner = runner.publishing_to(status_tx.clone(), objects_tx.clone(), 0);
+    let runner = runner.publishing_to(&channels, 0);
     sender.put(short_frame());
     let error = runner.run().expect_err("wrong frame length");
     assert!(
@@ -536,7 +519,7 @@ fn a_restarted_runner_publishes_on_the_cameras_own_channels() {
 
     let (pipeline, _cells) = pipeline_with(true);
     let (runner, _unused) = CameraRunner::new(receiver, pipeline, Duration::from_secs(1));
-    let mut runner = runner.publishing_to(status_tx, objects_tx, 1);
+    let mut runner = runner.publishing_to(&channels, 1);
     let status = *handle.status.borrow_and_update();
     assert_eq!(status.state, CameraState::WaitingForFrames);
     assert_eq!(status.runner_restarts, 1);
@@ -557,13 +540,9 @@ fn a_runner_with_restarts_publishes_the_count_on_every_status() {
     let (pipeline, _cells) = pipeline_with(true);
     let (sender, receiver) = frame_slot();
     let (runner, _unused) = CameraRunner::new(receiver, pipeline, Duration::from_millis(50));
-    let (status_tx, status_rx) = watch::channel(initial_status());
-    let (objects_tx, objects_rx) = watch::channel(CameraObjects::Cleared);
-    let handle = CameraHandle {
-        status: status_rx,
-        objects: objects_rx,
-    };
-    let mut runner = runner.publishing_to(status_tx, objects_tx, 7);
+    let channels = CameraChannels::new();
+    let handle = channels.handle();
+    let mut runner = runner.publishing_to(&channels, 7);
     assert!(matches!(runner.step_once(), Ok(StepEnd::Gap)));
     assert_eq!(handle.status.borrow().runner_restarts, 7, "the gap status");
     sender.put(black_frame(0));
@@ -590,5 +569,150 @@ fn a_first_window_publishes_no_arrivals_from_before_the_runner_was_built() {
     assert_eq!(
         status.fps_in_tenths, 0,
         "the five arrivals before construction must not enter the first window"
+    );
+}
+
+async fn next_alive(stream: &EventStream) -> AliveLine {
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(3), stream.next_line())
+            .await
+            .expect("a line arrives")
+            .expect("the stream is open");
+        if let Ok(alive) = decode_alive_line(&line[..line.len() - 1]) {
+            return alive;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_frame_replaced_in_the_slot_shows_as_a_jump_in_the_next_alive_line() {
+    let (pipeline, _cells) = pipeline_with(false);
+    let (slot, receiver) = frame_slot();
+    let (runner, _handle) = CameraRunner::new(receiver, pipeline, Duration::from_secs(1));
+    let channels = CameraChannels::new();
+    let mut runner = runner.publishing_to(&channels, 0);
+    let feed = std::sync::Arc::new(EventFeed::new());
+    feed.spawn_publishers(vec![(
+        "front".to_owned(),
+        channels.objects_receiver(),
+        channels.health_receiver(),
+        channels.clone(),
+    )]);
+    let stream = feed.admit_stream().expect("a stream admits");
+
+    slot.put(black_frame(0));
+    assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+    let first = next_alive(&stream).await;
+    assert_eq!(first.processed_through, 0, "the first frame processed");
+
+    // Three frames arrive while the runner is elsewhere; the latest-value slot replaces the middle two before any consumer takes them.
+    slot.put(black_frame(1));
+    slot.put(black_frame(2));
+    slot.put(black_frame(3));
+    assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+    let second = next_alive(&stream).await;
+    assert_eq!(
+        second.processed_through, 3,
+        "the replaced slot frames show as a jump to the taken frame's number"
+    );
+    assert_eq!(
+        second.produced_through, 3,
+        "every frame that reached the slot consumed a number"
+    );
+    assert_eq!(
+        (second.skipped_from_ms, second.skipped_to_ms),
+        (100, 400),
+        "the skipped span runs from the last processed frame to the next one"
+    );
+    assert_eq!(second.state, AliveState::Ok);
+}
+
+#[tokio::test]
+async fn when_the_runner_stops_processing_alive_lines_keep_producing_and_turn_unavailable() {
+    let (pipeline, _cells) = pipeline_with(false);
+    let (slot, receiver) = frame_slot();
+    let channels = CameraChannels::new();
+    channels.attach_frame_slot(&receiver);
+    let (runner, _handle) = CameraRunner::new(receiver, pipeline, Duration::from_secs(1));
+    let mut runner = runner.publishing_to(&channels, 0);
+    let feed = std::sync::Arc::new(EventFeed::new());
+    feed.spawn_publishers(vec![(
+        "front".to_owned(),
+        channels.objects_receiver(),
+        channels.health_receiver(),
+        channels.clone(),
+    )]);
+    let stream = feed.admit_stream().expect("a stream admits");
+
+    slot.put(black_frame(0));
+    assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+    // The runner is now wedged: frames arrive and nothing takes them.
+    for index in 1..4 {
+        slot.put(black_frame(index));
+    }
+    let live = next_alive(&stream).await;
+    assert_eq!(
+        live.produced_through, 3,
+        "produced_through reads the slot's live arrival count, not the last processed frame"
+    );
+    assert_eq!(
+        live.processed_through, 0,
+        "one frame processed, then nothing"
+    );
+    assert_eq!(
+        live.state,
+        AliveState::Ok,
+        "inside the freshness window the camera still claims coverage"
+    );
+
+    tokio::time::sleep(Duration::from_millis(2_600)).await;
+    let mut wedged = None;
+    for _ in 0..4 {
+        let tick = next_alive(&stream).await;
+        if tick.state == AliveState::Unavailable {
+            wedged = Some(tick);
+            break;
+        }
+    }
+    let wedged = wedged.expect("an alive line turns unavailable once processing stalls");
+    assert_eq!(
+        wedged.produced_through, 3,
+        "produced_through keeps the count of every frame that arrived"
+    );
+    assert_eq!(
+        wedged.processed_through, 0,
+        "processed-through never advanced while the runner sat wedged"
+    );
+    assert_eq!(
+        wedged.processed_in_second, 1,
+        "the last window's counts stand"
+    );
+}
+
+#[test]
+fn a_cleared_batch_leaves_the_health_the_runner_published_last() {
+    let (pipeline, cells) = pipeline_with(true);
+    let (sender, receiver) = frame_slot();
+    let (runner, _handle) = CameraRunner::new(receiver, pipeline, Duration::from_secs(1));
+    let channels = CameraChannels::new();
+    let mut health = channels.health_receiver();
+    let mut runner = runner.publishing_to(&channels, 0);
+    sender.put(flat_frame(0));
+    assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+    assert_eq!(
+        health.borrow_and_update().processed_through,
+        0,
+        "the processed frame was number 0"
+    );
+    cells.failing.set(true);
+    sender.put(flat_frame(1));
+    assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+    assert!(
+        matches!(&*channels.handle().objects.borrow(), CameraObjects::Cleared),
+        "the inference failure clears the batch"
+    );
+    assert!(
+        !health.has_changed().expect("the health sender stays open"),
+        "a cleared batch sends no health, so processed-through cannot advance on it"
     );
 }

@@ -39,7 +39,7 @@ mod worker_link;
 pub use backoff::{BACKOFF_INITIAL, BACKOFF_MAX, Backoff, DEFAULT_POLICY, HEALTHY_RUN, Policy};
 pub use camera_plan::{CameraPlan, PlanError, StreamAddress, stream_address};
 pub use camera_runner::{
-    CameraHandle, CameraRunner, CameraState, CameraStatus, RunnerError, StepEnd,
+    CameraHandle, CameraHealth, CameraRunner, CameraState, CameraStatus, RunnerError, StepEnd,
 };
 pub use camera_thread::{
     CameraChannels, CameraThreadSettings, CameraThreads, JoinReport, ProducerPlan, StartError,

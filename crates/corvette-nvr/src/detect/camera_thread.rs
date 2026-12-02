@@ -1,7 +1,7 @@
 //! Runs one camera as two operating-system threads: a frame producer owning the decode child, and a pipeline runner that rebuilds and restarts after a fatal error.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::Builder;
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,9 @@ use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::detect::backoff::{Backoff, Policy};
-use crate::detect::camera_runner::{CameraHandle, CameraRunner, CameraState, CameraStatus};
+use crate::detect::camera_runner::{
+    CameraHandle, CameraHealth, CameraRunner, CameraState, CameraStatus,
+};
 use crate::detect::clock::FrameClock;
 use crate::detect::ffmpeg::FrameSpec;
 use crate::detect::frame_slot::{SlotCloser, SlotReceiver, SlotSender, frame_slot};
@@ -82,8 +84,10 @@ pub struct JoinReport {
 /// The status and objects channels of one camera, alive for the process: a toggle swaps the threads, never these channels, so a publisher spawned at startup keeps live receivers across a toggle.
 #[derive(Clone, Debug)]
 pub struct CameraChannels {
-    status_tx: watch::Sender<CameraStatus>,
-    objects_tx: watch::Sender<CameraObjects>,
+    pub(crate) status: watch::Sender<CameraStatus>,
+    pub(crate) objects: watch::Sender<CameraObjects>,
+    pub(crate) health: watch::Sender<CameraHealth>,
+    slot: Arc<Mutex<Option<SlotReceiver>>>,
 }
 
 impl Default for CameraChannels {
@@ -96,31 +100,56 @@ impl CameraChannels {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            status_tx: watch::channel(initial_status()).0,
-            objects_tx: watch::channel(CameraObjects::Cleared).0,
+            status: watch::channel(initial_status()).0,
+            objects: watch::channel(CameraObjects::Cleared).0,
+            health: watch::channel(CameraHealth::default()).0,
+            slot: Arc::new(Mutex::new(None)),
         }
     }
 
     #[must_use]
     pub fn handle(&self) -> CameraHandle {
         CameraHandle {
-            status: self.status_tx.subscribe(),
-            objects: self.objects_tx.subscribe(),
+            status: self.status.subscribe(),
+            objects: self.objects.subscribe(),
         }
     }
 
     #[must_use]
     pub fn objects_receiver(&self) -> watch::Receiver<CameraObjects> {
-        self.objects_tx.subscribe()
+        self.objects.subscribe()
+    }
+
+    #[must_use]
+    pub fn health_receiver(&self) -> watch::Receiver<CameraHealth> {
+        self.health.subscribe()
+    }
+
+    /// Points `produced_through_now` at this slot; a thread start attaches before its threads spawn, latest call wins.
+    pub fn attach_frame_slot(&self, slot: &SlotReceiver) {
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(slot.clone());
+    }
+
+    /// The highest frame number produced per the attached slot's arrival count; `None` while no slot is attached.
+    #[must_use]
+    pub fn produced_through_now(&self) -> Option<u64> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|slot| slot.arrived().saturating_sub(1))
     }
 
     /// Places one frame's objects on the channel, as the runner thread does for every processed frame.
     pub fn publish_frame(&self, objects: FrameObjects) {
-        let _ = self.objects_tx.send(CameraObjects::Frame(objects));
+        let _ = self.objects.send(CameraObjects::Frame(objects));
     }
 
     pub(crate) fn mark_stopped(&self) {
-        let _ = self.objects_tx.send(CameraObjects::Stopped);
+        let _ = self.objects.send(CameraObjects::Stopped);
     }
 }
 
@@ -202,9 +231,8 @@ impl CameraThreads {
     {
         let ProducerPlan { spec, clock } = producer;
         let (slot_sender, slot_receiver) = frame_slot();
+        channels.attach_frame_slot(&slot_receiver);
         let slot_closer = slot_receiver.closer();
-        let status_tx = channels.status_tx.clone();
-        let objects_tx = channels.objects_tx.clone();
         let (stop_tx, stop_rx) = mpsc::sync_channel(1);
         let (handback_tx, handback_rx) = mpsc::sync_channel(1);
         let (producer_done_tx, producer_done) = mpsc::sync_channel(1);
@@ -240,13 +268,14 @@ impl CameraThreads {
 
         let thread_link = link.clone();
         let runner_unit = unit.to_string();
+        let runner_channels = channels.clone();
         let runner = Builder::new().spawn(move || {
             run_runner(
                 &runner_unit,
                 &slot_receiver,
                 &thread_link,
                 settings,
-                (&status_tx, &objects_tx),
+                &runner_channels,
                 &stop_rx,
                 build,
             );
@@ -392,14 +421,13 @@ fn run_runner<B, E>(
     slot: &SlotReceiver,
     link: &SharedLink,
     settings: CameraThreadSettings,
-    channels: (&watch::Sender<CameraStatus>, &watch::Sender<CameraObjects>),
+    channels: &CameraChannels,
     stop_rx: &Receiver<()>,
     build: B,
 ) where
     B: for<'a> Fn(&'a mut IdSource, SharedInfer) -> Result<LivePipeline<'a, SharedInfer>, E>,
     E: std::fmt::Display,
 {
-    let (status_tx, objects_tx) = channels;
     let mut restarts: u32 = 0;
     let mut backoff = Backoff::new(settings.backoff);
     loop {
@@ -410,7 +438,9 @@ fn run_runner<B, E>(
             Ok(pipeline) => pipeline,
             Err(_error) => {
                 // A failed build is a runner failure with no runner: the same failed status and back-off restart, published in place because no runner exists to publish it; as with a runner error the status carries the failure and the error value is spent.
-                status_tx.send_modify(|status| status.state = CameraState::Failed);
+                channels
+                    .status
+                    .send_modify(|status| status.state = CameraState::Failed);
                 restarts = restarts.saturating_add(1);
                 let delay = backoff.after_run(Duration::ZERO);
                 let delay_ms = delay.as_millis();
@@ -428,7 +458,7 @@ fn run_runner<B, E>(
         };
         let (runner, _handle) = CameraRunner::new(slot.clone(), pipeline, settings.frame_timeout);
         let runner = runner
-            .publishing_to(status_tx.clone(), objects_tx.clone(), restarts)
+            .publishing_to(channels, restarts)
             .logged_as(unit)
             .with_timings(timings);
         let started = Instant::now();
@@ -571,8 +601,8 @@ mod tests {
         ));
         let (sender, receiver) = frame_slot();
         let closer = receiver.closer();
-        let (status_tx, mut status_rx) = watch::channel(initial_status());
-        let (objects_tx, _objects_rx) = watch::channel(CameraObjects::Cleared);
+        let channels = CameraChannels::new();
+        let mut status_rx = channels.handle().status;
         let (_stop_tx, stop_rx) = mpsc::channel();
         let runner_thread = std::thread::spawn(move || {
             let settings = CameraThreadSettings {
@@ -584,7 +614,7 @@ mod tests {
                 &receiver,
                 &link,
                 settings,
-                (&status_tx, &objects_tx),
+                &channels,
                 &stop_rx,
                 build_pipeline,
             );
