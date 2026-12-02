@@ -76,6 +76,16 @@ WHERE r.camera = ?1
   AND NOT (?2 > COALESCE(r.end_ts, r.last_activity_ts))
 ";
 
+/// Overlap probe against review rows for one staged piece: `from_ms`/`to_ms` is the piece span with its end extended by the lead-in, `now_ms` is where an open item ends, `alerts_only` counts only alert severity.
+#[derive(Debug)]
+pub struct ReviewOverlap<'a> {
+    pub camera: &'a str,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub now_ms: i64,
+    pub alerts_only: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct PieceRow {
     pub camera: String,
@@ -753,6 +763,50 @@ impl Index {
             seqs.push(int_column(row, 0, "reviews hold", camera)?);
         }
         Ok(seqs)
+    }
+
+    /// Whether any review of the probe's camera reaches the span: the review's start must sit at or before `to_ms` (the piece end plus lead-in, so a review reaching back by the lead-in counts), an open review ends at `now_ms` and a closed one at its end.
+    /// # Errors
+    pub fn has_review_overlap(&self, probe: &ReviewOverlap<'_>) -> Result<bool, IndexError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT 1 FROM reviews
+                 WHERE camera = ?1 AND start_ts <= ?2 AND COALESCE(end_ts, ?3) >= ?4
+                   AND (?5 = 0 OR severity = 'alert')
+                 LIMIT 1",
+            )
+            .map_err(|source| query("review overlap", probe.camera, source))?;
+        statement
+            .exists(params![
+                probe.camera,
+                probe.to_ms,
+                probe.now_ms,
+                probe.from_ms,
+                probe.alerts_only
+            ])
+            .map_err(|source| query("review overlap", probe.camera, source))
+    }
+
+    /// Whether a motion second of the camera falls inside the span; each row covers the whole second from `second * 1000`.
+    /// # Errors
+    pub fn has_motion_overlap(
+        &self,
+        camera: &str,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<bool, IndexError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT 1 FROM motion
+                 WHERE camera = ?1 AND second * 1000 < ?2 AND second * 1000 + 1000 > ?3
+                 LIMIT 1",
+            )
+            .map_err(|source| query("motion overlap", camera, source))?;
+        statement
+            .exists(params![camera, to_ms, from_ms])
+            .map_err(|source| query("motion overlap", camera, source))
     }
 
     /// Deletes closed rows older than `age_floor_ms` from `events`, `reviews` and `motion` in one transaction; the counts are `[events, reviews, motion]`.
