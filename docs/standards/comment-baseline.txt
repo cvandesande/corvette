@@ -1,7 +1,7 @@
 90.9 10 11 clippy.toml
-16.3 27 166 crates/corvette-api-server/src/database.rs
 25.2 27 107 crates/corvette-media-bridge/examples/g3_browser_fixture.rs
 24.2 51 211 crates/corvette-media-bridge/src/parameter_sets.rs
+16.3 27 166 crates/corvette-nvr/src/api_server/database.rs
 31.6 42 133 crates/corvette-rtsp-client/src/client.rs
 21.8 91 418 crates/corvette-rtsp-client/src/client/task.rs
 13.0 34 262 crates/corvette-rtsp-client/src/depacketize/aac.rs
@@ -59,5 +59,6 @@
 4	crates/corvette-ncnn/src/handle.rs
 3	crates/corvette-ncnn/src/device.rs
 2	crates/corvette-ncnn/src/lib.rs
+2	crates/corvette-nvr/tests/process.rs
 1	crates/corvette-media-bridge/src/disk_free.rs
-1	crates/corvette-media-bridge/tests/shutdown.rs
+1	crates/corvette-nvr/tests/mqtt.rs

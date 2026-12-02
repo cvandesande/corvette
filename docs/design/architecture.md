@@ -4,7 +4,7 @@ Corvette replaces Frigate one boundary at a time: a Leptos UI first, then a Rust
 same nginx router, followed by detection and recording. The end state is a Rust NVR using
 ncnn/Vulkan for inference. Planned work and current status live in [GitHub issue #1][roadmap].
 
-The repository today is one Cargo workspace of eighteen crates. Their runtime binaries ship in one
+The repository today is one Cargo workspace of fourteen crates. Their runtime binaries ship in one
 image (`docker/Dockerfile.corvette`) and run as three container groups: serving, media and detection.
 
 This document describes the target architecture Corvette is converging on. The replacement is
@@ -56,7 +56,10 @@ One image, `docker/Dockerfile.corvette`, carries the four runtime binaries: `cor
 `corvette-media-bridge`, `corvette-detect-service` and `corvette-detect-worker`. The image sets no
 entrypoint and an empty default command;
 each container selects its process through the runtime's own `command:` field, so one digest covers
-every container and one rollback value reverts them together. `corvette-detect-tools` ships only
+every container and one rollback value reverts them together. The `corvette-api-server` and
+`corvette-detect-service` binaries are built from the `corvette-nvr` crate; the
+`corvette-media-bridge` and `corvette-detect-worker` binaries are built from the crates of those
+names. `corvette-detect-tools` ships only
 through its own scratch export stage, `tools`; the UI bundle stays the separate static overlay of
 Repository boundary above.
 
@@ -91,13 +94,13 @@ flowchart LR
     nginx["nginx<br/>(today in the Frigate container)"]
     cfg[("config volume")]
     subgraph serving["Serving container"]
-        api["corvette-api-server"]
+        api["corvette-api-server<br/>(corvette-nvr)"]
     end
     subgraph media["Media container"]
         bridge["corvette-media-bridge"]
     end
     subgraph detection["Detection container"]
-        dsvc["corvette-detect-service"]
+        dsvc["corvette-detect-service<br/>(corvette-nvr)"]
         dworker["corvette-detect-worker"]
     end
     cams -->|"one RTSP dial per camera"| bridge
@@ -116,15 +119,15 @@ flowchart LR
 The two diagrams below show the workspace's real path dependencies; an arrow points from a crate to
 what it uses. The `rtsp-restream` to `corvette-rtsp-client` edge exists only as a dev-dependency, so
 that crate's tests can drive a mock camera. Outside the runtime image, `corvette-detect-tools`
-builds against `corvette-detect`, `corvette-detect-proto` and `corvette-motion`, and uses
-`corvette-detect-worker` and `corvette-ncnn` in its tests.
+builds against `corvette-nvr` — using its `detect` and `motion` modules — and
+`corvette-detect-proto`, and uses `corvette-detect-worker` and `corvette-ncnn` in its tests.
 
 ```mermaid
 flowchart LR
     apilib["corvette-api"]
     ui["corvette-ui<br/>(wasm, runs in the browser)"]
     subgraph servingc["Serving container"]
-        apiserver["corvette-api-server"]
+        apiserver["corvette-nvr<br/>(corvette-api-server)"]
     end
     subgraph mediac["Media container"]
         bridge["corvette-media-bridge"]
@@ -141,21 +144,15 @@ flowchart LR
 ```mermaid
 flowchart LR
     subgraph detectionc["Detection container"]
-        dsvc["corvette-detect-service"]
+        nvr["corvette-nvr<br/>(corvette-detect-service;<br/>detect, motion and track modules)"]
         dworker["corvette-detect-worker"]
-        dlib["corvette-detect"]
         proto["corvette-detect-proto"]
-        motion["corvette-motion"]
-        track["corvette-track"]
         yolo["corvette-yolo"]
         ncnn["corvette-ncnn"]
         sys["ncnn-sys"]
     end
-    dsvc --> dlib
-    dlib --> proto
-    dlib --> motion
-    dlib --> track
-    track --> yolo
+    nvr --> proto
+    nvr --> yolo
     dworker --> proto
     dworker --> ncnn
     dworker --> yolo
@@ -165,20 +162,17 @@ flowchart LR
 | Crate | Role | Binary | Runs in | Status |
 |---|---|---|---|---|
 | corvette-api | Shared wire contracts the browser and the API server both compile | — | serving, and the browser bundle | shipped |
-| corvette-api-server | The public API door on a Unix socket only nginx can reach: Corvette's read routes plus the relayed detection routes, including the admin-only configuration apply | corvette-api-server | serving | shipped |
-| corvette-detect | The camera-facing pipeline: ffmpeg sources, motion, regions, merge, tracking, config apply, worker supervision | — | detection (inside corvette-detect-service) | shipped |
 | corvette-detect-proto | Frames, types and codecs of the worker socket conversation | — | detection (inside service and worker) | shipped |
-| corvette-detect-service | Detection container's main process: arguments, startup order, status-socket serve loop | corvette-detect-service | detection | shipped |
 | corvette-detect-tools | Input generators and output comparers for inference parity runs | corvette-detect-tools | none, own scratch image stage | built, not shipped |
 | corvette-detect-worker | The inference process holding the GPU: engine, fatal-exit path, socket serve loop | corvette-detect-worker | detection (service's supervised child) | shipped |
 | corvette-media-bridge | Dials each camera once and fans its frames to RTSP restream, fMP4/WebSocket and HLS | corvette-media-bridge | media | shipped |
-| corvette-motion | Pure image primitives for the motion detector | — | detection (inside corvette-detect) | shipped |
 | corvette-ncnn | Safe layer over ncnn's C API: handle guards, device choice, inference as values | — | detection (inside worker) | shipped |
+| corvette-nvr | The NVR library and its two server processes, one module per merged crate: `api_server` (the public API door on a Unix socket only nginx can reach: Corvette's read routes plus the relayed detection routes, including the admin-only configuration apply), `detect_service` (the detection container's main process: arguments, startup order, status-socket serve loop), `detect` (the camera-facing pipeline: ffmpeg sources, motion, regions, merge, tracking, config apply, worker supervision), `mqtt` (Home Assistant Discovery publishing), `motion` (pure image primitives for the motion detector) and `track` (pure tracking: object filters, box mapping, merge, zones, stationary state) | corvette-api-server, corvette-detect-service | serving, detection | shipped |
 | corvette-rtsp-client | RTSP client for physical cameras: digest auth, keep-alives, RTP depacketize to Annex-B access units | — | media (inside corvette-media-bridge) | shipped |
-| corvette-track | Pure tracking: object filters, box mapping, merge, zones, stationary state | — | detection (inside corvette-detect) | shipped |
+| corvette-s3 | SigV4 request signing and request/response codecs for putting objects to an s3-compatible store | — | none yet | built, not shipped |
 | corvette-ui | The browser UI: dashboard, camera and expanded views, activity, monitor wall | wasm bundle | browser, served through nginx | shipped, separate site image |
 | corvette-ui-server | Development server: starts nginx with the routes the UI needs while developing | corvette-ui-server | developer machine | dev only |
-| corvette-yolo | Model support: input normalisation and OpenCV-compatible non-maximum suppression | — | detection (inside worker and corvette-track) | shipped |
+| corvette-yolo | Model support: input normalisation and OpenCV-compatible non-maximum suppression | — | detection (inside worker and corvette-nvr) | shipped |
 | ncnn-sys | Raw FFI over ncnn's C API plus the GPU enumeration it is missing | — | detection (inside corvette-ncnn) | shipped |
 | rtsp-restream | Embeddable RTSP restream server: five methods, TCP-interleaved, against a caller-supplied stream provider | — | media (inside corvette-media-bridge) | shipped |
 
@@ -295,7 +289,7 @@ sequenceDiagram
     participant browser as Browser
     participant ha as Home Assistant / MQTT
     bridge-->>svc: RTSP restream per camera
-    svc->>svc: ffmpeg decode, motion, regions, tracker (corvette-detect)
+    svc->>svc: ffmpeg decode, motion, regions, tracker (corvette-nvr)
     svc->>worker: crops with deadlines (corvette-detect-proto)
     worker-->>svc: scored rows (corvette-ncnn, corvette-yolo)
     svc-->>api: tracked objects over the local socket

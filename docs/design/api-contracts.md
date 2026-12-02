@@ -1092,8 +1092,8 @@ by the UI, which keeps Frigate's login until retired. The service's own socket
 routes enforce the caller's role camera grants when they answer — previews, camera
 still, clip link and the playlist, download and range-still handlers each refuse a
 camera outside the caller's grants (`playlist.rs:191`, `download.rs:42`,
-`range_still.rs:262`, `previews.rs:171`, `lib.rs:1043,1170,1277` in
-`crates/corvette-api-server/src/`). Through the front that coverage is narrower: the
+`range_still.rs:262`, `previews.rs:171` in
+`crates/corvette-nvr/src/api_server/`; `api_server.rs:1043,1170,1277` in `crates/corvette-nvr/src/`). Through the front that coverage is narrower: the
 vod location answers recorded playback itself — its mapping lookup and file reads
 never reach the service — and the session check on `/live/hls/` and on the vod
 location proves the user, not the camera: the session route answers user and role,
@@ -1819,10 +1819,10 @@ both.
 The answer is `200` `{"objects":[...]}`, each object carrying:
 
 - `id`: the tracker's per-object id printed as a decimal string (`ObjectView::id`, a `u64` at
-  `crates/corvette-track/src/object_tracker.rs:74`). Clients treat it as opaque.
+  `crates/corvette-nvr/src/track/object_tracker.rs:74`). Clients treat it as opaque.
 - `label`: the label the detector reported.
 - `score`: the median of the object's recent score history: `Scores` computes it on update
-  (`crates/corvette-track/src/score.rs`: `median` at line 11, stored at line 44, read by
+  (`crates/corvette-nvr/src/track/score.rs`: `median` at line 11, stored at line 44, read by
   `computed` at line 58). The history holds the last ten scores. A frame on which the
   tracker holds the object but no detection matched it adds 0.0, so the median decays while
   an object goes unseen; Frigate v0.17.2 does the same (`frigate/track/tracked_object.py`
@@ -1839,7 +1839,7 @@ The answer is `200` `{"objects":[...]}`, each object carrying:
 - `zones_now` and `zones_entered`: arrays of zone names. `zones_entered` only grows during the
   object's life; `zones_now` is this frame's set, as the zone contract below defines both.
 - `state`: `stationary` when the object's motionless count after the frame
-  (`ObjectView::motionless`, `crates/corvette-track/src/object_tracker.rs:86`) is at or above
+  (`ObjectView::motionless`, `crates/corvette-nvr/src/track/object_tracker.rs:86`) is at or above
   the camera's stationary threshold, otherwise `moving`, as the stationary contract below
   defines.
 
@@ -1951,7 +1951,7 @@ its only writer (issue 32, decided 2026-11-19).
 
 `GET /corvette/api/v1/detection/config` answers the saved configuration as JSON in the
 loader's value form — the shape `Config::to_value` produces
-(`crates/corvette-detect/src/config.rs:144`): top-level `worker_socket`, `labels`,
+(`crates/corvette-nvr/src/detect/config.rs:144`): top-level `worker_socket`, `labels`,
 `deadline_ms` and a `cameras` array. The answer is the normalized value: defaults the
 file omits appear filled in (`confirm_threshold` 0.7, `pad_pixels` 16, `config.rs:381,290`).
 The response carries the configuration's revision in an `ETag` header and follows the
@@ -2004,7 +2004,7 @@ retries with its saved revision is answered by the same rules.
 get completion and hover against the live deployment; one more `GET` under the existing
 prefix needs no nginx change. The served copy must stay the tested copy: the loader does
 not read the schema at runtime and a test checks agreement
-(`crates/corvette-detect/tests/config.rs:495-498`). The schema declares its dialect at
+(`crates/corvette-nvr/tests/config.rs:495-498`). The schema declares its dialect at
 JSON Schema 2020-12 (`docs/design/detection-config.schema.json:2`) and gains a stable
 `$id` equal to this serving URL, keeping `additionalProperties: false`, which is the
 right closure while the schema is one plain object.
@@ -2139,7 +2139,7 @@ edits the file in place with `toml_edit`, so comments, key order and spacing out
 the changed values survive; a comment attached to a value the change itself rewrites
 is not promised, because assigning a value replaces that value's decoration. The
 whole-camera rewrite keeps the comments around it, proven in
-`crates/corvette-detect/tests/config_file.rs` (`rewriting_a_camera_keeps_comments_elsewhere`).
+`crates/corvette-nvr/tests/config_file.rs` (`rewriting_a_camera_keeps_comments_elsewhere`).
 The writer (`render`) emits exactly one
 trailing newline and a defined key order, so a save whose content has not changed keeps
 one revision; plain `toml_edit` output does not hold a missing trailing newline or
@@ -2277,7 +2277,7 @@ server are specified and not yet served.
 
 ## A tracked object is stationary when its motionless count reaches the threshold
 
-The tracker in `crates/corvette-track` follows five tracking rules; the first, second and
+The tracker in `crates/corvette-nvr/src/track` follows five tracking rules; the first, second and
 fourth part from Frigate `v0.17.2`. Each is held by the named test:
 
 - **One stationary comparator.** Frigate compares in three places: the tracker decides
@@ -2285,27 +2285,27 @@ fourth part from Frigate `v0.17.2`. Each is held by the named test:
   (`frigate/track/norfair_tracker.py:456-459`), the frame loop that builds the stationary
   set uses `>=` (`frigate/video.py:874-875`), and the object's own flag `is_stationary` uses
   a strict `>` (`frigate/track/tracked_object.py:432-434`). Corvette uses `>=` only:
-  `motionless >= after` at `crates/corvette-track/src/stationary.rs:221` ports the
+  `motionless >= after` at `crates/corvette-nvr/src/track/stationary.rs:221` ports the
   tracker's comparison, and every later stationary decision applies the same `>=` to the
   count after the frame. The test `stationary_threshold_is_crossed_on_the_exact_frame`
-  (`crates/corvette-track/tests/object_tracker.rs:1511`) holds the motionless count on each
+  (`crates/corvette-nvr/tests/object_tracker.rs:1511`) holds the motionless count on each
   frame around the threshold.
 - **The median of an even count averages.** Frigate's `median_of_boxes` returns the entry at
   index `int(len / 2)` of the area-sorted list (`frigate/util/object.py:355-358`), the
   upper-middle box when the count is even. Corvette's `median_box` averages the two middle
-  boxes edge by edge for an even count (`crates/corvette-track/src/stationary.rs:110`, the
+  boxes edge by edge for an even count (`crates/corvette-nvr/src/track/stationary.rs:110`, the
   even branch at lines 129-135). `tools/goldens/track_stationary.py` runs Frigate's own
   stationary code with `median_of_boxes` replaced by the ordinary median (header lines 5-16),
-  and `fixture_matches_the_real_library` (`crates/corvette-track/tests/stationary.rs:947`)
+  and `fixture_matches_the_real_library` (`crates/corvette-nvr/tests/stationary.rs:947`)
   replays the golden fixture bit for bit.
 - **The expiry cap is per label and expires only capped labels**, as in Frigate's
   `is_expired` (`frigate/track/norfair_tracker.py:427-443`). `max_frames` is an optional
   per-label cap with an optional default (`max_frames_default: Option<u64>` and
-  `max_frames_overrides` at `crates/corvette-track/src/object_tracker.rs:27-28`, resolved by
+  `max_frames_overrides` at `crates/corvette-nvr/src/track/object_tracker.rs:27-28`, resolved by
   `max_frames_for` at line 461); an object retires once `motionless - after > max_frames`
-  (`crates/corvette-track/src/stationary.rs:250-251`). The tests
+  (`crates/corvette-nvr/src/track/stationary.rs:250-251`). The tests
   `moving_sibling_survives_the_cap_retirement` and `object_without_a_cap_never_retires`
-  (`crates/corvette-track/tests/object_tracker.rs:1527`, `:1541`) hold both halves.
+  (`crates/corvette-nvr/tests/object_tracker.rs:1527`, `:1541`) hold both halves.
 - **Retiring an object removes one track.** Frigate's `deregister`
   (`frigate/track/norfair_tracker.py:300-320`) rewrites the tracked-object list of the
   tracker that serves the label (the label's own tracker, or the shared default tracker for
@@ -2313,19 +2313,19 @@ fourth part from Frigate `v0.17.2`. Each is held by the named test:
   value, keeping only entries that are not the retiring one and carry a negative hit
   counter (line 317), so every other live track on that tracker disappears in the same
   call. Corvette's `Tracker::remove`
-  (`crates/corvette-track/src/tracker.rs:118`) removes the track carrying the requested id and
+  (`crates/corvette-nvr/src/track/tracker.rs:118`) removes the track carrying the requested id and
   leaves every other track alone, same-label live tracks included:
   `removes_only_the_named_track` and `removal_keeps_other_live_tracks_of_the_same_label`
-  (`crates/corvette-track/tests/remove.rs:60`, `:141`) hold it.
+  (`crates/corvette-nvr/tests/remove.rs:60`, `:141`) hold it.
 - **One id counter, shared**, as norfair 2.3's class-level counter is (`tracker.py:389`,
   `:427-430`; Frigate pins `norfair == 2.3.*`). The per-object id counter is a single
-  `IdSource` (`crates/corvette-track/src/track.rs:35`) that the object loop hands to every
+  `IdSource` (`crates/corvette-nvr/src/track/tracks.rs:35`) that the object loop hands to every
   per-label
-  tracker and to the fallback tracker (`crates/corvette-track/src/object_tracker.rs:114`,
+  tracker and to the fallback tracker (`crates/corvette-nvr/src/track/object_tracker.rs:114`,
   used at lines 252 and 259), so ids stay unique and never repeat while one source lives.
-  `ids_count_per_source` (`crates/corvette-track/tests/track.rs:310`) holds the per-source
+  `ids_count_per_source` (`crates/corvette-nvr/tests/track.rs:310`) holds the per-source
   counting; `two_same_label_objects_registered_in_one_frame_get_different_ids`
-  (`crates/corvette-track/tests/object_tracker.rs:1629`) holds fresh ids for new objects.
+  (`crates/corvette-nvr/tests/object_tracker.rs:1629`) holds fresh ids for new objects.
 
 ## A zone counts the consecutive frames an object's foot is inside
 
@@ -2340,7 +2340,7 @@ only while the score is below inertia (lines 290-291). After the first entry the
 never decays, so a re-entry after a long absence waits no frames.
 
 Corvette's contract: `ZoneSet::observe` decides membership from the box's bottom centre
-(`crates/corvette-track/src/zones.rs:42`); any frame outside the polygon resets the counter to
+(`crates/corvette-nvr/src/track/zones.rs:42`); any frame outside the polygon resets the counter to
 zero, and entry needs `inertia` consecutive inside frames (lines 55-58). `entered` only grows
 — a zone name is added once and never removed (lines 60-61) — and `current` is rebuilt fresh
 every frame (line 48). Loitering, per-zone object filters and speed zones sit outside this
@@ -2353,8 +2353,8 @@ the single change, `self.zone_presence[name] = zone_score - 1` replaced by
 `self.zone_presence[name] = 0` (lines 289-291; header lines 3-18), so a zone counts
 consecutive inside frames and any outside frame resets. The tests
 `fixture_rows_replay_frame_by_frame` and `hand_written_scenarios_replay`
-(`crates/corvette-track/tests/zones.rs:412`, `:453`) replay
-`crates/corvette-track/tests/fixtures/zones_cases.txt`, whose header records a floor of 360
+(`crates/corvette-nvr/tests/zones.rs:412`, `:453`) replay
+`crates/corvette-nvr/tests/fixtures/zones_cases.txt`, whose header records a floor of 360
 on-edge cases, which holds the inside-or-on-the-edge rule.
 
 ## The replay record file is JSON lines, one frame per line
@@ -2390,7 +2390,7 @@ Recording, live media and configuration are served through HTTP contracts under
 
 ### Configuration
 
-The table is read once at startup with the rest of the camera file (`crates/corvette-detect/src/config.rs`).
+The table is read once at startup with the rest of the camera file (`crates/corvette-nvr/src/detect/config.rs`).
 Unknown keys are refused; a refusal names the key and shows a found value only when it is a
 number or a boolean, never text.
 

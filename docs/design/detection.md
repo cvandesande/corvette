@@ -196,8 +196,8 @@ delegation, except a decision that names its own date and adopter.
 | Flags, startup and usage exit codes | the `USAGE` text and the `EXIT_*` constants in `corvette-detect-worker/src/main.rs`; `tests/cli.rs` checks the behaviour |
 | Request deadline rule and cap | `serve` in `corvette-detect-worker/src/serve.rs` and its deadline tests |
 | ncnn option settings | `configure_options` in `corvette-ncnn/src/net.rs` |
-| Service flags, probe mode and exit codes | the `USAGE` text and `EXIT_*` constants in `corvette-detect-service/src/lib.rs`; `tests/args.rs` and `tests/service.rs` check the behaviour |
-| Worker restart back-off | `DEFAULT_POLICY` in `corvette-detect/src/backoff.rs` |
+| Service flags, probe mode and exit codes | the `USAGE` text and `EXIT_*` constants in `crates/corvette-nvr/src/detect_service.rs`; `tests/args.rs` and `tests/service.rs` check the behaviour |
+| Worker restart back-off | `DEFAULT_POLICY` in `crates/corvette-nvr/src/detect/backoff.rs` |
 | Route shapes | [API and media contracts](api-contracts.md), once the routes are specified |
 | Status and open work | [issue #6][detection-issue] |
 
