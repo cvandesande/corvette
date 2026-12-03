@@ -5,7 +5,8 @@ same nginx router, followed by detection and recording. The end state is a Rust 
 ncnn/Vulkan for inference. Planned work and current status live in [GitHub issue #1][roadmap].
 
 The repository today is one Cargo workspace of fourteen crates. Their runtime binaries ship in one
-image (`docker/Dockerfile.corvette`) and run as three container groups: serving, media and detection.
+image (`docker/Dockerfile.corvette`): serving, media and detection run together as one
+`corvette-nvr` process, and the inference worker runs beside it in its own container.
 
 This document describes the target architecture Corvette is converging on. The replacement is
 incremental (see below), so a section can describe a component ahead of the issue that ships it. An
@@ -165,9 +166,9 @@ flowchart LR
 | corvette-detect-proto | Frames, types and codecs of the worker socket conversation | — | detection (inside service and worker) | shipped |
 | corvette-detect-tools | Input generators and output comparers for inference parity runs | corvette-detect-tools | none, own scratch image stage | built, not shipped |
 | corvette-detect-worker | The inference process holding the GPU: engine, fatal-exit path, socket serve loop | corvette-detect-worker | detection (service's supervised child) | shipped |
-| corvette-media-bridge | Dials each camera once and fans its frames to RTSP restream, fMP4/WebSocket and HLS | corvette-media-bridge | media | shipped |
+| corvette-media-bridge | Dials each camera once, fans its frames to RTSP restream, fMP4/WebSocket and HLS, and runs the recorder and its gate | corvette-media-bridge | inside the `corvette-nvr` process (own binary also shipped) | shipped |
 | corvette-ncnn | Safe layer over ncnn's C API: handle guards, device choice, inference as values | — | detection (inside worker) | shipped |
-| corvette-nvr | The NVR library and its two server processes, one module per merged crate: `api_server` (the public API door on a Unix socket only nginx can reach: Corvette's read routes plus the relayed detection routes, including the admin-only configuration apply), `detect_service` (the detection container's main process: arguments, startup order, status-socket serve loop), `detect` (the camera-facing pipeline: ffmpeg sources, motion, regions, merge, tracking, config apply, worker supervision), `mqtt` (Home Assistant Discovery publishing), `motion` (pure image primitives for the motion detector) and `track` (pure tracking: object filters, box mapping, merge, zones, stationary state) | corvette-api-server, corvette-detect-service | serving, detection | shipped |
+| corvette-nvr | The NVR library and its one process running the API server, the media bridge and the detection service under one ordered drain, one module per merged crate: `api_server` (the public API door on a Unix socket only nginx can reach: Corvette's read routes plus the relayed detection routes, including the admin-only configuration apply), `detect_service` (the detection service: arguments, startup order, status-socket serve loop), `detect` (the camera-facing pipeline: ffmpeg sources, motion, regions, merge, tracking, config apply, worker supervision), `mqtt` (Home Assistant Discovery publishing), `motion` (pure image primitives for the motion detector) and `track` (pure tracking: object filters, box mapping, merge, zones, stationary state) | corvette-nvr (the standalone `corvette-api-server` and `corvette-detect-service` binaries are also built from this crate) | serving, media and detection (one process) | shipped |
 | corvette-rtsp-client | RTSP client for physical cameras: digest auth, keep-alives, RTP depacketize to Annex-B access units | — | media (inside corvette-media-bridge) | shipped |
 | corvette-s3 | SigV4 request signing and request/response codecs for putting objects to an s3-compatible store | — | none yet | built, not shipped |
 | corvette-ui | The browser UI: dashboard, camera and expanded views, activity, monitor wall | wasm bundle | browser, served through nginx | shipped, separate site image |
@@ -186,6 +187,34 @@ UI-deploy work needed only redeploy-and-rollback discipline; gated cutovers, man
 guarantees and elaborate review cycles belong to the phases that hold real data. Retention and storage
 management (see Risk boundary below) is where correctness actually matters, because that is the
 point this system starts holding recordings someone relies on.
+
+## Deployment targets
+
+Corvette targets Kubernetes and single-host containers (Docker or Podman Compose, plain
+podman). Gated recording is built in the NVR process — events mode stages undecided
+footage on a memory-backed directory the platform provides and moves a piece to the block
+volume only on proof from detection (config keys and decision rules:
+[API and media contracts](api-contracts.md)). The first window plans to deploy the API,
+detection and recording as one `corvette-nvr` process beside Frigate; the Compose and
+podman packagings below are runbook snippets, not repository files, and none has been
+exercised yet.
+
+Every platform must give staging a memory-backed filesystem sized between the app cap and
+the container memory limit, because memory-backed pages are charged to that limit:
+`storage.staging.max_mb` < platform staging size < memory limit.
+
+| Platform | Staging volume | Memory limit | Staged window across a restart |
+|---|---|---|---|
+| Kubernetes | `emptyDir` with `medium: Memory` and a `sizeLimit` | `resources.limits.memory` covers the staging size above the working set | an emptyDir survives a container restart inside the pod, and the startup sweep moves finished pieces to disk and deletes the open capture file; a recreated pod starts empty |
+| Compose | long-form `tmpfs` mount with `size` and `mode` (the short `tmpfs:` form takes no size) | `mem_limit` | the tmpfs is removed when the container stops, so a restart loses the staged window: at most settle plus grace — about 165 s at the default 5 s lead-in, about 210 s or more at a 60 s lead-in — per camera |
+| podman | `--mount type=tmpfs` with `tmpfs-size` and `tmpfs-mode`, plus `noswap` where the host kernel supports it | `--memory` | as Compose: removed when the container stops, same bounded loss |
+
+Staging must not be pageable to swap: the program checks the mount and logs `gate-swap`
+when the host can page staged memory out, because staged footage can then be written to
+disk when the host swaps. Restart behaviour is a deliberate platform difference: Kubernetes
+keeps finished pieces across container restarts and moves them to disk at start-up (the
+open capture file is deleted), while Compose and podman accept the loss of at most one
+settle-plus-grace window per camera.
 
 ## Incremental replacement
 

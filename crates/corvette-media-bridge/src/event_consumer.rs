@@ -5,8 +5,8 @@ use crate::index::{EventWrite, IndexWrite, ReviewActivity};
 use crate::record_config::Review;
 use crate::supervise::log_event;
 use corvette_detect_proto::{
-    AliveLine, AliveState, LineError, TrackFrame, TrackInfo, decode_alive_line, decode_track_line,
-    track_line_sequence,
+    AliveLine, AliveState, LINE_VERSION, LineError, TrackFrame, TrackInfo, decode_alive_line,
+    decode_track_line, track_line_sequence,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -399,7 +399,27 @@ impl LineSplitter {
     }
 }
 
-/// Forwards each complete line through the splitter; the trailing newline is dropped for the codec. A line that fails to decode cannot name its camera; the sequence gap check on that camera's next decodable line reports the loss instead.
+/// The camera and sequence of a rejected line, readable from the framing every kind shares: camera first, per-camera sequence last. A line whose framing cannot be read, or whose camera holds an escape, attributes to no camera: the sequence gap check on that camera's next decodable line reports the loss instead.
+fn camera_and_sequence(body: &[u8]) -> Option<(String, u64)> {
+    let head = body.get(..4)?;
+    if head[0] != LINE_VERSION || head[1] != b'\t' || head[3] != b'\t' {
+        return None;
+    }
+    let mut fields = body[4..].split(|byte| *byte == b'\t');
+    let camera = fields.next()?;
+    if camera.is_empty()
+        || !camera
+            .iter()
+            .all(|byte| (0x20..=0x7e).contains(byte) && *byte != b'%')
+    {
+        return None;
+    }
+    let sequence = std::str::from_utf8(fields.next_back()?).ok()?;
+    let sequence = sequence.parse().ok()?;
+    Some((String::from_utf8(camera.to_vec()).ok()?, sequence))
+}
+
+/// Forwards each complete line through the splitter; the trailing newline is dropped for the codec. A line that fails to decode is accounted by its framing before it is skipped, so a skipped kind does not read as a gap.
 fn forward_lines(
     sender: &SyncSender<IndexWrite>,
     writer: &mut EventWriter,
@@ -425,7 +445,12 @@ fn forward_lines(
                     feed.note_alive(sender, &alive, clock)?;
                 }
             },
-            Err(source) => log_event("events", "track-events-line", source),
+            Err(source) => {
+                if let Some((camera, sequence)) = camera_and_sequence(body) {
+                    feed.note_sequence(&camera, sequence, clock);
+                }
+                log_event("events", "track-events-line", source);
+            }
         }
     }
     Ok(())
@@ -959,6 +984,27 @@ mod tests {
         assert!(
             !rig.coverage.is_covered("front", 60_000, 62_000),
             "the loss was applied directly, so the next advance opens after the gap instead of bridging it"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_kind_line_between_two_alive_lines_keeps_the_camera_covered() {
+        let mut rig = rig("unknown-kind");
+        let listener = UnixListener::bind(&rig.socket).expect("listener binds");
+        start_consumer(&rig);
+        let mut stream = cover_first_second!(rig, listener);
+        stream
+            .write_all(b"1\tb\tfront\tunseen\t2\n")
+            .await
+            .expect("unknown kind line written");
+        stream
+            .write_all(&alive_line(61, 3))
+            .await
+            .expect("alive line written");
+        apply_until_advance!(rig, 61_000);
+        assert!(
+            rig.coverage.is_covered("front", 60_000, 61_000),
+            "the skipped line's sequence was recorded, so the camera is not lost"
         );
     }
 

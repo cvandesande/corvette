@@ -79,6 +79,22 @@ and decode functions; the worker and its client own the read and write loops.
 The detection service starts without waiting for the worker and reports
 `inference_unavailable` until the worker answers.
 
+## Event feed
+
+The service streams each camera's track events, motion ticks and an alive line once per
+camera per second to the recorder over the service's local ipc socket
+(`GET /corvette/api/v1/events`). Every line ends with a per-camera line sequence number,
+and the alive line carries the produced and processed frame counters and the skipped span
+of its second, so a consumer can prove that detection processed a given time span before
+it relies on that proof; gated recording drops staged footage only over proved spans, and
+only a `when_detection_down = "drop"` camera ever drops unproved footage, once its grace
+ends. Start and end lines survive the subscriber queue's soft bound; updates, motion ticks
+and alive lines are the droppable kinds, so a sequence gap never hides an event's
+existence. The line format and
+the recorder's use of the proof are one contract, recorded in
+[API and media contracts](api-contracts.md) ("The detection service streams an event
+feed", "Gated recording holds undecided footage in memory").
+
 ## Worker lifecycle
 
 ```mermaid
@@ -195,6 +211,7 @@ delegation, except a decision that names its own date and adopter.
 | Fatal reasons and their exit codes | `FatalReason` and the `EXIT_*` constants in `corvette-detect-worker/src/fatal.rs` |
 | Flags, startup and usage exit codes | the `USAGE` text and the `EXIT_*` constants in `corvette-detect-worker/src/main.rs`; `tests/cli.rs` checks the behaviour |
 | Request deadline rule and cap | `serve` in `corvette-detect-worker/src/serve.rs` and its deadline tests |
+| Event feed line format: kinds, alive fields, per-camera sequence | `corvette-detect-proto` (`track_events.rs`); the alive lines become proof in `crates/corvette-media-bridge/src/event_consumer.rs` and `coverage.rs`, and the gate decides with it in `gate.rs` |
 | ncnn option settings | `configure_options` in `corvette-ncnn/src/net.rs` |
 | Service flags, probe mode and exit codes | the `USAGE` text and `EXIT_*` constants in `crates/corvette-nvr/src/detect_service.rs`; `tests/args.rs` and `tests/service.rs` check the behaviour |
 | Worker restart back-off | `DEFAULT_POLICY` in `crates/corvette-nvr/src/detect/backoff.rs` |

@@ -1941,6 +1941,98 @@ digits, _ and -`, which never echoes the name). The media bridge's own configura
 the request path it logs as a unit are not covered by this rule; that is a separate
 contract decision.
 
+## The detection service streams an event feed
+
+The detection service publishes each camera's track events on a line feed served at
+`GET /corvette/api/v1/events` over the service's local ipc socket (`--ipc-socket`); the
+response is chunk-framed and carries one newline-terminated line per event for as long as
+the consumer stays connected. This path answers two contracts on two listeners: the API
+listener's reviews list ("Reviews list through `/corvette/api/v1/events`") answers the
+review timeline as JSON for the browser, while this route streams newline-framed lines to
+local consumers on the ipc socket. The consumer is the recorder
+in the same process or a sibling container; it selects the socket with
+`CORVETTE_EVENTS_SOCKET`. Built.
+
+`crates/corvette-detect-proto/src/track_events.rs` defines the line once: a version byte, a
+kind byte, tab-separated fields, and last a per-camera line sequence number that counts
+every line of that camera, of any kind. A reader ignores fields past the ones it decodes.
+Every kind frames its line with the camera first and the sequence last, so a reader that
+cannot decode a kind still records that line's sequence before skipping it, and the next
+line of the camera reads as continuous: new kinds reach old readers as ignorable lines.
+
+- `s` and `u` carry a track's start and update (camera, track id, label, bounds, zones,
+  first-motion and last-seen times); `e` carries its end (camera, track id). At the queue's
+  soft bound start and end lines are never dropped: under subscriber queue pressure the
+  update lines, motion ticks and alive lines are the droppable kinds, so a sequence gap
+  alone never loses an event's existence. A subscriber that queues 4096 lines without
+  reading is closed outright, which loses its queued lines of every kind; the consumer
+  redials and its sweep closes the reviews the loss left open.
+- `m` is a motion tick: one camera's motion trigger for one whole second, never repeated
+  for the same camera and second.
+- `a` is the alive line, one per camera per second — the detection side's own health
+  signal. It carries the state (`ok`, or `unavailable` when the camera has no source, no
+  inference or no recently processed frame), the monotonic frame counters
+  `produced_through` and `processed_through`, the frames processed within the reported
+  second, and a skipped span bounding the frames the pipeline never processed in that
+  second (`0` for none).
+
+A consumer proves detection kept up with a time span from the alive lines: the span is
+proved when the alive lines' reported `second` (times 1000) advance one unbroken coverage
+interval past the span's end, with every alive line `ok`, no skipped span inside the
+interval, no counter turning back, no sequence gap and no silence over 3 s between
+advances; `processed_through` itself is a frame counter the reader only uses to refuse a
+line that turns back. Gated recording drops footage only over proved spans and keeps
+everything an outage leaves unproved — the exception is `record.when_detection_down =
+"drop"`, which drops a staged piece once its grace ends with no proof; see "Gated recording
+holds undecided footage in memory".
+
+## Gated recording holds undecided footage in memory
+
+`record.mode = "events"` (camera file, built) records the camera to a staging directory on
+a memory-backed filesystem and moves a piece to the block volume only when detection has
+proved the piece should be kept. The camera file keys are
+`crates/corvette-media-bridge/src/record_config.rs`; the decision pass runs on the index
+writer's tick in `crates/corvette-media-bridge/src/gate_pass.rs`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `record.mode` | `"all"` | `"all"` writes every piece straight to the block volume; `"events"` stages pieces in memory and gates each one |
+| `record.keep` | `"detections"` | which review rows keep footage: `"detections"` (alerts and detections) or `"alerts"` only |
+| `record.keep_motion` | `false` | a camera's motion seconds also keep the piece |
+| `record.pre_roll_seconds` | `5` | the lead-in in seconds, 0-60 |
+| `record.when_detection_down` | `"keep"` | both values wait the same grace window; after it `"keep"` moves the unproved piece to disk and `"drop"` drops it |
+| `record.gate_enforce` | `false` | `false` is a dry run: every piece moves to disk and each would-drop decision is logged |
+| `storage.staging.path` | — | required when any camera uses events mode; startup refuses unless the path is a tmpfs mount |
+| `storage.staging.max_mb` | `640` | staging cap in MiB, 16-65536 |
+
+Each staged piece is a finished MP4 named `<start_ms>-<seq>-<end_ms>.mp4` under a
+per-camera directory. The match window is the piece's own span padded forward by the
+lead-in, and a review row overlapping it (per `record.keep` and `record.keep_motion`) keeps
+the piece. A piece becomes droppable only once detection has proved the full proof span —
+the piece start minus the lead-in through the piece's settle time (the piece end plus the
+lead-in plus a settle window) — and proofs travel in the same write queue as the rows, so
+the processor's reported time and the index agree. While proof cannot come — a detection
+outage — the piece waits through a grace window, after which `record.when_detection_down`
+decides. The staging cap counts a camera's open capture file as well as finished pieces;
+crossing it moves the oldest finished pieces to disk early, so recording never stalls for
+staging space.
+
+The platform provides the memory filesystem (`emptyDir` with `medium: Memory` on
+Kubernetes, a sized `tmpfs` on Compose and podman — see "Deployment targets" in
+[Architecture](architecture.md)), and its size must exceed `storage.staging.max_mb`, which
+in turn must sit under the container's memory limit: memory-backed pages are charged to
+that limit. When a container restarts with pieces still staged, the startup sweep moves
+them to disk and logs each. Program logs name each decision with a fixed `gate` word:
+`gate` carries the per-camera tally (`dropped= moved= would_drop= waiting= failed=`),
+`gate-drop` an enforced drop, `gate-would-drop` its dry-run twin, `gate-cap-move` an
+early move under the cap, `gate-swap` a staging mount that lets the host page staged
+memory to swap, `gate-move-failed`, `gate-drop-failed` and `gate-query-failed` failed
+moves, drops and match queries, and the startup sweep words: `gate-leftover` a leftover
+moved to disk, `gate-leftover-present` a leftover whose row is already there,
+`gate-leftover-unreadable` and `gate-leftover-failed` leftovers the sweep could not read or
+could not move, and `gate-part-removed` and `gate-part-failed` the open `.mp4.part` capture
+the sweep deletes and a failed such delete.
+
 ## The detection configuration is read, validated and applied through the API
 
 Three routes read, dry-run and change the saved detection configuration. The API server
