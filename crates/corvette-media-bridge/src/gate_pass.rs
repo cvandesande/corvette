@@ -1,0 +1,713 @@
+//! Runs the gating decisions on the index-writer thread: the 5 s pass over the staging directory, the start-up leftover move, the captured-bytes counter the pressure sizing reads, and the swap warning that guards the memory staging mount.
+
+use crate::coverage::Coverage;
+use crate::expiry::PassReport;
+use crate::gate::{self, Decision, GateInputs, StagedPiece};
+use crate::index::{
+    self, EXPIRY_PASS_INTERVAL_MS, ExpiryWiring, Index, IndexWrite, PieceRow, ReviewOverlap,
+    SeqAllocator,
+};
+use crate::pressure::{self, PressureBudget};
+use crate::record_config::{Gating, RecordKeep};
+use crate::staging_move::{self, MoveError, MoveOutcome, StagedFile};
+use crate::supervise::log_event;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+const WRITER_TICK: Duration = Duration::from_secs(5);
+const GATE_TICK_MS: i64 = 5_000;
+const PRESSURE_TICK_MS: i64 = 60_000;
+const HOUR_MS: i64 = 3_600_000;
+
+/// Runs the writer loop's panic notice on the process: the writer owns every move and drop, so a dead writer would stall recording without ending the process for the platform to restart.
+pub struct WriterDeath(Box<dyn FnOnce() + Send>);
+
+impl std::fmt::Debug for WriterDeath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriterDeath").finish_non_exhaustive()
+    }
+}
+
+impl WriterDeath {
+    /// Builds a notice running `hook` when its thread unwinds through a panic.
+    #[must_use]
+    pub fn new(hook: impl FnOnce() + Send + 'static) -> Self {
+        Self(Box::new(hook))
+    }
+
+    /// Builds the production notice: log and exit nonzero so the platform restarts the process.
+    #[must_use]
+    pub fn exit_process() -> Self {
+        Self::new(|| {
+            log_event(
+                "index",
+                "writer-panic-exit",
+                "index writer panicked; exiting",
+            );
+            std::process::exit(1);
+        })
+    }
+}
+
+impl Drop for WriterDeath {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let hook = std::mem::replace(&mut self.0, Box::new(|| {}));
+            hook();
+        }
+    }
+}
+
+/// Rolling per-camera count of bytes written to staging, spanning the last hour: recorded when a staged piece closes and read by the gated pressure pass.
+#[derive(Clone, Debug, Default)]
+pub struct CapturedBytes {
+    samples: SampleMap,
+}
+
+type SampleMap = Arc<Mutex<HashMap<String, VecDeque<(i64, u64)>>>>;
+
+impl CapturedBytes {
+    /// Adds one closed piece's bytes at `at_ms`, dropping samples older than an hour against the newest.
+    pub fn record(&self, camera: &str, at_ms: i64, bytes: u64) {
+        let mut samples = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
+        let series = samples.entry(camera.to_owned()).or_default();
+        series.push_back((at_ms, bytes));
+        let horizon = series
+            .back()
+            .map_or(at_ms, |(newest, _)| newest.saturating_sub(HOUR_MS));
+        while series.front().is_some_and(|(ts, _)| *ts < horizon) {
+            series.pop_front();
+        }
+        drop(samples);
+    }
+
+    /// Bytes captured inside the hour ending at `now_ms`, or `None` until the samples span a full hour: the caller's fallback rate applies until then.
+    #[must_use]
+    pub fn hour_bytes(&self, camera: &str, now_ms: i64) -> Option<u64> {
+        let samples = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
+        let hour_start = now_ms.saturating_sub(HOUR_MS);
+        let answer = samples.get(camera).and_then(|series| {
+            series
+                .front()
+                .filter(|(oldest, _)| *oldest <= hour_start)
+                .map(|_| {
+                    series
+                        .iter()
+                        .filter(|(ts, _)| *ts > hour_start)
+                        .map(|(_, bytes)| *bytes)
+                        .fold(0u64, u64::saturating_add)
+                })
+        });
+        drop(samples);
+        answer
+    }
+}
+
+/// What one gating pass did, counted per piece.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GateTickReport {
+    pub moved: usize,
+    pub dropped: usize,
+    pub would_drop: usize,
+    pub waiting: usize,
+    pub failed: usize,
+}
+
+/// The staged tree, the block root, one camera's gating and the staging byte cap: everything one writer-thread pass reads and moves.
+#[derive(Debug)]
+pub struct GatePass {
+    staging_root: PathBuf,
+    block_root: PathBuf,
+    gating: HashMap<String, Gating>,
+    max_staged_bytes: u64,
+    captured: CapturedBytes,
+}
+
+impl GatePass {
+    #[must_use]
+    pub const fn new(
+        staging_root: PathBuf,
+        block_root: PathBuf,
+        gating: HashMap<String, Gating>,
+        max_staged_bytes: u64,
+        captured: CapturedBytes,
+    ) -> Self {
+        Self {
+            staging_root,
+            block_root,
+            gating,
+            max_staged_bytes,
+            captured,
+        }
+    }
+
+    #[must_use]
+    pub fn captured(&self) -> CapturedBytes {
+        self.captured.clone()
+    }
+
+    /// The one-hour captured reserve for the events cameras, camera by camera, each falling back to the fallback rate until its counter spans an hour.
+    #[must_use]
+    pub fn events_floor_bytes(&self, now_ms: i64) -> u64 {
+        self.gating
+            .keys()
+            .map(|camera| {
+                self.captured
+                    .hour_bytes(camera, now_ms)
+                    .unwrap_or(pressure::FALLBACK_BYTES_PER_HOUR)
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// One gating tick over every events camera, oldest staged piece first; returns the counts for the caller's logs and tests.
+    pub fn run(&self, index: &mut Index, coverage: &Coverage, now_ms: i64) -> GateTickReport {
+        let mut report = GateTickReport::default();
+        let mut remaining: Vec<StagedEntry> = Vec::new();
+        for (camera, gating) in &self.gating {
+            let (camera_report, staged) = self.run_camera(index, coverage, now_ms, camera, gating);
+            remaining.extend(staged);
+            report.moved += camera_report.moved;
+            report.dropped += camera_report.dropped;
+            report.would_drop += camera_report.would_drop;
+            report.waiting += camera_report.waiting;
+            report.failed += camera_report.failed;
+        }
+        self.enforce_cap(index, &mut report, remaining);
+        report
+    }
+
+    /// Moves every leftover of a previous run onto the block volume before the writer spawns, raises each camera's sequence allocator past its leftovers and deletes the open `.mp4.part` captures no piece was cut from.
+    pub fn startup_sweep(&self, index: &mut Index, seqs: &SeqAllocator) {
+        let mut cameras: Vec<&String> = self.gating.keys().collect();
+        cameras.sort();
+        for camera in cameras {
+            let dir = self.staging_root.join(camera);
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut paths: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .collect();
+            paths.sort();
+            let mut highest_seq: Option<u64> = None;
+            for path in paths {
+                let name = path
+                    .file_name()
+                    .map_or(String::new(), |name| name.to_string_lossy().into_owned());
+                if name.ends_with(".mp4.part") {
+                    if let Err(source) = fs::remove_file(&path) {
+                        log_event(camera, "gate-part-failed", format!("{name}: {source}"));
+                    } else {
+                        log_event(camera, "gate-part-removed", &name);
+                    }
+                    continue;
+                }
+                let Some(piece) = parse_staged_name(camera, &name) else {
+                    log_event(camera, "gate-leftover-unreadable", &name);
+                    continue;
+                };
+                highest_seq = Some(highest_seq.map_or(piece.seq, |seen| seen.max(piece.seq)));
+                let outcome = move_to_disk(index, &self.block_root, &piece, &path);
+                match outcome {
+                    Ok(MoveOutcome::Moved) => log_event(camera, "gate-leftover", &name),
+                    Ok(MoveOutcome::AlreadyPresent) => {
+                        log_event(camera, "gate-leftover-present", &name);
+                    }
+                    Err(error) => {
+                        log_event(camera, "gate-leftover-failed", format!("{name}: {error}"));
+                    }
+                }
+            }
+            if let Some(seq) = highest_seq {
+                seqs.raise_to(camera, seq);
+            }
+        }
+    }
+
+    fn run_camera(
+        &self,
+        index: &mut Index,
+        coverage: &Coverage,
+        now_ms: i64,
+        camera: &str,
+        gating: &Gating,
+    ) -> (GateTickReport, Vec<StagedEntry>) {
+        let mut report = GateTickReport::default();
+        let staged = self.staged_entries(camera);
+        for entry in &staged {
+            let inputs = GateInputs {
+                now_ms,
+                processed_ms: coverage.processed_through(camera).unwrap_or(i64::MIN),
+                covered: coverage.is_covered(
+                    camera,
+                    entry.piece.proof_span(gating).0,
+                    entry.piece.proof_span(gating).1,
+                ),
+                review_match: review_match(index, camera, &entry.piece, gating, now_ms),
+                motion_match: gating.keep_motion
+                    && index
+                        .has_motion_overlap(
+                            camera,
+                            entry.piece.match_span(gating).0,
+                            entry.piece.match_span(gating).1,
+                        )
+                        .unwrap_or_else(|error| {
+                            log_event(camera, "gate-query-failed", format!("motion: {error}"));
+                            true
+                        }),
+            };
+            match gate::decide(&entry.piece, &inputs, gating) {
+                Decision::Keep(_) => {
+                    self.act_move(index, &mut report, entry, None);
+                }
+                Decision::WouldDrop => {
+                    report.would_drop += 1;
+                    self.act_move(index, &mut report, entry, Some("gate-would-drop"));
+                }
+                Decision::Drop => match fs::remove_file(&entry.path) {
+                    Ok(()) => {
+                        report.dropped += 1;
+                        log_event(
+                            camera,
+                            "gate-drop",
+                            format!("seq={} start={}", entry.piece.seq, entry.piece.start_ms),
+                        );
+                    }
+                    Err(error) => {
+                        report.failed += 1;
+                        log_event(
+                            camera,
+                            "gate-drop-failed",
+                            format!("{}: {error}", entry.path.display()),
+                        );
+                    }
+                },
+                Decision::Wait => report.waiting += 1,
+            }
+        }
+        let remaining: Vec<StagedEntry> = staged
+            .into_iter()
+            .filter(|entry| entry.path.is_file())
+            .collect();
+        if report.dropped + report.moved + report.would_drop + report.waiting + report.failed > 0 {
+            log_event(
+                camera,
+                "gate",
+                format!(
+                    "dropped={} moved={} would_drop={} waiting={} failed={}",
+                    report.dropped, report.moved, report.would_drop, report.waiting, report.failed
+                ),
+            );
+        }
+        (report, remaining)
+    }
+
+    fn staged_entries(&self, camera: &str) -> Vec<StagedEntry> {
+        let dir = self.staging_root.join(camera);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut staged: Vec<StagedEntry> = entries
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let name = path.file_name()?.to_string_lossy().into_owned();
+                let piece = parse_staged_name(camera, &name)?;
+                Some(StagedEntry {
+                    piece,
+                    bytes: path.metadata().map_or(0, |meta| meta.len()),
+                    path,
+                })
+            })
+            .collect();
+        staged.sort_by_key(|entry| (entry.piece.start_ms, entry.piece.seq));
+        staged
+    }
+
+    // Open captures count toward the cap but are never moved: the recorder is still writing them.
+    fn open_capture_bytes(&self) -> u64 {
+        self.gating
+            .keys()
+            .map(|camera| {
+                let dir = self.staging_root.join(camera);
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    return 0;
+                };
+                entries
+                    .filter_map(|entry| {
+                        let path = entry.ok()?.path();
+                        let name = path.file_name()?.to_string_lossy().into_owned();
+                        if !name.ends_with(".mp4.part") {
+                            return None;
+                        }
+                        Some(path.metadata().map_or(0, |meta| meta.len()))
+                    })
+                    .fold(0u64, u64::saturating_add)
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    // The cap moves the oldest staged pieces regardless of any decision, so staging memory stays inside storage.staging.max_mb.
+    fn enforce_cap(
+        &self,
+        index: &mut Index,
+        report: &mut GateTickReport,
+        mut remaining: Vec<StagedEntry>,
+    ) {
+        let mut total: u64 = remaining
+            .iter()
+            .map(|entry| entry.bytes)
+            .fold(0u64, u64::saturating_add)
+            .saturating_add(self.open_capture_bytes());
+        if total <= self.max_staged_bytes {
+            return;
+        }
+        remaining.sort_by_key(|entry| (entry.piece.start_ms, entry.piece.seq));
+        for entry in remaining {
+            if total <= self.max_staged_bytes {
+                break;
+            }
+            let before = report.moved;
+            self.act_move(index, report, &entry, Some("gate-cap-move"));
+            if report.moved > before {
+                total = total.saturating_sub(entry.bytes);
+            }
+        }
+    }
+
+    fn act_move(
+        &self,
+        index: &mut Index,
+        report: &mut GateTickReport,
+        entry: &StagedEntry,
+        reason: Option<&'static str>,
+    ) {
+        if let Some(word) = reason {
+            log_event(
+                entry.piece.camera.as_str(),
+                word,
+                format!("seq={} start={}", entry.piece.seq, entry.piece.start_ms),
+            );
+        }
+        match move_to_disk(index, &self.block_root, &entry.piece, &entry.path) {
+            Ok(MoveOutcome::Moved | MoveOutcome::AlreadyPresent) => report.moved += 1,
+            Err(error) => {
+                report.failed += 1;
+                log_event(
+                    &entry.piece.camera,
+                    "gate-move-failed",
+                    format!("{}: {error}", entry.path.display()),
+                );
+            }
+        }
+    }
+}
+
+struct StagedEntry {
+    piece: StagedPiece,
+    path: PathBuf,
+    bytes: u64,
+}
+
+fn parse_staged_name(camera: &str, name: &str) -> Option<StagedPiece> {
+    let stem = name.strip_suffix(".mp4")?;
+    let mut parts = stem.split('-');
+    let (Some(start), Some(seq), Some(end), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    Some(StagedPiece {
+        camera: camera.to_owned(),
+        start_ms: start.parse().ok()?,
+        seq: seq.parse().ok()?,
+        end_ms: end.parse().ok()?,
+    })
+}
+
+// The index writer thread and the start-up leftover move are the only callers, so only that thread ever inserts a piece row here.
+fn move_to_disk(
+    index: &mut Index,
+    block_root: &Path,
+    piece: &StagedPiece,
+    path: &Path,
+) -> Result<MoveOutcome, MoveError> {
+    let staged = StagedFile {
+        piece,
+        path: path.to_path_buf(),
+    };
+    staging_move::move_staged_piece(&staged, block_root, index)
+}
+
+fn review_match(
+    index: &Index,
+    camera: &str,
+    piece: &StagedPiece,
+    gating: &Gating,
+    now_ms: i64,
+) -> bool {
+    let (from_ms, to_ms) = piece.match_span(gating);
+    index
+        .has_review_overlap(&ReviewOverlap {
+            camera,
+            from_ms,
+            to_ms,
+            now_ms,
+            alerts_only: gating.keep == RecordKeep::Alerts,
+        })
+        .unwrap_or_else(|error| {
+            log_event(camera, "gate-query-failed", format!("review: {error}"));
+            true
+        })
+}
+
+/// Runs [`crate::index::spawn_writer_with_expiry`]'s loop with the gating pass and a panic notice for the writer thread; `gate: None` keeps the ungated expiry-and-pressure loop byte for byte.
+#[must_use]
+pub fn spawn_writer_with_gating(
+    index: Index,
+    capacity: usize,
+    wiring: ExpiryWiring,
+    coverage: Coverage,
+    gate: Option<GatePass>,
+    writer_death: WriterDeath,
+) -> (SyncSender<IndexWrite>, JoinHandle<Index>) {
+    let (sender, receiver) = sync_channel(capacity);
+    let handle = std::thread::spawn(move || {
+        let _death = writer_death;
+        writer_loop(index, &receiver, &wiring, &coverage, gate.as_ref())
+    });
+    (sender, handle)
+}
+
+fn writer_loop(
+    mut index: Index,
+    receiver: &Receiver<IndexWrite>,
+    wiring: &ExpiryWiring,
+    coverage: &Coverage,
+    gate: Option<&GatePass>,
+) -> Index {
+    let mut next_pass_ms = (wiring.clock)().saturating_add(EXPIRY_PASS_INTERVAL_MS);
+    let mut next_pressure_ms = (wiring.clock)();
+    let mut next_gate_ms = (wiring.clock)();
+    let mut free_unreadable = false;
+    loop {
+        match receiver.recv_timeout(WRITER_TICK) {
+            Ok(write) => index::apply_write(&mut index, coverage, write),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        let now_ms = (wiring.clock)();
+        if now_ms >= next_pass_ms {
+            next_pass_ms = now_ms.saturating_add(EXPIRY_PASS_INTERVAL_MS);
+            if let Err(error) = crate::expiry::run_pass(
+                &wiring.root,
+                &mut index,
+                now_ms,
+                &wiring.retention_days,
+                &wiring.event_retention_days,
+                wiring.enforce,
+            ) {
+                eprintln!("corvette-media-bridge: expiry pass failed: {error}");
+            }
+        }
+        if let Some(pass) = gate
+            && now_ms >= next_gate_ms
+        {
+            next_gate_ms = now_ms.saturating_add(GATE_TICK_MS);
+            pass.run(&mut index, coverage, now_ms);
+        }
+        if now_ms >= next_pressure_ms {
+            next_pressure_ms = now_ms.saturating_add(PRESSURE_TICK_MS);
+            match (wiring.free_space)(&wiring.root) {
+                Err(source) => {
+                    if !free_unreadable {
+                        log_event("storage", "pressure-free-unreadable", source.kind());
+                        free_unreadable = true;
+                    }
+                }
+                Ok(free_bytes) => {
+                    if free_unreadable {
+                        log_event("storage", "pressure-free-readable", "");
+                        free_unreadable = false;
+                    }
+                    let outcome = match gate {
+                        Some(pass) => {
+                            run_pressure_pass_gated(&mut index, now_ms, wiring, pass, free_bytes)
+                        }
+                        None => pressure::run_pressure_pass(
+                            &wiring.root,
+                            &mut index,
+                            now_ms,
+                            &wiring.retention_days,
+                            &wiring.event_retention_days,
+                            PressureBudget {
+                                recording_cameras: wiring.recording_cameras,
+                                free_bytes,
+                            },
+                            wiring.enforce,
+                        ),
+                    };
+                    if let Err(error) = outcome {
+                        eprintln!("corvette-media-bridge: pressure pass failed: {error}");
+                    }
+                }
+            }
+        }
+    }
+    index
+}
+
+/// One pressure pass with gating: the floor is the events cameras' captured-bytes reserve plus the ended-rows floor of the cameras still recording everything.
+///
+/// # Errors
+/// [`crate::expiry::ExpiryError::ReadRows`] when the rows cannot be read.
+pub fn run_pressure_pass_gated(
+    index: &mut Index,
+    now_ms: i64,
+    wiring: &ExpiryWiring,
+    gate: &GatePass,
+    free_bytes: u64,
+) -> Result<PassReport, crate::expiry::ExpiryError> {
+    let events: HashSet<&str> = gate.gating.keys().map(String::as_str).collect();
+    let rows = index
+        .all_pieces()
+        .map_err(|source| crate::expiry::ExpiryError::ReadRows { source })?;
+    let ungated: Vec<PieceRow> = rows
+        .iter()
+        .filter(|row| !events.contains(row.camera.as_str()))
+        .cloned()
+        .collect();
+    let ungated_floor = pressure::floor_bytes(
+        &ungated,
+        now_ms,
+        wiring.recording_cameras.saturating_sub(events.len()),
+    );
+    let floor = gate
+        .events_floor_bytes(now_ms)
+        .saturating_add(ungated_floor);
+    pressure::run_pass_with_floor(
+        &wiring.root,
+        index,
+        now_ms,
+        &wiring.retention_days,
+        &wiring.event_retention_days,
+        PressureBudget {
+            recording_cameras: wiring.recording_cameras,
+            free_bytes,
+        },
+        pressure::PassControls {
+            enforce: wiring.enforce,
+            floor: Some(floor),
+        },
+    )
+}
+
+/// Warns when swap is enabled and the mount backing `staging_path` lacks `noswap`, naming the fix; a mount that cannot be identified stays quiet.
+#[must_use]
+pub fn swap_warning(staging_path: &Path, mountinfo: &str, swaps: &str) -> Option<String> {
+    let swap_enabled = swaps.lines().skip(1).any(|line| !line.trim().is_empty());
+    if !swap_enabled {
+        return None;
+    }
+    let options = staging_mount_options(staging_path, mountinfo)?;
+    if options.iter().any(|option| option == "noswap") {
+        return None;
+    }
+    Some(
+        "swap is enabled and the staging mount carries no noswap option: staged footage can be written to disk when the host swaps; mount storage.staging.path with noswap or disable swap"
+            .to_owned(),
+    )
+}
+
+/// [`swap_warning`] against the live `/proc/self/mountinfo` and `/proc/swaps`; a file the container cannot read answers `None`.
+#[must_use]
+pub fn swap_warning_at(staging_path: &Path) -> Option<String> {
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let swaps = fs::read_to_string("/proc/swaps").ok()?;
+    swap_warning(staging_path, &mountinfo, &swaps)
+}
+
+fn staging_mount_options(staging: &Path, mountinfo: &str) -> Option<Vec<String>> {
+    let staging = staging.to_string_lossy();
+    let mut best: Option<(usize, Vec<String>)> = None;
+    for line in mountinfo.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (Some(mount_point), Some(mount_options)) = (fields.get(4), fields.get(5)) else {
+            continue;
+        };
+        let prefix_match = if *mount_point == "/" {
+            staging.starts_with('/')
+        } else {
+            staging.starts_with(&format!("{mount_point}/"))
+        };
+        if **mount_point != *staging && !prefix_match {
+            continue;
+        }
+        let Some(sep) = fields.iter().position(|field| *field == "-") else {
+            continue;
+        };
+        if fields.get(sep + 1) != Some(&"tmpfs") {
+            continue;
+        }
+        let mut options: Vec<String> = mount_options.split(',').map(str::to_owned).collect();
+        if let Some(super_options) = fields.get(sep + 3) {
+            options.extend(super_options.split(',').map(str::to_owned));
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(seen, _)| mount_point.len() > *seen)
+        {
+            best = Some((mount_point.len(), options));
+        }
+    }
+    best.map(|(_, options)| options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn the_death_notice_fires_only_when_the_thread_unwinds() {
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook = Arc::clone(&fired);
+        let panicked = std::thread::spawn(move || {
+            let _death = WriterDeath::new(move || hook.store(true, Ordering::SeqCst));
+            panic!("the writer died");
+        })
+        .join()
+        .is_err();
+        assert!(panicked);
+        assert!(fired.load(Ordering::SeqCst));
+
+        let calm = Arc::new(AtomicBool::new(false));
+        let hook = Arc::clone(&calm);
+        std::thread::spawn(move || {
+            let _death = WriterDeath::new(move || hook.store(true, Ordering::SeqCst));
+        })
+        .join()
+        .expect("the thread ends normally");
+        assert!(!calm.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn captured_bytes_answer_only_once_an_hour_is_spanned() {
+        let captured = CapturedBytes::default();
+        captured.record("front", 10 * HOUR_MS, 5);
+        assert_eq!(captured.hour_bytes("front", 10 * HOUR_MS + 1), None);
+        captured.record("front", 11 * HOUR_MS, 7);
+        assert_eq!(captured.hour_bytes("front", 11 * HOUR_MS), Some(7));
+        assert_eq!(
+            captured.hour_bytes("front", 11 * HOUR_MS + HOUR_MS / 2),
+            Some(7)
+        );
+        captured.record("front", 12 * HOUR_MS, 9);
+        assert_eq!(captured.hour_bytes("front", 12 * HOUR_MS), Some(9));
+        assert_eq!(captured.hour_bytes("back", 12 * HOUR_MS), None);
+    }
+}

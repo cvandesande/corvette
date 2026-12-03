@@ -45,6 +45,7 @@ pub struct PieceRecorder {
     tracker: InitSegmentTracker,
     open: Option<OpenPiece>,
     write_blocked: bool,
+    captured: Option<crate::gate_pass::CapturedBytes>,
 }
 
 impl std::fmt::Debug for PieceRecorder {
@@ -72,7 +73,15 @@ impl PieceRecorder {
             tracker: InitSegmentTracker::default(),
             open: None,
             write_blocked: false,
+            captured: None,
         }
+    }
+
+    /// Routes closed staging pieces' byte counts into `captured` for the gated pressure sizing.
+    #[must_use]
+    pub fn with_captured(mut self, captured: crate::gate_pass::CapturedBytes) -> Self {
+        self.captured = Some(captured);
+        self
     }
 
     /// Returns the system time in milliseconds since the Unix epoch, saturating at both ends rather than failing.
@@ -246,6 +255,13 @@ impl PieceRecorder {
             self.write_blocked = false;
         }
         let Some((date, hour)) = block_tree else {
+            if let Some(captured) = &self.captured {
+                captured.record(
+                    camera,
+                    start_ms.saturating_add(duration_ms),
+                    u64::try_from(bytes_written).unwrap_or(u64::MAX),
+                );
+            }
             return;
         };
         let row = PieceRow {

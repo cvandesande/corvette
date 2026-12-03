@@ -9,7 +9,6 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 pub const PIECE_CHANNEL_CAPACITY: usize = 64;
 
@@ -398,6 +397,13 @@ impl SeqAllocator {
         let seq = *last;
         drop(last_seq);
         Ok(seq)
+    }
+
+    pub fn raise_to(&self, camera: &str, seq: u64) {
+        let mut last_seq = self.last_seq.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = last_seq.entry(camera.to_owned()).or_insert(0);
+        *last = (*last).max(seq);
+        drop(last_seq);
     }
 }
 
@@ -1262,8 +1268,6 @@ pub fn spawn_writer(
 }
 
 pub const EXPIRY_PASS_INTERVAL_MS: i64 = 3_600_000;
-const PRESSURE_PASS_INTERVAL_MS: i64 = 60_000;
-const EXPIRY_TICK: Duration = Duration::from_mins(1);
 
 pub type FreeSpaceReader = Box<dyn Fn(&Path) -> std::io::Result<u64> + Send>;
 
@@ -1302,67 +1306,14 @@ pub fn spawn_writer_with_expiry(
     std::sync::mpsc::SyncSender<IndexWrite>,
     std::thread::JoinHandle<Index>,
 ) {
-    let (sender, receiver) = std::sync::mpsc::sync_channel(capacity);
-    let handle = std::thread::spawn(move || {
-        let mut index = index;
-        let mut next_pass_ms = (wiring.clock)().saturating_add(EXPIRY_PASS_INTERVAL_MS);
-        let mut next_pressure_ms = (wiring.clock)();
-        let mut free_unreadable = false;
-        loop {
-            match receiver.recv_timeout(EXPIRY_TICK) {
-                Ok(write) => apply_write(&mut index, &coverage, write),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-            let now_ms = (wiring.clock)();
-            if now_ms >= next_pass_ms {
-                next_pass_ms = now_ms.saturating_add(EXPIRY_PASS_INTERVAL_MS);
-                if let Err(error) = crate::expiry::run_pass(
-                    &wiring.root,
-                    &mut index,
-                    now_ms,
-                    &wiring.retention_days,
-                    &wiring.event_retention_days,
-                    wiring.enforce,
-                ) {
-                    eprintln!("corvette-media-bridge: expiry pass failed: {error}");
-                }
-            }
-            if now_ms >= next_pressure_ms {
-                next_pressure_ms = now_ms.saturating_add(PRESSURE_PASS_INTERVAL_MS);
-                match (wiring.free_space)(&wiring.root) {
-                    Err(source) => {
-                        if !free_unreadable {
-                            log_event("storage", "pressure-free-unreadable", source.kind());
-                            free_unreadable = true;
-                        }
-                    }
-                    Ok(free_bytes) => {
-                        if free_unreadable {
-                            log_event("storage", "pressure-free-readable", "");
-                            free_unreadable = false;
-                        }
-                        if let Err(error) = crate::pressure::run_pressure_pass(
-                            &wiring.root,
-                            &mut index,
-                            now_ms,
-                            &wiring.retention_days,
-                            &wiring.event_retention_days,
-                            crate::pressure::PressureBudget {
-                                recording_cameras: wiring.recording_cameras,
-                                free_bytes,
-                            },
-                            wiring.enforce,
-                        ) {
-                            eprintln!("corvette-media-bridge: pressure pass failed: {error}");
-                        }
-                    }
-                }
-            }
-        }
-        index
-    });
-    (sender, handle)
+    crate::gate_pass::spawn_writer_with_gating(
+        index,
+        capacity,
+        wiring,
+        coverage,
+        None,
+        crate::gate_pass::WriterDeath::exit_process(),
+    )
 }
 
 #[cfg(test)]
@@ -1434,6 +1385,12 @@ mod tests {
         !WRITERS.contains(&file_name) && text.contains("index.insert(")
     }
 
+    fn sources_call_move(file_name: &str, text: &str) -> bool {
+        const MOVERS: [&str; 2] = ["staging_move.rs", "gate_pass.rs"];
+        // The scan reads this very file, so the call shape is assembled to keep its literal out of index.rs.
+        !MOVERS.contains(&file_name) && text.contains(concat!("move_staged_piece", "("))
+    }
+
     #[test]
     fn only_the_writer_paths_insert_piece_rows() {
         let mut files = Vec::new();
@@ -1450,6 +1407,10 @@ mod tests {
                 !sources_insert_rows(&name, &text),
                 "{name} inserts piece rows outside the writer paths"
             );
+            assert!(
+                !sources_call_move(&name, &text),
+                "{name} moves staged pieces outside the writer paths"
+            );
         }
         assert!(
             files
@@ -1459,6 +1420,15 @@ mod tests {
                         .expect("recovery source readable")
                         .contains("index.insert(")),
             "the rule must be able to see a real caller to police it"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|path| path.file_name().is_some_and(|n| n == "gate_pass.rs")
+                    && std::fs::read_to_string(path)
+                        .expect("gate_pass source readable")
+                        .contains(concat!("move_staged_piece", "("))),
+            "the move rule must be able to see a real caller to police it"
         );
     }
 
@@ -1475,6 +1445,23 @@ mod tests {
         assert!(!sources_insert_rows(
             "recovery.rs",
             "fn reindex(index: &mut Index) { index.insert(&row); }"
+        ));
+    }
+
+    #[test]
+    fn the_move_rule_flags_a_planted_caller() {
+        let call = concat!("staging_move::move_staged_piece", "(&a, &b, index);");
+        assert!(sources_call_move(
+            "index.rs",
+            &format!("fn sneak(index: &mut Index) {{ {call} }}")
+        ));
+        assert!(!sources_call_move(
+            "gate_pass.rs",
+            &format!("fn pass(index: &mut Index) {{ {call} }}")
+        ));
+        assert!(!sources_call_move(
+            "reader.rs",
+            "fn peek(index: &Index) -> u64 { index.piece_count() }"
         ));
     }
 }

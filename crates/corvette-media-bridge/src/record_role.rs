@@ -3,8 +3,9 @@
 use crate::coverage::Coverage;
 use crate::event_consumer::{self, EventWriter};
 use crate::expiry::{self, ExpiryError};
+use crate::gate_pass::{self, CapturedBytes, GatePass, WriterDeath};
 use crate::index::{self, Index, IndexError, IndexWrite, PIECE_CHANNEL_CAPACITY, SeqAllocator};
-use crate::record_config::{RecordConfig, RecordMode, Review};
+use crate::record_config::{Gating, RecordConfig, RecordMode, Review};
 use crate::recorder::{PieceRecorder, RecorderSettings};
 use crate::recovery::{self, RecoveryError};
 use crate::review_transitions::{self, ReviewReceiver};
@@ -115,6 +116,7 @@ pub struct RecordingRuntime {
     open_events: i64,
     review_transitions: Mutex<Option<ReviewReceiver>>,
     coverage: Coverage,
+    captured: Option<CapturedBytes>,
 }
 
 impl RecordingRuntime {
@@ -177,7 +179,7 @@ impl RecordingRuntime {
     #[must_use]
     pub fn recorder_for(&self, camera: &str) -> Option<PieceRecorder> {
         let piece_seconds = *self.piece_seconds.get(camera)?;
-        Some(PieceRecorder::new(
+        let mut recorder = PieceRecorder::new(
             RecorderSettings {
                 camera: camera.to_owned(),
                 root: self.root.clone(),
@@ -187,7 +189,11 @@ impl RecordingRuntime {
             self.seqs.clone(),
             self.rows.clone(),
             Box::new(PieceRecorder::wall_clock_ms),
-        ))
+        );
+        if let Some(captured) = self.staging_dirs.get(camera).and(self.captured.as_ref()) {
+            recorder = recorder.with_captured(captured.clone());
+        }
+        Some(recorder)
     }
 
     #[must_use]
@@ -366,14 +372,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         enforce,
     )
     .map_err(|source| RecordSetupError::Expiry { source })?;
-    eprintln!(
-        "corvette-media-bridge: expiry startup pass would-delete={} deleted={} held={} refused-cameras={} step-failures={}",
-        expiry_report.would_delete,
-        expiry_report.deleted,
-        expiry_report.held,
-        expiry_report.refused_cameras,
-        expiry_report.step_failures.iter().sum::<usize>()
-    );
+    note_startup_expiry(&expiry_report);
     let review: HashMap<String, Review> = record
         .cameras
         .iter()
@@ -386,7 +385,12 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
     let (review_sink, review_transitions) = review_transitions::review_channel();
     index.attach_review_sink(review_sink);
     let coverage = Coverage::new();
-    let (rows, writer) = index::spawn_writer_with_expiry(
+    let captured = CapturedBytes::default();
+    let events_active = !staging_dirs.is_empty();
+    let gate = events_active
+        .then(|| start_up_gate(record, &staging_dirs, &root, &mut index, &seqs, &captured))
+        .flatten();
+    let (rows, writer) = gate_pass::spawn_writer_with_gating(
         index,
         PIECE_CHANNEL_CAPACITY,
         index::ExpiryWiring {
@@ -399,6 +403,8 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
             free_space: Box::new(crate::disk_free::free_bytes),
         },
         coverage.clone(),
+        gate,
+        WriterDeath::exit_process(),
     );
     Ok(Some(RecordingRuntime {
         seqs,
@@ -411,7 +417,49 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         open_events,
         review_transitions: Mutex::new(Some(review_transitions)),
         coverage,
+        captured: events_active.then(|| captured.clone()),
     }))
+}
+
+fn start_up_gate(
+    record: &RecordConfig,
+    staging_dirs: &HashMap<String, PathBuf>,
+    root: &Path,
+    index: &mut Index,
+    seqs: &SeqAllocator,
+    captured: &CapturedBytes,
+) -> Option<GatePass> {
+    let gating: HashMap<String, Gating> = record
+        .cameras
+        .iter()
+        .filter(|camera| camera.records() && camera.gating.mode == RecordMode::Events)
+        .map(|camera| (camera.name.clone(), camera.gating.clone()))
+        .collect();
+    let staging_root = staging_dirs.values().next().cloned()?;
+    if let Some(warning) = gate_pass::swap_warning_at(&staging_root) {
+        log_event("storage", "gate-swap", warning);
+    }
+    let pass = GatePass::new(
+        staging_root,
+        root.to_path_buf(),
+        gating,
+        u64::from(record.storage.staging_max_mb).saturating_mul(1_048_576),
+        captured.clone(),
+    );
+    // The leftover move is the only piece-row writer before the writer thread starts.
+    pass.startup_sweep(index, seqs);
+    Some(pass)
+}
+
+fn note_startup_expiry(report: &expiry::PassReport) {
+    eprintln!(
+        "corvette-media-bridge: expiry startup pass would-delete={} deleted={} held={} refused-cameras={} step-failures={}",
+        report.would_delete,
+        report.deleted,
+        report.held,
+        report.refused_cameras,
+        report.step_failures.iter().sum::<usize>()
+    );
 }
 
 /// Streams one camera's frames into `recorder`, parking a worker for its blocking I/O.

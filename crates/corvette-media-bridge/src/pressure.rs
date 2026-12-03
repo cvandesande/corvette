@@ -10,6 +10,7 @@ use std::path::Path;
 const HOUR_S: u64 = 3600;
 const HOUR_MS: i64 = 3_600_000;
 const FALLBACK_BITS_PER_SECOND: u64 = 8_000_000;
+pub(crate) const FALLBACK_BYTES_PER_HOUR: u64 = (FALLBACK_BITS_PER_SECOND / 8) * HOUR_S;
 const PRESSURE_WORDS: StageWords = StageWords {
     reason: "pressure",
     step_event: "pressure-step-failed",
@@ -58,12 +59,10 @@ fn oldest_first(rows: &mut [&PieceRow]) {
 
 fn fallback_floor(recording_cameras: usize) -> u64 {
     let cameras = u64::try_from(recording_cameras).unwrap_or(u64::MAX);
-    (FALLBACK_BITS_PER_SECOND / 8)
-        .saturating_mul(HOUR_S)
-        .saturating_mul(cameras)
+    FALLBACK_BYTES_PER_HOUR.saturating_mul(cameras)
 }
 
-fn floor_bytes(rows: &[PieceRow], now_ms: i64, recording_cameras: usize) -> u64 {
+pub(crate) fn floor_bytes(rows: &[PieceRow], now_ms: i64, recording_cameras: usize) -> u64 {
     let hour_start = now_ms.saturating_sub(HOUR_MS);
     let oldest_start = rows.iter().map(|row| row.start_ms).min();
     match oldest_start {
@@ -124,6 +123,17 @@ pub fn plan_pressure<S: BuildHasher, T: BuildHasher>(
     free_bytes: u64,
 ) -> PressurePlan {
     let floor_bytes = floor_bytes(rows, now_ms, recording_cameras);
+    plan_with_floor(rows, now_ms, retention_days, held, free_bytes, floor_bytes)
+}
+
+fn plan_with_floor<S: BuildHasher, T: BuildHasher>(
+    rows: &[PieceRow],
+    now_ms: i64,
+    retention_days: &HashMap<String, u32, S>,
+    held: &HashSet<(String, u64), T>,
+    free_bytes: u64,
+    floor_bytes: u64,
+) -> PressurePlan {
     let hard_floor_bytes = floor_bytes / 4;
     let expired = |row: &PieceRow| {
         expiry::cutoff_ms(now_ms, retention_days.get(&row.camera).copied())
@@ -207,19 +217,63 @@ pub fn run_pressure_pass<S: BuildHasher, T: BuildHasher>(
     budget: PressureBudget,
     enforce: bool,
 ) -> Result<PassReport, ExpiryError> {
+    run_pass_with_floor(
+        root,
+        index,
+        now_ms,
+        retention_days,
+        event_retention_days,
+        budget,
+        PassControls {
+            enforce,
+            floor: None,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PassControls {
+    pub enforce: bool,
+    pub floor: Option<u64>,
+}
+
+pub(crate) fn run_pass_with_floor<S: BuildHasher, T: BuildHasher>(
+    root: &Path,
+    index: &mut Index,
+    now_ms: i64,
+    retention_days: &HashMap<String, u32, S>,
+    event_retention_days: &HashMap<String, u32, T>,
+    budget: PressureBudget,
+    controls: PassControls,
+) -> Result<PassReport, ExpiryError> {
     let rows = index
         .all_pieces()
         .map_err(|source| ExpiryError::ReadRows { source })?;
     let floors = expiry::camera_floors(now_ms, retention_days, event_retention_days);
     let held = expiry::held_from_floors(index, &floors)
         .map_err(|source| ExpiryError::ReadRows { source })?;
-    let plan = plan_pressure(
-        &rows,
-        now_ms,
-        retention_days,
-        &held,
-        budget.recording_cameras,
-        budget.free_bytes,
+    let enforce = controls.enforce;
+    let plan = controls.floor.map_or_else(
+        || {
+            plan_pressure(
+                &rows,
+                now_ms,
+                retention_days,
+                &held,
+                budget.recording_cameras,
+                budget.free_bytes,
+            )
+        },
+        |floor_bytes| {
+            plan_with_floor(
+                &rows,
+                now_ms,
+                retention_days,
+                &held,
+                budget.free_bytes,
+                floor_bytes,
+            )
+        },
     );
     let mut report = PassReport {
         enforce,
