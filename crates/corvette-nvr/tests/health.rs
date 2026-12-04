@@ -38,13 +38,15 @@ fn unique_dir() -> PathBuf {
     ))
 }
 
-fn start_server(db_path: &Path, config_addr: String) -> TestServer {
+fn start_server(index_path: &Path, config_addr: String) -> TestServer {
     let dir = unique_dir();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let socket = dir.join("api.sock");
     let config = Arc::new(ConfigSource::new(config_addr, Duration::from_mins(1)));
-    let server = ApiServer::bind(&socket, CONNECTION_TIMEOUT, config, db_path).expect("bind");
+    let server = ApiServer::bind(&socket, CONNECTION_TIMEOUT, config, &dir.join("unused.db"))
+        .expect("bind")
+        .with_index_path(index_path);
     let path = server.socket_path().to_path_buf();
     let handle = tokio::spawn(server.serve_until(std::future::pending::<()>()));
     TestServer {
@@ -64,15 +66,15 @@ fn restore_writable(path: &Path) {
     let _ = path;
 }
 
+/// An empty Corvette event index: the tables the bridge creates, no rows.
 /// Keeping the returned writer open leaves `-wal`/`-shm` present with an
-/// uncheckpointed write, as they are while Frigate runs.
-fn create_wal_database(path: &Path) -> Connection {
+/// uncheckpointed write, as they are while the bridge runs.
+fn create_wal_index(path: &Path) -> Connection {
     let writer = Connection::open(path).expect("create test database");
     writer
         .execute_batch(
             "PRAGMA journal_mode=WAL;
-             CREATE TABLE reviewsegment (id INTEGER PRIMARY KEY);
-             INSERT INTO reviewsegment (id) VALUES (1);",
+             CREATE TABLE events (id INTEGER PRIMARY KEY);",
         )
         .expect("set up WAL database");
     writer
@@ -228,8 +230,8 @@ async fn health_reports_database_unreadable_when_the_file_is_missing() {
     let dir = unique_dir();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
-    let db_path = dir.join("absent.db");
-    let server = start_server(&db_path, addr);
+    let index_path = dir.join("absent.db");
+    let server = start_server(&index_path, addr);
 
     let response = exchange(&server.socket, &health_request()).await;
     let (status, headers, body) = http_parts(&response);
@@ -239,8 +241,8 @@ async fn health_reports_database_unreadable_when_the_file_is_missing() {
     assert_eq!(error.code, "unhealthy");
     assert_eq!(error.message, "database unreadable");
     assert!(
-        !db_path.exists(),
-        "a health probe must never create the database file"
+        !index_path.exists(),
+        "a health probe must never create the index file"
     );
     server.finish();
     let _ = std::fs::remove_dir_all(&dir);
@@ -266,20 +268,20 @@ async fn health_names_both_failing_parts_when_both_are_down() {
 }
 
 #[tokio::test]
-async fn a_missing_reviewsegment_table_is_unhealthy() {
+async fn an_index_without_the_event_table_is_unhealthy() {
     let (_fixture, addr) =
         Fixture::start(vec![Behavior::Respond(config_response(FRIGATE_CONFIG))]).await;
     let dir = unique_dir();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
-    let db_path = dir.join("frigate.db");
+    let index_path = dir.join("index.sqlite");
     {
-        let writer = Connection::open(&db_path).expect("create test database");
+        let writer = Connection::open(&index_path).expect("create test database");
         writer
-            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE event (id INTEGER);")
-            .expect("set up WAL database without reviewsegment");
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE pieces (id INTEGER);")
+            .expect("set up WAL database without events");
     }
-    let server = start_server(&db_path, addr);
+    let server = start_server(&index_path, addr);
 
     let response = exchange(&server.socket, &health_request()).await;
     let (status, headers, body) = http_parts(&response);
@@ -299,11 +301,11 @@ async fn a_good_database_alone_is_not_enough_when_config_is_down() {
     let dir = unique_dir();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
-    let db_path = dir.join("frigate.db");
-    create_wal_database(&db_path)
+    let index_path = dir.join("index.sqlite");
+    create_wal_index(&index_path)
         .close()
         .expect("close the seeded writer");
-    let server = start_server(&db_path, addr);
+    let server = start_server(&index_path, addr);
 
     let response = exchange(&server.socket, &health_request()).await;
     let (status, headers, body) = http_parts(&response);
@@ -323,8 +325,8 @@ async fn an_unauthenticated_health_request_touches_no_upstream() {
     let dir = unique_dir();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
-    let db_path = dir.join("absent.db");
-    let server = start_server(&db_path, addr);
+    let index_path = dir.join("absent.db");
+    let server = start_server(&index_path, addr);
 
     let request = b"GET /corvette/api/v1/health HTTP/1.0\r\n\r\n";
     let response = exchange(&server.socket, request).await;
@@ -333,31 +335,31 @@ async fn an_unauthenticated_health_request_touches_no_upstream() {
     assert_framing(&headers, &body);
     assert_eq!(fixture.request_count(), 0, "the gate runs before any fetch");
     assert!(
-        !db_path.exists(),
-        "an anonymous request must not open (or create) the database"
+        !index_path.exists(),
+        "an anonymous request must not open (or create) the index"
     );
     server.finish();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn health_answers_ok_from_a_read_only_wal_database() {
-    // Reproduces the read-only `frigate-config` mount: the open writer keeps
-    // the readable `-wal`/`-shm` files present.
+async fn health_answers_ok_from_an_empty_index_on_a_read_only_wal_mount() {
+    // The open writer keeps the readable `-wal`/`-shm` files present.
     let (_fixture, addr) =
         Fixture::start(vec![Behavior::Respond(config_response(FRIGATE_CONFIG))]).await;
     let dir = unique_dir();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
-    let db_path = dir.join("frigate.db");
-    let writer = create_wal_database(&db_path);
-    assert!(dir.join("frigate.db-wal").exists());
-    assert!(dir.join("frigate.db-shm").exists());
+    let index_path = dir.join("index.sqlite");
+    let writer = create_wal_index(&index_path);
+    assert!(dir.join("index.sqlite-wal").exists());
+    assert!(dir.join("index.sqlite-shm").exists());
+    assert!(!dir.join("frigate.db").exists());
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for name in ["frigate.db", "frigate.db-wal", "frigate.db-shm"] {
+        for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
             std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o444))
                 .expect("make file read-only");
         }
@@ -365,7 +367,7 @@ async fn health_answers_ok_from_a_read_only_wal_database() {
             .expect("make directory read-only");
     }
 
-    let server = start_server(&db_path, addr);
+    let server = start_server(&index_path, addr);
     let response = exchange(&server.socket, &health_request()).await;
     let (status, headers, body) = http_parts(&response);
     assert_eq!(status, "HTTP/1.0 200 OK");

@@ -27,8 +27,8 @@ mosquitto alone, `docker compose --profile nvr up` adds the NVR. Put `cameras.to
 
 Set `--socket` per site in the service `command`, and `CORVETTE_API_SOCKET` in its `environment`,
 the Unix socket path the API listens on. The `tmpfs` entry gives uid 65532 a writable parent for
-the ipc socket directory the service creates. `CORVETTE_API_ACTIVITY_BACKING=corvette` answers the
-activity route from Corvette's own index, which is all this example deploys.
+the ipc socket directory the service creates. The activity route answers from Corvette's own index,
+which is all this example deploys.
 
 The `[mqtt]` table in `cameras.toml` that matches this broker:
 

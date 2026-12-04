@@ -222,8 +222,6 @@ pub struct ErrorBody {
     pub message: String,
 }
 
-/// Returns the camera names `role` may access in `all_cameras` order: an absent
-/// role gets none, an empty role list every camera.
 #[must_use]
 pub fn allowed_cameras<'a>(
     role: &str,
@@ -340,37 +338,6 @@ impl ReviewSeverity {
             Self::Alert => 2,
         }
     }
-}
-
-/// The body of `GET /corvette/api/v1/activity`: every field is always written.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ActivityResponse {
-    pub after: f64,
-    pub before: f64,
-    pub motion_bucket_seconds: u32,
-    pub reviews: Vec<ActivityReview>,
-    pub motion: Vec<MotionBucket>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ActivityReview {
-    pub id: String,
-    pub camera: String,
-    pub severity: ReviewSeverity,
-    pub start: f64,
-    pub end: Option<f64>,
-    pub objects: Vec<String>,
-    pub zones: Vec<String>,
-    pub detections: Vec<String>,
-    pub sub_labels: Vec<String>,
-    pub audio: Vec<String>,
-    pub media: ReviewMedia,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
-pub struct ReviewMedia {
-    pub thumbnail: Option<MediaLink>,
-    pub clip: Option<MediaLink>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -1047,103 +1014,5 @@ mod tests {
         assert_eq!(preview.camera, "front");
         assert_eq!(preview.media_type, "video/mp4");
         assert_eq!(preview.src, "/clips/previews/front/1785764400.0.mp4");
-    }
-
-    /// Whole-number `f64` fields are written with `.0`.
-    const ACTIVITY_RESPONSE_JSON: &str = r#"{
-        "after": 1760227200.0, "before": 1760313600.0, "motion_bucket_seconds": 30,
-        "reviews": [
-          {
-            "id": "1760230000.5-abc123", "camera": "front", "severity": "alert",
-            "start": 1760230000.5, "end": 1760230042.0,
-            "objects": ["person"], "zones": ["driveway"], "detections": ["1760230001.2-def456"],
-            "sub_labels": ["alice"], "audio": [],
-            "media": {
-              "thumbnail": {"url": "/clips/review/thumb-front-1760230000.5-abc123.webp"},
-              "clip": {"url": "/api/front/start/1760230000.5/end/1760230042.0/clip.mp4"}
-            }
-          },
-          {
-            "id": "1760231000.0-xyz789", "camera": "back", "severity": "significant_motion",
-            "start": 1760231000.0, "end": null,
-            "objects": [], "zones": [], "detections": [], "sub_labels": [], "audio": ["bark"],
-            "media": {"thumbnail": null, "clip": null}
-          }
-        ],
-        "motion": [{"start": 1760230020, "level": 14, "cameras": ["back", "front"]}]
-    }"#;
-
-    fn documented_activity_response() -> ActivityResponse {
-        ActivityResponse {
-            after: 1_760_227_200.0,
-            before: 1_760_313_600.0,
-            motion_bucket_seconds: 30,
-            reviews: vec![
-                ActivityReview {
-                    id: "1760230000.5-abc123".to_owned(),
-                    camera: "front".to_owned(),
-                    severity: ReviewSeverity::Alert,
-                    start: 1_760_230_000.5,
-                    end: Some(1_760_230_042.0),
-                    objects: vec!["person".to_owned()],
-                    zones: vec!["driveway".to_owned()],
-                    detections: vec!["1760230001.2-def456".to_owned()],
-                    sub_labels: vec!["alice".to_owned()],
-                    audio: vec![],
-                    media: ReviewMedia {
-                        thumbnail: Some(MediaLink {
-                            url: "/clips/review/thumb-front-1760230000.5-abc123.webp".to_owned(),
-                        }),
-                        clip: Some(MediaLink {
-                            url: "/api/front/start/1760230000.5/end/1760230042.0/clip.mp4"
-                                .to_owned(),
-                        }),
-                    },
-                },
-                ActivityReview {
-                    id: "1760231000.0-xyz789".to_owned(),
-                    camera: "back".to_owned(),
-                    severity: ReviewSeverity::SignificantMotion,
-                    start: 1_760_231_000.0,
-                    end: None,
-                    objects: vec![],
-                    zones: vec![],
-                    detections: vec![],
-                    sub_labels: vec![],
-                    audio: vec!["bark".to_owned()],
-                    media: ReviewMedia {
-                        thumbnail: None,
-                        clip: None,
-                    },
-                },
-            ],
-            motion: vec![MotionBucket {
-                start: 1_760_230_020,
-                level: 14,
-                cameras: vec!["back".to_owned(), "front".to_owned()],
-            }],
-        }
-    }
-
-    #[test]
-    fn activity_response_serializes_to_the_documented_shape() {
-        let response = documented_activity_response();
-
-        assert_eq!(
-            serde_json::to_value(&response).expect("activity response should serialize"),
-            serde_json::from_str::<serde_json::Value>(ACTIVITY_RESPONSE_JSON)
-                .expect("documented activity body should parse")
-        );
-    }
-
-    #[test]
-    fn activity_response_round_trips() {
-        let response = documented_activity_response();
-
-        assert_eq!(
-            serde_json::from_str::<ActivityResponse>(ACTIVITY_RESPONSE_JSON)
-                .expect("documented activity body should deserialize"),
-            response
-        );
     }
 }

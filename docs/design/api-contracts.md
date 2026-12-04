@@ -719,9 +719,10 @@ where `code` is a stable machine value to branch on and `message` describes the 
   for a camera that does not exist or that the caller's role may not see.
 - `config_unavailable` (`503`): the activity, range-link, still, status, objects or detection status route
   has no usable Frigate configuration.
-- `database_unavailable` (`503`): the activity or range-link route could not read Frigate's
-  database. The underlying error is logged, not returned.
-- `recording_unavailable` (`503`): the recordings route or the events routes could not read
+- `database_unavailable` (`503`): the range-link or preview route could not read the
+  recording store it opens. The underlying error is logged, not returned.
+- `recording_unavailable` (`503`): the recordings route, the events routes or the activity
+  route could not read
   Corvette's recording index, because the file is absent, unreadable or corrupt. No answer or log line carries
   the underlying error or names the index path. A read-only mount of the index cannot be
   served between recorder runs, after the recorder closes it cleanly, until the recorder
@@ -735,8 +736,6 @@ where `code` is a stable machine value to branch on and `message` describes the 
   backing; the reason is logged, not returned.
 - `frame_unavailable` (`503`): the range-still route could not decode a frame, because the
   decode failed or its decoder program is absent; the reason is logged, not returned.
-- `status_unavailable` (`503`): the status route could not get a usable stats answer from
-  the backing; the reason is logged, not returned.
 - `detection_unavailable` (`503`): the objects, detection status or configuration routes
   could not get a usable answer from the detection service; the reason is logged, not
   returned.
@@ -771,8 +770,10 @@ bodies:
 
 `GET /corvette/api/v1/health` answers `200` `{"database":"ok","config":"ok"}` when both
 probes pass, and `503` `unhealthy` naming each failing part otherwise. The database probe
-opens Frigate's SQLite database strictly read-only — the service never writes it — and
-consists of one short read proving a Frigate table is queryable.
+opens Corvette's event index strictly read-only — the health route never writes it and
+never creates a file — and consists of one short read proving the `events` table is
+queryable; an empty table is healthy, and an index that cannot be opened or queried is
+not.
 
 `GET /corvette/api/v1/cameras` answers `200` `{"cameras":[...]}`, one entry per camera the
 caller's role may see, cameras that are off included, in dashboard order: the camera
@@ -804,8 +805,8 @@ motion of a time range for the cameras the caller's role may see:
   is off now returns the reviews and motion recorded for it while it was on. Present,
   it narrows that set. A name that is unknown or not allowed for the role is dropped
   without an error, so the route reveals nothing about cameras the caller cannot see.
-  **Current backing**: the backing selects its database rows by camera name, so the
-  rows of a camera that is off are returned like any other camera's.
+  Stored rows are selected by camera name, so the rows of a camera that is off are
+  returned like any other camera's.
 - `include` is an optional comma-separated subset of `reviews,motion`; absent means both,
   and an omitted kind is returned as an empty array.
 - Names and values are percent-decoded (`+` stays `+`). An unknown, repeated, or
@@ -818,35 +819,31 @@ Decision of record (DP-3, `.agents/issue-12/DESIGN-main-page.md`, human-approved
 2026-10-17), quoted verbatim: "yes, keep those events visible".
 
 The query is checked before the configuration is fetched, so a malformed request answers
-`400` even while Frigate's configuration is unavailable. When the role's cameras leave
-nothing to read, the route answers `200` with empty arrays without opening the database.
-Otherwise it reads the requested kinds in one short read-only transaction and closes the
-database before it checks media files.
+`400` even while the configuration is unavailable. When the role's cameras leave
+nothing to read, the route answers `200` with empty arrays without opening the index.
+Otherwise it reads the requested kinds in one short read-only transaction and derives the
+media links from the recording pieces that same read finds.
 
 The response is
 `{"after", "before", "motion_bucket_seconds": 30, "reviews": [...], "motion": [...]}`:
 
 - `after` and `before` echo the request.
-- Each review carries `id`, `camera`, `severity`, `start`, `end` (`null` while the review is
-  ongoing), the sorted lists `objects`, `zones`, `detections` (event IDs), `sub_labels`,
-  and `audio` from Frigate's review data, and `media: {"thumbnail", "clip"}`. Reviews are
-  ordered by `start`, then `id`. Labels pass through verbatim, including Frigate's
-  `-verified` suffix. Per-user review status is not returned; the response carries no
-  per-user state.
+- Each review is the form the events list route gives: `id` (a number), `camera`,
+  `severity`, `start`, `end` (`null` while the review is ongoing), the sorted list
+  `labels`, and `media` carrying `clip` and `snapshot`. Its severities are `alert` and
+  `detection`, the severities the index holds. It has no `thumbnail`, and no `objects`,
+  `zones`, `detections`, `sub_labels` or `audio` list: Corvette builds no review
+  thumbnail and keeps no per-review summary lists, so a consumer must treat `thumbnail`
+  as absent, not as a deletion event. Reviews are ordered by `start`, then `id`. Per-user
+  review status is not returned; the response carries no per-user state.
 - Each motion entry is `{"start", "level", "cameras"}`, one per 30 s bucket with motion,
   ordered by `start`, with `cameras` sorted; buckets without motion are omitted.
 
 Media links follow "Media availability is explicit". Snapshots belong to detections, not to
-reviews, so a review's `media` carries only its thumbnail and its clip. Each link is
+reviews, so a review's `media` carries its `clip` and its `snapshot`, the links the events
+list route gives for the same review. Each link is
 `{"url": ...}` when the media is available now and `null` otherwise:
 
-- `thumbnail` is present when Frigate's stored thumbnail path lies under `/media/frigate/`,
-  contains no `..` segment, does not begin with `.`, and names a file that exists. The
-  service checks the file under its media root (`CORVETTE_API_MEDIA_ROOT`, default
-  `/media/frigate`), which must be Frigate's media volume, mounted read-only, so a thumbnail
-  deleted outside Frigate is reported unavailable. The URL is the stored path with the
-  `/media/frigate` prefix removed, each segment percent-encoded, which nginx serves under
-  `/clips/` (see "Thumbnails under `/clips/` carry no usable content type").
 - `clip` is present when the review has ended and recorded footage of its camera overlaps
   `[start, end)`. A review with no end has `clip` when its start is before the moment of
   the request and recorded footage of its camera overlaps `[start, moment of the
@@ -857,36 +854,21 @@ reviews, so a review's `media` carries only its thumbnail and its clip. Each lin
   percent-encoded and the review's start and end padded as that section states (the moment
   of the request in place of the end for a review with no end). The answers that route gives
   for a range it cannot serve are those of that
-  section. **Current backing**: a recording is a row of the backing's database, and a
-  recording file deleted outside Frigate while its row remains is not detected, as
-  Frigate does not detect it.
+  section. Overlap and padding are computed from the index's pieces.
 
-Which store answers the route is chosen at startup by `CORVETTE_API_ACTIVITY_BACKING`:
-`frigate`, the default, reads Frigate's database as described above; `corvette` reads
-Corvette's own recording index, through the same reads as `/corvette/api/v1/events`; any
-other value is a configuration error and the server does not start.
+The route reads Corvette's own recording index, through the same reads as
+`/corvette/api/v1/events`, and nothing else. Camera selection, ordering and window
+overlap follow the rules above.
 
-Under the `corvette` backing each review is the form the events list route gives: `id` (a
-number), `camera`, `severity`, `start`, `end`, `labels`, and `media` carrying `clip` and
-`snapshot`. It has no
-`thumbnail`, and no `objects`, `zones`, `detections`, `sub_labels` or `audio` list:
-Corvette builds no review thumbnail and keeps no per-review summary lists, so a consumer
-must treat `thumbnail` as absent, not as a deletion event. Its severities are `alert` and
-`detection`, the severities the index holds. Camera selection, ordering and window overlap
-are as above; `media.clip` is computed from the index's pieces with the same half-open
-overlap and the same padding.
-
-The `corvette` motion source is Corvette's own detection state: a second counts when the
+The motion source is Corvette's own detection state: a second counts when the
 detection motion stage triggered in it, whether or not the camera uses motion to pick
 detection regions, and the index holds one tick per camera per second. Buckets use the same 30 s arithmetic and bounds as above; a bucket's `level` is
 the largest number of motion seconds any one camera holds in that bucket, and `cameras`
-lists each camera with a motion second in the bucket, sorted. Because this is a measured
-source and Frigate's `recordings.motion` counts are the backing's, the same interval can
-answer different `level`s from the two backings, and ticks exist only where Corvette's
-detection ran.
+lists each camera with a motion second in the bucket, sorted. Ticks exist only where
+Corvette's detection ran, so an interval with no recorded tick carried no measured
+motion.
 
-An unreadable index answers `503` `recording_unavailable`, the events routes' code; the
-Frigate backing answers `503` `database_unavailable` when its store cannot be read.
+An unreadable index answers `503` `recording_unavailable`, the events routes' code.
 
 Login is now Corvette's own, defined by the routes below; when Corvette later owns its
 own camera configuration, these response shapes stay the same; only their sources
@@ -1703,7 +1685,7 @@ the four states as one Corvette contract.
 `GET /corvette/api/v1/cameras/status` answers the state of the caller's cameras. The
 route takes no parameters and ignores the query string.
 
-The answer is `200` `{"cameras":[{"name","state","since","recording"}, ...]}`: one entry per camera
+The answer is `200` `{"cameras":[{"name","state","since","recording","fps"}, ...]}`: one entry per camera
 the caller's role may see, cameras that are switched off included, in the order the
 cameras route lists them; a role that sees no camera gets `{"cameras":[]}`. `state` is
 one of four values:
@@ -1731,12 +1713,18 @@ one line when it becomes readable again; the rest of the answer stands either wa
 intentionally switched-off recorder and a broken recorder both read `false`, since the
 field reads the index alone.
 
+`fps` is the camera's frame rate as a JSON number, taken from the stats read made for
+this request. `null` means no observation reached the route — no usable stats answer —
+and is distinct from `0.0`, which is a measured stop. A camera the stats omit also reads
+`null`. The field reports the observation for every camera, including one whose state is
+`off_by_choice`, whose state ignores it.
+
 No usable configuration copy answers `503` `config_unavailable` under the condition the
 cameras route states for it, and the server asks the backing for no stats in that case.
-Otherwise the server reads the backing's stats once per request, and a stats answer
-that is not usable answers `503` `status_unavailable` ("The camera status could not be
-read."); the backing's own status and body never appear in any answer, and the reason
-is logged. A camera that is switched off is classified from the configuration alone.
+Otherwise the server reads the backing's stats once per request. The route answers `200`
+even when that read fails: every camera's `fps` is then `null`, an enabled camera reads
+`no_picture`, a switched-off camera is still classified from the configuration alone,
+and the reason is logged; the backing's own status and body never appear in any answer.
 A usable stats answer is a plain `200` whose whole response is at most 4 MiB, arrives
 within the fetch's 2-second bound, and carries a body that is a JSON object whose
 `cameras` member is an object in which every camera has a numeric `camera_fps`.

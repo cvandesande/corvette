@@ -520,16 +520,16 @@ async fn status_lists_only_the_role_cameras_with_their_state() {
     assert_eq!(
         answer["cameras"],
         json!([
-            {"name": "back", "state": "no_picture", "since": 1000.0, "recording": false},
-            {"name": "back yard", "state": "no_picture", "since": 1000.0, "recording": false},
-            {"name": "front", "state": "live", "since": 1000.0, "recording": false},
-            {"name": "living", "state": "off_by_choice", "since": 1000.0, "recording": false}
+            {"name": "back", "state": "no_picture", "since": 1000.0, "recording": false, "fps": 0.0},
+            {"name": "back yard", "state": "no_picture", "since": 1000.0, "recording": false, "fps": null},
+            {"name": "front", "state": "live", "since": 1000.0, "recording": false, "fps": 5.1},
+            {"name": "living", "state": "off_by_choice", "since": 1000.0, "recording": false, "fps": 5.0}
         ])
     );
 
     assert_eq!(
         status(&env, "frontonly").await,
-        json!({"cameras": [{"name": "front", "state": "live", "since": 1000.0, "recording": false}]})
+        json!({"cameras": [{"name": "front", "state": "live", "since": 1000.0, "recording": false, "fps": 5.1}]})
     );
     assert_eq!(status(&env, "ghost").await, json!({"cameras": []}));
 
@@ -598,7 +598,7 @@ async fn status_keeps_since_while_a_state_holds_and_moves_it_when_the_state_chan
     let answer = status(&env, "admin").await;
     assert_eq!(
         *entry(&answer, "front"),
-        json!({"name": "front", "state": "no_picture", "since": 1060.0, "recording": false})
+        json!({"name": "front", "state": "no_picture", "since": 1060.0, "recording": false, "fps": 0.0})
     );
     assert_eq!(entry(&answer, "back")["since"], 1000.0);
     assert_eq!(entry(&answer, "living")["since"], 1000.0);
@@ -608,7 +608,7 @@ async fn status_keeps_since_while_a_state_holds_and_moves_it_when_the_state_chan
     let answer = status(&env, "admin").await;
     assert_eq!(
         *entry(&answer, "front"),
-        json!({"name": "front", "state": "live", "since": 1090.0, "recording": false})
+        json!({"name": "front", "state": "live", "since": 1090.0, "recording": false, "fps": 5.1})
     );
     env.finish();
 }
@@ -640,7 +640,7 @@ async fn status_answers_config_unavailable_without_asking_the_backing_for_stats(
 }
 
 #[tokio::test]
-async fn status_answers_status_unavailable_for_every_unusable_stats_answer() {
+async fn status_serves_fps_unknown_for_every_unusable_stats_answer() {
     const BACKING_SECRET: &str = "BACKING_SECRET";
     let cases: [(&str, Vec<u8>); 11] = [
         (
@@ -708,13 +708,21 @@ async fn status_answers_status_unavailable_for_every_unusable_stats_answer() {
         env.set_stats_raw(&stats);
 
         let raw = exchange(&env.socket, &status_request()).await;
-        assert_error_shape(&raw, "503", "status_unavailable");
-        let (_status, _headers, body) = http_parts(&raw);
-        let error: ErrorBody = serde_json::from_slice(&body).expect("body parses as ErrorBody");
-        assert_eq!(
-            error.message, "The camera status could not be read.",
-            "case {label}"
-        );
+        let (status_line, _headers, body) = http_parts(&raw);
+        assert_eq!(status_code(&status_line), "200", "case {label}");
+        let answer: Value = serde_json::from_slice(&body).expect("status answer is JSON");
+        for camera in answer["cameras"].as_array().expect("cameras array") {
+            assert!(
+                camera["fps"].is_null(),
+                "case {label}: no observation means null fps: {camera}"
+            );
+            let expected = if camera["name"] == "living" {
+                "off_by_choice"
+            } else {
+                "no_picture"
+            };
+            assert_eq!(camera["state"], expected, "case {label}: {camera}");
+        }
         assert!(
             !String::from_utf8_lossy(&raw).contains(BACKING_SECRET),
             "case {label}: the backing's own text reached the answer"
@@ -738,7 +746,7 @@ async fn status_reports_stale_when_a_live_cameras_stills_have_failed_for_over_a_
     let answer = status(&env, "admin").await;
     assert_eq!(
         *entry(&answer, "front"),
-        json!({"name": "front", "state": "live", "since": 1000.0, "recording": false})
+        json!({"name": "front", "state": "live", "since": 1000.0, "recording": false, "fps": 5.1})
     );
 
     env.set_clock(1030);
@@ -757,11 +765,11 @@ async fn status_reports_stale_when_a_live_cameras_stills_have_failed_for_over_a_
     let answer = status(&env, "admin").await;
     assert_eq!(
         *entry(&answer, "front"),
-        json!({"name": "front", "state": "stale", "since": 1070.0, "recording": false})
+        json!({"name": "front", "state": "stale", "since": 1070.0, "recording": false, "fps": 5.1})
     );
     assert_eq!(
         *entry(&answer, "back"),
-        json!({"name": "back", "state": "no_picture", "since": 1000.0, "recording": false})
+        json!({"name": "back", "state": "no_picture", "since": 1000.0, "recording": false, "fps": 0.0})
     );
     env.finish();
 }
@@ -783,7 +791,7 @@ async fn status_returns_a_stale_camera_to_live_when_a_still_is_delivered() {
     let answer = status(&env, "admin").await;
     assert_eq!(
         *entry(&answer, "front"),
-        json!({"name": "front", "state": "live", "since": 1080.0, "recording": false})
+        json!({"name": "front", "state": "live", "since": 1080.0, "recording": false, "fps": 5.1})
     );
     env.finish();
 }

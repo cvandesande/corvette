@@ -1,37 +1,17 @@
-//! Read-only access to Frigate's `SQLite` database (issue #4 D5).
-//!
-//! The database belongs to Frigate and this service must never write it, so
-//! every open carries `SQLITE_OPEN_READ_ONLY` and a `mode=ro` URI (issue #4
-//! I3). rusqlite is synchronous; callers move a probe onto a blocking thread.
+//! Read-only `SQLite` opens; this service never writes what it opens (#4 I3).
 
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 use std::time::Duration;
 
-/// Environment variable naming Frigate's `SQLite` database file.
 pub const DB_PATH_ENV: &str = "CORVETTE_API_DB_PATH";
 
-/// The database path used when `CORVETTE_API_DB_PATH` is unset: Frigate's
-/// database in the shared config volume (issue #4 D5).
 pub const DEFAULT_DB_PATH: &str = "/config/frigate.db";
 
-/// One short read proving the file is a readable Frigate database, not an
-/// unrelated or empty file: `reviewsegment` exists (Frigate's own table) and
-/// is queryable. An empty table is healthy; a missing table is not.
-const PROBE_QUERY: &str = "SELECT 1 FROM reviewsegment LIMIT 1";
-
-/// How long a read waits on Frigate's write lock before giving up: health
-/// must answer rather than block, and a lock held past this is a fault.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Opens `path` strictly read-only (issue #4 I3). Never use
-/// `Connection::open`: it would open the live database read-write.
-///
-/// # Errors
-///
-/// Returns the `SQLite` error if the file is missing, unreadable, not a
-/// database, or locked past [`BUSY_TIMEOUT`].
-pub fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
+/// Strictly read-only open; plain `Connection::open` would allow writes.
+pub(crate) fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
     let uri = read_only_uri(path);
     let connection = Connection::open_with_flags(
         &uri,
@@ -43,28 +23,7 @@ pub fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
-/// Opens `path` read-only and runs [`PROBE_QUERY`], reporting a one-line
-/// reason instead of opening the connection for the caller.
-///
-/// # Errors
-///
-/// Describes the open or query failure, including `SQLite`'s reason.
-pub(crate) fn probe(path: &Path) -> Result<(), String> {
-    let connection = open_read_only(path).map_err(|err| format!("open failed: {err}"))?;
-    let mut statement = connection
-        .prepare(PROBE_QUERY)
-        .map_err(|err| format!("probe query failed: {err}"))?;
-    // Ok even with zero rows: an empty table still proves this is Frigate's
-    // database; only a prepare failure (missing table) reaches the Err arm.
-    match statement.query([]) {
-        Ok(_) => Ok(()),
-        Err(err) => Err(format!("probe query failed: {err}")),
-    }
-}
-
-/// Builds the `file:` URI for a strictly read-only open. `%`, `?` and `#`
-/// percent-encode so a path cannot inject URI parameters, and bytes outside
-/// ASCII percent-encode to keep the URI plain ASCII (issue #4 I3).
+/// `file:` URI with `%`, `?`, `#` and non-ASCII encoded against injection.
 fn read_only_uri(path: &Path) -> String {
     const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     let mut uri = String::from("file:");
@@ -89,7 +48,6 @@ fn read_only_uri(path: &Path) -> String {
 mod tests {
     use super::*;
 
-    /// A unique writable temp dir; removed again by the caller's cleanup.
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -118,15 +76,15 @@ mod tests {
         {
             let writer = Connection::open(&path).expect("create test database");
             writer
-                .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE reviewsegment (id INTEGER);")
+                .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE events (id INTEGER);")
                 .expect("set up WAL database");
             writer
-                .execute("INSERT INTO reviewsegment (id) VALUES (1)", [])
+                .execute("INSERT INTO events (id) VALUES (1)", [])
                 .expect("seed row");
         }
 
         let reader = open_read_only(&path).expect("open read-only");
-        let write_attempt = reader.execute("INSERT INTO reviewsegment (id) VALUES (2)", []);
+        let write_attempt = reader.execute("INSERT INTO events (id) VALUES (2)", []);
         match write_attempt {
             Err(rusqlite::Error::SqliteFailure(err, Some(message))) => {
                 assert_eq!(err.code, rusqlite::ErrorCode::ReadOnly);
@@ -138,34 +96,10 @@ mod tests {
 
         let checker = Connection::open(&path).expect("reopen read-write");
         let rows: i64 = checker
-            .query_row("SELECT count(*) FROM reviewsegment", [], |row| row.get(0))
+            .query_row("SELECT count(*) FROM events", [], |row| row.get(0))
             .expect("count rows");
         assert_eq!(rows, 1, "the refused write must have changed nothing");
         drop(checker);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_probe_passes_on_an_empty_reviewsegment_table() {
-        let dir = temp_dir("empty-table");
-        let path = dir.join("frigate.db");
-        {
-            let writer = Connection::open(&path).expect("create test database");
-            writer
-                .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE reviewsegment (id INTEGER);")
-                .expect("set up WAL database");
-        }
-        assert_eq!(probe(&path), Ok(()));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_probe_reports_a_missing_file_without_creating_it() {
-        let dir = temp_dir("missing-file");
-        let path = dir.join("absent.db");
-        let result = probe(&path);
-        assert!(result.is_err());
-        assert!(!path.exists(), "a probe must not create the database file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

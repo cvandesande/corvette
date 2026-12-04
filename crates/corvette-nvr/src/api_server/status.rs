@@ -32,7 +32,6 @@ impl CameraState {
     }
 }
 
-/// One camera's current run of failed picture fetches.
 #[derive(Debug)]
 struct StillFailure {
     failing_since: f64,
@@ -64,7 +63,6 @@ impl StatusState {
         }
     }
 
-    /// A delivered picture ends the camera's run of failed fetches.
     pub(crate) fn still_delivered(&self, name: &str) {
         self.still_failures
             .lock()
@@ -112,12 +110,12 @@ impl StatusState {
     }
 }
 
-pub(crate) fn classify(entry: &CameraEntry, fps: &HashMap<String, f64>) -> CameraState {
+pub(crate) fn classify(entry: &CameraEntry, fps: Option<&HashMap<String, f64>>) -> CameraState {
     if !entry.enabled {
         return CameraState::OffByChoice;
     }
-    match fps.get(&entry.name) {
-        Some(camera_fps) if *camera_fps > 0.0 => CameraState::Live,
+    match fps.and_then(|rates| rates.get(&entry.name)) {
+        Some(&camera_fps) if camera_fps > 0.0 => CameraState::Live,
         _ => CameraState::NoPicture,
     }
 }
@@ -148,9 +146,11 @@ fn parse_stats(body: &[u8]) -> Result<HashMap<String, f64>, String> {
 }
 
 /// The status body: `recording[i]` is the flag of `entries[i]`; a missing flag reads as not recording.
+/// `fps` per camera is the observed rate; with no stats answer it is `null`, the absence of an
+/// observation, distinct from a measured zero.
 pub(crate) fn status_body(
     entries: &[CameraEntry],
-    fps: &HashMap<String, f64>,
+    fps: Option<&HashMap<String, f64>>,
     status_state: &StatusState,
     recording: &[bool],
     now: f64,
@@ -163,15 +163,16 @@ pub(crate) fn status_body(
             if state == CameraState::Live && status_state.still_failing(&entry.name, now) {
                 state = CameraState::Stale;
             }
+            let rate = fps.and_then(|rates| rates.get(&entry.name));
             json!({
                 "name": entry.name,
                 "state": state.as_str(),
                 "since": status_state.observe(&entry.name, state, now),
                 "recording": recording.get(index).copied().unwrap_or(false),
+                "fps": rate.map_or(Value::Null, |rate| json!(rate)),
             })
         })
         .collect();
-    // The answer is strings and numbers only; serializing it cannot fail.
     serde_json::to_vec(&json!({ "cameras": cameras })).expect("status body serializes")
 }
 
@@ -195,7 +196,7 @@ mod tests {
         let mut fps = HashMap::new();
         fps.insert("living".to_owned(), 5.0);
         assert_eq!(
-            classify(&camera_entry("living", false), &fps),
+            classify(&camera_entry("living", false), Some(&fps)),
             CameraState::OffByChoice
         );
     }
@@ -205,7 +206,7 @@ mod tests {
         let mut fps = HashMap::new();
         fps.insert("front".to_owned(), 5.1);
         assert_eq!(
-            classify(&camera_entry("front", true), &fps),
+            classify(&camera_entry("front", true), Some(&fps)),
             CameraState::Live
         );
     }
@@ -213,7 +214,7 @@ mod tests {
     #[test]
     fn classify_calls_an_enabled_camera_absent_from_the_stats_no_picture() {
         assert_eq!(
-            classify(&camera_entry("back yard", true), &HashMap::new()),
+            classify(&camera_entry("back yard", true), Some(&HashMap::new())),
             CameraState::NoPicture
         );
     }
@@ -223,7 +224,7 @@ mod tests {
         let mut fps = HashMap::new();
         fps.insert("back".to_owned(), 0.0);
         assert_eq!(
-            classify(&camera_entry("back", true), &fps),
+            classify(&camera_entry("back", true), Some(&fps)),
             CameraState::NoPicture
         );
     }
@@ -355,7 +356,7 @@ mod tests {
         }
         let answer: Value = serde_json::from_slice(&status_body(
             &entries,
-            &fps,
+            Some(&fps),
             &status_state,
             &[true, false, false],
             1070.0,
@@ -363,10 +364,11 @@ mod tests {
         .expect("status body is JSON");
         assert_eq!(
             answer["cameras"][0],
-            json!({"name": "front", "state": "stale", "since": 1070.0, "recording": true})
+            json!({"name": "front", "state": "stale", "since": 1070.0, "recording": true, "fps": 5.1})
         );
         assert_eq!(answer["cameras"][1]["state"], "no_picture");
         assert_eq!(answer["cameras"][1]["recording"], false);
+        assert_eq!(answer["cameras"][1]["fps"], json!(0.0));
         assert_eq!(answer["cameras"][2]["state"], "off_by_choice");
         assert_eq!(answer["cameras"][2]["recording"], false);
     }
@@ -375,12 +377,14 @@ mod tests {
     fn the_recording_flag_reads_a_missing_entry_as_not_recording() {
         let status_state = StatusState::default();
         let entries = [camera_entry("front", true), camera_entry("back", true)];
-        let fps = HashMap::new();
+        // No stats answer at all: every frame rate is unknown, the flags still stand.
         let answer: Value =
-            serde_json::from_slice(&status_body(&entries, &fps, &status_state, &[true], 1000.0))
+            serde_json::from_slice(&status_body(&entries, None, &status_state, &[true], 1000.0))
                 .expect("status body is JSON");
         assert_eq!(answer["cameras"][0]["recording"], true);
         assert_eq!(answer["cameras"][1]["recording"], false);
+        assert!(answer["cameras"][0]["fps"].is_null());
+        assert!(answer["cameras"][1]["fps"].is_null());
     }
 
     #[test]

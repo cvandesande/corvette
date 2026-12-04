@@ -2,9 +2,7 @@
 #![forbid(unsafe_code)]
 
 use corvette_media_bridge::record_role::RecordingRuntime;
-use corvette_nvr::api_server::activity::{
-    ACTIVITY_BACKING_ENV, ActivityBacking, DEFAULT_MEDIA_ROOT, MEDIA_ROOT_ENV,
-};
+use corvette_nvr::api_server::activity::{DEFAULT_MEDIA_ROOT, MEDIA_ROOT_ENV};
 use corvette_nvr::api_server::auth::wiring::{IdentitySetup, operator_subcommand};
 use corvette_nvr::api_server::config::{CONFIG_ADDR_ENV, ConfigSource, DEFAULT_CONFIG_ADDR};
 use corvette_nvr::api_server::database::{DB_PATH_ENV, DEFAULT_DB_PATH};
@@ -153,14 +151,6 @@ fn api_server(camera_file: &corvette_nvr::detect::Config) -> Option<ApiServer> {
         std::env::var(INDEX_PATH_ENV).unwrap_or_else(|_| DEFAULT_INDEX_PATH.to_owned());
     let media_root =
         std::env::var(MEDIA_ROOT_ENV).unwrap_or_else(|_| DEFAULT_MEDIA_ROOT.to_owned());
-    let activity_backing =
-        match ActivityBacking::from_setting(std::env::var(ACTIVITY_BACKING_ENV).ok().as_deref()) {
-            Ok(backing) => backing,
-            Err(reason) => {
-                eprintln!("corvette-nvr: {reason}");
-                return None;
-            }
-        };
     let setup = match IdentitySetup::from_env() {
         Ok(setup) => setup,
         Err(reason) => {
@@ -180,7 +170,6 @@ fn api_server(camera_file: &corvette_nvr::detect::Config) -> Option<ApiServer> {
         Ok(server) => server
             .with_media_root(Path::new(&media_root))
             .with_index_path(Path::new(&index_path))
-            .with_activity_backing(activity_backing)
             .with_identity(setup.identity)
             .with_proxy_depth(setup.proxy_depth),
         Err(err) => {

@@ -1,7 +1,7 @@
 //! The identity-gated, read-only API over a Unix socket nginx alone can reach,
 //! so `Remote-User`/`Remote-Role` cannot be spoofed from outside it.
 
-use corvette_api::{ActivityResponse, ClipLinkAnswer, ErrorBody, Health};
+use corvette_api::{ClipLinkAnswer, ErrorBody, Health};
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::future::Future;
@@ -30,7 +30,7 @@ pub mod recordings;
 pub mod status;
 pub mod still;
 
-use crate::api_server::activity::{ActivityQuery, ActivityRows};
+use crate::api_server::activity::ActivityQuery;
 use crate::api_server::config::ConfigSource;
 use crate::api_server::status::StatusState;
 
@@ -148,7 +148,6 @@ pub(crate) struct ConnectionContext {
     config: Arc<ConfigSource>,
     db_path: PathBuf,
     index_path: PathBuf,
-    activity_backing: activity::ActivityBacking,
     media_root: PathBuf,
     clock: Clock,
     status_state: Arc<StatusState>,
@@ -165,7 +164,6 @@ pub struct ApiServer {
     config: Arc<ConfigSource>,
     db_path: PathBuf,
     index_path: PathBuf,
-    activity_backing: activity::ActivityBacking,
     media_root: PathBuf,
     clock: Clock,
     status_state: Arc<StatusState>,
@@ -216,7 +214,6 @@ impl ApiServer {
             config,
             db_path: db_path.to_path_buf(),
             index_path: PathBuf::from(recordings::DEFAULT_INDEX_PATH),
-            activity_backing: activity::ActivityBacking::default(),
             media_root: PathBuf::from(activity::DEFAULT_MEDIA_ROOT),
             clock: Arc::new(system_clock),
             status_state: Arc::new(StatusState::default()),
@@ -243,12 +240,6 @@ impl ApiServer {
     #[must_use]
     pub fn with_index_path(mut self, index_path: &Path) -> Self {
         self.index_path = index_path.to_path_buf();
-        self
-    }
-
-    #[must_use]
-    pub const fn with_activity_backing(mut self, backing: activity::ActivityBacking) -> Self {
-        self.activity_backing = backing;
         self
     }
 
@@ -302,7 +293,6 @@ impl ApiServer {
             config,
             db_path,
             index_path,
-            activity_backing,
             media_root,
             clock,
             status_state,
@@ -318,7 +308,6 @@ impl ApiServer {
             config,
             db_path,
             index_path,
-            activity_backing,
             media_root,
             clock,
             status_state,
@@ -896,7 +885,6 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
         config,
         db_path,
         index_path,
-        activity_backing,
         media_root,
         clock,
         status_state,
@@ -944,18 +932,7 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
         return not_found();
     };
     match route {
-        Route::Activity => {
-            activity(
-                request,
-                config,
-                db_path,
-                index_path,
-                media_root,
-                *activity_backing,
-                clock,
-            )
-            .await
-        }
+        Route::Activity => activity(request, config, index_path, clock).await,
         Route::CameraStatus => {
             camera_status(
                 config,
@@ -972,7 +949,7 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
             detection::status(config, request.camera_access(), detection).await
         }
         Route::Events => events_list(request, config, index_path, clock).await,
-        Route::Health => health(config, db_path).await,
+        Route::Health => health(config, index_path).await,
         Route::Previews => previews::list(request, config, db_path).await,
         Route::Recordings => recordings(request, config, index_path).await,
     }
@@ -1003,11 +980,12 @@ async fn camera_status(
         Ok(entries) => entries,
         Err(err) => return config_unavailable(&err),
     };
+    // No usable stats answer leaves every frame rate unknown; the route still serves.
     let fps = match status::fetch_camera_fps(config.backing_addr()).await {
-        Ok(fps) => fps,
+        Ok(fps) => Some(fps),
         Err(reason) => {
             log_event("status", "fetch-error", &reason);
-            return status_unavailable();
+            None
         }
     };
     let now = clock();
@@ -1031,7 +1009,7 @@ async fn camera_status(
     };
     Response::json(
         "200 OK",
-        status::status_body(&entries, &fps, status_state, &recording, now),
+        status::status_body(&entries, fps.as_ref(), status_state, &recording, now),
     )
 }
 
@@ -1062,7 +1040,6 @@ async fn recordings(request: &Request, config: &ConfigSource, index_path: &Path)
             recordings::ranges_body(&recordings::CameraRanges::new()),
         );
     }
-    // rusqlite is synchronous: the index read moves off the async worker.
     let index_path = index_path.to_path_buf();
     let start_ms = recordings::to_millis(query.start);
     let end_ms = recordings::to_millis(query.end);
@@ -1106,7 +1083,6 @@ async fn events_list(
         return Response::json("200 OK", events::empty_list_body());
     }
     let now = clock();
-    // rusqlite is synchronous: the index read moves off the async worker.
     let index_path = index_path.to_path_buf();
     let read = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<u8>> {
         let connection = database::open_read_only(&index_path)?;
@@ -1137,7 +1113,6 @@ async fn event_detail(
         Err(err) => return config_unavailable(&err),
     };
     let now = clock();
-    // rusqlite is synchronous: the index read moves off the async worker.
     let index_path = index_path.to_path_buf();
     let read = tokio::task::spawn_blocking(move || -> rusqlite::Result<Option<Vec<u8>>> {
         let connection = database::open_read_only(&index_path)?;
@@ -1193,10 +1168,7 @@ async fn still_picture(
 async fn activity(
     request: &Request,
     config: &ConfigSource,
-    db_path: &Path,
     index_path: &Path,
-    media_root: &Path,
-    backing: activity::ActivityBacking,
     clock: &Clock,
 ) -> Response {
     let now = clock();
@@ -1212,53 +1184,18 @@ async fn activity(
         cameras.retain(|name| requested.contains(name));
     }
     let body = if cameras.is_empty() {
-        serde_json::to_vec(&activity::activity_response(
-            &query,
-            ActivityRows::default(),
-            media_root,
-            now,
-        ))
-        .expect("activity body serializes")
+        activity::empty_body(&query)
     } else {
-        match backing {
-            activity::ActivityBacking::Frigate => {
-                // rusqlite and the media `stat` calls are synchronous: off the async worker.
-                let db_path = db_path.to_path_buf();
-                let media_root = media_root.to_path_buf();
-                let read =
-                    tokio::task::spawn_blocking(move || -> rusqlite::Result<ActivityResponse> {
-                        let mut connection = database::open_read_only(&db_path)?;
-                        let rows = activity::read_activity(&mut connection, &query, &cameras, now)?;
-                        drop(connection);
-                        Ok(activity::activity_response(&query, rows, &media_root, now))
-                    })
-                    .await;
-                let response = match read {
-                    Ok(Ok(response)) => response,
-                    Ok(Err(err)) => {
-                        log_event("database", "activity-read-error", err);
-                        return database_unavailable();
-                    }
-                    Err(err) => {
-                        log_event("database", "activity-task-error", err);
-                        return database_unavailable();
-                    }
-                };
-                // ActivityResponse is strings and numbers only; this cannot fail to serialize.
-                serde_json::to_vec(&response).expect("activity body serializes")
-            }
-            activity::ActivityBacking::Corvette => {
-                let index_path = index_path.to_path_buf();
-                let read = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<u8>> {
-                    let connection = database::open_read_only(&index_path)?;
-                    activity::corvette_body(&connection, &query, &cameras, now)
-                })
-                .await;
-                match read {
-                    Ok(Ok(body)) => body,
-                    Ok(Err(_)) | Err(_) => return recording_unavailable(),
-                }
-            }
+        // rusqlite is synchronous: the index read moves off the async worker.
+        let index_path = index_path.to_path_buf();
+        let read = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<u8>> {
+            let connection = database::open_read_only(&index_path)?;
+            activity::corvette_body(&connection, &query, &cameras, now)
+        })
+        .await;
+        match read {
+            Ok(Ok(body)) => body,
+            Ok(Err(_)) | Err(_) => return recording_unavailable(),
         }
     };
     Response::json("200 OK", body)
@@ -1324,9 +1261,9 @@ async fn clip_link(
     )
 }
 
-async fn health(config: &ConfigSource, db_path: &Path) -> Response {
+async fn health(config: &ConfigSource, index_path: &Path) -> Response {
     let mut failing = Vec::new();
-    if let Err(err) = probe_database(db_path).await {
+    if let Err(err) = probe_index(index_path).await {
         log_event("database", "probe-error", err);
         failing.push("database unreadable");
     }
@@ -1347,11 +1284,26 @@ async fn health(config: &ConfigSource, db_path: &Path) -> Response {
     )
 }
 
-async fn probe_database(db_path: &Path) -> Result<(), String> {
-    let db_path = db_path.to_path_buf();
-    match tokio::task::spawn_blocking(move || database::probe(&db_path)).await {
+/// One short read proving Corvette's event index opens and answers: its
+/// `events` table is queryable. An empty table is healthy; a missing table is not.
+const INDEX_PROBE_QUERY: &str = "SELECT 1 FROM events LIMIT 1";
+
+async fn probe_index(index_path: &Path) -> Result<(), String> {
+    let index_path = index_path.to_path_buf();
+    let probe = move || -> Result<(), String> {
+        let connection =
+            database::open_read_only(&index_path).map_err(|err| format!("open failed: {err}"))?;
+        let mut statement = connection
+            .prepare(INDEX_PROBE_QUERY)
+            .map_err(|err| format!("probe query failed: {err}"))?;
+        statement
+            .query([])
+            .map(|_| ())
+            .map_err(|err| format!("probe query failed: {err}"))
+    };
+    match tokio::task::spawn_blocking(probe).await {
         Ok(result) => result,
-        Err(err) => Err(format!("the database probe task failed: {err}")),
+        Err(err) => Err(format!("the index probe task failed: {err}")),
     }
 }
 
@@ -1436,14 +1388,6 @@ fn picture_unavailable() -> Response {
         "503 Service Unavailable",
         "picture_unavailable",
         "The camera's picture could not be fetched.",
-    )
-}
-
-fn status_unavailable() -> Response {
-    error_response(
-        "503 Service Unavailable",
-        "status_unavailable",
-        "The camera status could not be read.",
     )
 }
 
