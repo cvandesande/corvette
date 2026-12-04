@@ -5,6 +5,7 @@ use corvette_media_bridge::record_role::RecordingRuntime;
 use corvette_nvr::api_server::activity::{
     ACTIVITY_BACKING_ENV, ActivityBacking, DEFAULT_MEDIA_ROOT, MEDIA_ROOT_ENV,
 };
+use corvette_nvr::api_server::auth::wiring::{IdentitySetup, operator_subcommand};
 use corvette_nvr::api_server::config::{CONFIG_ADDR_ENV, ConfigSource, DEFAULT_CONFIG_ADDR};
 use corvette_nvr::api_server::database::{DB_PATH_ENV, DEFAULT_DB_PATH};
 use corvette_nvr::api_server::detection::DETECTION_SOCKET_ENV;
@@ -18,9 +19,14 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 const FORCED_EXIT_CODE: i32 = 1;
+const BIN: &str = "corvette-nvr";
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let command_args: Vec<String> = std::env::args().collect();
+    if let Some(code) = operator_subcommand(BIN, &command_args).await {
+        return code;
+    }
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let env_socket = std::env::var_os("CORVETTE_DETECTION_SOCKET");
     let env_ipc_socket = std::env::var_os("CORVETTE_IPC_SOCKET");
@@ -155,6 +161,14 @@ fn api_server(camera_file: &corvette_nvr::detect::Config) -> Option<ApiServer> {
                 return None;
             }
         };
+    let setup = match IdentitySetup::from_env() {
+        Ok(setup) => setup,
+        Err(reason) => {
+            eprintln!("{BIN}: {reason}");
+            return None;
+        }
+    };
+    setup.seed_store(Path::new(&db_path));
     let api_config = corvette_nvr::api_source::from_camera_file(camera_file);
     let config = Arc::new(ConfigSource::with_config(api_config, config_addr));
     let server = match ApiServer::bind(
@@ -166,7 +180,9 @@ fn api_server(camera_file: &corvette_nvr::detect::Config) -> Option<ApiServer> {
         Ok(server) => server
             .with_media_root(Path::new(&media_root))
             .with_index_path(Path::new(&index_path))
-            .with_activity_backing(activity_backing),
+            .with_activity_backing(activity_backing)
+            .with_identity(setup.identity)
+            .with_proxy_depth(setup.proxy_depth),
         Err(err) => {
             eprintln!("corvette-nvr: failed to bind {socket_path}: {err}");
             return None;

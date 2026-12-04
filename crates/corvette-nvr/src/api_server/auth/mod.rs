@@ -12,3 +12,4 @@ pub mod routes;
 pub mod session;
 pub mod store;
 pub mod users;
+pub mod wiring;

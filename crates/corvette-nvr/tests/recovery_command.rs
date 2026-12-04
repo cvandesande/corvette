@@ -74,7 +74,21 @@ impl Drop for Bin {
 }
 
 fn spawn_recovery(args: &[&str], stdin_text: &str, auth_dir: Option<&Path>) -> Bin {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_corvette-api-server"));
+    spawn_recovery_bin(
+        env!("CARGO_BIN_EXE_corvette-api-server"),
+        args,
+        stdin_text,
+        auth_dir,
+    )
+}
+
+fn spawn_recovery_bin(
+    binary: &str,
+    args: &[&str],
+    stdin_text: &str,
+    auth_dir: Option<&Path>,
+) -> Bin {
+    let mut command = Command::new(binary);
     command
         .args(args)
         .stdin(Stdio::piped())
@@ -119,6 +133,16 @@ fn finish(bin: &mut Bin, case: &str, limit: Duration) -> Output {
 fn run(args: &[&str], stdin_text: &str, dir: &Path) -> Output {
     let mut bin = spawn_recovery(args, stdin_text, Some(dir));
     finish(&mut bin, "recovery run", Duration::from_secs(30))
+}
+
+fn run_nvr(args: &[&str], stdin_text: &str, dir: &Path) -> Output {
+    let mut bin = spawn_recovery_bin(
+        env!("CARGO_BIN_EXE_corvette-nvr"),
+        args,
+        stdin_text,
+        Some(dir),
+    );
+    finish(&mut bin, "merged run", Duration::from_secs(30))
 }
 
 fn code(output: &Output) -> i32 {
@@ -381,5 +405,35 @@ async fn held_store_lock_holds_the_reset_until_released() {
     let after = std::fs::read(dir.join(USER_STORE_FILE)).expect("read store");
     assert_ne!(after, before, "the hash changes once the lock frees");
     assert!(String::from_utf8_lossy(&after).contains("$argon2id$v=19$m=19456,t=2,p=1$"));
+    std::fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[tokio::test]
+async fn merged_binary_short_password_exits_four_and_changes_nothing() {
+    let dir = scratch("nvr-short");
+    seed(&dir).await;
+    let before = store_files(&dir);
+    let output = run_nvr(
+        &["reset-password", "admin"],
+        &format!("{ELEVEN_CHARS}\n"),
+        &dir,
+    );
+    assert_eq!(code(&output), 4);
+    assert_eq!(
+        stderr(&output),
+        "corvette-nvr: password shorter than 12 characters"
+    );
+    assert_eq!(store_files(&dir), before);
+    std::fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[tokio::test]
+async fn merged_binary_list_users_prints_name_and_role_lines() {
+    let dir = scratch("nvr-list");
+    seed(&dir).await;
+    let output = run_nvr(&["list-users"], "", &dir);
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
+    assert_eq!(stdout(&output), "admin admin\n");
+    assert!(stderr(&output).is_empty());
     std::fs::remove_dir_all(dir).expect("cleanup");
 }
