@@ -1,7 +1,6 @@
 //! The login, session and logout routes driven over a real Unix socket.
 
 use corvette_api::{CameraEntry, CameraList, FrigateConfig};
-use corvette_nvr::api_server::auth::hash;
 use corvette_nvr::api_server::auth::identity::{IdentityMode, IdentityState};
 use corvette_nvr::api_server::auth::rate_limit::DEFAULT_PROXY_DEPTH;
 use corvette_nvr::api_server::auth::session::{self, SigningKey};
@@ -19,6 +18,9 @@ use tokio::task::JoinHandle;
 const PASSWORD: &str = "correct horse battery staple";
 // Frigate's own wire format; this vector's digest comes from Python's hashlib.pbkdf2_hmac.
 const LEGACY_HASH: &str = "pbkdf2_sha256$600000$0123456789abcdef0123456789abcdef$aM2JhQcxxYwH/Jg51/kLi1+1Afut6YTEsfC7KXetiU4=";
+// Minted once for PASSWORD at a cheap stored cost; verify honours the stored parameters, so logins
+// keep the real Argon2id path without every parallel test queueing a full-cost hash.
+const SEEDED_HASH: &str = "$argon2id$v=19$m=8,t=1,p=1$bG9naW4tcm91dGVzLXNlZWQx$Z3xAoRpMHTxl+ChmorwZdYKJS51xxFOCAWdaSq2hQgk";
 const BODY_LIMIT: usize = 262_144;
 
 fn unique_dir() -> PathBuf {
@@ -163,11 +165,11 @@ struct LoginServer {
 }
 
 impl LoginServer {
-    async fn start(mode: IdentityMode) -> Self {
-        Self::start_with_depth(mode, DEFAULT_PROXY_DEPTH).await
+    fn start(mode: IdentityMode) -> Self {
+        Self::start_with_depth(mode, DEFAULT_PROXY_DEPTH)
     }
 
-    async fn start_with_depth(mode: IdentityMode, proxy_depth: usize) -> Self {
+    fn start_with_depth(mode: IdentityMode, proxy_depth: usize) -> Self {
         let dir = unique_dir();
         std::fs::create_dir_all(&dir).expect("temp dir");
         let store_dir = dir.join("auth");
@@ -176,7 +178,7 @@ impl LoginServer {
         store
             .create(&User {
                 name: "admin".to_owned(),
-                password: hash::mint(PASSWORD).await.expect("mint"),
+                password: SEEDED_HASH.to_owned(),
                 role: "admin".to_owned(),
                 session_generation: 0,
             })
@@ -316,7 +318,7 @@ fn camera_names(raw: &[u8]) -> Vec<String> {
 
 #[tokio::test]
 async fn login_issues_working_session() {
-    let server = LoginServer::start(IdentityMode::Cookie).await;
+    let server = LoginServer::start(IdentityMode::Cookie);
     let ok = login(&server.socket, "admin", PASSWORD, &[]).await;
     let (status, headers, body) = http_parts(&ok);
     assert_eq!(status, "HTTP/1.0 200 OK");
@@ -376,7 +378,7 @@ async fn login_issues_working_session() {
 
 #[tokio::test]
 async fn login_generic_failure() {
-    let server = LoginServer::start(IdentityMode::Cookie).await;
+    let server = LoginServer::start(IdentityMode::Cookie);
     let unknown = login(&server.socket, "nobody", PASSWORD, &[]).await;
     let wrong = login(&server.socket, "admin", "a wrong password", &[]).await;
     assert_eq!(
@@ -395,7 +397,7 @@ async fn login_generic_failure() {
 
 #[tokio::test]
 async fn login_rate_limited_per_ip() {
-    let server = LoginServer::start(IdentityMode::Cookie).await;
+    let server = LoginServer::start(IdentityMode::Cookie);
     let attack = ["X-Forwarded-For: 7.7.7.7, 9.0.0.1"];
     for _ in 0..5 {
         let attempt = login(&server.socket, "admin", "a wrong password", &attack).await;
@@ -437,7 +439,7 @@ async fn login_rate_limited_per_ip() {
 
 #[tokio::test]
 async fn login_rate_limited_at_depth_two() {
-    let server = LoginServer::start_with_depth(IdentityMode::Cookie, 2).await;
+    let server = LoginServer::start_with_depth(IdentityMode::Cookie, 2);
     let behind = ["X-Forwarded-For: 198.51.100.11, 9.0.0.1"];
     for _ in 0..5 {
         let attempt = login(&server.socket, "admin", "a wrong password", &behind).await;
@@ -523,7 +525,7 @@ async fn setup_rate_limited_at_depth_two() {
 
 #[tokio::test]
 async fn own_password_rate_limited_at_depth_two() {
-    let server = LoginServer::start_with_depth(IdentityMode::Cookie, 2).await;
+    let server = LoginServer::start_with_depth(IdentityMode::Cookie, 2);
     let behind = ["X-Forwarded-For: 198.51.100.11, 9.0.0.1"];
     let entry = login(&server.socket, "admin", PASSWORD, &behind).await;
     let token = cookie_token_value(&set_cookie(&entry));
@@ -563,7 +565,7 @@ async fn own_password_rate_limited_at_depth_two() {
 
 #[tokio::test]
 async fn csrf_cross_site_form_rejected() {
-    let server = LoginServer::start(IdentityMode::Cookie).await;
+    let server = LoginServer::start(IdentityMode::Cookie);
     let form = "username=admin&password=correct+horse+battery+staple";
     for content_type in [
         "Content-Type: application/x-www-form-urlencoded",
@@ -611,7 +613,7 @@ async fn csrf_cross_site_form_rejected() {
 
 #[tokio::test]
 async fn pbkdf2_login_upgrades_to_argon2id() {
-    let server = LoginServer::start(IdentityMode::Cookie).await;
+    let server = LoginServer::start(IdentityMode::Cookie);
     assert!(server.stored_hash("legacy").starts_with("pbkdf2_sha256$"));
     let first = login(&server.socket, "legacy", PASSWORD, &[]).await;
     assert_eq!(http_parts(&first).0, "HTTP/1.0 200 OK");
@@ -637,7 +639,7 @@ async fn pbkdf2_login_upgrades_to_argon2id() {
 
 #[tokio::test]
 async fn secure_cookie_follows_scheme() {
-    let server = LoginServer::start(IdentityMode::Cookie).await;
+    let server = LoginServer::start(IdentityMode::Cookie);
     let tls = login(
         &server.socket,
         "admin",
@@ -696,7 +698,7 @@ async fn secure_cookie_follows_scheme() {
 
 #[tokio::test]
 async fn logout_clears_cookie() {
-    let server = LoginServer::start(IdentityMode::Cookie).await;
+    let server = LoginServer::start(IdentityMode::Cookie);
     let ok = login(&server.socket, "admin", PASSWORD, &[]).await;
     let token = cookie_token_value(&set_cookie(&ok));
     let out = post_json(
@@ -785,7 +787,7 @@ async fn auth_routes_inert_in_headers_mode() {
 
 #[tokio::test]
 async fn login_oversize_and_malformed_bodies() {
-    let server = LoginServer::start(IdentityMode::Cookie).await;
+    let server = LoginServer::start(IdentityMode::Cookie);
     let malformed: Vec<Vec<u8>> = vec![
         b"not json{".to_vec(),
         b"{}".to_vec(),
@@ -818,7 +820,7 @@ async fn login_oversize_and_malformed_bodies() {
 
 #[tokio::test]
 async fn auth_writes_pass_parser_and_nginx() {
-    let server = LoginServer::start(IdentityMode::Cookie).await;
+    let server = LoginServer::start(IdentityMode::Cookie);
     let form_login = exchange(
         &server.socket,
         &request_line(
@@ -904,13 +906,13 @@ async fn run_binary_probe(
     (transcript, output.stderr)
 }
 
-async fn seed_store(dir: &Path) {
+fn seed_store(dir: &Path) {
     std::fs::create_dir_all(dir.join("auth")).expect("auth dir");
     let store = Store::open(&dir.join("auth")).expect("store opens");
     store
         .create(&User {
             name: "admin".to_owned(),
-            password: hash::mint(PASSWORD).await.expect("mint"),
+            password: SEEDED_HASH.to_owned(),
             role: "admin".to_owned(),
             session_generation: 0,
         })
@@ -921,7 +923,7 @@ async fn seed_store(dir: &Path) {
 async fn no_secret_in_output() {
     let dir = unique_dir();
     std::fs::create_dir_all(&dir).expect("temp dir");
-    seed_store(&dir).await;
+    seed_store(&dir);
     let (transcript, _stderr) = run_binary_probe(
         &dir,
         &dir.join("absent.db"),
@@ -997,4 +999,33 @@ async fn startup_import_fills_empty_store_once() {
         "store file untouched by the second start"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Pins the flake cause: fifteen parallel suites each seeded through the one-permit hash queue,
+// and a login queued past the 5 s connection deadline closed without a response. Mirrors that
+// density with fifteen current-thread runtimes, each standing up a server and logging in.
+#[test]
+fn parallel_setups_answer_within_the_connection_deadline() {
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..15)
+            .map(|_| {
+                scope.spawn(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("runtime");
+                    runtime.block_on(async {
+                        let server = LoginServer::start(IdentityMode::Cookie);
+                        let ok = login(&server.socket, "admin", PASSWORD, &[]).await;
+                        let status = http_parts(&ok).0;
+                        server.finish();
+                        assert_eq!(status, "HTTP/1.0 200 OK");
+                    });
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("setup and login beat the deadline");
+        }
+    });
 }
