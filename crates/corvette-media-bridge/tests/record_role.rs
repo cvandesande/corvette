@@ -5,7 +5,7 @@
 use corvette_media_bridge::index::Index;
 use corvette_media_bridge::piece_walk;
 use corvette_media_bridge::record_config::{
-    self, CameraRecord, Gating, RecordConfig, RecordKeep, RecordMode, Storage, Streams,
+    self, CameraRecord, Gating, RecordConfig, RecordKeep, RecordMode, Scrub, Storage, Streams,
     WhenDetectionDown,
 };
 use corvette_media_bridge::record_role;
@@ -58,6 +58,7 @@ fn camera_record(name: &str, record_enabled: bool, piece_seconds: u32) -> Camera
             when_detection_down: WhenDetectionDown::Keep,
             gate_enforce: false,
         },
+        scrub: Scrub::default(),
         streams: Streams {
             main: true,
             sub: false,

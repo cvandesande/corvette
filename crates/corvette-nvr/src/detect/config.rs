@@ -73,14 +73,19 @@ pub const CAMERA_KEYS: &[&str] = &[
     "source",
 ];
 const RECORD_KEYS: &[&str] = &[
+    "enabled",
     "mode",
     "keep",
     "keep_motion",
     "pre_roll_seconds",
+    "retention_days",
+    "piece_seconds",
+    "event_retention_days",
     "when_detection_down",
     "gate_enforce",
 ];
-const STORAGE_KEYS: &[&str] = &["staging", "block"];
+const SCRUB_KEYS: &[&str] = &["enabled", "retention_days", "interval_seconds"];
+const STORAGE_KEYS: &[&str] = &["staging", "block", "retention_enforce"];
 const STAGING_KEYS: &[&str] = &["path", "max_mb"];
 pub const REQUIRED_CAMERA_KEYS: &[&str] = &["name", "width", "height", "fps"];
 pub const AREA_KEYS: &[&str] = &["name", "polygon", "pad_pixels"];
@@ -612,7 +617,10 @@ fn camera_at(
         Some(source_at(source, &source_base, out))
     });
     if let Some(record) = object.get("record") {
-        record_at(record, &dotted(base, "record"), out);
+        named_table_at(record, &dotted(base, "record"), RECORD_KEYS, out);
+    }
+    if let Some(scrub) = object.get("scrub") {
+        named_table_at(scrub, &dotted(base, "scrub"), SCRUB_KEYS, out);
     }
     if let Some(name) = &name
         && !names.insert(name.clone())
@@ -1333,11 +1341,11 @@ fn file_config_keys() -> Vec<&'static str> {
     keys
 }
 
-/// A camera table's keys: the served keys, the decode choice and its render node, plus `record`.
+/// A camera table's keys: the served keys, the decode choice and its render node, plus `record` and `scrub`.
 fn file_camera_keys() -> Vec<&'static str> {
     let mut keys = CAMERA_KEYS.to_vec();
     keys.extend_from_slice(&["decode", "render_node"]);
-    keys.push("record");
+    keys.extend_from_slice(&["record", "scrub"]);
     keys
 }
 
@@ -1370,12 +1378,12 @@ fn storage_at(value: &Value, base: &str, out: &mut Vec<Violation>) {
     );
 }
 
-/// Accepts one camera's `record` table by name only.
-fn record_at(value: &Value, base: &str, out: &mut Vec<Violation>) {
+/// Accepts one camera's `record` or `scrub` table by name only.
+fn named_table_at(value: &Value, base: &str, keys: &[&str], out: &mut Vec<Violation>) {
     let Some(object) = object_at(value, base, out) else {
         return;
     };
-    reject_unknown(object, Locator { base, link: dotted }, RECORD_KEYS, out);
+    reject_unknown(object, Locator { base, link: dotted }, keys, out);
 }
 
 fn reject_unknown(

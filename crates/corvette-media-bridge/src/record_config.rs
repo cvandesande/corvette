@@ -16,6 +16,8 @@ pub const MAX_PIECE_SPAN_MS: u32 = MAX_PIECE_SECONDS * 2_000;
 const MAX_RETENTION_DAYS: u32 = 3650;
 const DEFAULT_PRE_ROLL_SECONDS: u32 = 5;
 const MAX_PRE_ROLL_SECONDS: u32 = 60;
+const DEFAULT_SCRUB_INTERVAL_SECONDS: u32 = 1;
+const MAX_SCRUB_INTERVAL_SECONDS: u32 = 60;
 const MIN_STAGING_MAX_MB: u32 = 16;
 const MAX_STAGING_MAX_MB: u32 = 65536;
 const DEFAULT_STAGING_MAX_MB: u32 = 640;
@@ -50,6 +52,7 @@ pub struct CameraRecord {
     pub retention_days: u32,
     pub event_retention_days: u32,
     pub gating: Gating,
+    pub scrub: Scrub,
     pub streams: Streams,
     pub review: Review,
 }
@@ -101,6 +104,24 @@ impl Default for Review {
         Self {
             alert_labels: default_alert_labels(),
             detection_labels: None,
+        }
+    }
+}
+
+/// The camera's scrub picture settings; the parser defaults retention to the camera's own record retention.
+#[derive(Debug, Clone)]
+pub struct Scrub {
+    pub enabled: bool,
+    pub retention_days: u32,
+    pub interval_seconds: u32,
+}
+
+impl Default for Scrub {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            retention_days: DEFAULT_RETENTION_DAYS,
+            interval_seconds: DEFAULT_SCRUB_INTERVAL_SECONDS,
         }
     }
 }
@@ -367,6 +388,7 @@ fn camera_from(
             })?,
     };
     let gating = gating_at(table, &name)?;
+    let scrub = scrub_at(table, &name, retention_days)?;
     let alert_labels =
         string_array_at(table, "review.alert_labels", &name)?.unwrap_or_else(default_alert_labels);
     let detection_labels = string_array_at(table, "review.detection_labels", &name)?;
@@ -378,6 +400,7 @@ fn camera_from(
         retention_days,
         event_retention_days,
         gating,
+        scrub,
         streams: Streams {
             main: has_stream(table, "main"),
             sub: has_stream(table, "sub"),
@@ -429,6 +452,42 @@ fn gating_at(table: &Table, name: &str) -> Result<Gating, RecordConfigError> {
         pre_roll_seconds,
         when_detection_down,
         gate_enforce,
+    })
+}
+
+fn scrub_at(table: &Table, name: &str, retention_default: u32) -> Result<Scrub, RecordConfigError> {
+    let defaults = Scrub::default();
+    let enabled = bool_at(table, "scrub.enabled", defaults.enabled, name)?;
+    let retention_days = match int_at(table, "scrub.retention_days", name)? {
+        None => retention_default,
+        Some(value) => u32::try_from(value)
+            .ok()
+            .filter(|days| *days <= MAX_RETENTION_DAYS)
+            .ok_or_else(|| {
+                field(
+                    name,
+                    "scrub.retention_days",
+                    "expected an integer in 0 to 3650",
+                )
+            })?,
+    };
+    let interval_seconds = match int_at(table, "scrub.interval_seconds", name)? {
+        None => defaults.interval_seconds,
+        Some(value) => u32::try_from(value)
+            .ok()
+            .filter(|seconds| *seconds >= 1 && *seconds <= MAX_SCRUB_INTERVAL_SECONDS)
+            .ok_or_else(|| {
+                field(
+                    name,
+                    "scrub.interval_seconds",
+                    "expected an integer in 1 to 60",
+                )
+            })?,
+    };
+    Ok(Scrub {
+        enabled,
+        retention_days,
+        interval_seconds,
     })
 }
 

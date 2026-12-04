@@ -1992,6 +1992,14 @@ writer's tick in `crates/corvette-media-bridge/src/gate_pass.rs`.
 | `record.gate_enforce` | `false` | `false` is a dry run: every piece moves to disk and each would-drop decision is logged |
 | `storage.staging.path` | — | required when any camera uses events mode; startup refuses unless the path is a tmpfs mount |
 | `storage.staging.max_mb` | `640` | staging cap in MiB, 16-65536 |
+| `scrub.enabled` | `true` | the camera keeps low-quality scrub pictures of its recorded pieces |
+| `scrub.retention_days` | the camera's `record.retention_days` | how long scrub pictures are kept, 0-3650; `0` keeps pictures forever |
+| `scrub.interval_seconds` | `1` | the minimum gap in seconds between kept pictures of one piece, 1-60 |
+
+`record.keep_motion` is recommended on per camera where the investigation scenario
+applies, so a motion moment that never became an event is kept as playable video beside
+its scrub pictures; the cost is every windy or rainy second on that camera, each kept as
+video.
 
 Each staged piece is a finished MP4 named `<start_ms>-<seq>-<end_ms>.mp4` under a
 per-camera directory. The match window is the piece's own span padded forward by the

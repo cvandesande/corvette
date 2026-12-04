@@ -156,7 +156,7 @@ fn detection_refuses_an_unknown_key_under_the_new_tables() {
     );
     let in_record = format!("{TWO_CAMERAS}{NEW_TABLES}")
         .replace("gate_enforce = true", "gate_enforce = true\nbogus = 1");
-    let error = Config::from_toml(&in_record).expect_err("record takes only its six keys");
+    let error = Config::from_toml(&in_record).expect_err("record takes only its own keys");
     assert!(
         error.to_string().contains("cameras[1].record.bogus"),
         "{error} must name the key"
@@ -181,5 +181,67 @@ fn the_served_schema_holds_no_record_or_staging_keys() {
     assert!(
         !SCHEMA_JSON.contains("staging"),
         "the schema must stay as served"
+    );
+    assert!(
+        !SCHEMA_JSON.contains("scrub"),
+        "the schema must stay as served"
+    );
+}
+
+const FORMERLY_REFUSED: &str = "
+[cameras.record]
+enabled = true
+retention_days = 14
+piece_seconds = 8
+event_retention_days = 45
+
+[cameras.scrub]
+enabled = true
+retention_days = 21
+interval_seconds = 2
+
+[storage]
+retention_enforce = true
+
+[storage.block]
+path = \"/media/corvette\"
+";
+
+#[test]
+fn a_camera_file_with_every_formerly_refused_key_parses_in_both_parsers() {
+    let text = format!("{TWO_CAMERAS}{FORMERLY_REFUSED}");
+    let record =
+        record_config::parse(&text).expect("the record parser accepts the formerly-refused keys");
+    let front = &record.cameras[1];
+    assert!(front.record_enabled);
+    assert_eq!(front.retention_days, 14);
+    assert_eq!(front.piece_seconds, 8);
+    assert_eq!(front.event_retention_days, 45);
+    assert!(record.storage.retention_enforce);
+    assert_eq!(
+        record.storage.block_path,
+        Some(std::path::PathBuf::from("/media/corvette"))
+    );
+    assert!(front.scrub.enabled);
+    assert_eq!(front.scrub.retention_days, 21);
+    assert_eq!(front.scrub.interval_seconds, 2);
+    let back = &record.cameras[0];
+    assert!(back.scrub.enabled);
+    assert_eq!(
+        back.scrub.retention_days, back.retention_days,
+        "the scrub retention default is this camera's own record retention"
+    );
+    Config::from_toml(&text).expect("the detection parser accepts the formerly-refused keys");
+    assert_eq!(served_bytes(&text), SERVED_BEFORE.as_bytes());
+}
+
+#[test]
+fn detection_refuses_an_unknown_key_under_scrub() {
+    let text = format!("{TWO_CAMERAS}{FORMERLY_REFUSED}")
+        .replace("interval_seconds = 2", "interval_seconds = 2\nbogus = 1");
+    let error = Config::from_toml(&text).expect_err("scrub takes only its own keys");
+    assert!(
+        error.to_string().contains("cameras[1].scrub.bogus"),
+        "{error} must name the key"
     );
 }

@@ -447,3 +447,104 @@ fn events_without_a_staging_path_is_refused_naming_both_keys() {
         "{error} must name storage.staging.path"
     );
 }
+
+#[test]
+fn absent_scrub_keys_default_to_enabled_one_picture_per_second() {
+    let text = "[[cameras]]\nname = \"front\"\n\n[cameras.source.main]\nhost = \"127.0.0.1\"\n\n[storage.block]\npath = \"/srv/corvette\"\n";
+    let config = record_config::parse(text).expect("scrub defaults parse");
+
+    let scrub = &config.cameras[0].scrub;
+    assert!(scrub.enabled);
+    assert_eq!(scrub.retention_days, 7);
+    assert_eq!(scrub.interval_seconds, 1);
+}
+
+#[test]
+fn scrub_retention_default_is_each_cameras_own_record_retention() {
+    let text = r#"
+[[cameras]]
+name = "front"
+
+[cameras.record]
+retention_days = 14
+
+[[cameras]]
+name = "back"
+
+[cameras.record]
+retention_days = 30
+
+[storage.block]
+path = "/srv/corvette"
+"#;
+    let config = record_config::parse(text).expect("per-camera scrub defaults parse");
+
+    assert_eq!(config.cameras[0].scrub.retention_days, 14);
+    assert_eq!(config.cameras[1].scrub.retention_days, 30);
+}
+
+#[test]
+fn explicit_scrub_keys_load_with_their_values() {
+    let text = r#"
+[[cameras]]
+name = "front"
+
+[cameras.scrub]
+enabled = false
+retention_days = 0
+interval_seconds = 60
+
+[storage.block]
+path = "/srv/corvette"
+"#;
+    let config = record_config::parse(text).expect("explicit scrub keys parse");
+
+    let scrub = &config.cameras[0].scrub;
+    assert!(!scrub.enabled);
+    assert_eq!(scrub.retention_days, 0);
+    assert_eq!(scrub.interval_seconds, 60);
+}
+
+#[test]
+fn each_bad_scrub_setting_is_refused_naming_camera_and_key() {
+    let refusals: &[(&str, &str, &str)] = &[
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\nenabled = \"yes\"\n",
+            "front",
+            "scrub.enabled",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\nretention_days = -1\n",
+            "front",
+            "scrub.retention_days",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\nretention_days = 3651\n",
+            "front",
+            "scrub.retention_days",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\nretention_days = \"7\"\n",
+            "front",
+            "scrub.retention_days",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\ninterval_seconds = 0\n",
+            "front",
+            "scrub.interval_seconds",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\ninterval_seconds = 61\n",
+            "front",
+            "scrub.interval_seconds",
+        ),
+    ];
+    for (text, camera, key) in refusals {
+        let error = record_config::parse(text)
+            .err()
+            .unwrap_or_else(|| panic!("expected a refusal, got Ok, for: {text}"))
+            .to_string();
+        assert!(error.contains(camera), "{error} must name {camera}");
+        assert!(error.contains(key), "{error} must name {key}");
+    }
+}

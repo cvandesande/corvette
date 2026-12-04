@@ -2,7 +2,8 @@
 //! its index row committed, and the real binary exits zero within the deadline.
 
 use corvette_media_bridge::record_config::{
-    CameraRecord, Gating, RecordConfig, RecordKeep, RecordMode, Storage, Streams, WhenDetectionDown,
+    CameraRecord, Gating, RecordConfig, RecordKeep, RecordMode, Scrub, Storage, Streams,
+    WhenDetectionDown,
 };
 use corvette_media_bridge::{record_role, shutdown};
 use corvette_rtsp_client::depacketize::{Codec, Frame as ClientFrame};
@@ -61,6 +62,7 @@ fn recording_config(root: &Path) -> RecordConfig {
                 when_detection_down: WhenDetectionDown::Keep,
                 gate_enforce: false,
             },
+            scrub: Scrub::default(),
             streams: Streams {
                 main: true,
                 sub: false,
