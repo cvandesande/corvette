@@ -85,6 +85,58 @@ fn absent_new_keys_stay_at_defaults_in_both_parsers() {
     Config::from_toml(TWO_CAMERAS).expect("defaults parse in the detection parser");
 }
 
+const BLOCK_TABLE: &str = "
+[storage.block]
+path = \"/media/corvette\"
+";
+
+const MERGED_WINDOW_FILE: &str = include_str!("fixtures/window1.toml");
+
+#[test]
+fn a_block_table_with_staging_parses_in_both_parsers() {
+    let text = format!("{TWO_CAMERAS}{NEW_TABLES}{BLOCK_TABLE}");
+    let record = record_config::parse(&text).expect("the record parser accepts the block table");
+    assert_eq!(
+        record.storage.block_path,
+        Some(std::path::PathBuf::from("/media/corvette"))
+    );
+    Config::from_toml(&text).expect("the detection parser accepts the block table");
+}
+
+#[test]
+fn a_misspelt_storage_key_is_still_refused() {
+    let text = format!("{TWO_CAMERAS}{NEW_TABLES}{BLOCK_TABLE}")
+        .replace("[storage.staging]", "[storage.staginge]");
+    let error = Config::from_toml(&text).expect_err("storage takes only its own tables");
+    assert!(
+        error.to_string().contains("storage.staginge"),
+        "{error} must name the key"
+    );
+}
+
+#[test]
+fn a_bad_block_value_is_refused_with_the_record_parsers_message() {
+    let text = format!("{TWO_CAMERAS}{NEW_TABLES}{BLOCK_TABLE}")
+        .replace("path = \"/media/corvette\"", "path = 12");
+    let error = record_config::parse(&text).expect_err("the record parser validates the value");
+    assert!(
+        error
+            .to_string()
+            .contains("storage.block.path: expected a non-empty string"),
+        "{error} must be the record parser's message"
+    );
+    let ok = format!("{TWO_CAMERAS}{NEW_TABLES}{BLOCK_TABLE}");
+    Config::from_toml(&ok).expect("the detection parser validates nothing there");
+}
+
+#[test]
+fn the_merged_window_file_parses_in_both_parsers() {
+    Config::from_toml(MERGED_WINDOW_FILE).expect("the production loader accepts the merged file");
+    let violations = Config::validate_file_text(MERGED_WINDOW_FILE);
+    assert!(violations.is_ok(), "{violations:?}");
+    record_config::parse(MERGED_WINDOW_FILE).expect("the record parser accepts the merged file");
+}
+
 #[test]
 fn detection_accepts_values_the_record_parser_refuses() {
     let text = format!("{TWO_CAMERAS}{NEW_TABLES}")

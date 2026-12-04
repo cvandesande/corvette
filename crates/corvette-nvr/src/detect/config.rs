@@ -79,7 +79,7 @@ const RECORD_KEYS: &[&str] = &[
     "when_detection_down",
     "gate_enforce",
 ];
-const STORAGE_KEYS: &[&str] = &["staging"];
+const STORAGE_KEYS: &[&str] = &["staging", "block"];
 const STAGING_KEYS: &[&str] = &["path", "max_mb"];
 pub const REQUIRED_CAMERA_KEYS: &[&str] = &["name", "width", "height", "fps"];
 pub const AREA_KEYS: &[&str] = &["name", "polygon", "pad_pixels"];
@@ -1290,11 +1290,16 @@ fn file_camera_keys() -> Vec<&'static str> {
 }
 
 /// Accepts the recorder's `storage` table and its `staging` subtable by name only.
+/// `block` is accepted as a table; its keys are the record parser's rules, validated by
+/// `record_config::parse` when the same file loads for recording.
 fn storage_at(value: &Value, base: &str, out: &mut Vec<Violation>) {
     let Some(object) = object_at(value, base, out) else {
         return;
     };
     reject_unknown(object, Locator { base, link: dotted }, STORAGE_KEYS, out);
+    if let Some(block) = object.get("block") {
+        object_at(block, &dotted(base, "block"), out);
+    }
     let Some(staging) = object.get("staging") else {
         return;
     };
