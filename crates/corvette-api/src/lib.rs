@@ -1,5 +1,7 @@
 //! Shared wire contracts used by the browser and the future Corvette service.
 
+pub mod scrub;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
