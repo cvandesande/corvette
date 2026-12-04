@@ -8,6 +8,7 @@ use tokio::process::Command;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decode {
     Cpu,
+    Vaapi,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +18,8 @@ pub enum Input {
 }
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+pub const DEFAULT_RENDER_NODE: &str = "/dev/dri/renderD128";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecError {
@@ -101,27 +104,52 @@ pub fn decode_command(
     input: &Input,
     spec: FrameSpec,
 ) -> Command {
+    decode_command_with_render_node(program, input, spec, DEFAULT_RENDER_NODE)
+}
+
+/// Builds the command one camera's plan runs; the vaapi arm opens `render_node`.
+pub fn decode_command_with_render_node(
+    program: impl AsRef<std::ffi::OsStr>,
+    input: &Input,
+    spec: FrameSpec,
+    render_node: &str,
+) -> Command {
     let mut command = Command::new(program);
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if spec.decode == Decode::Vaapi {
+        command.args([
+            "-hwaccel_flags",
+            "allow_profile_mismatch",
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_device",
+            render_node,
+            "-hwaccel_output_format",
+            "vaapi",
+        ]);
+    }
     match input {
         Input::Live { url } => command.args(["-rtsp_transport", "tcp"]).arg("-i").arg(url),
         Input::Segment { path } => command.arg("-i").arg(path),
     };
-    match spec.decode {
-        Decode::Cpu => {
-            let filter = format_args!(
-                "fps={},scale={}:{},eq=gamma=1.4:gamma_weight=0.5",
-                spec.fps, spec.width, spec.height
-            )
-            .to_string();
-            command
-                .arg("-r")
-                .arg(spec.fps.to_string())
-                .arg("-vf")
-                .arg(filter)
-                .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"]);
-        }
-    }
+    let filter = match spec.decode {
+        Decode::Cpu => format_args!(
+            "fps={},scale={}:{},eq=gamma=1.4:gamma_weight=0.5",
+            spec.fps, spec.width, spec.height
+        )
+        .to_string(),
+        Decode::Vaapi => format_args!(
+            "fps={},scale_vaapi=w={}:h={},hwdownload,format=nv12,eq=gamma=1.4:gamma_weight=0.5",
+            spec.fps, spec.width, spec.height
+        )
+        .to_string(),
+    };
+    command
+        .arg("-r")
+        .arg(spec.fps.to_string())
+        .arg("-vf")
+        .arg(filter)
+        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"]);
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::null());

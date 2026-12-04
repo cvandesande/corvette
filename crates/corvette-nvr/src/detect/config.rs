@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 
+use crate::detect::ffmpeg::{DEFAULT_RENDER_NODE, Decode};
 use crate::detect::replay_segment::Area;
 
 pub const MIN_EDGE: u32 = 16;
@@ -208,6 +209,8 @@ pub struct CameraConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub decode: Decode,
+    pub render_node: String,
     pub enabled: bool,
     pub confirm_threshold: f64,
     pub area: Option<Area>,
@@ -596,6 +599,8 @@ fn camera_at(
         }
     });
     let confirm_threshold = confirm_at(object, base, out);
+    let decode = decode_at(object, at, out);
+    let render_node = render_node_at(object, at, out);
     let area = object.get("area").map_or(Some(None), |area| {
         Some(area_at(area, &dotted(base, "area"), out))
     });
@@ -627,6 +632,8 @@ fn camera_at(
         width: width?,
         height: height?,
         fps: fps?,
+        decode: decode?,
+        render_node: render_node?,
         enabled: enabled?,
         confirm_threshold: confirm_threshold?,
         area: area?,
@@ -1210,6 +1217,50 @@ fn confirm_at(object: &Map<String, Value>, base: &str, out: &mut Vec<Violation>)
     Some(raw)
 }
 
+fn decode_at(
+    object: &Map<String, Value>,
+    at: Locator<'_>,
+    out: &mut Vec<Violation>,
+) -> Option<Decode> {
+    let Some(found) = object.get("decode") else {
+        return Some(Decode::Cpu);
+    };
+    let Some(text) = found.as_str() else {
+        out.push(wrong_type_at(at.key("decode"), "a string", found));
+        return None;
+    };
+    match text {
+        "cpu" => Some(Decode::Cpu),
+        "vaapi" => Some(Decode::Vaapi),
+        _ => {
+            let rule = format!("expected \"cpu\" or \"vaapi\", found \"{text}\"");
+            let allowed = Value::Array(vec![Value::from("cpu"), Value::from("vaapi")]);
+            out.push(ranged(at.key("decode"), rule, found.clone(), allowed));
+            None
+        }
+    }
+}
+
+fn render_node_at(
+    object: &Map<String, Value>,
+    at: Locator<'_>,
+    out: &mut Vec<Violation>,
+) -> Option<String> {
+    match object.get("render_node") {
+        None => Some(DEFAULT_RENDER_NODE.to_owned()),
+        Some(_) => match text_at(object, at, "render_node", out) {
+            Some(text) if text.trim().is_empty() => {
+                out.push(Violation {
+                    found: Some(Value::String(text.to_owned())),
+                    ..Violation::new(at.key("render_node"), "empty".to_owned())
+                });
+                None
+            }
+            other => other.map(str::to_owned),
+        },
+    }
+}
+
 fn integer_at(
     object: &Map<String, Value>,
     at: Locator<'_>,
@@ -1282,9 +1333,10 @@ fn file_config_keys() -> Vec<&'static str> {
     keys
 }
 
-/// A camera table's keys: the served keys plus the recorder's `record` table.
+/// A camera table's keys: the served keys, the decode choice and its render node, plus `record`.
 fn file_camera_keys() -> Vec<&'static str> {
     let mut keys = CAMERA_KEYS.to_vec();
+    keys.extend_from_slice(&["decode", "render_node"]);
     keys.push("record");
     keys
 }

@@ -52,7 +52,7 @@ COPY --from=tools-build /src/target/release/corvette-detect-tools /corvette-dete
 FROM ${DEBIAN_IMAGE} AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates ffmpeg libgomp1 libvulkan1 mesa-vulkan-drivers \
+        ca-certificates ffmpeg libgomp1 libvulkan1 mesa-va-drivers mesa-vulkan-drivers \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=ncnn-builder /opt/ncnn/lib /opt/ncnn/lib
 COPY --from=ncnn-builder /src/ncnn/LICENSE.txt /usr/share/licenses/ncnn/LICENSE.txt

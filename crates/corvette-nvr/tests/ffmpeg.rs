@@ -1,7 +1,10 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use corvette_nvr::detect::{Decode, FrameSpec, Input, MAX_FRAME_BYTES, SpecError, decode_command};
+use corvette_nvr::detect::{
+    Decode, FrameSpec, Input, MAX_FRAME_BYTES, SpecError, decode_command,
+    decode_command_with_render_node,
+};
 
 const LIVE_ARGS: [&str; 17] = [
     "-hide_banner",
@@ -187,4 +190,43 @@ async fn the_child_has_its_standard_output_piped_and_its_standard_input_null() {
     assert!(status.success(), "fake ffmpeg exited with {status}");
     assert_eq!(lines, expected);
     removed.expect("scratch directory removed");
+}
+
+#[test]
+fn a_live_input_builds_the_vaapi_detect_command() {
+    let spec = FrameSpec::new(704, 576, 5, Decode::Vaapi).expect("valid spec");
+    let input = Input::Live {
+        url: "rtsp://camera.test/front_sub".to_string(),
+    };
+    let command = decode_command_with_render_node("ffmpeg", &input, spec, "/dev/dri/renderD129");
+    assert_eq!(
+        args(&command),
+        [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-hwaccel_flags",
+            "allow_profile_mismatch",
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_device",
+            "/dev/dri/renderD129",
+            "-hwaccel_output_format",
+            "vaapi",
+            "-rtsp_transport",
+            "tcp",
+            "-i",
+            "rtsp://camera.test/front_sub",
+            "-r",
+            "5",
+            "-vf",
+            "fps=5,scale_vaapi=w=704:h=576,hwdownload,format=nv12,eq=gamma=1.4:gamma_weight=0.5",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "pipe:1",
+        ]
+    );
 }

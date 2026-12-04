@@ -191,15 +191,22 @@ delegation, except a decision that names its own date and adopter.
   capacity, GPU decode is used too. The choice is the user's: Corvette checks
   which vector instructions the host supports and presents the user with
   configuration options for decode.
+- **The decode keys in the camera file.** A camera sets `decode` to `"cpu"` or
+  `"vaapi"`; an absent key means `"cpu"`. The vaapi arm decodes and scales on
+  the GPU at the render node the camera names with `render_node`, defaulting to
+  `/dev/dri/renderD128`. After `hwdownload` the chain applies on the CPU the
+  same gamma step the CPU arm applies, so each arm hands the pipeline the same
+  `yuv420p` frames at the camera's size and rate. The runtime image ships
+  `mesa-va-drivers`; the pod environment names the driver
+  (`LIBVA_DRIVER_NAME=radeonsi`).
 
 ## Open
 
-- **The GPU decode path.** The pod's GPU claim sits on one container, today the
-  current backing's. When built, GPU decode lands inside the detection
+- **The GPU decode path.** The vaapi arm is built and one camera selects it
+  with its `decode` key. This item keeps open where the arm's ffmpeg children
+  and the pod's GPU claim sit together: the claim today sits on one container,
+  the current backing's, and GPU decode was placed inside the detection
   container, which holds the worker and the ffmpeg children together.
-  That design is
-  written before the option is built, and the service ships CPU decode only
-  until then.
 
 ## Where each fact lives
 

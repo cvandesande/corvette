@@ -623,6 +623,7 @@ mod tests {
     use crate::detect::service_socket::CameraEntry;
     use crate::detect::shared_link::SharedLink;
     use crate::detect::worker_link::WorkerLink;
+    use crate::detect::{DEFAULT_RENDER_NODE, Decode};
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
@@ -655,6 +656,8 @@ mod tests {
             width: 160,
             height: 120,
             fps: 10,
+            decode: Decode::Cpu,
+            render_node: DEFAULT_RENDER_NODE.to_owned(),
             enabled: true,
             confirm_threshold: 0.7,
             area: None,

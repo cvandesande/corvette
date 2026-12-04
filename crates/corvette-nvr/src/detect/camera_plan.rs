@@ -16,7 +16,7 @@ use crate::detect::candidate_stage::CandidateStage;
 use crate::detect::clock::FrameClock;
 use crate::detect::config::{CameraConfig, Config};
 use crate::detect::engine::Labels;
-use crate::detect::ffmpeg::{Decode, FrameSpec, Input, SpecError, decode_command};
+use crate::detect::ffmpeg::{FrameSpec, Input, SpecError, decode_command_with_render_node};
 use crate::detect::live_pipeline::LivePipeline;
 use crate::detect::object_stage::ObjectStage;
 use crate::detect::region_stage::{RegionStage, RegionStageSettings};
@@ -87,6 +87,7 @@ pub fn stream_address(
 pub struct CameraPlan {
     name: String,
     spec: FrameSpec,
+    render_node: String,
     labels: Labels,
     confirm_threshold: f64,
     area: Option<(Zone, Image)>,
@@ -101,7 +102,7 @@ impl CameraPlan {
             .map_err(|error| PlanError::Labels(format!("{}: {error}", path.display())))?;
         let labels = Labels::parse(&text)
             .map_err(|error| PlanError::Labels(format!("{}: {error}", path.display())))?;
-        let spec = FrameSpec::new(camera.width, camera.height, camera.fps, Decode::Cpu)
+        let spec = FrameSpec::new(camera.width, camera.height, camera.fps, camera.decode)
             .map_err(PlanError::Spec)?;
         let frame = Shape::new(
             usize::try_from(camera.width).unwrap_or(0),
@@ -130,6 +131,7 @@ impl CameraPlan {
         Ok(Self {
             name: camera.name.clone(),
             spec,
+            render_node: camera.render_node.clone(),
             labels,
             confirm_threshold: camera.confirm_threshold,
             area,
@@ -178,7 +180,15 @@ impl CameraPlan {
     ) -> impl FnMut() -> Command + Send + 'static {
         let spec = self.spec;
         let url = address.0.clone();
-        move || decode_command(&ffmpeg, &Input::Live { url: url.clone() }, spec)
+        let render_node = self.render_node.clone();
+        move || {
+            decode_command_with_render_node(
+                &ffmpeg,
+                &Input::Live { url: url.clone() },
+                spec,
+                &render_node,
+            )
+        }
     }
 
     // Frigate defaults the deployment runs: floor 320, a 640x640 model, "person" tracked with the default filter, tracker timings from the camera rate; the failing stage names itself.

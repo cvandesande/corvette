@@ -1,6 +1,7 @@
 use corvette_nvr::detect::{
-    Area, CameraConfig, CameraPlan, CameraSource, Config, DEFAULT_POLICY, FrameClock, FrameOutcome,
-    PipelineCounters, PlanError, SharedLink, StreamSource, WorkerLink, stream_address,
+    Area, CameraConfig, CameraPlan, CameraSource, Config, DEFAULT_POLICY, DEFAULT_RENDER_NODE,
+    Decode, FrameClock, FrameOutcome, PipelineCounters, PlanError, SharedLink, StreamSource,
+    WorkerLink, stream_address,
 };
 use corvette_nvr::track::IdSource;
 use std::fs;
@@ -46,6 +47,8 @@ fn front_camera() -> CameraConfig {
         width: 640,
         height: 480,
         fps: 10,
+        decode: Decode::Cpu,
+        render_node: DEFAULT_RENDER_NODE.to_owned(),
         enabled: true,
         confirm_threshold: 0.7,
         source: None,
@@ -250,6 +253,8 @@ fn an_area_point_outside_the_pixel_range_is_an_area_error() {
         width: 640,
         height: 480,
         fps: 10,
+        decode: Decode::Cpu,
+        render_node: DEFAULT_RENDER_NODE.to_owned(),
         enabled: true,
         confirm_threshold: 0.7,
         source: None,
@@ -277,6 +282,8 @@ fn a_frame_too_narrow_for_the_motion_shape_is_a_stage_error() {
         width: 2,
         height: 1600,
         fps: 10,
+        decode: Decode::Cpu,
+        render_node: DEFAULT_RENDER_NODE.to_owned(),
         enabled: true,
         confirm_threshold: 0.7,
         source: None,
@@ -310,6 +317,45 @@ fn the_decode_command_names_the_sub_stream_url_exactly_once() {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     assert_eq!(second_args, args);
+    fs::remove_dir_all(&dir).expect("remove temp dir");
+}
+
+#[test]
+fn a_vaapi_camera_plan_builds_the_gpu_command_on_its_render_node() {
+    let dir = temp_dir("vaapi");
+    let camera = CameraConfig {
+        decode: Decode::Vaapi,
+        render_node: "/dev/dri/renderD129".to_owned(),
+        ..front_camera()
+    };
+    let plan = CameraPlan::new(&config(&labels_in(&dir)), &camera).expect("the plan");
+    let address = stream_address(&camera, "127.0.0.1:8554", &no_secret).expect("the dial");
+    let mut factory = plan.command_factory(PathBuf::from("/usr/bin/ffmpeg"), &address);
+    let args: Vec<String> = factory()
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        args[0..4],
+        ["-hide_banner", "-loglevel", "error", "-nostdin"]
+    );
+    assert_eq!(
+        args[4..10],
+        [
+            "-hwaccel_flags",
+            "allow_profile_mismatch",
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_device",
+            "/dev/dri/renderD129"
+        ]
+    );
+    assert!(
+        args.iter().any(|arg| arg
+            == "fps=10,scale_vaapi=w=640:h=480,hwdownload,format=nv12,eq=gamma=1.4:gamma_weight=0.5"),
+        "the plan scales on the GPU at its own size: {args:?}"
+    );
     fs::remove_dir_all(&dir).expect("remove temp dir");
 }
 

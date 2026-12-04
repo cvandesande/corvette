@@ -167,7 +167,7 @@ fn producer_label(camera: &str, kind: StreamKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::detect::{CameraSource, MediaConfig};
+    use crate::detect::{CameraSource, DEFAULT_RENDER_NODE, Decode, MediaConfig};
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -199,6 +199,8 @@ mod tests {
             width: 640,
             height: 480,
             fps: 5,
+            decode: Decode::Cpu,
+            render_node: DEFAULT_RENDER_NODE.to_owned(),
             enabled: true,
             confirm_threshold: 0.7,
             area: None,

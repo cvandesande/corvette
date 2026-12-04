@@ -131,6 +131,8 @@ fn camera_config(name: &str) -> corvette_nvr::detect::CameraConfig {
         width: 160,
         height: 120,
         fps: 10,
+        decode: corvette_nvr::detect::Decode::Cpu,
+        render_node: corvette_nvr::detect::DEFAULT_RENDER_NODE.to_owned(),
         enabled: true,
         confirm_threshold: 0.7,
         area: None,
