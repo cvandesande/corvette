@@ -184,6 +184,14 @@ fn run_serve(config: &ServeConfig) -> ExitCode {
             return ExitCode::from(EXIT_STARTUP);
         }
     };
+    let name = match device {
+        Device::Cpu => None,
+        Device::Vulkan { index } => Device::enumerate()
+            .into_iter()
+            .find(|info| info.index == index)
+            .map(|info| info.name),
+    };
+    eprintln!("{}", format_device_line(device, name.as_deref()));
     let mut engine = match NcnnEngine::load(&config.param, &config.bin, device) {
         Ok(engine) => engine,
         Err(error) => {
@@ -233,6 +241,14 @@ fn select_device(spec: &str) -> Result<Device, String> {
             _ => Err(format!("value {raw} is not cpu, default or a device index")),
         },
     }
+}
+
+fn format_device_line(device: Device, name: Option<&str>) -> String {
+    let label = match device {
+        Device::Cpu => "device cpu".to_string(),
+        Device::Vulkan { index } => format!("device {index} {}", name.unwrap_or("unknown")),
+    };
+    format!("corvette-detect-worker: {label}")
 }
 
 fn device_spec(text: &str) -> Option<()> {
@@ -294,7 +310,7 @@ fn exit_from_i32(code: i32) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::claim_socket;
+    use super::{Device, claim_socket, format_device_line};
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
@@ -326,5 +342,13 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600, "socket file mode");
+    }
+
+    #[test]
+    fn the_startup_line_names_the_selected_device() {
+        let cpu = format_device_line(Device::Cpu, None);
+        let gpu = format_device_line(Device::Vulkan { index: 1 }, Some("AMD Radeon RX 560"));
+        assert_eq!(cpu, "corvette-detect-worker: device cpu");
+        assert_eq!(gpu, "corvette-detect-worker: device 1 AMD Radeon RX 560");
     }
 }

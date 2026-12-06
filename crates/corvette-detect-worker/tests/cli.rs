@@ -198,5 +198,10 @@ fn a_missing_model_exits_3_and_creates_no_socket() {
         .expect("stderr reads");
     assert_eq!(status.code().expect("exit code"), 3);
     assert!(!stderr.is_empty());
+    let stderr_text = String::from_utf8_lossy(&stderr);
+    assert!(
+        stderr_text.starts_with("corvette-detect-worker: device cpu\n"),
+        "stderr {stderr_text}"
+    );
     assert!(!socket.exists(), "serving socket must not exist");
 }
