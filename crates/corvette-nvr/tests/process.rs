@@ -214,8 +214,8 @@ fn a_second_stop_signal_during_the_drain_exits_with_code_one() {
 }
 
 #[test]
-fn the_binary_forces_dial_only_so_no_worker_child_starts_without_the_flag() {
-    let dir = temp_dir("no-worker-flag");
+fn the_binary_passes_worker_flags_through_so_the_worker_child_starts() {
+    let dir = temp_dir("worker-passthrough");
     write_detect_config(&dir);
     let marker = dir.join("worker-ran");
     let worker = executable(
@@ -239,14 +239,20 @@ fn the_binary_forces_dial_only_so_no_worker_child_starts_without_the_flag() {
             None,
         )),
     };
-    let status = guard.wait_exit_child(Duration::from_secs(15));
+    wait_file(guard.child.as_mut().expect("the child is held"), &marker);
     assert!(
-        !status.success(),
-        "forced dial-only refuses a worker launch"
+        marker.exists(),
+        "the worker flags reached the detection service and a worker child started"
     );
+    // The stop signal drains the service, which ends the worker it supervises.
+    let pid = guard.child.as_ref().expect("the child is held").id();
+    // SAFETY: the pid belongs to the child process this test spawned and owns.
+    let sent = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(sent, 0, "sending the stop signal");
+    let status = guard.wait_exit_child(Duration::from_secs(30));
     assert!(
-        !marker.exists(),
-        "the forced flag stopped any worker child from starting"
+        status.success(),
+        "the drain after a spawned worker exits zero: {status}"
     );
     let _ = fs::remove_dir_all(&dir);
 }

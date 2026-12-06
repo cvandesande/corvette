@@ -96,8 +96,7 @@ async fn main() -> ExitCode {
             bridge_config,
             bridge_recording: recording,
             review_transitions,
-            // The worker lives in its own container: the NVR binary owns the flag, not the operator.
-            detect_args: corvette_nvr::force_dial_only(args),
+            detect_args: args,
             detect_env_socket: env_socket,
             detect_env_ipc_socket: env_ipc_socket,
             mqtt,

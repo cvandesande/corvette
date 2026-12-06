@@ -133,20 +133,3 @@ async fn the_stop_handle_ends_all_three_and_releases_their_sockets() {
     assert!(!ipc_socket.exists(), "the drain unlinked the ipc socket");
     let _ = fs::remove_dir_all(&dir);
 }
-
-#[test]
-fn forced_detection_args_always_carry_the_flag_once() {
-    let flag = std::ffi::OsString::from("--dial-only");
-    let forced = corvette_nvr::force_dial_only(vec![std::ffi::OsString::from("--config")]);
-    assert_eq!(
-        forced.last(),
-        Some(&flag),
-        "the binary's path appends the flag"
-    );
-    let again = corvette_nvr::force_dial_only(forced);
-    assert_eq!(
-        again.iter().filter(|arg| *arg == &flag).count(),
-        1,
-        "an explicit flag is not doubled"
-    );
-}

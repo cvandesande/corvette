@@ -47,15 +47,6 @@ pub struct Outcome {
     pub exit: ExitCode,
 }
 
-#[must_use]
-pub fn force_dial_only(mut args: Vec<OsString>) -> Vec<OsString> {
-    let flag = OsString::from("--dial-only");
-    if !args.contains(&flag) {
-        args.push(flag);
-    }
-    args
-}
-
 pub async fn wait_flag(mut flag: watch::Receiver<bool>) {
     while !*flag.borrow_and_update() {
         if flag.changed().await.is_err() {
