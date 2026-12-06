@@ -206,7 +206,7 @@ the container memory limit, because memory-backed pages are charged to that limi
 | Platform | Staging volume | Memory limit | Staged window across a restart |
 |---|---|---|---|
 | Kubernetes | `emptyDir` with `medium: Memory` and a `sizeLimit` | `resources.limits.memory` covers the staging size above the working set | an emptyDir survives a container restart inside the pod, and the startup sweep moves finished pieces to disk and deletes the open capture file; a recreated pod starts empty |
-| Compose | long-form `tmpfs` mount with `size` and `mode` (the short `tmpfs:` form takes no size) | `mem_limit` | the tmpfs is removed when the container stops, so a restart loses the staged window: at most settle plus grace — about 165 s at the default 5 s lead-in, about 210 s or more at a 60 s lead-in — per camera |
+| Compose | long-form `tmpfs` mount with `size` and `mode` (the short `tmpfs:` form takes no size) | `mem_limit` | the tmpfs is removed when the container stops, so a restart loses the staged window: at most settle plus grace — about 155 s at the default 5 s lead-in, about 210 s or more at a 60 s lead-in — per camera |
 | podman | `--mount type=tmpfs` with `tmpfs-size` and `tmpfs-mode`, plus `noswap` where the host kernel supports it | `--memory` | as Compose: removed when the container stops, same bounded loss |
 
 Staging must not be pageable to swap: the program checks the mount and logs `gate-swap`
