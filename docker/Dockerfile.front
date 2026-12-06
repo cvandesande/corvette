@@ -1,0 +1,100 @@
+# nginx built from source against a statically linked OpenSSL, on the distroless nonroot runtime with the site tree at /usr/share/nginx/html; the running config comes from the corvette-front-conf ConfigMap, never from this image.
+ARG NGINX_VERSION=1.31.10
+ARG NGINX_SHA256=a9b690957fca84abdae8a9b52d66b1bb459282d7f01fe4b94b498ed8e977bdb3
+ARG OPENSSL_VERSION=4.1.1
+ARG OPENSSL_SHA256=cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+
+# debian:trixie multi-arch index digest as of 2026-11-08
+FROM docker.io/library/debian:trixie@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6 AS build
+
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates=20250419+deb13u1 \
+    curl=8.14.1-2+deb13u7 \
+    gcc=4:14.2.0-1 \
+    make=4.4.1-2 \
+    perl=5.40.1-6+deb13u1 \
+    binutils=2.44-3 \
+    libpcre2-dev=10.46-1~deb13u3 \
+    zlib1g-dev=1:1.3.dfsg+really1.3.1-1+deb13u1 \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG NGINX_VERSION
+ARG NGINX_SHA256
+ARG OPENSSL_VERSION
+ARG OPENSSL_SHA256
+
+RUN curl -fSL --retry 6 --retry-all-errors --retry-delay 5 --retry-max-time 300 \
+        "https://www.openssl.org/source/openssl-${OPENSSL_VERSION}.tar.gz" -o /tmp/openssl.tar.gz \
+    && echo "${OPENSSL_SHA256}  /tmp/openssl.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/openssl.tar.gz -C / \
+    && rm /tmp/openssl.tar.gz
+
+RUN curl -fSL --retry 6 --retry-all-errors --retry-delay 5 --retry-max-time 300 \
+        "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz" -o /tmp/nginx.tar.gz \
+    && echo "${NGINX_SHA256}  /tmp/nginx.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/nginx.tar.gz -C / \
+    && rm /tmp/nginx.tar.gz
+
+RUN mkdir -p /var/cache/nginx/{client,proxy,fastcgi,uwsgi,scgi}_temp /usr/lib/nginx/modules
+
+WORKDIR /nginx-${NGINX_VERSION}
+
+RUN ./configure \
+      --prefix=/etc/nginx \
+      --sbin-path=/usr/sbin/nginx \
+      --modules-path=/usr/lib/nginx/modules \
+      --conf-path=/etc/nginx/nginx.conf \
+      --error-log-path=/dev/stderr \
+      --http-log-path=/dev/stdout \
+      --pid-path=/tmp/nginx.pid \
+      --lock-path=/tmp/nginx.lock \
+      --http-client-body-temp-path=/var/cache/nginx/client_temp \
+      --http-proxy-temp-path=/var/cache/nginx/proxy_temp \
+      --http-fastcgi-temp-path=/var/cache/nginx/fastcgi_temp \
+      --http-uwsgi-temp-path=/var/cache/nginx/uwsgi_temp \
+      --http-scgi-temp-path=/var/cache/nginx/scgi_temp \
+      --with-compat \
+      --with-pcre \
+      --with-pcre-jit \
+      --with-openssl="/openssl-${OPENSSL_VERSION}" \
+      --with-openssl-opt="no-shared no-threads no-tests" \
+      --with-http_ssl_module \
+      --with-http_v2_module \
+      --with-http_v3_module \
+      --with-http_realip_module \
+      --with-http_gzip_static_module \
+      --with-http_stub_status_module \
+      --with-http_auth_request_module \
+      --with-stream \
+      --with-stream_ssl_module \
+      --with-stream_realip_module \
+      --with-stream_ssl_preread_module \
+    && make -j"$(nproc)" \
+    && make install
+
+RUN set -eu; \
+    mkdir -p /runtime-root; \
+    libs="$(readelf -d /usr/sbin/nginx | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')"; \
+    test -n "$libs" || { echo "no NEEDED entries read from /usr/sbin/nginx" >&2; exit 1; }; \
+    for lib in $libs; do \
+        libpath="$(find /usr/lib/x86_64-linux-gnu /usr/lib -name "$lib" -print -quit)"; \
+        test -n "$libpath" || { echo "missing shared lib: $lib (needed by /usr/sbin/nginx)" >&2; exit 1; }; \
+        cp --parents "$libpath" /runtime-root; \
+    done; \
+    cp -r --parents /usr/sbin/nginx /usr/lib/nginx /etc/nginx /var/cache/nginx /runtime-root; \
+    rm /runtime-root/etc/nginx/nginx.conf; \
+    chown -R 65532:65532 /runtime-root/var/cache/nginx
+
+# gcr.io/distroless/base-debian13:nonroot multi-arch index digest as of 2026-11-08
+FROM gcr.io/distroless/base-debian13:nonroot@sha256:9039a88709bcc2bacf5a2faac331d65dd6840f763f225ad9594cc0c67bcd0fba
+
+COPY --from=build /runtime-root/usr /usr
+COPY --from=build /runtime-root/etc /etc
+COPY --from=build /runtime-root/var /var
+COPY target/site-publish/ /usr/share/nginx/html/
+
+EXPOSE 5000 8971
+STOPSIGNAL SIGQUIT
+CMD ["nginx", "-g", "daemon off;"]
