@@ -1,4 +1,4 @@
-# nginx built from source against a statically linked OpenSSL, on the distroless nonroot runtime with the site tree at /usr/share/nginx/html; the running config comes from the corvette-front-conf ConfigMap, never from this image.
+# nginx built from source against a statically linked OpenSSL, on the distroless nonroot runtime; the image holds no site files: the pod mounts the UI bundle at /usr/share/nginx/html as a volume (copied from the NVR image by an init container). The running config comes from the corvette-front-conf ConfigMap, never from this image.
 ARG NGINX_VERSION=1.31.10
 ARG NGINX_SHA256=a9b690957fca84abdae8a9b52d66b1bb459282d7f01fe4b94b498ed8e977bdb3
 ARG OPENSSL_VERSION=4.1.1
@@ -37,7 +37,7 @@ RUN curl -fSL --retry 6 --retry-all-errors --retry-delay 5 --retry-max-time 300 
     && tar -xzf /tmp/nginx.tar.gz -C / \
     && rm /tmp/nginx.tar.gz
 
-RUN mkdir -p /var/cache/nginx/{client,proxy,fastcgi,uwsgi,scgi}_temp /usr/lib/nginx/modules
+RUN mkdir -p /var/cache/nginx/{client,proxy,fastcgi,uwsgi,scgi}_temp /usr/lib/nginx/modules /usr/share/nginx/html
 
 WORKDIR /nginx-${NGINX_VERSION}
 
@@ -83,7 +83,7 @@ RUN set -eu; \
         test -n "$libpath" || { echo "missing shared lib: $lib (needed by /usr/sbin/nginx)" >&2; exit 1; }; \
         cp --parents "$libpath" /runtime-root; \
     done; \
-    cp -r --parents /usr/sbin/nginx /usr/lib/nginx /etc/nginx /var/cache/nginx /runtime-root; \
+    cp -r --parents /usr/sbin/nginx /usr/lib/nginx /etc/nginx /var/cache/nginx /usr/share/nginx/html /runtime-root; \
     rm /runtime-root/etc/nginx/nginx.conf; \
     chown -R 65532:65532 /runtime-root/var/cache/nginx
 
@@ -93,7 +93,6 @@ FROM gcr.io/distroless/base-debian13:nonroot@sha256:9039a88709bcc2bacf5a2faac331
 COPY --from=build /runtime-root/usr /usr
 COPY --from=build /runtime-root/etc /etc
 COPY --from=build /runtime-root/var /var
-COPY target/site-publish/ /usr/share/nginx/html/
 
 EXPOSE 5000 8971
 STOPSIGNAL SIGQUIT

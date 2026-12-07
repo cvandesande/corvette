@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Exercises publish_front_image.sh and check_front_oci_layout.sh with a stub podman and stub
-# site helpers: the push-confirmation refusals, the nginx -V flag stop, the confirmed
+# Exercises publish_front_image.sh and check_front_oci_layout.sh with a stub podman:
+# the push-confirmation refusals, the nginx -V flag stop, the confirmed
 # build-then-push digest record, and layout verdicts on seeded good and broken archives.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -44,10 +44,6 @@ STUB
 chmod +x "$SCRATCH/bin/podman"
 export PATH="$SCRATCH/bin:$PATH"
 
-for helper in build_site.sh check_site_shape.sh; do
-  printf '#!/usr/bin/env bash\nexit 0\n' >"$SCRATCH/repo/scripts/$helper"
-  chmod +x "$SCRATCH/repo/scripts/$helper"
-done
 cp "$SCRIPT_DIR/publish_front_image.sh" "$SCRIPT_DIR/check_front_oci_layout.sh" "$SCRATCH/repo/scripts/"
 touch "$SCRATCH/repo/docker/Dockerfile.front"
 env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git init -q "$SCRATCH/repo"
@@ -56,15 +52,20 @@ env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C "$SCRATCH/repo" \
 SCRATCH_HEAD="$(git -C "$SCRATCH/repo" rev-parse HEAD)"
 
 make_seed() {
-  local tag="$1" cmd="$2" fs="$SCRATCH/fs-$1" d="$SCRATCH/seed-$1" cfg cfgd layd mand
-  mkdir -p "$fs/usr/sbin" "$fs/etc/nginx" "$fs/usr/share/nginx/html" \
+  local tag="$1" cmd="$2" html_mode="${3:-files}" fs="$SCRATCH/fs-$1" d="$SCRATCH/seed-$1" cfg cfgd layd mand
+  mkdir -p "$fs/usr/sbin" "$fs/etc/nginx" \
     "$fs/var/cache/nginx/client_temp" "$fs/var/cache/nginx/proxy_temp" \
     "$fs/var/cache/nginx/fastcgi_temp" "$fs/var/cache/nginx/uwsgi_temp" \
     "$fs/var/cache/nginx/scgi_temp" "$d/blobs/sha256"
+  if [ "$html_mode" != absent ]; then
+    mkdir -p "$fs/usr/share/nginx/html"
+  fi
+  if [ "$html_mode" = files ]; then
+    printf '<html>ok</html>\n' >"$fs/usr/share/nginx/html/index.html"
+  fi
   : >"$fs/usr/sbin/nginx"
   chmod +x "$fs/usr/sbin/nginx"
   printf 'text/html html;\n' >"$fs/etc/nginx/mime.types"
-  printf '<html>ok</html>\n' >"$fs/usr/share/nginx/html/index.html"
   printf '{"imageLayoutVersion":"1.0.0"}' >"$d/oci-layout"
   tar -cf "$SCRATCH/layer-$tag.tar" -C "$fs" .
   layd="sha256:$(sha256sum "$SCRATCH/layer-$tag.tar" | cut -d' ' -f1)"
@@ -81,6 +82,8 @@ make_seed() {
 }
 make_seed good '["nginx","-g","daemon off;"]'
 make_seed bad '["nginx","-t"]'
+make_seed empty-dir '["nginx","-g","daemon off;"]' empty
+make_seed no-site-dir '["nginx","-g","daemon off;"]' absent
 
 CASE_PATH="$SCRATCH/repo/scripts/publish_front_image.sh"
 DIGEST_PATH="$SCRATCH/repo/.agents/issue-10/evidence/corvette-front-digest.txt"
@@ -232,6 +235,30 @@ if [ "$rc" -eq 0 ]; then
   problem="exit 0, want non-zero (the seed config carries the wrong CMD)"
 elif ! grep -qF 'FAIL cmd' "$SCRATCH/${name}.out"; then
   problem="output lacks the cmd failure line: [$(tr '\n' ' ' <"$SCRATCH/${name}.out")]"
+fi
+report "$name" "$problem"
+
+name=layout_check_accepts_the_empty_site_dir
+rc=0
+timeout 30 env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE \
+  "$SCRATCH/repo/scripts/check_front_oci_layout.sh" "$SCRATCH/seed-empty-dir.tar" \
+  >"$SCRATCH/${name}.out" 2>&1 || rc=$?
+problem=""
+if [ "$rc" -ne 0 ]; then
+  problem="exit $rc, want 0 (an empty site mount dir is the shipped shape): [$(tr '\n' ' ' <"$SCRATCH/${name}.out")]"
+fi
+report "$name" "$problem"
+
+name=layout_check_rejects_the_missing_site_dir
+rc=0
+timeout 30 env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE \
+  "$SCRATCH/repo/scripts/check_front_oci_layout.sh" "$SCRATCH/seed-no-site-dir.tar" \
+  >"$SCRATCH/${name}.out" 2>&1 || rc=$?
+problem=""
+if [ "$rc" -eq 0 ]; then
+  problem="exit 0, want non-zero (no site mount dir exists where the volume lands)"
+elif ! grep -qF 'missing directory: /usr/share/nginx/html' "$SCRATCH/${name}.out"; then
+  problem="output lacks the missing-directory failure line: [$(tr '\n' ' ' <"$SCRATCH/${name}.out")]"
 fi
 report "$name" "$problem"
 

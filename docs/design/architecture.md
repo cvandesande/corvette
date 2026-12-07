@@ -61,8 +61,8 @@ every container and one rollback value reverts them together. The `corvette-api-
 `corvette-detect-service` binaries are built from the `corvette-nvr` crate; the
 `corvette-media-bridge` and `corvette-detect-worker` binaries are built from the crates of those
 names. `corvette-detect-tools` ships only
-through its own scratch export stage, `tools`; the UI bundle stays the separate static overlay of
-Repository boundary above.
+through its own scratch export stage, `tools`. The UI bundle ships inside the NVR image at
+`/usr/share/corvette/site`, and nginx serves it from a volume copied from that path.
 
 The pod runs the containers as three concerns:
 
@@ -171,7 +171,7 @@ flowchart LR
 | corvette-nvr | The NVR library and its one process running the API server, the media bridge and the detection service under one ordered drain, one module per merged crate: `api_server` (the public API door on a Unix socket only nginx can reach: Corvette's read routes plus the relayed detection routes, including the admin-only configuration apply), `detect_service` (the detection service: arguments, startup order, status-socket serve loop), `detect` (the camera-facing pipeline: ffmpeg sources, motion, regions, merge, tracking, config apply, worker supervision), `mqtt` (Home Assistant Discovery publishing), `motion` (pure image primitives for the motion detector) and `track` (pure tracking: object filters, box mapping, merge, zones, stationary state) | corvette-nvr (the standalone `corvette-api-server` and `corvette-detect-service` binaries are also built from this crate) | serving, media and detection (one process) | shipped |
 | corvette-rtsp-client | RTSP client for physical cameras: digest auth, keep-alives, RTP depacketize to Annex-B access units | — | media (inside corvette-media-bridge) | shipped |
 | corvette-s3 | SigV4 request signing and request/response codecs for putting objects to an s3-compatible store | — | none yet | built, not shipped |
-| corvette-ui | The browser UI: dashboard, camera and expanded views, activity, monitor wall | wasm bundle | browser, served through nginx | shipped, separate site image |
+| corvette-ui | The browser UI: dashboard, camera and expanded views, activity, monitor wall | wasm bundle | browser, served through nginx | shipped inside the NVR image |
 | corvette-ui-server | Development server: starts nginx with the routes the UI needs while developing | corvette-ui-server | developer machine | dev only |
 | corvette-yolo | Model support: input normalisation and OpenCV-compatible non-maximum suppression | — | detection (inside worker and corvette-nvr) | shipped |
 | ncnn-sys | Raw FFI over ncnn's C API plus the GPU enumeration it is missing | — | detection (inside corvette-ncnn) | shipped |

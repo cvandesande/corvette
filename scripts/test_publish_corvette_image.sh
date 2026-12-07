@@ -9,7 +9,8 @@ unset CORVETTE_PUSH_CONFIRM
 unset CORVETTE_IMAGE_TAG_SUFFIX
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf "$SCRATCH"' EXIT
-mkdir -p "$SCRATCH/bin" "$SCRATCH/repo/scripts" "$SCRATCH/repo/docker" "$SCRATCH/stubmembers"
+mkdir -p "$SCRATCH/bin" "$SCRATCH/repo/scripts" "$SCRATCH/repo/docker" "$SCRATCH/stubmembers" \
+  "$SCRATCH/repo/target/site-publish" "$SCRATCH/repo-missing/scripts"
 # Stub bodies write every dollar sign as \044: a literal $ inside single quotes would fail shellcheck.
 printf '#!/usr/bin/env bash\nlog=%s/podman.log\necho "\044*" >>"\044log"\ncase "\044{1:-}" in\nbuild)\n  exit "\044{STUB_BUILD_RC:-99}"\n  ;;\nsave)\n  if [ "\044{STUB_SAVE_OK:-0}" != 1 ]; then exit 99; fi\n  out=\n  prev=\n  for a in "\044@"; do\n    if [ "\044prev" = --output ]; then out="\044a"; fi\n    prev="\044a"\n  done\n  if [ -z "\044out" ]; then exit 97; fi\n  if [ -n "\044{STUB_SAVE_SEED:-}" ]; then cp "\044STUB_SAVE_SEED" "\044out"; else : >"\044out"; fi\n  ;;\npush)\n  if [ -z "\044{STUB_PUSH_DIGEST:-}" ]; then exit 99; fi\n  df=\n  prev=\n  for a in "\044@"; do\n    if [ "\044prev" = --digestfile ]; then df="\044a"; fi\n    prev="\044a"\n  done\n  if [ -z "\044df" ]; then exit 97; fi\n  printf "%%s\\n" "\044STUB_PUSH_DIGEST" >"\044df"\n  ;;\n*)\n  exit 99\n  ;;\nesac\n' "$SCRATCH" >"$SCRATCH/bin/podman"
 chmod +x "$SCRATCH/bin/podman"
@@ -24,7 +25,10 @@ DIGEST_C="sha256:ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 : >"$SCRATCH/stubmembers/index.json"
 tar -cf "$SCRATCH/stub.oci" -C "$SCRATCH/stubmembers" index.json
 cp "$SCRIPT" "$SCRATCH/repo/scripts/publish_corvette_image.sh"
+cp "$SCRIPT" "$SCRATCH/repo-missing/scripts/publish_corvette_image.sh"
 touch "$SCRATCH/repo/docker/Dockerfile.corvette"
+printf '#!/usr/bin/env bash\nexit "\044{SITE_SHAPE_STUB_RC:-0}"\n' >"$SCRATCH/repo/scripts/check_site_shape.sh"
+chmod +x "$SCRATCH/repo/scripts/check_site_shape.sh"
 install_stub_check() {
   printf 'exit "\044{LAYOUT_STUB_RC:-0}"\n' >"$SCRATCH/repo/scripts/check_corvette_oci_layout.sh"
   chmod +x "$SCRATCH/repo/scripts/check_corvette_oci_layout.sh"
@@ -79,17 +83,17 @@ refused() {
   report "$name" "$problem"
 }
 name=unknown_argument_is_refused
-run_case "$name" "$SCRIPT" --bogus
+run_case "$name" "$SCRATCH_SCRIPT" --bogus
 refused "$name" 'unknown argument: --bogus'
 name=push_without_confirmation_is_refused
-run_case "$name" "$SCRIPT" --push
+run_case "$name" "$SCRATCH_SCRIPT" --push
 refused "$name" 'refusing to push' "CORVETTE_PUSH_CONFIRM=$TAG"
 name=push_with_yesterdays_confirmation_is_refused
-run_case "$name" env "CORVETTE_PUSH_CONFIRM=$REPOSITORY:$YESTERDAY" "$SCRIPT" --push
+run_case "$name" env "CORVETTE_PUSH_CONFIRM=$REPOSITORY:$YESTERDAY" "$SCRATCH_SCRIPT" --push
 refused "$name" 'refusing to push'
 name=push_with_todays_confirmation_reaches_the_build
 before="$(git -C "$ROOT" status --short -uall .agents/issue-1/evidence)"
-run_case "$name" env "CORVETTE_PUSH_CONFIRM=$TAG" "$SCRIPT" --push
+run_case "$name" env "CORVETTE_PUSH_CONFIRM=$TAG" "$SCRATCH_SCRIPT" --push
 after="$(git -C "$ROOT" status --short -uall .agents/issue-1/evidence)"
 problem=""
 log="$SCRATCH/podman.log"
@@ -254,6 +258,28 @@ elif ! grep -qF 'CORVETTE_IMAGE_TAG_SUFFIX' "$SCRATCH/$name.err"; then
   problem="stderr lacked the suffix name: $(tr '\n' ' ' <"$SCRATCH/$name.err")"
 elif [ -s "$SCRATCH/podman.log" ]; then
   problem="podman.log was not empty: $(cat "$SCRATCH/podman.log")"
+fi
+report "$name" "$problem"
+name=missing_site_tree_is_refused_before_any_build
+run_case "$name" "$SCRATCH/repo-missing/scripts/publish_corvette_image.sh"
+refused "$name" 'no site bundle at target/site-publish'
+name=staged_site_tree_is_accepted
+run_case "$name" env -u CORVETTE_PUSH_CONFIRM STUB_BUILD_RC=0 STUB_SAVE_OK=1 \
+  SITE_SHAPE_STUB_RC=0 "$SCRATCH_SCRIPT"
+problem=""
+if [ "$rc" -ne 0 ]; then
+  problem="exit $rc, want 0 (the stub shape gate accepts the staged tree); stderr: $(tr '\n' ' ' <"$SCRATCH/$name.err")"
+elif ! grep -qF 'built local OCI archive at' "$SCRATCH/$name.out"; then
+  problem="stdout lacks the success message: [$(tr '\n' ' ' <"$SCRATCH/$name.out")]"
+fi
+report "$name" "$problem"
+name=shape_check_failure_stops_before_the_build
+run_case "$name" env -u CORVETTE_PUSH_CONFIRM SITE_SHAPE_STUB_RC=1 "$SCRATCH_SCRIPT"
+problem=""
+if [ "$rc" -eq 0 ]; then
+  problem="exit 0, want non-zero (the stub shape gate refuses)"
+elif grep -q '^build ' "$SCRATCH/podman.log" 2>/dev/null; then
+  problem="podman build ran after the shape failure: [$(tr '\n' ' ' <"$SCRATCH/podman.log")]"
 fi
 report "$name" "$problem"
 if [ "$failed" -ne 0 ]; then

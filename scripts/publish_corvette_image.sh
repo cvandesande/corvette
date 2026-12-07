@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Builds the merged Corvette image with podman, saves it as a local OCI archive and checks its layout.
-# With --push it then publishes, only when CORVETTE_PUSH_CONFIRM equals this run's exact dated tag;
-# the push comes after the layout check passes.
+# With --push it publishes only on the exact-tag confirmation, after the layout check passes.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -27,6 +26,15 @@ case "${1:-}" in
 esac
 
 cd "$REPO"
+
+if [[ ! -d target/site-publish ]]; then
+  echo "publish_corvette_image: no site bundle at target/site-publish -- stage it first with scripts/build_site.sh" >&2
+  exit 1
+fi
+if ! ./scripts/check_site_shape.sh target/site-publish; then
+  echo "publish_corvette_image: target/site-publish failed scripts/check_site_shape.sh" >&2
+  exit 1
+fi
 
 if [[ "$push_requested" -eq 0 ]]; then
   podman build --file "$DOCKERFILE" --tag "$TAG" "$REPO"

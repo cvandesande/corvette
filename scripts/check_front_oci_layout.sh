@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Checks a front OCI archive before a human pushes it: the nginx binary and the mime.types
-# its prefix expects, the site tree at the ConfigMap's root, the temp dirs, the foreground
-# CMD and nonroot user the pod runs, and that no nginx.conf is baked in.
+# Checks a front OCI archive before a human pushes it: the nginx binary and the mime.types its prefix
+# expects, the empty site mount directory at the ConfigMap's root, the temp dirs, the foreground CMD as 65532, no baked nginx.conf.
 set -euo pipefail
 
 OCI_TAR="${1:?usage: check_front_oci_layout.sh <path-to-oci-tar>}"
@@ -69,8 +68,8 @@ fi
 if [[ ! -s "$merged/etc/nginx/mime.types" ]]; then
   fail_line tree "missing or empty: /etc/nginx/mime.types"
 fi
-if [[ ! -s "$merged/usr/share/nginx/html/index.html" ]]; then
-  fail_line tree "missing or empty: /usr/share/nginx/html/index.html"
+if [[ ! -d "$merged/usr/share/nginx/html" ]]; then
+  fail_line tree "missing directory: /usr/share/nginx/html"
 fi
 for temp_dir in client proxy fastcgi uwsgi scgi; do
   if [[ ! -d "$merged/var/cache/nginx/${temp_dir}_temp" ]]; then
@@ -85,4 +84,4 @@ if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi
 
-echo "check_front_oci_layout: ok ($OCI_TAR: nginx binary, mime.types, site tree, temp dirs present; foreground CMD as 65532; no baked config)"
+echo "check_front_oci_layout: ok ($OCI_TAR: nginx binary, mime.types, site mount directory, temp dirs present; foreground CMD as 65532; no baked config)"

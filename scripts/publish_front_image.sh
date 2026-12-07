@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Builds the front image with podman, refuses it unless the built nginx reports
-# --with-http_auth_request_module, saves it as a local OCI archive and checks its layout.
-# With --push it publishes only when CORVETTE_PUSH_CONFIRM equals this run's exact dated tag.
+# Builds the generic front image with podman; the build is refused unless its nginx reports --with-http_auth_request_module.
+# Saves a local OCI archive and checks its layout; --push publishes only when CORVETTE_PUSH_CONFIRM equals this run's exact dated tag.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,8 +21,6 @@ case "${1:-}" in
 esac
 
 cd "$REPO"
-./scripts/build_site.sh
-./scripts/check_site_shape.sh target/site-publish
 
 if [[ "$push_requested" -eq 0 ]]; then
   podman build --file "$DOCKERFILE" --tag "$TAG" "$REPO"
