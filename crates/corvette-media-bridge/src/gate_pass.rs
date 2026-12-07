@@ -561,7 +561,7 @@ fn writer_loop(
     index
 }
 
-/// One pressure pass with gating: the floor is the events cameras' captured-bytes reserve plus the ended-rows floor of the cameras still recording everything.
+/// One pressure pass with gating: the floor reserves captured event bytes, the recording cameras' ended-rows hour and the picture bytes of the last picture hour.
 ///
 /// # Errors
 /// [`crate::expiry::ExpiryError::ReadRows`] when the rows cannot be read.
@@ -586,9 +586,13 @@ pub fn run_pressure_pass_gated(
         now_ms,
         wiring.recording_cameras.saturating_sub(events.len()),
     );
+    let picture_floor = index
+        .scrub_store()
+        .map_or(0, |store| store.last_hour_bytes(now_ms));
     let floor = gate
         .events_floor_bytes(now_ms)
-        .saturating_add(ungated_floor);
+        .saturating_add(ungated_floor)
+        .saturating_add(picture_floor);
     pressure::run_pass_with_floor(
         &wiring.root,
         index,

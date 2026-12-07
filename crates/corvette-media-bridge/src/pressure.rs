@@ -2,6 +2,7 @@
 
 use crate::expiry::{self, ExpiryError, PassReport, StageWords, StepOutcome, delete_piece_staged};
 use crate::index::{Index, PieceRow};
+use crate::scrub_pictures::{PictureHour, ScrubStore};
 use crate::supervise::log_event;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
@@ -43,18 +44,30 @@ pub struct PressurePlan {
     pub floor_bytes: u64,
     pub hard_floor_bytes: u64,
     pub deletions: Vec<PressureDeletion>,
+    pub picture_hours: Vec<PictureHour>,
     pub alerts: Vec<CameraAlert>,
 }
 
-fn oldest_first(rows: &mut [&PieceRow]) {
-    rows.sort_by(|a, b| {
-        (a.end_ms, a.start_ms, a.camera.as_str(), a.seq).cmp(&(
-            b.end_ms,
-            b.start_ms,
-            b.camera.as_str(),
-            b.seq,
-        ))
-    });
+enum PlannedItem<'a> {
+    Piece(&'a PieceRow),
+    Picture(&'a PictureHour),
+}
+
+/// The order inside a stage: oldest end first across pieces and picture hours; on equal ends the piece's committed key decides and a piece precedes a picture.
+fn oldest_plan_first(a: &PlannedItem<'_>, b: &PlannedItem<'_>) -> std::cmp::Ordering {
+    const fn key<'a>(item: &'a PlannedItem<'a>) -> (i64, i64, &'a str, u8, u64) {
+        match item {
+            PlannedItem::Piece(row) => (row.end_ms, row.start_ms, row.camera.as_str(), 0, row.seq),
+            PlannedItem::Picture(hour) => (
+                hour.hour_end_ms,
+                hour.hour_start_ms,
+                hour.camera.as_str(),
+                1,
+                0,
+            ),
+        }
+    }
+    key(a).cmp(&key(b))
 }
 
 fn fallback_floor(recording_cameras: usize) -> u64 {
@@ -123,74 +136,209 @@ pub fn plan_pressure<S: BuildHasher, T: BuildHasher>(
     free_bytes: u64,
 ) -> PressurePlan {
     let floor_bytes = floor_bytes(rows, now_ms, recording_cameras);
-    plan_with_floor(rows, now_ms, retention_days, held, free_bytes, floor_bytes)
+    plan_impl(&PlanParts {
+        rows,
+        pictures: &[],
+        scrub_retention_days: &HashMap::new(),
+        now_ms,
+        retention_days,
+        held,
+        free_bytes,
+        floor_bytes,
+    })
 }
 
-fn plan_with_floor<S: BuildHasher, T: BuildHasher>(
+/// Plans the pieces and the hours tallied in `store`, one pressure pass taken at `now_ms`.
+///
+/// Picture hours join the pieces' two stages: an hour that ended before its camera's `scrub.retention_days` cutoff joins the expired stage, any other hour joins the within-retention stage but never one inside its camera's newest picture hour, and inside each stage pieces and hours go oldest first by end time, each freeing its own bytes toward the same estimate. The floor is the pieces' last-hour floor plus the picture bytes of hours ending within the last hour.
+#[must_use]
+pub fn plan_pressure_with_pictures<S: BuildHasher, T: BuildHasher>(
     rows: &[PieceRow],
+    store: &ScrubStore,
     now_ms: i64,
     retention_days: &HashMap<String, u32, S>,
     held: &HashSet<(String, u64), T>,
+    recording_cameras: usize,
+    free_bytes: u64,
+) -> PressurePlan {
+    let pictures = store.hours_snapshot();
+    let floor_bytes =
+        floor_bytes(rows, now_ms, recording_cameras).saturating_add(store.last_hour_bytes(now_ms));
+    plan_impl(&PlanParts {
+        rows,
+        pictures: &pictures,
+        scrub_retention_days: store.retention_days(),
+        now_ms,
+        retention_days,
+        held,
+        free_bytes,
+        floor_bytes,
+    })
+}
+
+struct PlanParts<'a, S: BuildHasher, T: BuildHasher, R: BuildHasher> {
+    rows: &'a [PieceRow],
+    pictures: &'a [PictureHour],
+    scrub_retention_days: &'a HashMap<String, u32, R>,
+    now_ms: i64,
+    retention_days: &'a HashMap<String, u32, S>,
+    held: &'a HashSet<(String, u64), T>,
     free_bytes: u64,
     floor_bytes: u64,
-) -> PressurePlan {
-    let hard_floor_bytes = floor_bytes / 4;
+}
+
+fn newest_ends<'a, I>(
+    items: I,
+    mut key: impl FnMut(&I::Item) -> (&'a str, i64),
+) -> BTreeMap<&'a str, i64>
+where
+    I: Iterator,
+    I::Item: 'a,
+{
+    let mut map = BTreeMap::new();
+    for item in items {
+        let (camera, end) = key(&item);
+        let newest = map.entry(camera).or_insert(i64::MIN);
+        *newest = (*newest).max(end);
+    }
+    map
+}
+
+fn expired_queue<'a, S: BuildHasher, T: BuildHasher, R: BuildHasher>(
+    parts: &PlanParts<'a, S, T, R>,
+) -> Vec<PlannedItem<'a>> {
     let expired = |row: &PieceRow| {
-        expiry::cutoff_ms(now_ms, retention_days.get(&row.camera).copied())
+        expiry::cutoff_ms(parts.now_ms, parts.retention_days.get(&row.camera).copied())
             .is_some_and(|cutoff| row.end_ms < cutoff)
     };
-    let is_held = |row: &PieceRow| held.contains(&(row.camera.clone(), row.seq));
-    let mut estimate = free_bytes;
-    let mut deletions: Vec<PressureDeletion> = Vec::new();
-    if estimate < floor_bytes {
-        let mut oldest: Vec<&PieceRow> = rows
-            .iter()
-            .filter(|row| expired(row) && !is_held(row))
-            .collect();
-        oldest_first(&mut oldest);
-        for row in oldest {
-            if estimate >= floor_bytes {
-                break;
-            }
-            estimate = estimate.saturating_add(row.size_bytes);
-            deletions.push(PressureDeletion {
-                row: (*row).clone(),
-                reason: PressureReason::Expired,
-            });
+    let picture_expired = |hour: &PictureHour| {
+        expiry::cutoff_ms(
+            parts.now_ms,
+            parts.scrub_retention_days.get(&hour.camera).copied(),
+        )
+        .is_some_and(|cutoff| hour.hour_end_ms < cutoff)
+    };
+    parts
+        .rows
+        .iter()
+        .filter(|row| expired(row) && !parts.held.contains(&(row.camera.clone(), row.seq)))
+        .map(PlannedItem::Piece)
+        .chain(
+            parts
+                .pictures
+                .iter()
+                .filter(|hour| picture_expired(hour))
+                .map(PlannedItem::Picture),
+        )
+        .collect()
+}
+
+fn within_retention_queue<'a, S: BuildHasher, T: BuildHasher, R: BuildHasher>(
+    parts: &PlanParts<'a, S, T, R>,
+) -> Vec<PlannedItem<'a>> {
+    let expired = |row: &PieceRow| {
+        expiry::cutoff_ms(parts.now_ms, parts.retention_days.get(&row.camera).copied())
+            .is_some_and(|cutoff| row.end_ms < cutoff)
+    };
+    let picture_expired = |hour: &PictureHour| {
+        expiry::cutoff_ms(
+            parts.now_ms,
+            parts.scrub_retention_days.get(&hour.camera).copied(),
+        )
+        .is_some_and(|cutoff| hour.hour_end_ms < cutoff)
+    };
+    let newest_end = newest_ends(parts.rows.iter(), |row| (row.camera.as_str(), row.end_ms));
+    let newest_picture_end = newest_ends(parts.pictures.iter(), |hour| {
+        (hour.camera.as_str(), hour.hour_end_ms)
+    });
+    parts
+        .rows
+        .iter()
+        .filter(|row| !expired(row) || parts.held.contains(&(row.camera.clone(), row.seq)))
+        .filter(|row| {
+            newest_end
+                .get(row.camera.as_str())
+                .is_some_and(|newest| row.end_ms <= newest.saturating_sub(HOUR_MS))
+        })
+        .map(PlannedItem::Piece)
+        .chain(
+            parts
+                .pictures
+                .iter()
+                .filter(|hour| !picture_expired(hour))
+                .filter(|hour| {
+                    newest_picture_end
+                        .get(hour.camera.as_str())
+                        .is_some_and(|newest| hour.hour_end_ms <= newest.saturating_sub(HOUR_MS))
+                })
+                .map(PlannedItem::Picture),
+        )
+        .collect()
+}
+
+fn take_until(
+    queue: Vec<PlannedItem<'_>>,
+    estimate: &mut u64,
+    goal: u64,
+    deletions: &mut Vec<PressureDeletion>,
+    picture_hours: &mut Vec<PictureHour>,
+    reason: PressureReason,
+) {
+    let mut queue = queue;
+    queue.sort_by(oldest_plan_first);
+    for item in queue {
+        if *estimate >= goal {
+            break;
         }
+        match item {
+            PlannedItem::Piece(row) => {
+                *estimate = estimate.saturating_add(row.size_bytes);
+                deletions.push(PressureDeletion {
+                    row: (*row).clone(),
+                    reason,
+                });
+            }
+            PlannedItem::Picture(hour) => {
+                *estimate = estimate.saturating_add(hour.bytes);
+                picture_hours.push((*hour).clone());
+            }
+        }
+    }
+}
+
+fn plan_impl<S: BuildHasher, T: BuildHasher, R: BuildHasher>(
+    parts: &PlanParts<'_, S, T, R>,
+) -> PressurePlan {
+    let hard_floor_bytes = parts.floor_bytes / 4;
+    let mut estimate = parts.free_bytes;
+    let mut deletions: Vec<PressureDeletion> = Vec::new();
+    let mut picture_hours: Vec<PictureHour> = Vec::new();
+    if estimate < parts.floor_bytes {
+        take_until(
+            expired_queue(parts),
+            &mut estimate,
+            parts.floor_bytes,
+            &mut deletions,
+            &mut picture_hours,
+            PressureReason::Expired,
+        );
     }
     if estimate < hard_floor_bytes {
-        let mut newest_end: BTreeMap<&str, i64> = BTreeMap::new();
-        for row in rows {
-            let newest = newest_end.entry(row.camera.as_str()).or_insert(i64::MIN);
-            *newest = (*newest).max(row.end_ms);
-        }
-        let mut oldest: Vec<&PieceRow> = rows
-            .iter()
-            .filter(|row| !expired(row) || is_held(row))
-            .filter(|row| {
-                newest_end
-                    .get(row.camera.as_str())
-                    .is_some_and(|newest| row.end_ms <= newest.saturating_sub(HOUR_MS))
-            })
-            .collect();
-        oldest_first(&mut oldest);
-        for row in oldest {
-            if estimate >= hard_floor_bytes {
-                break;
-            }
-            estimate = estimate.saturating_add(row.size_bytes);
-            deletions.push(PressureDeletion {
-                row: (*row).clone(),
-                reason: PressureReason::WithinRetention,
-            });
-        }
+        take_until(
+            within_retention_queue(parts),
+            &mut estimate,
+            hard_floor_bytes,
+            &mut deletions,
+            &mut picture_hours,
+            PressureReason::WithinRetention,
+        );
     }
-    let alerts = build_alerts(rows, &deletions, now_ms, retention_days);
+    let alerts = build_alerts(parts.rows, &deletions, parts.now_ms, parts.retention_days);
     PressurePlan {
-        floor_bytes,
+        floor_bytes: parts.floor_bytes,
         hard_floor_bytes,
         deletions,
+        picture_hours,
         alerts,
     }
 }
@@ -204,7 +352,7 @@ pub struct PressureBudget {
 
 /// Runs one pressure pass at `now_ms` over `index`'s rows rooted at `root`, deciding with [`plan_pressure`].
 ///
-/// Dry run logs `pressure-would-delete` and touches nothing; enforce deletes through `crate::expiry::delete_piece_staged` with deletion-log reason `pressure` and logs one `pressure-alert` per camera that actually lost within-retention pieces. The delete-everything guard does not apply here; the newest-hour rule bounds the pass.
+/// Dry run logs `pressure-would-delete` for pieces and picture hours and touches nothing; enforce deletes pieces through `crate::expiry::delete_piece_staged` with deletion-log reason `pressure`, hands planned picture hours to the [`crate::scrub_pictures::ScrubStore`] attached to `index` for the picture thread to remove, and logs one `pressure-alert` per camera that actually lost within-retention pieces. The delete-everything guard does not apply here; the newest-hour rules bound the pass.
 ///
 /// # Errors
 /// [`ExpiryError::ReadRows`] when the rows cannot be read; per-piece failures are counted in the report.
@@ -237,6 +385,29 @@ pub(crate) struct PassControls {
     pub floor: Option<u64>,
 }
 
+fn log_would_delete(plan: &PressurePlan) {
+    for deletion in &plan.deletions {
+        log_event(
+            &deletion.row.camera,
+            WOULD_DELETE_EVENT,
+            format!(
+                "seq={} size_bytes={}",
+                deletion.row.seq, deletion.row.size_bytes
+            ),
+        );
+    }
+    for hour in &plan.picture_hours {
+        log_event(
+            &hour.camera,
+            WOULD_DELETE_EVENT,
+            format!(
+                "hour_start_ms={} size_bytes={}",
+                hour.hour_start_ms, hour.bytes
+            ),
+        );
+    }
+}
+
 pub(crate) fn run_pass_with_floor<S: BuildHasher, T: BuildHasher>(
     root: &Path,
     index: &mut Index,
@@ -253,44 +424,46 @@ pub(crate) fn run_pass_with_floor<S: BuildHasher, T: BuildHasher>(
     let held = expiry::held_from_floors(index, &floors)
         .map_err(|source| ExpiryError::ReadRows { source })?;
     let enforce = controls.enforce;
-    let plan = controls.floor.map_or_else(
-        || {
-            plan_pressure(
-                &rows,
+    let plan = match (controls.floor, index.scrub_store()) {
+        (None, None) => plan_pressure(
+            &rows,
+            now_ms,
+            retention_days,
+            &held,
+            budget.recording_cameras,
+            budget.free_bytes,
+        ),
+        (None, Some(store)) => plan_pressure_with_pictures(
+            &rows,
+            store,
+            now_ms,
+            retention_days,
+            &held,
+            budget.recording_cameras,
+            budget.free_bytes,
+        ),
+        (Some(floor_bytes), store) => {
+            let pictures = store.map_or_else(Vec::new, ScrubStore::hours_snapshot);
+            let no_scrub_retention = HashMap::new();
+            plan_impl(&PlanParts {
+                rows: &rows,
+                pictures: &pictures,
+                scrub_retention_days: store.map_or(&no_scrub_retention, ScrubStore::retention_days),
                 now_ms,
                 retention_days,
-                &held,
-                budget.recording_cameras,
-                budget.free_bytes,
-            )
-        },
-        |floor_bytes| {
-            plan_with_floor(
-                &rows,
-                now_ms,
-                retention_days,
-                &held,
-                budget.free_bytes,
+                held: &held,
+                free_bytes: budget.free_bytes,
                 floor_bytes,
-            )
-        },
-    );
+            })
+        }
+    };
     let mut report = PassReport {
         enforce,
         would_delete: plan.deletions.len(),
         ..PassReport::default()
     };
     if !enforce {
-        for deletion in &plan.deletions {
-            log_event(
-                &deletion.row.camera,
-                WOULD_DELETE_EVENT,
-                format!(
-                    "seq={} size_bytes={}",
-                    deletion.row.seq, deletion.row.size_bytes
-                ),
-            );
-        }
+        log_would_delete(&plan);
         return Ok(report);
     }
     let mut within_deleted: HashMap<&str, usize> = HashMap::new();
@@ -311,6 +484,9 @@ pub(crate) fn run_pass_with_floor<S: BuildHasher, T: BuildHasher>(
                 .entry(deletion.row.camera.as_str())
                 .or_default() += 1;
         }
+    }
+    if let Some(store) = index.scrub_store() {
+        store.hand_off(plan.picture_hours.iter().cloned());
     }
     for alert in &plan.alerts {
         let Some(deleted) = within_deleted.get(alert.camera.as_str()) else {

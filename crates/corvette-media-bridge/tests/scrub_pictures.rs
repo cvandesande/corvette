@@ -8,14 +8,17 @@ use corvette_api::scrub;
 use corvette_media_bridge::fmp4::{Fragmenter, InitSegmentTracker};
 use corvette_media_bridge::index::{Index, IndexWrite, PieceRow};
 use corvette_media_bridge::piece_walk::{self, PieceSamples};
+use corvette_media_bridge::pressure::{self, PressureBudget};
 use corvette_media_bridge::record_config::Decode;
 use corvette_media_bridge::recorder::{PieceRecorder, RecorderSettings};
 use corvette_media_bridge::recovery;
 use corvette_media_bridge::scrub_pictures::{
-    self, CameraPictures, QUEUE_CAPACITY, RunState, ScrubJob, ScrubLedger, ScrubSettings,
+    self, CameraPictures, PictureHour, QUEUE_CAPACITY, RunState, ScrubJob, ScrubLedger,
+    ScrubSettings, ScrubStore,
 };
 use corvette_media_bridge::utc::utc_parts;
 use corvette_rtsp_client::depacketize::{Codec, Frame};
+use std::collections::HashSet;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -1333,6 +1336,7 @@ fn an_hour_ended_past_retention_goes_whole_and_the_hour_ending_at_the_cutoff_sta
     let report = scrub_pictures::run_expiry_pass(
         &rig.root,
         &retention_map(&[("front", 7)]),
+        &ScrubStore::default(),
         true,
         CLOCK_BASE,
     );
@@ -1356,6 +1360,7 @@ fn zero_retention_keeps_picture_hours_forever() {
     let report = scrub_pictures::run_expiry_pass(
         &rig.root,
         &retention_map(&[("front", 0)]),
+        &ScrubStore::default(),
         true,
         CLOCK_BASE,
     );
@@ -1370,6 +1375,7 @@ fn enforcement_off_removes_no_picture_hour() {
     let report = scrub_pictures::run_expiry_pass(
         &rig.root,
         &retention_map(&[("front", 7)]),
+        &ScrubStore::default(),
         false,
         CLOCK_BASE,
     );
@@ -1390,6 +1396,7 @@ fn a_pass_that_would_empty_a_camera_is_refused_and_exactly_nine_of_ten_runs() {
     let refused = scrub_pictures::run_expiry_pass(
         &full.root,
         &retention_map(&[("front", 7)]),
+        &ScrubStore::default(),
         true,
         CLOCK_BASE,
     );
@@ -1406,6 +1413,7 @@ fn a_pass_that_would_empty_a_camera_is_refused_and_exactly_nine_of_ten_runs() {
     let allowed = scrub_pictures::run_expiry_pass(
         &partial.root,
         &retention_map(&[("front", 7)]),
+        &ScrubStore::default(),
         true,
         CLOCK_BASE,
     );
@@ -1569,6 +1577,7 @@ fn a_symlinked_date_directory_expires_nothing_behind_the_link() {
     let report = scrub_pictures::run_expiry_pass(
         &rig.root,
         &retention_map(&[("front", 8)]),
+        &ScrubStore::default(),
         true,
         CLOCK_BASE,
     );
@@ -1616,6 +1625,7 @@ fn a_symlinked_hour_directory_stays_and_its_target_survives() {
     let report = scrub_pictures::run_expiry_pass(
         &rig.root,
         &retention_map(&[("front", 2)]),
+        &ScrubStore::default(),
         true,
         CLOCK_BASE,
     );
@@ -1630,4 +1640,509 @@ fn a_symlinked_hour_directory_stays_and_its_target_survives() {
     );
     assert!(sentinel.exists(), "nothing behind the link was deleted");
     let _ = fs::remove_dir_all(&outside);
+}
+
+/// A picture hour with planted files of the given sizes; the directory the `{hour_start_ms}` name falls in.
+fn hour_planted(rig: &Rig, camera: &str, hour_start_ms: i64, sizes: &[usize]) -> PathBuf {
+    let dir = write_picture_hour(rig, camera, hour_start_ms);
+    for (index, size) in sizes.iter().enumerate() {
+        fs::write(dir.join(format!("{index}.scrub")), vec![b'x'; *size])
+            .expect("a picture file was planted");
+    }
+    dir
+}
+
+fn picture_hour(camera: &str, hour_end_ms: i64, bytes: u64) -> PictureHour {
+    PictureHour {
+        camera: camera.to_owned(),
+        hour_start_ms: hour_end_ms - AN_HOUR,
+        hour_end_ms,
+        bytes,
+    }
+}
+
+fn day_map(cameras: &[(&str, u32)]) -> std::collections::HashMap<String, u32> {
+    cameras
+        .iter()
+        .map(|(name, days)| ((*name).to_owned(), *days))
+        .collect()
+}
+
+fn picture_store(
+    pictures: &[PictureHour],
+    retention: &std::collections::HashMap<String, u32>,
+) -> ScrubStore {
+    let store = ScrubStore::new(retention.clone());
+    store.replace(
+        pictures
+            .iter()
+            .map(|hour| (hour.camera.clone(), hour.hour_end_ms, hour.bytes))
+            .collect(),
+    );
+    store
+}
+
+fn piece_row(camera: &str, seq: u64, start_ms: i64, size_bytes: u64) -> PieceRow {
+    let mut row = stored_row(camera, seq, start_ms);
+    row.size_bytes = size_bytes;
+    row
+}
+
+fn open_pressure_index(rig: &Rig, store: &ScrubStore) -> Index {
+    let mut index = Index::open(&rig.root.join("index.sqlite"), &[]).expect("the index opens");
+    index.attach_scrub_store(store.clone());
+    index
+}
+
+#[test]
+fn the_start_walk_tallies_picture_bytes_per_camera_and_hour() {
+    let rig = Rig::new("tally-walk");
+    let hour_a = CLOCK_BASE - 2 * AN_HOUR;
+    let hour_b = CLOCK_BASE - AN_HOUR;
+    hour_planted(&rig, "front", hour_a, &[1000, 2000]);
+    hour_planted(&rig, "front", hour_b, &[500]);
+    hour_planted(&rig, "ghost", CLOCK_BASE - 3 * AN_HOUR, &[777]);
+    let outside = rig.root.join("outside-tree");
+    let linked_date = outside.join("2026-11-15");
+    fs::create_dir_all(linked_date.join("00")).expect("the linked hour dir was created");
+    fs::write(linked_date.join("00/sentinel.scrub"), b"behind").expect("the sentinel was written");
+    fs::create_dir_all(rig.root.join("scrub/front")).expect("the camera dir exists");
+    std::os::unix::fs::symlink(&linked_date, rig.root.join("scrub/front/2000-01-01"))
+        .expect("the date link was planted");
+    let bogus = write_picture_hour(&rig, "front", CLOCK_BASE - 30 * A_DAY);
+    fs::write(bogus.join("stray.scrub"), vec![b'x'; 60]).expect("the stray file was planted");
+    fs::rename(
+        bogus.parent().expect("the hour dir names a date"),
+        rig.root.join("scrub/front/not-a-date"),
+    )
+    .expect("the date dir was renamed to garbage");
+    let mut walked = scrub_pictures::tally_picture_bytes(&rig.root, &rig.settings.cameras);
+    walked.sort();
+    assert_eq!(
+        walked,
+        vec![
+            ("front".to_owned(), hour_a + AN_HOUR, 3000),
+            ("front".to_owned(), hour_b + AN_HOUR, 500),
+        ],
+        "only real hours of tallied cameras count, whole bytes per hour"
+    );
+    assert!(
+        linked_date.join("00/sentinel.scrub").exists(),
+        "the walk does not reach behind a planted link"
+    );
+}
+
+#[test]
+fn a_missing_picture_tree_tallies_zero_bytes() {
+    let rig = Rig::new("tally-missing");
+    assert!(
+        scrub_pictures::tally_picture_bytes(&rig.root, &rig.settings.cameras).is_empty(),
+        "no scrub directory is a tree of zero bytes"
+    );
+    let store = ScrubStore::default();
+    assert_eq!(store.last_hour_bytes(CLOCK_BASE), 0);
+    assert!(store.hours_snapshot().is_empty());
+}
+
+#[test]
+fn a_written_picture_and_a_pressure_removal_update_the_tally() {
+    let mut rig = Rig::new("tally-write-remove");
+    rig.settings.store = ScrubStore::new(day_map(&[("front", 7)]));
+    rig.settings.ffmpeg_program = rig.picture_stub("tally-stub");
+    let old_end = CLOCK_BASE - 8 * A_DAY;
+    let old = hour_planted(&rig, "front", old_end - AN_HOUR, &[400]);
+    let thread = rig.spawn_thread();
+    wait_until("the start walk tallies the planted hour", || {
+        rig.settings.store.hour_bytes("front", old_end) == Some(400)
+    });
+    assert!(rig.submit(rig.job_at("front", 1, CLOCK_BASE)));
+    let final_path = rig.final_path("front", CLOCK_BASE, CLOCK_BASE + 2_000);
+    wait_until("the picture file is published", || final_path.exists());
+    let written = fs::metadata(&final_path)
+        .expect("the picture file is readable")
+        .len();
+    assert_eq!(
+        rig.settings.store.hour_bytes("front", CLOCK_BASE + AN_HOUR),
+        Some(written),
+        "the publish grew the tally by the published bytes"
+    );
+    let mut index = open_pressure_index(&rig, &rig.settings.store.clone());
+    let report = pressure::run_pressure_pass(
+        &rig.root,
+        &mut index,
+        CLOCK_BASE,
+        &day_map(&[]),
+        &day_map(&[]),
+        PressureBudget {
+            recording_cameras: 0,
+            free_bytes: 0,
+        },
+        true,
+    )
+    .expect("the pass runs");
+    assert_eq!(report.would_delete, 0, "no piece row exists to delete");
+    wait_until("the handed-off hour is removed", || !old.exists());
+    assert_eq!(
+        rig.settings.store.hour_bytes("front", old_end),
+        None,
+        "the removal cleared the hour from the tally"
+    );
+    assert_eq!(
+        rig.settings.store.hour_bytes("front", CLOCK_BASE + AN_HOUR),
+        Some(written),
+        "the new picture stays counted"
+    );
+    rig.close_queue();
+    thread.join().expect("the thread ends");
+}
+
+#[test]
+fn a_planned_hour_waits_for_the_run_in_flight_to_finish() {
+    let mut rig = Rig::new("pressure-mid-run");
+    let started = rig.root.join("started");
+    rig.settings.ffmpeg_program = rig.stub(
+        "slow-stub",
+        &format!(
+            "touch {marker}\nsleep 2\n{print}",
+            marker = started.display(),
+            print = PICTURE_PRINTER,
+        ),
+    );
+    rig.settings.store = ScrubStore::new(day_map(&[("front", 7)]));
+    let old_end = CLOCK_BASE - 8 * A_DAY;
+    let old = hour_planted(&rig, "front", old_end - AN_HOUR, &[400]);
+    let recent = hour_planted(&rig, "front", CLOCK_BASE - AN_HOUR, &[300]);
+    let thread = rig.spawn_thread();
+    wait_until("the start walk tallies the planted hour", || {
+        rig.settings.store.hour_bytes("front", old_end) == Some(400)
+            && rig.settings.store.hour_bytes("front", CLOCK_BASE) == Some(300)
+    });
+    assert!(rig.submit(rig.job_at("front", 1, CLOCK_BASE)));
+    wait_until("the child is mid-run", || started.exists());
+    let mut index = open_pressure_index(&rig, &rig.settings.store.clone());
+    let _ = pressure::run_pressure_pass(
+        &rig.root,
+        &mut index,
+        CLOCK_BASE,
+        &day_map(&[]),
+        &day_map(&[]),
+        PressureBudget {
+            recording_cameras: 0,
+            free_bytes: 0,
+        },
+        true,
+    )
+    .expect("the pass runs");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(old.exists(), "the hour stays while the run is mid-flight");
+    assert!(
+        rig.settings.store.hour_bytes("front", old_end).is_some(),
+        "the tally keeps the hour until it is gone"
+    );
+    let final_path = rig.final_path("front", CLOCK_BASE, CLOCK_BASE + 2_000);
+    wait_until("the run finishes and the hour goes", || {
+        !old.exists() && final_path.exists()
+    });
+    assert!(
+        final_path.exists(),
+        "the run published its pictures before the removal"
+    );
+    assert_eq!(rig.settings.store.hour_bytes("front", old_end), None);
+    assert!(
+        recent.exists(),
+        "the newest hour survived the pressure pass"
+    );
+    rig.close_queue();
+    thread.join().expect("the thread ends");
+}
+
+#[test]
+fn the_pressure_reserve_includes_the_last_picture_hour() {
+    let rows = vec![
+        piece_row("front", 1, CLOCK_BASE - 3 * A_DAY, 10),
+        piece_row("front", 2, CLOCK_BASE - 1_800_000, 1000),
+    ];
+    let store = picture_store(
+        &[
+            picture_hour("front", CLOCK_BASE, 500),
+            picture_hour("front", CLOCK_BASE - 2 * A_DAY, 400),
+        ],
+        &day_map(&[("front", 7)]),
+    );
+    assert_eq!(
+        store.last_hour_bytes(CLOCK_BASE),
+        500,
+        "only the hour ending within the last hour counts"
+    );
+    let plan = pressure::plan_pressure_with_pictures(
+        &rows,
+        &store,
+        CLOCK_BASE,
+        &day_map(&[("front", 7)]),
+        &HashSet::new(),
+        1,
+        0,
+    );
+    assert_eq!(
+        plan.floor_bytes, 1500,
+        "the reserve is the pieces' hour plus the picture hour"
+    );
+    assert_eq!(plan.floor_bytes, 1000 + store.last_hour_bytes(CLOCK_BASE));
+    assert_eq!(plan.hard_floor_bytes, 375);
+    assert_eq!(
+        pressure::plan_pressure(
+            &rows,
+            CLOCK_BASE,
+            &day_map(&[("front", 7)]),
+            &HashSet::new(),
+            1,
+            0,
+        )
+        .floor_bytes,
+        1000,
+        "pieces-only planning keeps the old floor"
+    );
+    assert!(
+        plan.picture_hours
+            .iter()
+            .all(|hour| hour.hour_end_ms != CLOCK_BASE),
+        "the newest hour is never planned"
+    );
+}
+
+#[test]
+fn picture_hours_and_pieces_go_oldest_first_together_in_each_stage() {
+    let rows = vec![
+        piece_row("front", 1, CLOCK_BASE - 9 * A_DAY, 500),
+        piece_row("front", 2, CLOCK_BASE - 1_800_000, 1000),
+    ];
+    let pictures = vec![
+        picture_hour("front", CLOCK_BASE - 10 * A_DAY, 500),
+        picture_hour("front", CLOCK_BASE - 8 * A_DAY, 500),
+        picture_hour("front", CLOCK_BASE, 900),
+    ];
+    let plan = pressure::plan_pressure_with_pictures(
+        &rows,
+        &picture_store(&pictures, &day_map(&[("front", 7)])),
+        CLOCK_BASE,
+        &day_map(&[("front", 7)]),
+        &HashSet::new(),
+        1,
+        1200,
+    );
+    assert_eq!(plan.floor_bytes, 1900);
+    assert_eq!(
+        plan.deletions
+            .iter()
+            .map(|deletion| deletion.row.seq)
+            .collect::<Vec<_>>(),
+        vec![1],
+        "the expired piece joins at its place in the order"
+    );
+    assert_eq!(
+        plan.picture_hours,
+        vec![picture_hour("front", CLOCK_BASE - 10 * A_DAY, 500)],
+        "the older hour goes first and the budget cuts the newer one"
+    );
+    let rows = vec![
+        piece_row("front", 1, CLOCK_BASE - 9 * A_DAY, 50),
+        piece_row("front", 2, CLOCK_BASE - 1_800_000, 600),
+        piece_row("front", 3, CLOCK_BASE - 5 * A_DAY, 100),
+    ];
+    let pictures = vec![
+        picture_hour("front", CLOCK_BASE - 4 * A_DAY, 100),
+        picture_hour("front", CLOCK_BASE - 2 * A_DAY, 5000),
+    ];
+    let plan = pressure::plan_pressure_with_pictures(
+        &rows,
+        &picture_store(&pictures, &day_map(&[("front", 7)])),
+        CLOCK_BASE,
+        &day_map(&[("front", 7)]),
+        &HashSet::new(),
+        1,
+        0,
+    );
+    assert_eq!(plan.floor_bytes, 600);
+    assert_eq!(plan.hard_floor_bytes, 150);
+    assert_eq!(
+        plan.deletions
+            .iter()
+            .map(|deletion| deletion.row.seq)
+            .collect::<Vec<_>>(),
+        vec![1, 3],
+        "the expired piece first, then the older within-retention piece stops at the hard floor"
+    );
+    assert!(
+        plan.picture_hours.is_empty(),
+        "the hard floor is reached before the within-retention hour is taken"
+    );
+}
+
+#[test]
+fn pressure_never_plans_the_newest_picture_hour() {
+    let rows = vec![
+        piece_row("front", 1, CLOCK_BASE - 9 * A_DAY, 50),
+        piece_row("front", 2, CLOCK_BASE - 1_800_000, 600),
+    ];
+    let pictures = vec![picture_hour("front", CLOCK_BASE - 2 * A_DAY, 5000)];
+    let plan = pressure::plan_pressure_with_pictures(
+        &rows,
+        &picture_store(&pictures, &day_map(&[("front", 7)])),
+        CLOCK_BASE,
+        &day_map(&[("front", 7)]),
+        &HashSet::new(),
+        1,
+        0,
+    );
+    assert_eq!(
+        plan.deletions
+            .iter()
+            .map(|deletion| deletion.row.seq)
+            .collect::<Vec<_>>(),
+        vec![1],
+        "the expired piece still goes"
+    );
+    assert!(
+        plan.picture_hours.is_empty(),
+        "the only hour is the camera's newest and it would buy the whole hard floor"
+    );
+}
+
+#[test]
+fn a_pressure_plan_with_enforce_off_touches_no_picture_hour() {
+    let rig = Rig::new("pressure-enforce-off");
+    let store = ScrubStore::new(day_map(&[("front", 7)]));
+    store.replace(vec![
+        ("front".to_owned(), CLOCK_BASE - 8 * A_DAY, 400),
+        ("front".to_owned(), CLOCK_BASE, 300),
+    ]);
+    let old = hour_planted(&rig, "front", CLOCK_BASE - 8 * A_DAY - AN_HOUR, &[400]);
+    let recent = hour_planted(&rig, "front", CLOCK_BASE - AN_HOUR, &[300]);
+    let mut index = open_pressure_index(&rig, &store);
+    let report = pressure::run_pressure_pass(
+        &rig.root,
+        &mut index,
+        CLOCK_BASE,
+        &day_map(&[]),
+        &day_map(&[]),
+        PressureBudget {
+            recording_cameras: 0,
+            free_bytes: 0,
+        },
+        false,
+    )
+    .expect("the dry pass runs");
+    assert_eq!(report.would_delete, 0, "no piece row exists to log");
+    assert!(old.exists(), "a dry pass removes nothing");
+    assert!(recent.exists());
+    assert!(
+        store.take_planned().is_empty(),
+        "a dry pass hands nothing to the picture thread"
+    );
+    assert!(
+        store
+            .hours_snapshot()
+            .iter()
+            .any(|hour| hour.hour_end_ms == CLOCK_BASE - 8 * A_DAY),
+        "the dry pass keeps the tally true"
+    );
+}
+
+#[test]
+fn a_camera_without_picture_settings_is_tallied_never() {
+    let rig = Rig::new("tally-allow-list");
+    let mine = hour_planted(&rig, "front", CLOCK_BASE - AN_HOUR, &[111]);
+    let theirs = hour_planted(&rig, "ghost", CLOCK_BASE - 9 * A_DAY - AN_HOUR, &[400]);
+    let mut walked = scrub_pictures::tally_picture_bytes(&rig.root, &rig.settings.cameras);
+    walked.sort();
+    assert_eq!(
+        walked,
+        vec![("front".to_owned(), CLOCK_BASE, 111)],
+        "a camera without picture settings is never walked"
+    );
+    let store = ScrubStore::new(day_map(&[("front", 7)]));
+    store.replace(walked);
+    let mut index = open_pressure_index(&rig, &store);
+    let _ = pressure::run_pressure_pass(
+        &rig.root,
+        &mut index,
+        CLOCK_BASE,
+        &day_map(&[]),
+        &day_map(&[]),
+        PressureBudget {
+            recording_cameras: 0,
+            free_bytes: 0,
+        },
+        true,
+    )
+    .expect("the pass runs");
+    assert!(
+        theirs.exists(),
+        "pressure never plans a camera the tallier never walks"
+    );
+    assert!(mine.exists());
+}
+
+#[test]
+fn a_symlinked_camera_directory_tallies_and_removes_nothing_behind_the_link() {
+    let mut rig = Rig::new("pressure-camera-link");
+    rig.settings.store = ScrubStore::new(day_map(&[("front", 7)]));
+    let outside = rig.root.join("outside-camera-tree");
+    let old_end = CLOCK_BASE - 8 * A_DAY;
+    let new_end = CLOCK_BASE - 2 * A_DAY;
+    let old_dir = linked_hour_dir(&outside, old_end - AN_HOUR);
+    let new_dir = linked_hour_dir(&outside, new_end - AN_HOUR);
+    let sentinel = old_dir.join("sentinel.scrub");
+    fs::write(&sentinel, vec![b'x'; 400]).expect("the sentinel is planted");
+    fs::write(new_dir.join("sentinel.scrub"), vec![b'x'; 300])
+        .expect("the newest sentinel is planted");
+    fs::create_dir_all(rig.root.join("scrub")).expect("the scrub dir exists");
+    std::os::unix::fs::symlink(&outside, rig.root.join("scrub/front"))
+        .expect("the camera link is planted");
+    assert!(
+        scrub_pictures::tally_picture_bytes(&rig.root, &rig.settings.cameras).is_empty(),
+        "a symlinked camera directory is tallied as nothing"
+    );
+    let thread = rig.spawn_thread();
+    let mut index = open_pressure_index(&rig, &rig.settings.store.clone());
+    let _ = pressure::run_pressure_pass(
+        &rig.root,
+        &mut index,
+        CLOCK_BASE,
+        &day_map(&[]),
+        &day_map(&[]),
+        PressureBudget {
+            recording_cameras: 0,
+            free_bytes: 0,
+        },
+        true,
+    )
+    .expect("the pass runs");
+    rig.settings
+        .store
+        .hand_off(std::iter::once(picture_hour("front", old_end, 400)));
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(
+        sentinel.exists(),
+        "a pressure hand-off removes nothing behind a camera link"
+    );
+    assert!(
+        old_dir.exists() && new_dir.exists(),
+        "the tree behind the link stays whole"
+    );
+    rig.close_queue();
+    thread.join().expect("the thread ends");
+}
+
+/// An hour directory under a tree outside `scrub/`, built the way the picture paths name it.
+fn linked_hour_dir(outside: &Path, start_ms: i64) -> PathBuf {
+    let parts = utc_parts(start_ms);
+    let dir = outside
+        .join(format!(
+            "{:04}-{:02}-{:02}",
+            parts.year, parts.month, parts.day
+        ))
+        .join(format!("{:02}", parts.hour));
+    fs::create_dir_all(&dir).expect("the linked hour dir exists");
+    dir
 }

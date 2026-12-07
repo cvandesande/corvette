@@ -9,7 +9,7 @@ use crate::record_config::{CameraRecord, Gating, RecordConfig, RecordMode, Revie
 use crate::recorder::{PieceRecorder, RecorderSettings};
 use crate::recovery::{self, RecoveryError};
 use crate::review_transitions::{self, ReviewReceiver};
-use crate::scrub_pictures::{self, CameraPictures, ScrubSender, ScrubSettings};
+use crate::scrub_pictures::{self, CameraPictures, ScrubSender, ScrubSettings, ScrubStore};
 use crate::supervise::{self, Supervised, log_event};
 use corvette_rtsp_client::client::Client;
 use corvette_rtsp_client::depacketize::Frame as ClientFrame;
@@ -385,6 +385,10 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
     let gate = events_active
         .then(|| start_up_gate(record, &staging_dirs, &root, &mut index, &seqs, &captured))
         .flatten();
+    let pictures = pictures_for(record, &root);
+    if let Some(wiring) = &pictures {
+        index.attach_scrub_store(wiring.settings.store.clone());
+    }
     let (rows, writer) = gate_pass::spawn_writer_with_gating(
         index,
         PIECE_CHANNEL_CAPACITY,
@@ -401,7 +405,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         gate,
         WriterDeath::exit_process(),
     );
-    let scrub_senders = start_pictures(record, &root);
+    let scrub_senders = start_pictures(pictures);
     Ok(Some(RecordingRuntime {
         seqs,
         rows,
@@ -430,12 +434,12 @@ fn per_recording_camera<T>(
         .collect()
 }
 
-/// Sweeps the leftover temp names, starts the picture thread, and hands back one queue sender per qualifying camera; an empty map means no camera pictures.
-fn start_pictures(record: &RecordConfig, root: &Path) -> HashMap<String, ScrubSender> {
-    let Some(wiring) = pictures_for(record, root) else {
+/// Sweeps the leftover temp names, starts the picture thread, and hands back one queue sender per qualifying camera; `None` wiring means no camera pictures and starts nothing.
+fn start_pictures(wiring: Option<PictureWiring>) -> HashMap<String, ScrubSender> {
+    let Some(wiring) = wiring else {
         return HashMap::new();
     };
-    let removed = scrub_pictures::sweep_parts(root);
+    let removed = scrub_pictures::sweep_parts(&wiring.settings.root);
     if removed > 0 {
         log_event("scrub", "scrub-sweep", format_args!("removed={removed}"));
     }
@@ -485,8 +489,13 @@ fn pictures_for(record: &RecordConfig, root: &Path) -> Option<PictureWiring> {
         .keys()
         .map(|name| (name.clone(), sender.clone()))
         .collect();
+    let scrub_retention_days: HashMap<String, u32> = cameras
+        .iter()
+        .map(|(name, camera)| (name.clone(), camera.retention_days))
+        .collect();
     let mut settings = ScrubSettings::new(root.to_path_buf(), cameras);
     settings.enforce = record.storage.retention_enforce;
+    settings.store = ScrubStore::new(scrub_retention_days);
     Some(PictureWiring {
         senders,
         receiver,

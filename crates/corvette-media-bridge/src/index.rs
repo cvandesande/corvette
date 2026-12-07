@@ -419,6 +419,7 @@ pub struct Index {
     conn: Connection,
     last_seq: Arc<Mutex<HashMap<String, u64>>>,
     review_sink: Option<ReviewSink>,
+    scrub_store: Option<crate::scrub_pictures::ScrubStore>,
     // Last summary handed to the sink per open review id, so a refresh that changes nothing sends nothing.
     review_window_labels: HashMap<i64, ReviewWindowSummary>,
 }
@@ -492,6 +493,7 @@ impl Index {
             conn,
             last_seq: Arc::new(Mutex::new(last_seq)),
             review_sink: None,
+            scrub_store: None,
             review_window_labels: HashMap::new(),
         })
     }
@@ -499,6 +501,14 @@ impl Index {
     /// Gives this index a sink for review-row transitions; with no sink the writer's behaviour is unchanged.
     pub fn attach_review_sink(&mut self, sink: ReviewSink) {
         self.review_sink = Some(sink);
+    }
+
+    pub fn attach_scrub_store(&mut self, store: crate::scrub_pictures::ScrubStore) {
+        self.scrub_store = Some(store);
+    }
+
+    pub(crate) const fn scrub_store(&self) -> Option<&crate::scrub_pictures::ScrubStore> {
+        self.scrub_store.as_ref()
     }
 
     fn review_overlaps(

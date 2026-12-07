@@ -1,4 +1,4 @@
-//! One `ffmpeg` child at a time turns a closed piece into its scrub picture file, owns the queue and ledger of pending runs, expires picture hours past retention, and backfills missing pictures.
+//! One `ffmpeg` child at a time turns a closed piece into its scrub picture file, owns the queue and ledger of pending runs, keeps the byte tally pressure plans from, expires picture hours past retention, removes hours pressure handed off, and backfills missing pictures.
 
 use crate::expiry::{cutoff_ms, visible_piece_path};
 use crate::index::Index;
@@ -8,7 +8,7 @@ use crate::recorder::PieceRecorder;
 use crate::supervise::log_event;
 use crate::utc::{hour_start_ms, utc_parts};
 use corvette_api::scrub;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::hash::BuildHasher;
 use std::io::{Read, Write};
@@ -166,6 +166,7 @@ pub struct ScrubSettings {
     pub child_timeout: Duration,
     pub enforce: bool,
     pub clock: fn() -> i64,
+    pub store: ScrubStore,
 }
 
 impl ScrubSettings {
@@ -179,20 +180,146 @@ impl ScrubSettings {
             child_timeout: CHILD_TIMEOUT,
             enforce: false,
             clock: PieceRecorder::wall_clock_ms,
+            store: ScrubStore::default(),
         }
+    }
+}
+
+/// One picture hour with its bytes, shaped so a pressure plan can weigh it against pieces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PictureHour {
+    pub camera: String,
+    pub hour_start_ms: i64,
+    pub hour_end_ms: i64,
+    pub bytes: u64,
+}
+
+/// The view of the `scrub/` tree shared by the picture thread and the writer thread: picture bytes per camera per hour keyed by hour end, and the hours pressure handed off for the picture thread to remove. The picture thread tallies it (one walk at start, then every write and removal); the writer thread plans from it and hands off.
+#[derive(Clone, Debug, Default)]
+pub struct ScrubStore {
+    hours: Arc<Mutex<HashMap<String, BTreeMap<i64, u64>>>>,
+    planned: Arc<Mutex<BTreeSet<(String, i64)>>>,
+    retention_days: HashMap<String, u32>,
+}
+
+impl ScrubStore {
+    #[must_use]
+    pub fn new(retention_days: HashMap<String, u32>) -> Self {
+        Self {
+            hours: Arc::new(Mutex::new(HashMap::new())),
+            planned: Arc::new(Mutex::new(BTreeSet::new())),
+            retention_days,
+        }
+    }
+
+    fn hours(&self) -> MutexGuard<'_, HashMap<String, BTreeMap<i64, u64>>> {
+        self.hours.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn planned(&self) -> MutexGuard<'_, BTreeSet<(String, i64)>> {
+        self.planned.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn replace(&self, walked: Vec<(String, i64, u64)>) {
+        let mut hours = self.hours();
+        hours.clear();
+        for (camera, hour_end, bytes) in walked {
+            hours.entry(camera).or_default().insert(hour_end, bytes);
+        }
+    }
+
+    pub fn record_write(&self, camera: &str, hour_end: i64, bytes: u64) {
+        self.hours()
+            .entry(camera.to_owned())
+            .or_default()
+            .entry(hour_end)
+            .and_modify(|held| *held = held.saturating_add(bytes))
+            .or_insert(bytes);
+    }
+
+    pub fn forget_hour(&self, camera: &str, hour_end: i64) {
+        if let Some(hours) = self.hours().get_mut(camera) {
+            hours.remove(&hour_end);
+        }
+        self.planned().remove(&(camera.to_owned(), hour_end));
+    }
+
+    #[must_use]
+    pub fn hour_bytes(&self, camera: &str, hour_end: i64) -> Option<u64> {
+        self.hours()
+            .get(camera)
+            .and_then(|hours| hours.get(&hour_end).copied())
+    }
+
+    /// Picture bytes in hours ending within the last hour, the amount every pressure reserve grows by.
+    #[must_use]
+    pub fn last_hour_bytes(&self, now_ms: i64) -> u64 {
+        let since = now_ms.saturating_sub(HOUR_MS);
+        self.hours()
+            .values()
+            .flat_map(|hours| hours.iter())
+            .filter(|(hour_end, _)| **hour_end > since)
+            .map(|(_, bytes)| *bytes)
+            .fold(0, u64::saturating_add)
+    }
+
+    #[must_use]
+    pub fn hours_snapshot(&self) -> Vec<PictureHour> {
+        let mut hours: Vec<PictureHour> = self
+            .hours()
+            .iter()
+            .flat_map(|(camera, by_end)| {
+                by_end.iter().map(|(hour_end, bytes)| PictureHour {
+                    camera: camera.clone(),
+                    hour_start_ms: hour_end.saturating_sub(HOUR_MS),
+                    hour_end_ms: *hour_end,
+                    bytes: *bytes,
+                })
+            })
+            .collect();
+        hours.sort_by(|a, b| {
+            (a.hour_end_ms, a.camera.as_str()).cmp(&(b.hour_end_ms, b.camera.as_str()))
+        });
+        hours
+    }
+
+    #[must_use]
+    pub const fn retention_days(&self) -> &HashMap<String, u32> {
+        &self.retention_days
+    }
+
+    pub fn hand_off(&self, hours: impl IntoIterator<Item = PictureHour>) {
+        let mut planned = self.planned();
+        for hour in hours {
+            planned.insert((hour.camera, hour.hour_end_ms));
+        }
+    }
+
+    #[must_use]
+    pub fn take_planned(&self) -> Vec<(String, i64)> {
+        let mut planned = self.planned();
+        let taken = planned.iter().cloned().collect();
+        planned.clear();
+        taken
     }
 }
 
 /// The picture thread: one job at a time until every queue sender is gone.
 ///
 /// One child at a time, killed at `settings.child_timeout`; the only remover of ledger entries and
-/// of anything under `scrub/`. Between live jobs it expires picture hours every [`EXPIRY_PERIOD`]
-/// and, only while the live queue is empty, takes one backfill piece at a time, newest first.
+/// of anything under `scrub/`. Tallies the tree into `settings.store` at start, then keeps it true
+/// on every publish and removal. Between runs it removes the hours pressure handed off, expires
+/// picture hours every [`EXPIRY_PERIOD`], and, only while the live queue is empty, takes one
+/// backfill piece at a time, newest first.
 pub fn run(queue: &Receiver<ScrubJob>, settings: &ScrubSettings, ledger: &ScrubLedger) {
+    settings
+        .store
+        .replace(tally_picture_bytes(&settings.root, &settings.cameras));
     let mut streaks: HashSet<String> = HashSet::new();
     let mut backfill = Backfill::default();
     let mut next_expiry = Instant::now();
     loop {
+        remove_planned_hours(&settings.root, &settings.store);
         let job = match queue.recv_timeout(QUEUE_POLL) {
             Ok(job) => job,
             Err(RecvTimeoutError::Timeout) => {
@@ -202,6 +329,7 @@ pub fn run(queue: &Receiver<ScrubJob>, settings: &ScrubSettings, ledger: &ScrubL
                     let _ = run_expiry_pass(
                         &settings.root,
                         &settings.cameras,
+                        &settings.store,
                         settings.enforce,
                         now_ms,
                     );
@@ -237,11 +365,12 @@ pub struct ExpiryReport {
     pub refused_cameras: usize,
 }
 
-/// Removes whole hour directories under `scrub/` whose hour ended more than the camera's `retention_days` ago, keeping forever at `0` and touching nothing while `enforce` is off, and a pass removing more than 90 percent of a camera's hours is refused and logged so a clock jump cannot wipe the tree; cameras without picture settings and names that do not parse as the layout are left alone.
+/// Removes whole hour directories under `scrub/` whose hour ended more than the camera's `retention_days` ago, keeping forever at `0` and touching nothing while `enforce` is off, and a pass removing more than 90 percent of a camera's hours is refused and logged so a clock jump cannot wipe the tree; cameras without picture settings and names that do not parse as the layout are left alone, and every removal is forgotten from `store`.
 #[must_use]
 pub fn run_expiry_pass<S: BuildHasher>(
     root: &Path,
     cameras: &HashMap<String, CameraPictures, S>,
+    store: &ScrubStore,
     enforce: bool,
     now_ms: i64,
 ) -> ExpiryReport {
@@ -282,10 +411,10 @@ pub fn run_expiry_pass<S: BuildHasher>(
         };
         let hours = picture_hours(&tree.join(&camera), &camera);
         let total = hours.len();
-        let expired: Vec<&PathBuf> = hours
+        let expired: Vec<(&PathBuf, i64)> = hours
             .iter()
             .filter(|(_, hour_end)| *hour_end < cutoff)
-            .map(|(dir, _)| dir)
+            .map(|(dir, hour_end)| (dir, *hour_end))
             .collect();
         let would_delete = expired.len();
         if would_delete.saturating_mul(100) > total.saturating_mul(90) {
@@ -297,10 +426,11 @@ pub fn run_expiry_pass<S: BuildHasher>(
             report.refused_cameras += 1;
             continue;
         }
-        for dir in expired {
+        for (dir, hour_end) in expired {
             match fs::remove_dir_all(dir) {
                 Ok(()) => {
                     log_event(&camera, "scrub-expired", format!("hour={}", dir.display()));
+                    store.forget_hour(&camera, hour_end);
                     report.removed_hours += 1;
                 }
                 Err(source) => log_event(
@@ -342,7 +472,11 @@ fn run_job(job: &ScrubJob, settings: &ScrubSettings) -> Result<(), String> {
             jpeg: &stream[*start..*end],
         })
         .collect();
-    write_pictures(settings, job, &pictures)
+    let bytes = write_pictures(settings, job, &pictures)?;
+    settings
+        .store
+        .record_write(&job.camera, hour_end_ms(job.start_ms), bytes);
+    Ok(())
 }
 
 /// The copy the run reads: the staged file when it opens, the block file otherwise; opening rather than listing means no window separates the check from the read.
@@ -591,7 +725,7 @@ fn write_pictures(
     settings: &ScrubSettings,
     job: &ScrubJob,
     pictures: &[scrub::Picture<'_>],
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let body = scrub::encode(pictures)
         .map_err(|error| format!("encode {} pictures: {error}", pictures.len()))?;
     let tree = settings.root.join(TREE_DIR);
@@ -600,7 +734,8 @@ fn write_pictures(
         .join(format!("{}-{}.scrub.part", job.camera, job.start_ms));
     let final_path = hour_picture_dir(&settings.root, &job.camera, job.start_ms)
         .join(format!("{}-{}.scrub", job.start_ms, job.end_ms));
-    publish(&part_path, &final_path, &body)
+    publish(&part_path, &final_path, &body)?;
+    Ok(u64::try_from(body.len()).unwrap_or(u64::MAX))
 }
 
 fn hour_picture_dir(root: &Path, camera: &str, start_ms: i64) -> PathBuf {
@@ -843,6 +978,93 @@ fn picture_hours(camera_dir: &Path, camera: &str) -> Vec<(PathBuf, i64)> {
         }
     }
     hours
+}
+
+/// The picture bytes of every tallied hour as `(camera, hour end, bytes)`; only cameras with picture settings are walked, so a directory for any other camera is tallied never, a camera directory that is not a real directory is tallied never, and a missing tree tallies nothing.
+pub fn tally_picture_bytes<S: BuildHasher>(
+    root: &Path,
+    cameras: &HashMap<String, CameraPictures, S>,
+) -> Vec<(String, i64, u64)> {
+    let tree = root.join(TREE_DIR);
+    let mut names: Vec<&String> = cameras.keys().collect();
+    names.sort();
+    let mut walked = Vec::new();
+    for camera in names {
+        let camera_dir = tree.join(camera);
+        if !fs::symlink_metadata(&camera_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+            continue;
+        }
+        for (dir, hour_end) in picture_hours(&camera_dir, camera) {
+            walked.push((camera.clone(), hour_end, hour_dir_bytes(&dir, camera)));
+        }
+    }
+    walked
+}
+
+fn hour_dir_bytes(dir: &Path, camera: &str) -> u64 {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(source) => {
+            log_event(
+                camera,
+                "scrub-tally-failed",
+                format!("{}: {source}", dir.display()),
+            );
+            return 0;
+        }
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .file_type()
+                .ok()?
+                .is_file()
+                .then(|| entry.metadata().ok())?
+                .map(|meta| meta.len())
+        })
+        .fold(0, u64::saturating_add)
+}
+
+fn remove_planned_hours(root: &Path, store: &ScrubStore) {
+    for (camera, hour_end) in store.take_planned() {
+        let camera_dir = root.join(TREE_DIR).join(&camera);
+        if !fs::symlink_metadata(&camera_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+            log_event(
+                &camera,
+                "scrub-pressure-failed",
+                format!("{}: not a real directory", camera_dir.display()),
+            );
+            continue;
+        }
+        let dir = hour_picture_dir(root, &camera, hour_end.saturating_sub(HOUR_MS));
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                let bytes = store.hour_bytes(&camera, hour_end).unwrap_or(0);
+                log_event(
+                    &camera,
+                    "scrub-pressure",
+                    format!("hour={} bytes={bytes}", dir.display()),
+                );
+                store.forget_hour(&camera, hour_end);
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                store.forget_hour(&camera, hour_end);
+            }
+            Err(source) => log_event(
+                &camera,
+                "scrub-pressure-failed",
+                format!("{}: {source}", dir.display()),
+            ),
+        }
+    }
+}
+
+const fn hour_end_ms(instant_ms: i64) -> i64 {
+    instant_ms
+        .div_euclid(HOUR_MS)
+        .saturating_mul(HOUR_MS)
+        .saturating_add(HOUR_MS)
 }
 
 fn parse_date(name: &str) -> Option<(i32, u32, u32)> {
