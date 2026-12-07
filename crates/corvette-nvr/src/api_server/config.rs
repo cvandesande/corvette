@@ -71,11 +71,11 @@ impl ConfigSource {
         }
     }
 
-    /// Answers from `config` already built, never from the network; `backing_addr` still serves the routes that ask the backing for live facts.
+    /// Answers from `config` already built, never from the network.
     #[must_use]
-    pub const fn with_config(config: FrigateConfig, backing_addr: String) -> Self {
+    pub const fn with_config(config: FrigateConfig, addr: String) -> Self {
         Self {
-            addr: backing_addr,
+            addr,
             source: Source::Static(config),
         }
     }
@@ -117,12 +117,6 @@ impl ConfigSource {
             .await?
             .into_iter()
             .find(|entry| entry.name == name))
-    }
-
-    /// The backing's host and port: where the status route's fps fetch reads live facts.
-    #[must_use]
-    pub fn backing_addr(&self) -> &str {
-        &self.addr
     }
 
     pub(crate) async fn available(&self) -> Result<(), ConfigFetchError> {

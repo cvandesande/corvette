@@ -953,6 +953,7 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
                 status_state,
                 index_path,
                 request.camera_access(),
+                detection,
                 clock,
             )
             .await
@@ -988,15 +989,16 @@ async fn camera_status(
     status_state: &StatusState,
     index_path: &Path,
     access: config::CameraAccess<'_>,
+    detection: &detection::Relay,
     clock: &Clock,
 ) -> Response {
     let entries = match config.camera_entries_for_role(access).await {
         Ok(entries) => entries,
         Err(err) => return config_unavailable(&err),
     };
-    // No usable stats answer leaves every frame rate unknown; the route still serves.
-    let fps = match status::fetch_camera_fps(config.backing_addr()).await {
-        Ok(fps) => Some(fps),
+    // No usable measurement leaves every frame rate unknown; the route still serves.
+    let fps = match status::measured_fps(detection).await {
+        Ok(fps) => fps,
         Err(reason) => {
             log_event("status", "fetch-error", &reason);
             None

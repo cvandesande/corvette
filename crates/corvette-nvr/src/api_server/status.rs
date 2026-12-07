@@ -1,14 +1,13 @@
-//! Classification, stats reading and since-tracking for `GET /corvette/api/v1/cameras/status`.
+//! Classification, measured-rate reading and since-tracking for `GET /corvette/api/v1/cameras/status`.
 
-use crate::api_server::config::get_body;
+use crate::api_server::API_PREFIX;
+use crate::api_server::detection::{self, Relay};
+use crate::api_server::log_event;
 use corvette_api::CameraEntry;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-// The whole stats answer measured on the current backing is 13653 bytes.
-const STATS_LIMIT: usize = 4 * 1024 * 1024;
 
 /// A run of failed picture fetches turns a live camera `stale` past this many seconds.
 const STALE_AFTER_SECONDS: f64 = 60.0;
@@ -120,34 +119,55 @@ pub(crate) fn classify(entry: &CameraEntry, fps: Option<&HashMap<String, f64>>) 
     }
 }
 
-pub(crate) async fn fetch_camera_fps(addr: &str) -> Result<HashMap<String, f64>, String> {
-    let body = get_body(addr, "/api/stats", STATS_LIMIT, "stats")
-        .await
-        .map_err(|err| err.to_string())?;
-    parse_stats(&body)
+/// Per-camera input rates measured by the detection service; `Ok(None)` without a configured socket, `Err` on a fetch failure or an untrustworthy answer.
+pub(crate) async fn measured_fps(
+    detection: &Relay,
+) -> Result<Option<HashMap<String, f64>>, String> {
+    let Some(socket) = detection.socket.as_deref() else {
+        log_event(
+            "status",
+            "detection-socket-unset",
+            "the detection socket is not configured",
+        );
+        return Ok(None);
+    };
+    let target = format!("{API_PREFIX}detection/status");
+    let (code, body) = detection::fetch(socket, &target).await?;
+    if code != 200 {
+        return Err(format!(
+            "the detection service answered {code} for the status read"
+        ));
+    }
+    parse_fps_answer(&body).map(Some)
 }
 
-fn parse_stats(body: &[u8]) -> Result<HashMap<String, f64>, String> {
+/// The rates of a usable detection status answer; an entry without `fps_in`, an off camera's entry, keeps no rate.
+fn parse_fps_answer(body: &[u8]) -> Result<HashMap<String, f64>, String> {
     let answer: Value = serde_json::from_slice(body)
-        .map_err(|err| format!("stats answer is not valid JSON: {err}"))?;
+        .map_err(|err| format!("detection status answer is not valid JSON: {err}"))?;
     let cameras = answer
         .get("cameras")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "stats answer has no cameras object".to_owned())?;
+        .and_then(Value::as_array)
+        .ok_or_else(|| "detection status answer has no cameras array".to_owned())?;
     let mut fps_by_name = HashMap::with_capacity(cameras.len());
-    for (name, camera) in cameras {
-        let fps = camera
-            .get("camera_fps")
-            .and_then(Value::as_f64)
-            .ok_or_else(|| format!("stats camera {name:?} has no numeric camera_fps"))?;
-        fps_by_name.insert(name.clone(), fps);
+    for camera in cameras {
+        let name = camera
+            .get("camera")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "a detection status entry has no camera name".to_owned())?;
+        if let Some(rate) = camera.get("fps_in") {
+            let fps = rate
+                .as_f64()
+                .ok_or_else(|| format!("detection status camera {name:?} has no numeric fps_in"))?;
+            fps_by_name.insert(name.to_owned(), fps);
+        }
     }
     Ok(fps_by_name)
 }
 
 /// The status body: `recording[i]` is the flag of `entries[i]`; a missing flag reads as not recording.
-/// `fps` per camera is the observed rate; with no stats answer it is `null`, the absence of an
-/// observation, distinct from a measured zero.
+/// `fps` per camera is the measured rate; with no measurement it is `null`, the absence of a
+/// reading, distinct from a measured zero.
 pub(crate) fn status_body(
     entries: &[CameraEntry],
     fps: Option<&HashMap<String, f64>>,
@@ -230,28 +250,32 @@ mod tests {
     }
 
     #[test]
-    fn parse_stats_accepts_a_cameras_object_of_numeric_frame_rates() {
-        let body =
-            br#"{"cameras":{"front":{"camera_fps":5.1},"back":{"camera_fps":0}},"service":{"uptime":100}}"#;
-        let fps = parse_stats(body).expect("accepted");
+    fn parse_fps_answer_reads_the_rates_the_service_lists_and_leaves_a_rateless_entry_unlisted() {
+        let body = br#"{"cameras":[{"camera":"front","state":"running","fps_in":5.1},{"camera":"back","state":"running","fps_in":0},{"camera":"living","state":"off"}]}"#;
+        let fps = parse_fps_answer(body).expect("accepted");
         assert_eq!(fps.get("front"), Some(&5.1));
         assert_eq!(fps.get("back"), Some(&0.0));
-        assert_eq!(fps.len(), 2);
+        assert_eq!(fps.len(), 2, "the off entry lists no rate");
+        assert!(!fps.contains_key("living"));
     }
 
     #[test]
-    fn parse_stats_refuses_bodies_without_usable_camera_frame_rates() {
+    fn parse_fps_answer_refuses_answers_without_usable_camera_rates() {
         for body in [
             b"not json at all".as_slice(),
             b"[1,2,3]".as_slice(),
             b"null".as_slice(),
             br#"{"service":{"uptime":100}}"#.as_slice(),
             br#"{"cameras":"none"}"#.as_slice(),
-            br#"{"cameras":{"front":{}}}"#.as_slice(),
-            br#"{"cameras":{"front":{"camera_fps":"5.1"}}}"#.as_slice(),
-            br#"{"cameras":{"front":{"camera_fps":null}}}"#.as_slice(),
+            br#"{"cameras":{}}"#.as_slice(),
+            br#"{"cameras":[{"state":"running","fps_in":5.1}]}"#.as_slice(),
+            br#"{"cameras":[{"camera":"front","fps_in":"5.1"}]}"#.as_slice(),
+            br#"{"cameras":[{"camera":"front","fps_in":null}]}"#.as_slice(),
         ] {
-            assert!(parse_stats(body).is_err(), "body {body:?} must be refused");
+            assert!(
+                parse_fps_answer(body).is_err(),
+                "body {body:?} must be refused"
+            );
         }
     }
 
@@ -377,7 +401,6 @@ mod tests {
     fn the_recording_flag_reads_a_missing_entry_as_not_recording() {
         let status_state = StatusState::default();
         let entries = [camera_entry("front", true), camera_entry("back", true)];
-        // No stats answer at all: every frame rate is unknown, the flags still stand.
         let answer: Value =
             serde_json::from_slice(&status_body(&entries, None, &status_state, &[true], 1000.0))
                 .expect("status body is JSON");

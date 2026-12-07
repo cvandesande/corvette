@@ -1694,14 +1694,14 @@ cameras route lists them; a role that sees no camera gets `{"cameras":[]}`. `sta
 one of four values:
 
 - `live`: the camera is switched on and frames are arriving.
-- `stale`: the camera is switched on, the backing's stats show frames arriving, and a
+- `stale`: the camera is switched on, the measured rate shows frames arriving, and a
   run of the server's own failed picture fetches for it, with no delivered picture
   between them, began over 60 seconds ago and has its latest failure at most 60 seconds
   ago. A delivered picture ends `stale`.
 - `off_by_choice`: the camera is switched off in the configuration; a neutral state, not
   a fault.
 - `no_picture`: the camera is switched on and no frames are arriving, which includes a
-  camera the backing's stats do not list.
+  camera the detection service does not list.
 
 `since` is a JSON number of Unix seconds at which this service first observed the camera
 in its current state. A camera turning `stale` or returning to `live` gets a new `since`.
@@ -1716,36 +1716,34 @@ one line when it becomes readable again; the rest of the answer stands either wa
 intentionally switched-off recorder and a broken recorder both read `false`, since the
 field reads the index alone.
 
-`fps` is the camera's frame rate as a JSON number, taken from the stats read made for
-this request. `null` means no observation reached the route — no usable stats answer —
-and is distinct from `0.0`, which is a measured stop. A camera the stats omit also reads
-`null`. The field reports the observation for every camera, including one whose state is
-`off_by_choice`, whose state ignores it.
+`fps` is the camera's input frame rate as a JSON number, the measurement Corvette's own
+detection service made over its last complete one-second window; the server reads it
+from the service's local status socket. `null` means no measurement
+reached the route — no usable status answer, or a camera the service does not list or
+lists without a rate, a switched-off camera included — and is distinct from `0.0`, which
+is a measured stop. A switched-off camera's state reads from the configuration alone and
+ignores the field.
 
 No usable configuration copy answers `503` `config_unavailable` under the condition the
-cameras route states for it, and the server asks the backing for no stats in that case.
-Otherwise the server reads the backing's stats once per request. The route answers `200`
-even when that read fails: every camera's `fps` is then `null`, an enabled camera reads
-`no_picture`, a switched-off camera is still classified from the configuration alone,
-and the reason is logged; the backing's own status and body never appear in any answer.
-A usable stats answer is a plain `200` whose whole response is at most 4 MiB, arrives
-within the fetch's 2-second bound, and carries a body that is a JSON object whose
-`cameras` member is an object in which every camera has a numeric `camera_fps`.
+cameras route states for it, and the server makes no status read in that case. Otherwise
+the server reads the detection service's status once per request. The
+route answers `200` even when that read fails: every camera's `fps` is then `null`, an
+enabled camera reads `no_picture`, a switched-off camera is still classified from the
+configuration alone, and the reason is logged; the service's own status and body never
+appear in any answer. A usable status read is a `200` on the detection service's local
+socket within the bounds and size limit the detection routes state, carrying a body that
+is a JSON object whose `cameras` member is an array of objects that each name a camera
+and carry a numeric `fps_in` on every entry that lists a rate.
 
-**Current backing**: the state comes from Frigate v0.17.2 (deployed `0.17.2-3d4dd3a`),
-from the configuration's `enabled` flag and from the backing's `GET /api/stats`
-(`cameras.<name>.camera_fps`). The stats list every configured camera, switched-off
-cameras included. The served answer is the stats emitter's last snapshot, appended
-every 15 seconds, so a change shows up to 15 seconds late. Frigate zeroes `camera_fps`
-only after about 20 seconds without frames plus its watchdog cycle (10 seconds by
-default), so `no_picture` can appear up to about 45 seconds after frames stop, computed
-from Frigate's defaults. A camera switched off at runtime keeps its last non-zero frame
-rate in the stats — the deployed `living` camera shows 5.0 there while its configuration
-says `enabled: false` — so the route reads `enabled` and ignores the stats for an off
-camera. The stats body is about 14 KiB and the route reads it on every request. The
-evidence for `stale` is the outcome of the still route's own picture captures, recorded
-in process memory, so a camera nobody fetches a picture for is never `stale` and a
-restart forgets the records.
+**Measurement**: the rate is Corvette's own, the same `fps_in` the detection status route
+reports: the camera runner measures arriving frames over a one-second window and every
+status entry it publishes carries the whole tenths. A camera whose pipeline is off lists
+no rate and reads `null`; the route reads `enabled` from the configuration and
+classifies an off camera from that alone. The figure refreshes with each completed
+window, so a stop shows up about a second after frames cease. The evidence for `stale`
+is the outcome of the still route's own picture captures, recorded in process memory, so
+a camera nobody fetches a picture for is never `stale` and a restart forgets the
+records.
 
 The route accepts `GET` only, with the identity rules "Corvette's own API lives under
 `/corvette/api/v1/`" states for every route.

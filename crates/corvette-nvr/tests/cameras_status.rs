@@ -1,7 +1,7 @@
-//! Tests the camera status route against a fixture backing serving config and a replaceable stats answer,
-//! with picture captures driven through a stub decoder and a replaceable window cell.
+//! Tests the camera status route against a fixture backing serving config and a replaceable
+//! detection status answer, with captures driven through a stub decoder and a window cell.
 
-use corvette_api::ErrorBody;
+use corvette_api::{CameraEntry, ErrorBody, FrigateConfig};
 use corvette_nvr::api_server::config::ConfigSource;
 use corvette_nvr::api_server::window_still::{DECODE_DEADLINE, PictureBytes, WindowStills};
 use corvette_nvr::api_server::{ApiServer, CONNECTION_TIMEOUT};
@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
+
 use tokio::task::JoinHandle;
 
 /// Long enough that every request in one test shares a single config fetch.
@@ -48,8 +49,10 @@ struct TestEnv {
     handle: JoinHandle<()>,
     /// The request line of every request the backing received.
     backing: Arc<Mutex<Vec<String>>>,
-    /// The exact bytes the backing answers a stats request with.
-    stats: Arc<Mutex<Vec<u8>>>,
+    /// The exact bytes the detection fixture answers a status request with.
+    detection: Arc<Mutex<Vec<u8>>>,
+    /// The request line of every request the detection fixture received.
+    detection_lines: Arc<Mutex<Vec<String>>>,
     /// The exact bytes the backing answers `GET /api/config` with.
     config: Arc<Mutex<Vec<u8>>>,
     /// The bytes the window holds for every camera; a run starting with FAIL fails the stub decoder.
@@ -59,11 +62,11 @@ struct TestEnv {
 
 impl TestEnv {
     async fn start(tag: &str) -> Self {
-        let stats = Arc::new(Mutex::new(default_stats()));
+        let detection = Arc::new(Mutex::new(default_detection()));
         let config = Arc::new(Mutex::new(config_response(&fixture_config())));
         let still = Arc::new(Mutex::new(default_still()));
-        let (addr, backing) = start_backing(Arc::clone(&stats), Arc::clone(&config)).await;
-        Self::build(tag, addr, backing, stats, config, still)
+        let (addr, backing) = start_backing(Arc::clone(&config)).await;
+        Self::build(tag, addr, backing, detection, config, still)
     }
 
     /// A server whose configuration address accepts no connection at all.
@@ -73,18 +76,18 @@ impl TestEnv {
             .expect("reserve an address");
         let addr = listener.local_addr().expect("reserved address").to_string();
         drop(listener);
-        let stats = Arc::new(Mutex::new(default_stats()));
+        let detection = Arc::new(Mutex::new(default_detection()));
         let config = Arc::new(Mutex::new(config_response(&fixture_config())));
         let still = Arc::new(Mutex::new(default_still()));
         let backing = Arc::new(Mutex::new(Vec::new()));
-        Self::build(tag, addr, backing, stats, config, still)
+        Self::build(tag, addr, backing, detection, config, still)
     }
 
     fn build(
         tag: &str,
         addr: String,
         backing: Arc<Mutex<Vec<String>>>,
-        stats: Arc<Mutex<Vec<u8>>>,
+        detection: Arc<Mutex<Vec<u8>>>,
         config: Arc<Mutex<Vec<u8>>>,
         still: Arc<Mutex<Vec<u8>>>,
     ) -> Self {
@@ -115,6 +118,8 @@ impl TestEnv {
             HashMap::new(),
             source_bytes,
         ));
+        let detection_socket = dir.join("detection.sock");
+        let detection_lines = serve_detection_fixture(&detection_socket, Arc::clone(&detection));
         let source = Arc::new(ConfigSource::new(addr, CACHE_TTL));
         let server = ApiServer::bind(&socket, CONNECTION_TIMEOUT, source, &db_path)
             .expect("bind")
@@ -123,7 +128,8 @@ impl TestEnv {
                 move || Duration::from_secs(clock.load(Ordering::Relaxed)).as_secs_f64()
             })
             .with_index_path(&dir.join("index.sqlite"))
-            .with_window_stills(stills);
+            .with_window_stills(stills)
+            .with_detection_socket(detection_socket);
         let socket = server.socket_path().to_path_buf();
         let handle = tokio::spawn(server.serve_until(std::future::pending::<()>()));
         Self {
@@ -131,7 +137,8 @@ impl TestEnv {
             dir,
             handle,
             backing,
-            stats,
+            detection,
+            detection_lines,
             config,
             still,
             clock,
@@ -143,13 +150,13 @@ impl TestEnv {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 
-    fn set_stats(&self, cameras: &[(&str, f64)]) {
-        let answer = stats_body(cameras).to_string();
-        *self.stats.lock().expect("stats cell") = stats_response(answer.as_bytes());
+    fn set_rates(&self, cameras: &[(&str, Option<f64>)]) {
+        *self.detection.lock().expect("detection cell") =
+            detection_response(&detection_body(cameras));
     }
 
-    fn set_stats_raw(&self, raw: &[u8]) {
-        *self.stats.lock().expect("stats cell") = raw.to_vec();
+    fn set_detection_raw(&self, raw: &[u8]) {
+        *self.detection.lock().expect("detection cell") = raw.to_vec();
     }
 
     fn set_still_raw(&self, raw: &[u8]) {
@@ -198,14 +205,18 @@ impl TestEnv {
         }
     }
 
-    fn stats_request_lines(&self) -> Vec<String> {
-        self.backing
+    fn detection_request_lines(&self) -> Vec<String> {
+        self.detection_lines
             .lock()
-            .expect("backing log")
+            .expect("detection log")
             .iter()
-            .filter(|line| line.starts_with("GET /api/stats"))
+            .filter(|line| line.starts_with("GET /corvette/api/v1/detection/status"))
             .cloned()
             .collect()
+    }
+
+    fn backing_request_lines(&self) -> Vec<String> {
+        self.backing.lock().expect("backing log").clone()
     }
 }
 
@@ -294,7 +305,6 @@ fn assert_error_shape(raw: &[u8], status_prefix: &str, code: &str) {
     assert_eq!(error.code, code);
 }
 
-/// An `admin` request for the status route, as raw bytes.
 fn status_request() -> Vec<u8> {
     get(STATUS_PATH, &["Remote-User: alice", "Remote-Role: admin"])
 }
@@ -307,7 +317,6 @@ fn still_request(camera: &str) -> Vec<u8> {
     )
 }
 
-/// The status code `alice` gets from one camera's still route.
 async fn still_code(env: &TestEnv, camera: &str) -> String {
     let raw = exchange(&env.socket, &still_request(camera)).await;
     let (status_line, _headers, _body) = http_parts(&raw);
@@ -342,11 +351,8 @@ fn entry<'a>(answer: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("{name} is absent from {answer}"))
 }
 
-/// The backing: answers config and stats requests from its cells, and records every request line.
-async fn start_backing(
-    stats: Arc<Mutex<Vec<u8>>>,
-    config: Arc<Mutex<Vec<u8>>>,
-) -> (String, Arc<Mutex<Vec<String>>>) {
+/// The backing: answers config requests from its cell and records every request line.
+async fn start_backing(config: Arc<Mutex<Vec<u8>>>) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind backing fixture");
@@ -359,16 +365,11 @@ async fn start_backing(
                 break;
             };
             let recorded = Arc::clone(&recorded);
-            let stats = Arc::clone(&stats);
             let config = Arc::clone(&config);
             tokio::spawn(async move {
                 let request_line = read_request_line(&mut stream).await;
                 recorded.lock().expect("record").push(request_line.clone());
-                let response = if request_line.starts_with("GET /api/config") {
-                    config.lock().expect("config cell").clone()
-                } else {
-                    stats.lock().expect("stats cell").clone()
-                };
+                let response = config.lock().expect("config cell").clone();
                 let _ = stream.write_all(&response).await;
                 let _ = stream.shutdown().await;
             });
@@ -377,7 +378,32 @@ async fn start_backing(
     (addr, requests)
 }
 
-async fn read_request_line(stream: &mut TcpStream) -> String {
+/// A detection-service fixture answering every status request with the answer cell; records every request line.
+fn serve_detection_fixture(path: &Path, answer: Arc<Mutex<Vec<u8>>>) -> Arc<Mutex<Vec<String>>> {
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path).expect("bind detection fixture");
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&lines);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _peer)) = listener.accept().await else {
+                break;
+            };
+            let recorded = Arc::clone(&recorded);
+            let answer = Arc::clone(&answer);
+            tokio::spawn(async move {
+                let request_line = read_request_line(&mut stream).await;
+                recorded.lock().expect("record").push(request_line);
+                let response = answer.lock().expect("detection cell").clone();
+                let _ = stream.write_all(&response).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    lines
+}
+
+async fn read_request_line(stream: &mut (impl AsyncReadExt + Unpin)) -> String {
     let mut request = Vec::new();
     let mut chunk = [0_u8; 512];
     loop {
@@ -404,9 +430,9 @@ fn config_response(body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn stats_response(body: &[u8]) -> Vec<u8> {
+fn detection_response(body: &[u8]) -> Vec<u8> {
     let head = format!(
-        "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     [head.into_bytes(), body.to_vec()].concat()
@@ -424,37 +450,27 @@ fn raw_response(status_line: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
     [head.into_bytes(), body.to_vec()].concat()
 }
 
-/// One camera of the stats answer; only the frame rate varies between tests.
-fn camera_stats(camera_fps: f64) -> Value {
-    json!({
-        "camera_fps": camera_fps,
-        "process_fps": 5.1,
-        "skipped_fps": 0.0,
-        "detection_fps": 0.0,
-        "detection_enabled": true,
-        "pid": 688,
-        "capture_pid": 749,
-        "ffmpeg_pid": 1158,
-        "audio_rms": 0,
-        "audio_dBFS": 0
-    })
-}
-
-fn stats_body(cameras: &[(&str, f64)]) -> Value {
-    let entries: serde_json::Map<String, Value> = cameras
+/// One camera of the detection status answer; `None` rate is the service's off entry.
+fn detection_body(cameras: &[(&str, Option<f64>)]) -> Vec<u8> {
+    let entries: Vec<Value> = cameras
         .iter()
-        .map(|(name, fps)| ((*name).to_owned(), camera_stats(*fps)))
+        .map(|(name, fps)| {
+            fps.map_or_else(
+                || json!({"camera": name, "state": "off"}),
+                |rate| json!({"camera": name, "state": "running", "fps_in": rate}),
+            )
+        })
         .collect();
-    json!({ "cameras": Value::Object(entries), "service": { "uptime": 100 } })
+    json!({ "cameras": entries }).to_string().into_bytes()
 }
 
-/// front live, back stalled, living off with frozen frames; back yard absent.
-fn default_stats() -> Vec<u8> {
-    stats_response(
-        stats_body(&[("front", 5.1), ("back", 0.0), ("living", 5.0)])
-            .to_string()
-            .as_bytes(),
-    )
+/// front at 5.1, back measured stopped, living off with no rate; back yard absent.
+fn default_detection() -> Vec<u8> {
+    detection_response(&detection_body(&[
+        ("front", Some(5.1)),
+        ("back", Some(0.0)),
+        ("living", None),
+    ]))
 }
 
 /// Window bytes the stub decoder captures to a JPEG: a camera with a live segment.
@@ -465,6 +481,30 @@ fn default_still() -> Vec<u8> {
 /// Window bytes whose capture fails, so a test can drive a run of failures.
 fn still_failure() -> Vec<u8> {
     b"FAIL-window-segment".to_vec()
+}
+
+/// The fixture cameras as a built config, for a server whose address must never be contacted.
+fn static_fixture_config() -> FrigateConfig {
+    let entry = |name: &str, enabled: bool| CameraEntry {
+        name: name.to_owned(),
+        display_name: name.to_owned(),
+        order: 0,
+        detect_width: 704,
+        detect_height: 576,
+        enabled,
+    };
+    let mut roles = std::collections::BTreeMap::new();
+    roles.insert("admin".to_owned(), Vec::new());
+    roles.insert("frontonly".to_owned(), vec!["front".to_owned()]);
+    FrigateConfig::from_camera_entries(
+        [
+            entry("front", true),
+            entry("back", true),
+            entry("back yard", true),
+            entry("living", false),
+        ],
+        roles,
+    )
 }
 
 /// Enables `front`, `back` and `back yard`; disables `living`; `ghost` names no camera.
@@ -532,7 +572,7 @@ async fn status_lists_only_the_role_cameras_with_their_state() {
             {"name": "back", "state": "no_picture", "since": 1000.0, "recording": false, "fps": 0.0},
             {"name": "back yard", "state": "no_picture", "since": 1000.0, "recording": false, "fps": null},
             {"name": "front", "state": "live", "since": 1000.0, "recording": false, "fps": 5.1},
-            {"name": "living", "state": "off_by_choice", "since": 1000.0, "recording": false, "fps": 5.0}
+            {"name": "living", "state": "off_by_choice", "since": 1000.0, "recording": false, "fps": null}
         ])
     );
 
@@ -542,22 +582,20 @@ async fn status_lists_only_the_role_cameras_with_their_state() {
     );
     assert_eq!(status(&env, "ghost").await, json!({"cameras": []}));
 
-    assert_eq!(
-        env.stats_request_lines(),
-        [
-            "GET /api/stats HTTP/1.0",
-            "GET /api/stats HTTP/1.0",
-            "GET /api/stats HTTP/1.0"
-        ],
-        "one stats request per status request"
+    assert!(
+        env.backing_request_lines()
+            .iter()
+            .all(|line| line.starts_with("GET /api/config")),
+        "the status route asked the backing for something: {:?}",
+        env.backing_request_lines()
     );
     env.finish();
 }
 
 #[tokio::test]
-async fn status_reports_a_switched_off_camera_as_off_by_choice_even_when_the_stats_omit_it() {
-    let env = TestEnv::start("off-omitted-from-stats").await;
-    env.set_stats(&[("front", 5.1), ("back", 0.0)]);
+async fn status_reports_a_switched_off_camera_as_off_by_choice_even_when_the_service_omits_it() {
+    let env = TestEnv::start("off-omitted-from-service").await;
+    env.set_rates(&[("front", Some(5.1)), ("back", Some(0.0))]);
 
     let answer = status(&env, "admin").await;
     assert_eq!(entry(&answer, "living")["state"], "off_by_choice");
@@ -565,9 +603,9 @@ async fn status_reports_a_switched_off_camera_as_off_by_choice_even_when_the_sta
 }
 
 #[tokio::test]
-async fn status_reports_an_enabled_camera_missing_from_the_stats_as_no_picture() {
-    let env = TestEnv::start("absent-from-stats").await;
-    env.set_stats(&[("front", 5.1)]);
+async fn status_reports_an_enabled_camera_missing_from_the_service_list_as_no_picture() {
+    let env = TestEnv::start("absent-from-service").await;
+    env.set_rates(&[("front", Some(5.1))]);
 
     let answer = status(&env, "admin").await;
     assert_eq!(entry(&answer, "back")["state"], "no_picture");
@@ -579,7 +617,7 @@ async fn status_reports_an_enabled_camera_missing_from_the_stats_as_no_picture()
 #[tokio::test]
 async fn status_reports_an_enabled_camera_with_a_zero_frame_rate_as_no_picture() {
     let env = TestEnv::start("zero-frame-rate").await;
-    env.set_stats(&[("front", 0.0), ("back", 5.1), ("living", 5.0)]);
+    env.set_rates(&[("front", Some(0.0)), ("back", Some(5.1)), ("living", None)]);
 
     let answer = status(&env, "admin").await;
     assert_eq!(entry(&answer, "front")["state"], "no_picture");
@@ -602,7 +640,7 @@ async fn status_keeps_since_while_a_state_holds_and_moves_it_when_the_state_chan
         assert_eq!(camera["since"], 1000.0, "an unchanged state keeps its time");
     }
 
-    env.set_stats(&[("front", 0.0), ("back", 0.0), ("living", 5.0)]);
+    env.set_rates(&[("front", Some(0.0)), ("back", Some(0.0)), ("living", None)]);
     env.set_clock(1060);
     let answer = status(&env, "admin").await;
     assert_eq!(
@@ -612,7 +650,7 @@ async fn status_keeps_since_while_a_state_holds_and_moves_it_when_the_state_chan
     assert_eq!(entry(&answer, "back")["since"], 1000.0);
     assert_eq!(entry(&answer, "living")["since"], 1000.0);
 
-    env.set_stats(&[("front", 5.1), ("back", 0.0), ("living", 5.0)]);
+    env.set_rates(&[("front", Some(5.1)), ("back", Some(0.0)), ("living", None)]);
     env.set_clock(1090);
     let answer = status(&env, "admin").await;
     assert_eq!(
@@ -623,7 +661,7 @@ async fn status_keeps_since_while_a_state_holds_and_moves_it_when_the_state_chan
 }
 
 #[tokio::test]
-async fn status_answers_config_unavailable_without_asking_the_backing_for_stats() {
+async fn status_answers_config_unavailable_without_reading_the_detection_service() {
     let env = TestEnv::start("config-500").await;
     env.set_config_raw(&raw_response(
         "HTTP/1.0 500 Internal Server Error",
@@ -634,87 +672,70 @@ async fn status_answers_config_unavailable_without_asking_the_backing_for_stats(
     let raw = exchange(&env.socket, &status_request()).await;
     assert_error_shape(&raw, "503", "config_unavailable");
     assert!(
-        env.stats_request_lines().is_empty(),
-        "no stats request may be made: {:?}",
-        env.stats_request_lines()
+        env.detection_request_lines().is_empty(),
+        "no status read may be made: {:?}",
+        env.detection_request_lines()
     );
     env.finish();
 
     let refused = TestEnv::start_refused_config("config-refused").await;
     let raw = exchange(&refused.socket, &status_request()).await;
     assert_error_shape(&raw, "503", "config_unavailable");
-    // stats come from the configuration address, which accepted no connection.
-    assert!(refused.stats_request_lines().is_empty());
+    assert!(refused.detection_request_lines().is_empty());
     refused.finish();
 }
 
 #[tokio::test]
-async fn status_serves_fps_unknown_for_every_unusable_stats_answer() {
-    const BACKING_SECRET: &str = "BACKING_SECRET";
-    let cases: [(&str, Vec<u8>); 11] = [
+async fn status_serves_fps_unknown_for_every_unusable_detection_answer() {
+    const SERVICE_SECRET: &str = "SERVICE_SECRET";
+    let cases: [(&str, Vec<u8>); 9] = [
         (
             "500 with a body",
             raw_response(
-                "HTTP/1.0 500 Internal Server Error",
+                "HTTP/1.1 500 Internal Server Error",
                 &["Content-Length: 14"],
-                BACKING_SECRET.as_bytes(),
+                SERVICE_SECRET.as_bytes(),
             ),
         ),
         (
             "404 with a body",
             raw_response(
-                "HTTP/1.0 404 Not Found",
+                "HTTP/1.1 404 Not Found",
                 &["Content-Length: 14"],
-                BACKING_SECRET.as_bytes(),
+                SERVICE_SECRET.as_bytes(),
             ),
         ),
         (
             "200 that is not JSON",
-            stats_response(BACKING_SECRET.as_bytes()),
+            detection_response(SERVICE_SECRET.as_bytes()),
         ),
         (
             "JSON without a cameras member",
-            stats_response(br#"{"service":{}}"#),
+            detection_response(br#"{"service":{}}"#),
         ),
         (
-            "cameras is not an object",
-            stats_response(br#"{"cameras":[]}"#),
+            "cameras is not an array",
+            detection_response(br#"{"cameras":{}}"#),
         ),
         (
-            "a camera without a numeric camera_fps",
-            stats_response(br#"{"cameras":{"front":{"camera_fps":"5.1"}}}"#),
+            "an entry without a camera name",
+            detection_response(br#"{"cameras":[{"fps_in":5.1}]}"#),
         ),
         (
-            "a camera missing camera_fps",
-            stats_response(br#"{"cameras":{"front":{}}}"#),
-        ),
-        (
-            "body shorter than Content-Length",
-            raw_response(
-                "HTTP/1.0 200 OK",
-                &["Content-Length: 5000"],
-                br#"{"cameras":{"front":{"camera_fps":5.1}}}"#,
-            ),
-        ),
-        (
-            "transfer-encoded body that starts like a stats body",
-            raw_response(
-                "HTTP/1.0 200 OK",
-                &["Transfer-Encoding: chunked"],
-                br#"{"cameras":{"front":{"camera_fps":5.1}}}"#,
-            ),
+            "an entry with a non-numeric fps_in",
+            detection_response(br#"{"cameras":[{"camera":"front","fps_in":"5.1"}]}"#),
         ),
         ("connection closed without an answer", Vec::new()),
-        ("stats answer over the 4 MiB limit", {
-            let prefix = br#"{"cameras":{"front":{"camera_fps":5.1}},"pad":""#;
-            let pad = vec![b'a'; 4 * 1024 * 1024];
+        ("answer over the relay's size limit", {
+            let prefix = br#"{"cameras":[{"camera":"front","fps_in":5.1}],"pad":""#;
+            let pad = vec![b'a'; 1024 * 1024];
             let body = [prefix.as_slice(), pad.as_slice(), b"\"}"].concat();
-            stats_response(&body)
+            detection_response(&body)
         }),
     ];
-    for (index, (label, stats)) in cases.into_iter().enumerate() {
+    for (index, (label, answer)) in cases.into_iter().enumerate() {
         let env = TestEnv::start(&format!("case-{index}")).await;
-        env.set_stats_raw(&stats);
+        env.set_detection_raw(&answer);
 
         let raw = exchange(&env.socket, &status_request()).await;
         let (status_line, _headers, body) = http_parts(&raw);
@@ -723,7 +744,7 @@ async fn status_serves_fps_unknown_for_every_unusable_stats_answer() {
         for camera in answer["cameras"].as_array().expect("cameras array") {
             assert!(
                 camera["fps"].is_null(),
-                "case {label}: no observation means null fps: {camera}"
+                "case {label}: no measurement means null fps: {camera}"
             );
             let expected = if camera["name"] == "living" {
                 "off_by_choice"
@@ -733,16 +754,57 @@ async fn status_serves_fps_unknown_for_every_unusable_stats_answer() {
             assert_eq!(camera["state"], expected, "case {label}: {camera}");
         }
         assert!(
-            !String::from_utf8_lossy(&raw).contains(BACKING_SECRET),
-            "case {label}: the backing's own text reached the answer"
+            !String::from_utf8_lossy(&raw).contains(SERVICE_SECRET),
+            "case {label}: the service's own text reached the answer"
         );
         assert_eq!(
-            env.stats_request_lines(),
-            ["GET /api/stats HTTP/1.0"],
-            "case {label}: one stats request"
+            env.detection_request_lines(),
+            ["GET /corvette/api/v1/detection/status HTTP/1.1"],
+            "case {label}: one status read"
         );
         env.finish();
     }
+}
+
+/// The static source never contacts its address, so the rates must stand on the detection socket alone.
+#[tokio::test]
+async fn status_answers_measured_fps_when_the_backing_address_refuses_every_connection() {
+    let dir = unique_dir("dead-backing");
+    std::fs::create_dir_all(&dir).expect("create test directory");
+    let detection_socket = dir.join("detection.sock");
+    let detection_lines =
+        serve_detection_fixture(&detection_socket, Arc::new(Mutex::new(default_detection())));
+    let source = Arc::new(ConfigSource::with_config(
+        static_fixture_config(),
+        "127.0.0.1:1".to_owned(),
+    ));
+    let socket = dir.join("api.sock");
+    let server = ApiServer::bind(&socket, CONNECTION_TIMEOUT, source, &dir.join("absent.db"))
+        .expect("bind")
+        .with_clock(|| 1000.0)
+        .with_detection_socket(detection_socket);
+    let api_socket = server.socket_path().to_path_buf();
+    let handle = tokio::spawn(server.serve_until(std::future::pending::<()>()));
+
+    let raw = tokio::time::timeout(
+        Duration::from_secs(2),
+        exchange(&api_socket, &status_request()),
+    )
+    .await
+    .expect("the route answers within two seconds");
+    let (status_line, _headers, body) = http_parts(&raw);
+    assert_eq!(status_code(&status_line), "200");
+    let answer: Value = serde_json::from_slice(&body).expect("status answer is JSON");
+    assert_eq!(
+        *entry(&answer, "front"),
+        json!({"name": "front", "state": "live", "since": 1000.0, "recording": false, "fps": 5.1})
+    );
+    assert_eq!(entry(&answer, "living")["state"], "off_by_choice");
+    assert!(entry(&answer, "living")["fps"].is_null());
+    assert_eq!(entry(&answer, "back yard")["fps"], Value::Null);
+    assert_eq!(detection_lines.lock().expect("detection log").len(), 1);
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -808,7 +870,7 @@ async fn status_returns_a_stale_camera_to_live_when_a_still_is_delivered() {
 #[tokio::test]
 async fn status_reports_stale_for_the_camera_whose_stills_failed_and_no_other() {
     let env = TestEnv::start("stale-attribution").await;
-    env.set_stats(&[("front", 5.1), ("back", 5.1), ("living", 5.0)]);
+    env.set_rates(&[("front", Some(5.1)), ("back", Some(5.1)), ("living", None)]);
     env.set_still_raw(&still_failure());
 
     assert_eq!(still_code(&env, "back").await, "503");
@@ -881,7 +943,7 @@ async fn status_does_not_report_stale_for_a_first_failure_after_a_long_quiet_tim
 async fn status_never_reports_stale_for_a_camera_that_is_off_or_has_no_picture_and_tracks_each_camera_alone()
  {
     let env = TestEnv::start("stale-per-camera").await;
-    env.set_stats(&[("front", 5.1), ("back", 5.1), ("living", 5.0)]);
+    env.set_rates(&[("front", Some(5.1)), ("back", Some(5.1)), ("living", None)]);
     env.set_still_raw(&still_failure());
 
     for camera in ["front", "back", "back%20yard"] {
