@@ -112,7 +112,12 @@ fn fixture_piece() -> Vec<u8> {
 
 /// The same shape from a real encoded stream, so `ffmpeg` can actually decode it.
 fn real_video_piece() -> Vec<u8> {
-    let dir = temp_dir("real-video");
+    real_video_piece_with(SAMPLE_COUNT, SAMPLE_STEP)
+}
+
+/// A piece of real encoded slices put on a grid of `step` ticks each.
+fn real_video_piece_with(wanted_slices: usize, step: u32) -> Vec<u8> {
+    let dir = temp_dir(&format!("real-video-{wanted_slices}-{step}"));
     fs::create_dir_all(&dir).expect("temp dir created");
     let stream = dir.join("video.h264");
     let made = Command::new("ffmpeg")
@@ -126,7 +131,9 @@ fn real_video_piece() -> Vec<u8> {
             "-i",
             "testsrc=size=320x240:rate=25",
             "-frames:v",
-            "50",
+        ])
+        .arg(wanted_slices.to_string())
+        .args([
             "-c:v",
             "libx264",
             "-preset",
@@ -154,10 +161,13 @@ fn real_video_piece() -> Vec<u8> {
         frames.push((nal, timestamp));
         if kind == 5 || kind == 1 {
             slices += 1;
-            timestamp = timestamp.saturating_add(SAMPLE_STEP);
+            timestamp = timestamp.saturating_add(step);
         }
     }
-    assert_eq!(slices, SAMPLE_COUNT, "the encoded stream held 50 slices");
+    assert_eq!(
+        slices, wanted_slices,
+        "the encoded stream held {wanted_slices} slices"
+    );
     assemble(&frames)
 }
 
@@ -785,7 +795,7 @@ fn the_command_carries_the_cameras_own_vaapi_arm() {
         "the vaapi arm named this camera's own render node: {argv}"
     );
     assert!(
-        argv.contains("fps=5,scale_vaapi=320:-2,hwdownload,format=nv12"),
+        argv.contains("fps=5:round=up,scale_vaapi=320:-2,hwdownload,format=nv12"),
         "the gpu arm scaled on the gpu: {argv}"
     );
     assert!(
@@ -838,7 +848,7 @@ fn the_command_carries_the_plain_arm_when_the_decode_key_is_absent() {
         "the plain arm named no render node: {argv}"
     );
     assert!(
-        argv.contains("fps=5,scale=320:-2"),
+        argv.contains("fps=5:round=up,scale=320:-2"),
         "the cpu arm scaled on the cpu: {argv}"
     );
     assert!(
@@ -863,7 +873,7 @@ fn a_camera_pictures_at_its_own_rate() {
     rig.drain();
     let argv = rig.argv_lines().join(" ");
     assert!(
-        argv.contains("fps=2,scale=320:-2"),
+        argv.contains("fps=2:round=up,scale=320:-2"),
         "the rate key set the filter rate: {argv}"
     );
 }
@@ -888,30 +898,154 @@ fn the_picture_module_carries_no_decode_choice_and_syncs_before_it_is_renamed() 
     );
 }
 
-#[test]
-fn a_picture_count_that_does_not_match_the_piece_times_fails_the_run() {
-    let mut rig = Rig::new("count-mismatch");
-    rig.settings.ffmpeg_program = rig.stub(
-        "short-stub",
-        "printf '\\377\\330\\377\\331\\377\\330\\377\\331'",
-    );
+const SURPLUS_TEST: &str = "extra_pictures_pair_with_the_planned_times_and_log_once";
+const SHORT_TEST: &str = "a_shorter_picture_stream_publishes_a_shorter_strip_and_logs_once";
+const ZERO_TEST: &str = "a_picture_stream_with_no_pictures_fails_the_run_without_a_mismatch_line";
+const EQUAL_TEST: &str = "an_equal_picture_count_publishes_every_picture_and_logs_nothing";
+
+/// A stub body printing exactly `count` empty pictures.
+fn printer(count: usize) -> String {
+    format!("i=0; while [ $i -lt {count} ]; do printf '\\377\\330\\377\\331'; i=$((i+1)); done")
+}
+
+/// The fixture piece's planned offsets: one every 200 ms from the piece start.
+fn fixture_offsets(pictures: usize) -> Vec<u64> {
+    (0..pictures)
+        .map(|index| u64::try_from(index).expect("a fixture count fits u64") * 200)
+        .collect()
+}
+
+fn parsed_offsets(path: &Path) -> Vec<u64> {
+    let body = fs::read(path).expect("the picture file is readable");
+    scrub::parse(&body)
+        .expect("the picture file parses")
+        .pictures()
+        .iter()
+        .map(|picture| picture.offset_ms)
+        .collect()
+}
+
+/// Runs one fixture job against a stub printing exactly `pictures` pictures.
+fn run_count_case(tag: &str, pictures: usize) -> (Rig, PathBuf) {
+    let mut rig = Rig::new(tag);
+    rig.settings.ffmpeg_program = rig.stub("count-stub", &printer(pictures));
     let job = rig.job_at("front", 1, CLOCK_BASE);
     let final_path = rig.final_path("front", job.start_ms, job.end_ms);
     assert!(rig.submit(job));
     rig.close_queue();
     rig.drain();
-    assert!(
-        !final_path.exists(),
-        "a short picture stream published no file"
+    (rig, final_path)
+}
+
+#[test]
+fn extra_pictures_pair_with_the_planned_times_and_log_once() {
+    if std::env::var(CHILD_ENV).unwrap_or_default() == SURPLUS_TEST {
+        let (rig, final_path) = run_count_case("count-surplus", EXPECTED_PICTURES + 2);
+        assert_eq!(
+            parsed_offsets(&final_path),
+            fixture_offsets(EXPECTED_PICTURES),
+            "the pictures pair with the planned times in order"
+        );
+        assert!(
+            dir_is_empty(&part_dir(&rig.root)),
+            "no temp name was left behind"
+        );
+        return;
+    }
+    let stderr = logged_stderr(SURPLUS_TEST);
+    assert_eq!(
+        stderr
+            .matches("unit=\"front\" event=scrub-count-mismatch")
+            .count(),
+        1,
+        "one line for the differing counts\n{stderr}"
     );
     assert!(
-        dir_is_empty(&part_dir(&rig.root)),
-        "no temp name was left behind"
+        stderr.contains("planned=10 actual=12"),
+        "the line names both counts\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("event=scrub-failed"),
+        "a surplus is accepted, not a failure\n{stderr}"
+    );
+}
+
+#[test]
+fn a_shorter_picture_stream_publishes_a_shorter_strip_and_logs_once() {
+    if std::env::var(CHILD_ENV).unwrap_or_default() == SHORT_TEST {
+        let (_rig, final_path) = run_count_case("count-short", EXPECTED_PICTURES - 1);
+        assert_eq!(
+            parsed_offsets(&final_path),
+            fixture_offsets(EXPECTED_PICTURES - 1),
+            "the strip ends with its last real picture"
+        );
+        return;
+    }
+    let stderr = logged_stderr(SHORT_TEST);
+    assert_eq!(
+        stderr
+            .matches("unit=\"front\" event=scrub-count-mismatch")
+            .count(),
+        1,
+        "one line for the differing counts\n{stderr}"
+    );
+    assert!(
+        stderr.contains("planned=10 actual=9"),
+        "the line names both counts\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("event=scrub-failed"),
+        "a deficit shortens the strip, it is not a failure\n{stderr}"
+    );
+}
+
+#[test]
+fn a_picture_stream_with_no_pictures_fails_the_run_without_a_mismatch_line() {
+    if std::env::var(CHILD_ENV).unwrap_or_default() == ZERO_TEST {
+        let (rig, final_path) = run_count_case("count-zero", 0);
+        assert!(
+            !final_path.exists(),
+            "a stream with no pictures published no file"
+        );
+        assert!(
+            dir_is_empty(&part_dir(&rig.root)),
+            "no temp name was left behind"
+        );
+        assert_eq!(
+            rig.ledger.state("front", 1),
+            None,
+            "the failed run left the ledger"
+        );
+        return;
+    }
+    let stderr = logged_stderr(ZERO_TEST);
+    assert!(
+        stderr.contains("event=scrub-failed"),
+        "zero pictures stays a failure\n{stderr}"
     );
     assert_eq!(
-        rig.ledger.state("front", 1),
-        None,
-        "the failed run left the ledger"
+        stderr.matches("event=scrub-count-mismatch").count(),
+        0,
+        "the failing piece logs the failure alone\n{stderr}"
+    );
+}
+
+#[test]
+fn an_equal_picture_count_publishes_every_picture_and_logs_nothing() {
+    if std::env::var(CHILD_ENV).unwrap_or_default() == EQUAL_TEST {
+        let (_rig, final_path) = run_count_case("count-equal", EXPECTED_PICTURES);
+        assert_eq!(
+            parsed_offsets(&final_path),
+            fixture_offsets(EXPECTED_PICTURES),
+            "the whole planned strip published"
+        );
+        return;
+    }
+    let stderr = logged_stderr(EQUAL_TEST);
+    assert_eq!(
+        stderr.matches("event=scrub-count-mismatch").count(),
+        0,
+        "matching counts are not an event\n{stderr}"
     );
 }
 
@@ -1273,6 +1407,44 @@ fn a_real_ffmpeg_run_makes_one_picture_per_period_on_the_plain_arm() {
         );
         assert!(picture.jpeg.len() > 1_000, "a real jpeg frame is in there");
     }
+    assert!(
+        dir_is_empty(&part_dir(&rig.root)),
+        "the temp name was renamed away"
+    );
+}
+
+/// A piece ending mid-period: 62 slices of 7200 ticks span 4.96 s, inside the 25th period
+/// of five pictures a second, the shape the live camera pieces have.
+const MID_PERIOD_FRAMES: usize = 62;
+const MID_PERIOD_STEP: u32 = 7_200;
+const MID_PERIOD_PICTURES: usize = 25;
+
+#[test]
+fn a_real_ffmpeg_run_covers_the_trailing_period_the_plan_counts() {
+    if !ffmpeg_present() {
+        eprintln!("skipping: ffmpeg is not on PATH");
+        return;
+    }
+    let piece = real_video_piece_with(MID_PERIOD_FRAMES, MID_PERIOD_STEP);
+    let samples = piece_walk::sample_times(&piece).expect("the real piece lists its samples");
+    assert_eq!(samples.times_ticks.len(), MID_PERIOD_FRAMES);
+    assert_eq!(
+        samples.span_ticks,
+        u64::from(MID_PERIOD_STEP)
+            * u64::try_from(MID_PERIOD_FRAMES).expect("a test count fits u64"),
+        "the piece spans 4.96 s"
+    );
+    let mut rig = Rig::new("mid-period");
+    let job = rig.job_with("front", 1, CLOCK_BASE, &piece);
+    let final_path = rig.final_path("front", job.start_ms, job.end_ms);
+    assert!(rig.submit(job));
+    rig.close_queue();
+    rig.drain();
+    assert_eq!(
+        parsed_count(&final_path),
+        MID_PERIOD_PICTURES,
+        "the trailing period the times reach into is emitted, not dropped"
+    );
     assert!(
         dir_is_empty(&part_dir(&rig.root)),
         "the temp name was renamed away"

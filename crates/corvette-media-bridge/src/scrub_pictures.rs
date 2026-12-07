@@ -469,13 +469,22 @@ fn run_job(job: &ScrubJob, settings: &ScrubSettings) -> Result<(), String> {
     let plan = plan_pictures(&samples, camera.pictures_per_second)?;
     let stream = run_child(settings, &input, camera, plan.rate)?;
     let ranges = scrub::split(&stream);
-    if ranges.len() != plan.count {
+    if ranges.is_empty() {
         return Err(format!(
-            "{}: ffmpeg made {} pictures where the piece times imply {}",
+            "{}: ffmpeg made no pictures where the piece times imply {}",
             input.display(),
-            ranges.len(),
             plan.count
         ));
+    }
+    if ranges.len() != plan.count {
+        let detail = format!(
+            "camera={} start={} planned={} actual={}",
+            job.camera,
+            job.start_ms,
+            plan.count,
+            ranges.len()
+        );
+        log_event(&job.camera, "scrub-count-mismatch", detail);
     }
     let pictures: Vec<scrub::Picture<'_>> = plan
         .offsets_ms
@@ -619,10 +628,11 @@ fn picture_command(
         ]);
     }
     command.arg("-i").arg(input);
+    // round=up keeps the filter covering the trailing partial period, which the plan's rounding counts.
     let filter = match camera.decode {
-        Decode::Cpu => format!("fps={rate},scale={PICTURE_WIDTH}:-2"),
+        Decode::Cpu => format!("fps={rate}:round=up,scale={PICTURE_WIDTH}:-2"),
         Decode::Vaapi => {
-            format!("fps={rate},scale_vaapi={PICTURE_WIDTH}:-2,hwdownload,format=nv12")
+            format!("fps={rate}:round=up,scale_vaapi={PICTURE_WIDTH}:-2,hwdownload,format=nv12")
         }
     };
     command.arg("-vf").arg(filter);
@@ -1194,5 +1204,32 @@ mod tests {
             "no file landed at the end name"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_piece_ending_mid_period_plans_the_period_it_reaches_into() {
+        let times_ticks: Vec<u64> = (0..62).map(|index| index * 7_200).collect();
+        let samples = super::PieceSamples {
+            times_ticks,
+            timescale: 90_000,
+            span_ticks: 62 * 7_200,
+        };
+        let plan = super::plan_pictures(&samples, 5).expect("the piece plans");
+        assert_eq!(plan.rate, 5);
+        assert_eq!(
+            plan.count, 25,
+            "4.96 s at five a second reaches into the 25th period"
+        );
+        assert_eq!(plan.offsets_ms.len(), 25);
+    }
+
+    #[test]
+    fn round_div_steps_up_at_the_half_and_never_down() {
+        assert_eq!(super::round_div(4, 10), 0);
+        assert_eq!(super::round_div(5, 10), 1, "the half steps up");
+        assert_eq!(super::round_div(1, 2), 1, "the half steps up at two");
+        assert_eq!(super::round_div(14, 10), 1);
+        assert_eq!(super::round_div(15, 10), 2);
+        assert_eq!(super::round_div(0, 7), 0);
     }
 }
