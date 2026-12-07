@@ -261,6 +261,37 @@ impl ScrubStore {
         }
     }
 
+    /// The held picture just past (forward) or before `time`, if one is held.
+    pub(crate) fn step_picture(&self, camera: usize, time: f64, forward: bool) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for (key, state) in &self.entries {
+            if key.camera != camera {
+                continue;
+            }
+            let ChunkState::Pictures(pictures) = state else {
+                continue;
+            };
+            for (picture_time, _) in pictures {
+                let ahead = if forward {
+                    picture_time > &time
+                } else {
+                    picture_time < &time
+                };
+                let nearer = best.is_none_or(|held| {
+                    if forward {
+                        picture_time < &held
+                    } else {
+                        picture_time > &held
+                    }
+                });
+                if ahead && nearer {
+                    best = Some(*picture_time);
+                }
+            }
+        }
+        best
+    }
+
     pub(crate) fn drain_pictures(&mut self) -> Vec<String> {
         self.entries
             .drain(..)
@@ -282,6 +313,35 @@ fn left_behind(key: ChunkKey, cursor: f64, direction: ScrubDirection) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrubIntentKind {
+    Pressed,
+    Paused,
+    Released,
+}
+
+/// A moment the drag sends to the player; `seq` re-fires repeats of one time.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScrubIntent {
+    seq: u64,
+    time: f64,
+    kind: ScrubIntentKind,
+}
+
+impl ScrubIntent {
+    pub(crate) const fn time(self) -> f64 {
+        self.time
+    }
+
+    pub(crate) const fn kind(self) -> ScrubIntentKind {
+        self.kind
+    }
+
+    pub(crate) const fn seq(self) -> u64 {
+        self.seq
+    }
+}
+
 /// Live chunk store of one timeline: fetches, blobs and aborts around `ScrubStore`.
 #[derive(Clone, Copy)]
 pub(crate) struct ScrubDrive {
@@ -289,12 +349,14 @@ pub(crate) struct ScrubDrive {
     tick: RwSignal<u64>,
     dragging: RwSignal<bool>,
     selected_time: RwSignal<f64>,
+    intents: RwSignal<Option<ScrubIntent>>,
 }
 
 struct ScrubDriveInner {
     cameras: Vec<String>,
     store: RefCell<ScrubStore>,
     inflight: RefCell<HashMap<String, AbortController>>,
+    next_seq: std::cell::Cell<u64>,
 }
 
 impl ScrubDrive {
@@ -305,15 +367,26 @@ impl ScrubDrive {
                 cameras,
                 store: RefCell::new(ScrubStore::new(camera_count)),
                 inflight: RefCell::new(HashMap::new()),
+                next_seq: std::cell::Cell::new(0),
             }),
             tick: RwSignal::new(0),
             dragging: RwSignal::new(false),
             selected_time,
+            intents: RwSignal::new(None),
         }
     }
 
     pub(crate) const fn dragging(&self) -> RwSignal<bool> {
         self.dragging
+    }
+
+    pub(crate) const fn intent(&self) -> RwSignal<Option<ScrubIntent>> {
+        self.intents
+    }
+
+    /// Bumped when a chunk answer lands; surfaces read it to repaint.
+    pub(crate) const fn tick(&self) -> RwSignal<u64> {
+        self.tick
     }
 
     pub(crate) fn begin_drag(self) {
@@ -329,6 +402,40 @@ impl ScrubDrive {
     /// Moves the drag cursor; the scrubber's effect feeds it to the store.
     pub(crate) fn set_selected_time(self, time: f64) {
         self.selected_time.set(time);
+    }
+
+    pub(crate) fn cursor_time(&self) -> f64 {
+        self.selected_time.get_untracked()
+    }
+
+    pub(crate) fn note_pressed(self) {
+        self.emit_intent(self.selected_time.get_untracked(), ScrubIntentKind::Pressed);
+    }
+
+    pub(crate) fn note_paused(self, time: f64) {
+        self.emit_intent(time, ScrubIntentKind::Paused);
+    }
+
+    pub(crate) fn note_released(self, time: f64) {
+        self.emit_intent(time, ScrubIntentKind::Released);
+    }
+
+    fn emit_intent(self, time: f64, kind: ScrubIntentKind) {
+        let seq = self.inner.with_value(|inner| {
+            let seq = inner.next_seq.get() + 1;
+            inner.next_seq.set(seq);
+            seq
+        });
+        self.intents.set(Some(ScrubIntent { seq, time, kind }));
+    }
+
+    /// The stored picture just past `time` (forward) or just before it.
+    pub(crate) fn step_picture(self, camera: &str, time: f64, forward: bool) -> Option<f64> {
+        let index = self
+            .inner
+            .with_value(|inner| inner.cameras.iter().position(|name| name == camera))?;
+        self.inner
+            .with_value(move |inner| inner.store.borrow().step_picture(index, time, forward))
     }
 
     /// Feed a moved cursor to the store and act on its reports.
@@ -767,6 +874,21 @@ mod tests {
         store.note_cursor(120.0);
         store.finish_fetch(key(0, 180.0), ChunkAnswer::Failed);
         assert_eq!(store.shown_at(0, 185.0), ScrubShown::KeepLast);
+    }
+
+    #[test]
+    fn stepping_walks_the_stored_picture_times_in_both_directions() {
+        let mut store = ScrubStore::new(1);
+        store.note_cursor(120.0);
+        store.finish_fetch(
+            key(0, 120.0),
+            ChunkAnswer::Pictures(vec![(120.0, "a".to_owned()), (121.0, "b".to_owned())]),
+        );
+        assert_eq!(store.step_picture(0, 120.0, true), Some(121.0));
+        assert_eq!(store.step_picture(0, 121.0, true), None);
+        assert_eq!(store.step_picture(0, 121.0, false), Some(120.0));
+        assert_eq!(store.step_picture(0, 119.0, false), None);
+        assert_eq!(store.step_picture(0, 120.5, true), Some(121.0));
     }
 
     #[test]

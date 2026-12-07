@@ -336,7 +336,7 @@ test("moving the shared scrub updates each tile independently of the others' cli
   // `now - 1700`; camera-1's own single clip spans the whole loaded range
   // with no boundary to cross. Both cameras' own first clip starts 100
   // seconds into the loaded range (`now - 3600`, "Last hour"), so both
-  // tiles start in R4's own gap state (D-3(d)) before the first scrub below
+  // tiles start in their own gap state before the first scrub below
   // -- neither camera has retained footage in that first sliver of the
   // range.
   await page.route("**/corvette/api/v1/recordings?camera=camera-0&*", (route) =>
@@ -350,7 +350,7 @@ test("moving the shared scrub updates each tile independently of the others' cli
     }),
   );
   await page.route("**/corvette/api/v1/recordings?camera=camera-1&*", (route) =>
-    route.fulfill({ json: { ranges: [{ camera: "camera-1", start: now - 3500, end: now - 100 }] } }),
+    route.fulfill({ json: { ranges: [{ camera: "camera-1", start: now - 3500, end: now - 50 }] } }),
   );
 
   await page.goto("/recordings");
@@ -358,37 +358,80 @@ test("moving the shared scrub updates each tile independently of the others' cli
 
   const tileVideo = (camera) =>
     page.locator(`.all-cameras-tile[data-camera="${camera}"] .timeline-player`);
-  const scrubTo = (time) =>
-    page.getByRole("slider", { name: "All-cameras playhead" }).evaluate((input, value) => {
-      input.value = value;
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    }, String(time));
+  const slider = page.getByRole("slider", { name: "All-cameras playhead" });
+  // A cold page can miss the first input event or reset the cursor while it
+  // finishes starting, so the scrub re-drives until the slider holds it.
+  const scrubTo = async (time) => {
+    await expect
+      .poll(
+        async () => {
+          await slider.evaluate((input, value) => {
+            input.value = value;
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+          }, String(time));
+          return Math.abs(Number(await slider.inputValue()) - time);
+        },
+        { timeout: 15_000 },
+      )
+      .toBeLessThan(1);
+  };
 
-  // Scrubs into both cameras' first clip, past R4's own initial gap state --
+  // A tile applies its window some time after the scrub, so every poll
+  // re-reads the shared cursor together with the tile's own edge. A tile
+  // without a window yet reports an unlimited gap, so the poll retries
+  // instead of failing on a missing attribute.
+  const cursorNow = () => slider.inputValue().then(Number);
+  const edgeGap = async (camera, edge, expected) => {
+    const url = await tileVideo(camera).getAttribute("data-playlist-url");
+    const found = url === null ? null : url.match(new RegExp(`${edge}/([^/]+)/`));
+    return found === null ? Number.POSITIVE_INFINITY : Math.abs(Number(found[1]) - expected);
+  };
+
+  // Scrubs into both cameras' first clip, past their initial gap state --
   // the first point in this test both tiles are guaranteed to render a
-  // `TimelinePlayer` at all.
+  // `TimelinePlayer` at all. Each tile loads a window around the cursor: 30 s
+  // back and 15 min forward, clamped to its own camera's clip.
   await scrubTo(now - 3000);
-  await expect(page.locator(".all-cameras-tile video")).toHaveCount(2);
-  await expect(tileVideo("camera-0")).toHaveAttribute(
-    "data-playlist-url",
-    `/corvette/api/v1/media/camera-0/start/${now - 3504}/end/${now - 1796}/master.m3u8`,
-  );
-  await expect(tileVideo("camera-1")).toHaveAttribute(
-    "data-playlist-url",
-    `/corvette/api/v1/media/camera-1/start/${now - 3504}/end/${now - 96}/master.m3u8`,
-  );
+  await expect(page.locator(".all-cameras-tile video")).toHaveCount(2, { timeout: 15_000 });
+  await expect
+    .poll(async () => edgeGap("camera-0", "start", (await cursorNow()) - 34), { timeout: 15_000 })
+    .toBeLessThan(0.6);
+  await expect
+    .poll(async () => edgeGap("camera-0", "end", (await cursorNow()) + 904), { timeout: 15_000 })
+    .toBeLessThan(0.6);
+  await expect
+    .poll(async () => edgeGap("camera-1", "start", (await cursorNow()) - 34), { timeout: 15_000 })
+    .toBeLessThan(0.6);
+  await expect
+    .poll(async () => edgeGap("camera-1", "end", (await cursorNow()) + 904), { timeout: 15_000 })
+    .toBeLessThan(0.6);
 
-  await scrubTo(now - 1600);
-  await expect(tileVideo("camera-0")).toHaveAttribute(
-    "data-playlist-url",
-    `/corvette/api/v1/media/camera-0/start/${now - 1704}/end/${now - 96}/master.m3u8`,
-  );
-  // camera-1's own single continuous clip never had a boundary to cross, so
-  // its source stays exactly what it was -- proving the shared scrub drives
-  // each tile independently rather than through one shared player.
+  await scrubTo(now - 200);
+  await expect
+    .poll(async () => edgeGap("camera-0", "start", (await cursorNow()) - 34), { timeout: 15_000 })
+    .toBeLessThan(0.6);
+  // camera-1's own clip ends 50 s before now, so its window clamps later than
+  // camera-0's -- the same shared cursor produces different sources per tile,
+  // proving the shared scrub drives each tile independently rather than
+  // through one shared player.
+  await expect
+    .poll(async () => edgeGap("camera-0", "end", now - 96), { timeout: 15_000 })
+    .toBeLessThan(0.6);
+  await expect
+    .poll(async () => edgeGap("camera-1", "end", now - 46), { timeout: 15_000 })
+    .toBeLessThan(0.6);
+
+  const cameraOneSource = await tileVideo("camera-1").getAttribute("data-playlist-url");
+  // The cursor crosses camera-0's clip end at `now - 100` while camera-1's
+  // loaded window still covers it: camera-0 falls back to its gap state and
+  // camera-1's source must stay byte-identical, untouched by the other
+  // camera's boundary.
+  await scrubTo(now - 75);
+  await page.waitForTimeout(600);
+  await expect(tileVideo("camera-0")).toHaveCount(0);
   await expect(tileVideo("camera-1")).toHaveAttribute(
     "data-playlist-url",
-    `/corvette/api/v1/media/camera-1/start/${now - 3504}/end/${now - 96}/master.m3u8`,
+    cameraOneSource,
   );
 });
 

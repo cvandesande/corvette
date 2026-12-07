@@ -12,13 +12,67 @@ use crate::activity::{severity_class, severity_label};
 use crate::clip_ladder::ClipLadder;
 use crate::local_time::{format_clock_time, format_event_time};
 use crate::media::{RecordingClip, RecordingRange};
-use crate::scrub::ScrubDrive;
+use crate::scrub::{ScrubDrive, ScrubIntent, ScrubIntentKind, ScrubShown};
 
 /// The poster height the player asks the clip-link route for.
 const CLIP_STILL_HEIGHT: u32 = 720;
 
 /// How long a failed clip-link ask blocks re-asking the same range.
 const FAILED_ASK_RETRY_MS: f64 = 10_000.0;
+
+/// Seconds of footage asked before and after a moment when its window is built.
+const WINDOW_BEFORE_SECONDS: f64 = 30.0;
+const WINDOW_AFTER_SECONDS: f64 = 900.0;
+
+/// How near the loaded window a paused cursor may sit before it is rebuilt around it.
+const SPECULATIVE_SWAP_SECONDS: f64 = 60.0;
+
+/// A pointer held still this long sends its moment to the player.
+const STILL_PAUSE_MS: i32 = 250;
+
+fn window_covers(range: &RecordingRange, time: f64) -> bool {
+    range.start_time <= time && time < range.end_time
+}
+
+/// Seconds `time` sits outside `range`, `None` when inside it.
+fn seconds_outside(range: &RecordingRange, time: f64) -> Option<f64> {
+    if time < range.start_time {
+        Some(range.start_time - time)
+    } else if time >= range.end_time {
+        Some(time - range.end_time)
+    } else {
+        None
+    }
+}
+
+/// The clip-link window asked for a moment: its margins clamped to the recorded span.
+fn scrub_window(clip: &RecordingRange, time: f64) -> RecordingRange {
+    RecordingRange {
+        camera: clip.camera.clone(),
+        start_time: (time - WINDOW_BEFORE_SECONDS).max(clip.start_time),
+        end_time: (time + WINDOW_AFTER_SECONDS).min(clip.end_time),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PauseAction {
+    SeekLoaded,
+    SwapWindow,
+    Hold,
+}
+
+fn pause_action(loaded: Option<&RecordingRange>, time: f64) -> PauseAction {
+    let Some(loaded) = loaded else {
+        return PauseAction::Hold;
+    };
+    if window_covers(loaded, time) {
+        PauseAction::SeekLoaded
+    } else if seconds_outside(loaded, time).is_some_and(|gap| gap > SPECULATIVE_SWAP_SECONDS) {
+        PauseAction::SwapWindow
+    } else {
+        PauseAction::Hold
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TimelineView {
@@ -76,9 +130,48 @@ pub(crate) fn RecordingTimeline(
     let scrub_camera = camera.clone();
     let scrub = ScrubDrive::new(vec![camera], selected_time);
     on_cleanup(move || scrub.release());
+    let enlarged = RwSignal::new(false);
+    let step_target = move |camera: &str, forward: bool| -> Option<f64> {
+        let time = selected_time.get_untracked();
+        scrub.step_picture(camera, time, forward)
+    };
+    let apply_step = move |camera: String, forward: bool| {
+        if let Some(target) = step_target(&camera, forward) {
+            uses_preview.set(false);
+            selected_time.set(target);
+        }
+    };
+    let back_camera = scrub_camera.clone();
+    let next_camera = scrub_camera.clone();
+    let key_camera = scrub_camera.clone();
+    let focus_camera = scrub_camera.clone();
+    let focus_drive = scrub;
 
     view! {
-        <section class="recording-timeline" aria-label="Recording timeline">
+        <section
+            class="recording-timeline"
+            aria-label="Recording timeline"
+            on:keydown=move |event| {
+                if event.key() == "Escape" {
+                    enlarged.set(false);
+                    return;
+                }
+                if key_target_consumes(&event) {
+                    return;
+                }
+                match event.key().as_str() {
+                    "ArrowLeft" => {
+                        event.prevent_default();
+                        apply_step(key_camera.clone(), false);
+                    }
+                    "ArrowRight" => {
+                        event.prevent_default();
+                        apply_step(key_camera.clone(), true);
+                    }
+                    _ => {}
+                }
+            }
+        >
             <RecordingScrubber
                 range_start
                 range_end
@@ -102,9 +195,71 @@ pub(crate) fn RecordingTimeline(
                     scrub=scrub
                 />
                 {move || scrub.overlay(&scrub_camera)}
+                <EnlargedPicture drive=focus_drive camera=focus_camera selected_time enlarged />
+            </div>
+            <div class="scrub-investigate">
+                <button
+                    type="button"
+                    aria-label="Previous picture"
+                    on:click=move |_| apply_step(back_camera.clone(), false)
+                >"Previous picture"</button>
+                <button
+                    type="button"
+                    aria-label="Next picture"
+                    on:click=move |_| apply_step(next_camera.clone(), true)
+                >"Next picture"</button>
+                <button
+                    type="button"
+                    aria-label="Enlarge picture"
+                    on:click=move |_| enlarged.update(|on| *on = !*on)
+                >{move || if enlarged.get() { "Show the player" } else { "Enlarge picture" }}</button>
             </div>
         </section>
     }
+}
+
+/// One stored picture at full size, shown while the enlarge toggle is on.
+#[component]
+fn EnlargedPicture(
+    drive: ScrubDrive,
+    camera: String,
+    selected_time: RwSignal<f64>,
+    enlarged: RwSignal<bool>,
+) -> impl IntoView {
+    move || {
+        if !enlarged.get() {
+            return ().into_any();
+        }
+        let _ = drive.tick().get();
+        match drive.shown_at(&camera, selected_time.get()) {
+            ScrubShown::Picture {
+                picture_time,
+                blob_url,
+            } => view! { <div class="scrub-picture scrub-enlarged">
+                <img
+                    class="scrub-enlarged-image"
+                    src=blob_url
+                    data-picture-time=format!("{picture_time:.3}")
+                    alt="Enlarged scrub picture"
+                />
+                <span class="scrub-picture-time">{format_event_time(selected_time.get())}</span>
+            </div> }
+            .into_any(),
+            _ => ().into_any(),
+        }
+    }
+}
+
+/// Arrow keys belong to the control under focus, not to the stepping.
+fn key_target_consumes(event: &web_sys::KeyboardEvent) -> bool {
+    event
+        .target()
+        .and_then(|target| {
+            target
+                .dyn_ref::<web_sys::HtmlElement>()
+                .map(|element| matches!(element.tag_name().as_str(), "INPUT" | "VIDEO"))
+        })
+        .unwrap_or(false)
 }
 
 /// The track UI; owns its pan/zoom window internally.
@@ -353,8 +508,12 @@ struct ScrubDragState {
     pointer_x: Cell<f64>,
     origin_x: Cell<f64>,
     started: Cell<bool>,
+    // -1 = no frame queued; a derived 0 would read as queued and never arm.
     edge_frame: Cell<i32>,
     edge_callback: Option<Closure<dyn FnMut(f64)>>,
+    // -1 = no timer armed; the closure is dropped on the next arm, never mid-callback.
+    pause_handle: Cell<i32>,
+    pause_timer: Option<Closure<dyn FnMut()>>,
 }
 
 impl Default for ScrubDragState {
@@ -364,9 +523,10 @@ impl Default for ScrubDragState {
             pointer_x: Cell::new(0.0),
             origin_x: Cell::new(0.0),
             started: Cell::new(false),
-            // -1 = no frame queued; a derived 0 would read as queued and never arm.
             edge_frame: Cell::new(-1),
             edge_callback: None,
+            pause_handle: Cell::new(-1),
+            pause_timer: None,
         }
     }
 }
@@ -416,10 +576,12 @@ impl ScrubDrag {
             self.begin_drag_actions(event);
         }
         self.set_cursor(x);
+        self.arm_pause();
     }
 
     fn begin_drag_actions(self, event: &web_sys::PointerEvent) {
         self.drive.begin_drag();
+        self.drive.note_pressed();
         if let Some(element) = self.track.get_untracked() {
             let _ = element.set_pointer_capture(event.pointer_id());
         }
@@ -450,9 +612,12 @@ impl ScrubDrag {
             })
             .unwrap_or(false);
         if started {
+            let time = self.drive.cursor_time();
+            self.drive.note_released(time);
             self.drive.end_drag();
         }
         self.disarm_edge();
+        self.disarm_pause();
     }
 
     fn set_cursor(self, client_x: f64) {
@@ -495,6 +660,42 @@ impl ScrubDrag {
             .set_selected_time(time_at_client_x(panned, track.left(), track.width(), x));
     }
 
+    fn arm_pause(self) {
+        self.disarm_pause();
+        self.state.update_value(|state| {
+            if state.pause_timer.is_none() {
+                let closure = Closure::wrap(Box::new(move || self.on_pause()) as Box<dyn FnMut()>);
+                state.pause_timer = Some(closure);
+            }
+            let handle = state.pause_timer.as_ref().and_then(|callback| {
+                let callback = callback.as_ref().unchecked_ref::<js_sys::Function>();
+                web_sys::window()?
+                    .set_timeout_with_callback_and_timeout_and_arguments_0(callback, STILL_PAUSE_MS)
+                    .ok()
+            });
+            state.pause_handle.set(handle.unwrap_or(-1));
+        });
+    }
+
+    fn disarm_pause(self) {
+        self.state.update_value(|state| {
+            let handle = state.pause_handle.get();
+            if handle != -1
+                && let Some(window) = web_sys::window()
+            {
+                window.clear_timeout_with_handle(handle);
+            }
+            state.pause_handle.set(-1);
+            state.pause_timer = None;
+        });
+    }
+
+    fn on_pause(self) {
+        self.state.update_value(|state| state.pause_handle.set(-1));
+        let time = self.drive.cursor_time();
+        self.drive.note_paused(time);
+    }
+
     fn arm_edge(self) {
         self.state.update_value(|state| {
             if state.edge_frame.get() != -1 {
@@ -524,6 +725,7 @@ impl ScrubDrag {
 
     fn on_unmount(self) {
         self.disarm_edge();
+        self.disarm_pause();
         self.drive.end_drag();
         self.state.update_value(|state| state.pressed.set(None));
     }
@@ -824,9 +1026,11 @@ impl SeekReconciler {
                 self.clip_link.get().as_ref(),
             )
         });
+        let Some(next_source) = next_source else {
+            return; // A moment no source maps to yet keeps the frame shown.
+        };
         let source_changed = self.active_source.with_untracked(|active| {
-            active.as_ref().map(|source| &source.url)
-                != next_source.as_ref().map(|source| &source.url)
+            active.as_ref().map(|source| &source.url) != Some(&next_source.url)
         });
         if source_changed {
             // Release the element before the new source writes its own media.
@@ -834,7 +1038,7 @@ impl SeekReconciler {
                 drop(ladder);
             }
             self.set_tracks_playback(false);
-            self.active_source.set(next_source);
+            self.active_source.set(Some(next_source));
             return;
         }
 
@@ -952,6 +1156,13 @@ impl PlaybackControl {
         self.is_playing.set(true);
     }
 
+    fn on_timeupdate_current(self) {
+        let Some(video) = self.video.get() else {
+            return;
+        };
+        self.on_timeupdate(&video);
+    }
+
     fn on_loaded_metadata(self) {
         let Some(video) = self.video.get() else {
             return;
@@ -1011,19 +1222,27 @@ fn failed_ask_blocks(range: &RecordingRange, failure: Option<&FailedAsk>, now_ms
     })
 }
 
-/// One clip-link request per retained span, asked the first time that span is the source.
+fn clear_stale_key(key: &mut Option<RecordingRange>, asked: &RecordingRange) {
+    if key.as_ref().is_some_and(|held| held == asked) {
+        *key = None;
+    }
+}
+
+/// One window build at a time: the clip link and playlist around a moment, never the whole clip.
 #[derive(Clone, Copy)]
 struct FullQualityFetch {
     sources: StoredValue<(Vec<RecordingClip>, Vec<PreviewClip>)>,
     selected_time: RwSignal<f64>,
     uses_preview: RwSignal<bool>,
     clip_link: RwSignal<Option<AppliedClipLink>>,
+    /// The window most recently asked for; repeats inside it are not re-asked.
     fetch_key: StoredValue<Option<RecordingRange>>,
     failed_ask: StoredValue<Option<FailedAsk>>,
     starts_after_load: RwSignal<bool>,
     playback_error: RwSignal<Option<String>>,
 }
 
+/// One built window: the span asked for, its padded playlist, and the playlist text.
 #[derive(Clone)]
 pub(crate) struct AppliedClipLink {
     range: RecordingRange,
@@ -1031,56 +1250,76 @@ pub(crate) struct AppliedClipLink {
     playlist: String,
 }
 
-/// Whether `range` is still the full-quality clip the player would pick.
-fn still_chosen_full(
-    clips: &[RecordingClip],
-    previews: &[PreviewClip],
-    selected_time: &RwSignal<f64>,
-    uses_preview: &RwSignal<bool>,
-    range: &RecordingRange,
-) -> bool {
-    matches!(
-        playback_choice(
-            clips,
-            previews,
-            selected_time.get_untracked(),
-            uses_preview.get_untracked(),
-        ),
-        Some(PlaybackChoice::Full(chosen)) if chosen.range == *range
-    )
+fn full_quality_links(
+    sources: StoredValue<(Vec<RecordingClip>, Vec<PreviewClip>)>,
+    selected_time: RwSignal<f64>,
+    uses_preview: RwSignal<bool>,
+    clip_link: RwSignal<Option<AppliedClipLink>>,
+    starts_after_load: RwSignal<bool>,
+    playback_error: RwSignal<Option<String>>,
+) -> FullQualityFetch {
+    FullQualityFetch {
+        sources,
+        selected_time,
+        uses_preview,
+        clip_link,
+        fetch_key: StoredValue::new(None::<RecordingRange>),
+        failed_ask: StoredValue::new(None::<FailedAsk>),
+        starts_after_load,
+        playback_error,
+    }
+}
+
+enum AskGate {
+    Pending,
+    NothingToLoad,
+    Build,
 }
 
 impl FullQualityFetch {
-    fn ask(self) {
-        let choice = self.sources.with_value(|(clips, previews)| {
-            playback_choice(
-                clips,
-                previews,
-                self.selected_time.get(),
-                self.uses_preview.get(),
-            )
+    fn build_gate(self, window: &RecordingRange, time: f64) -> AskGate {
+        let loaded = self.clip_link.with_untracked(|link| {
+            link.as_ref()
+                .is_some_and(|link| window_covers(&link.range, time))
         });
-        let Some(PlaybackChoice::Full(clip)) = choice else {
-            return;
-        };
-        let range = clip.range;
-        let asked = self.fetch_key.with_value(Clone::clone);
-        let answered = self
-            .clip_link
-            .with_untracked(|link| link.as_ref().is_some_and(|link| link.range == range));
-        if asked.as_ref() == Some(&range) || answered {
-            return;
+        let in_flight = self.fetch_key.with_value(|asked| {
+            asked
+                .as_ref()
+                .is_some_and(|asked| window_covers(asked, time))
+        });
+        if loaded || in_flight {
+            return AskGate::Pending;
         }
-        let now_ms = js_sys::Date::now();
         if self
             .failed_ask
-            .with_value(|failure| failed_ask_blocks(&range, failure.as_ref(), now_ms))
+            .with_value(|failure| failed_ask_blocks(window, failure.as_ref(), js_sys::Date::now()))
         {
-            return;
+            return AskGate::NothingToLoad;
         }
-        self.fetch_key.set_value(Some(range.clone()));
-        let camera = range.camera.clone();
-        let (start, end) = (range.start_time, range.end_time);
+        AskGate::Build
+    }
+
+    fn ask(self) {
+        let time = self.selected_time.get();
+        let choice = self.sources.with_value(|(clips, previews)| {
+            playback_choice(clips, previews, time, self.uses_preview.get())
+        });
+        let Some(PlaybackChoice::Full(clip)) = choice else {
+            self.starts_after_load.set(false);
+            return;
+        };
+        let window = scrub_window(&clip.range, time);
+        match self.build_gate(&window, time) {
+            AskGate::Pending => return,
+            AskGate::NothingToLoad => {
+                self.starts_after_load.set(false);
+                return;
+            }
+            AskGate::Build => {}
+        }
+        self.fetch_key.set_value(Some(window.clone()));
+        let camera = window.camera.clone();
+        let (start, end) = (window.start_time, window.end_time);
         let (
             clip_link,
             fetch_key,
@@ -1110,7 +1349,7 @@ impl FullQualityFetch {
                 && let Ok(playlist) = fetch_playlist(&answer.url).await
             {
                 Some(AppliedClipLink {
-                    range: range.clone(),
+                    range: window.clone(),
                     source: PlaybackSource {
                         url: answer.url,
                         poster: answer.still,
@@ -1123,28 +1362,152 @@ impl FullQualityFetch {
             } else {
                 None
             };
-            let Some(still_selected) = sources.try_with_value(|(clips, previews)| {
-                still_chosen_full(clips, previews, &selected_time, &uses_preview, &range)
-            }) else {
-                return; // The player was rebuilt while the link was in flight.
-            };
-            if !still_selected {
-                fetch_key.set_value(None);
+            if selected_time.try_get_untracked().is_none() {
+                return;
+            }
+            let time = selected_time.get_untracked();
+            let still_wanted = sources
+                .try_with_value(|(clips, previews)| {
+                    matches!(
+                        playback_choice(clips, previews, time, uses_preview.get_untracked()),
+                        Some(PlaybackChoice::Full(_)),
+                    ) && window_covers(&window, time)
+                })
+                .unwrap_or(false);
+            if !still_wanted {
+                fetch_key.update_value(|key| clear_stale_key(key, &window));
                 return;
             }
             if let Some(link) = answered {
                 failed_ask.set_value(None);
                 clip_link.set(Some(link));
             } else {
-                fetch_key.set_value(None);
+                fetch_key.update_value(|key| clear_stale_key(key, &window));
                 failed_ask.set_value(Some(FailedAsk {
-                    range,
+                    range: window,
                     failed_at_ms: js_sys::Date::now(),
                 }));
                 starts_after_load.set(false);
                 playback_error.set(Some("The recording is not available.".to_owned()));
             }
         });
+    }
+}
+
+/// What the player does with a moment the drag sends: pause, local-seek, or window build.
+#[derive(Clone, Copy)]
+struct PlayerIntents {
+    video: NodeRef<leptos::html::Video>,
+    seek: SeekReconciler,
+    links: FullQualityFetch,
+    clip_link: RwSignal<Option<AppliedClipLink>>,
+    uses_preview: RwSignal<bool>,
+    starts_after_load: RwSignal<bool>,
+    selected_time: RwSignal<f64>,
+    active_source: RwSignal<Option<PlaybackSource>>,
+}
+
+fn wire_player_watches(scrub: Option<ScrubDrive>, player: &PlayerIntents) {
+    watch_player_base(scrub, player);
+    if let Some(drive) = scrub {
+        watch_drag_intents(drive, player);
+        watch_drag_window(drive, player);
+    }
+}
+
+fn watch_player_base(scrub: Option<ScrubDrive>, player: &PlayerIntents) {
+    let player = *player;
+    Effect::new(move |_| {
+        if scrub.is_some_and(|scrub| scrub.dragging().get()) {
+            return;
+        }
+        player.links.ask();
+        let (time, preview) = (player.selected_time.get(), player.uses_preview.get());
+        player.seek.reconcile(time, preview);
+    });
+}
+
+/// Applies each drag press/pause/release once, in order, to the player.
+fn watch_drag_intents(drive: ScrubDrive, player: &PlayerIntents) {
+    let player = *player;
+    let seen = Cell::new(0u64);
+    let intents = drive.intent();
+    Effect::new(move |_| {
+        let Some(intent) = intents.get() else {
+            return;
+        };
+        if intent.seq() <= seen.get() {
+            return;
+        }
+        seen.set(intent.seq());
+        player.apply(intent);
+    });
+}
+
+/// A window built mid-drag moves to the paused player as soon as it covers the cursor.
+fn watch_drag_window(drive: ScrubDrive, player: &PlayerIntents) {
+    let player = *player;
+    Effect::new(move |_| {
+        if !drive.dragging().get() {
+            return;
+        }
+        let time = player.selected_time.get();
+        let Some(link) = player.clip_link.get() else {
+            return;
+        };
+        if window_covers(&link.range, time)
+            && player.active_source.with_untracked(|source| {
+                source.as_ref().map(|source| &source.url) != Some(&link.source.url)
+            })
+        {
+            player.seek.set_tracks_playback(false);
+            player.active_source.set(Some(link.source));
+        }
+    });
+}
+
+impl PlayerIntents {
+    fn apply(self, intent: ScrubIntent) {
+        let time = intent.time();
+        match intent.kind() {
+            ScrubIntentKind::Pressed => {
+                if let Some(video) = self.video.get() {
+                    let _ = video.pause();
+                }
+                return;
+            }
+            ScrubIntentKind::Paused | ScrubIntentKind::Released => {}
+        }
+        let released = intent.kind() == ScrubIntentKind::Released;
+        self.uses_preview.set(false);
+        let loaded = self.clip_link.get_untracked();
+        if loaded
+            .as_ref()
+            .is_some_and(|link| window_covers(&link.range, time))
+        {
+            self.seek.reconcile(time, false);
+            if let Some(video) = self.video.get() {
+                let element: &web_sys::Element = video.as_ref();
+                let _ = element.set_attribute("data-seek-time", &format!("{time:.3}"));
+            }
+            if released {
+                // `play()` on a loaded element resumes after the seek; metadata starts a loading one.
+                match self.video.get() {
+                    Some(video) if video.ready_state() > 0 => {
+                        self.starts_after_load.set(false);
+                        let _ = video.play();
+                    }
+                    _ => self.starts_after_load.set(true),
+                }
+            }
+        } else if released {
+            self.starts_after_load.set(true);
+            self.links.ask();
+        } else if pause_action(loaded.as_ref().map(|link| &link.range), time)
+            == PauseAction::SwapWindow
+        {
+            self.links.ask();
+        }
     }
 }
 
@@ -1212,26 +1575,27 @@ pub(crate) fn TimelinePlayer(
         activity_playback,
     };
 
-    let links = FullQualityFetch {
+    let links = full_quality_links(
         sources,
         selected_time,
         uses_preview,
         clip_link,
-        fetch_key: StoredValue::new(None::<RecordingRange>),
-        failed_ask: StoredValue::new(None::<FailedAsk>),
         starts_after_load,
         playback_error,
-    };
-    Effect::new(move |_| links.ask());
-
+    );
     watch_clip_playback_error(ladder_failed, playback_error);
 
-    Effect::new(move |_| {
-        // A held drag paints scrub pictures; the player waits for the release.
-        if !scrub.is_some_and(|scrub| scrub.dragging().get()) {
-            seek.reconcile(selected_time.get(), uses_preview.get());
-        }
-    });
+    let player = PlayerIntents {
+        video,
+        seek,
+        links,
+        clip_link,
+        uses_preview,
+        starts_after_load,
+        selected_time,
+        active_source,
+    };
+    wire_player_watches(scrub, &player);
 
     let player = view! {
         <div class="timeline-player-controls">
@@ -1253,12 +1617,7 @@ pub(crate) fn TimelinePlayer(
             on:ended=move |_| control.on_ended()
             on:loadedmetadata=move |_| control.on_loaded_metadata()
             on:seeked=move |_| control.on_seeked()
-            on:timeupdate=move |_| {
-            let Some(video) = video.get() else {
-                return;
-            };
-            control.on_timeupdate(&video);
-            }
+            on:timeupdate=move |_| control.on_timeupdate_current()
         >"This browser cannot play the selected recording."</video>
         {move || playback_error.get().map(|error| view! {
             <p class="recording-error" role="alert">{error}</p>
@@ -1398,7 +1757,7 @@ fn playback_choice(
     clip_at_time(clips, time).map(PlaybackChoice::Full)
 }
 
-/// Full-quality sources stay `None` until their span's clip-link answer arrives.
+/// Full-quality sources stay `None` until a built window covers the moment.
 pub(crate) fn playback_source(
     clips: &[RecordingClip],
     previews: &[PreviewClip],
@@ -1415,7 +1774,9 @@ pub(crate) fn playback_source(
             playlist: false,
         }),
         Some(PlaybackChoice::Full(clip)) => clip_link
-            .filter(|link| link.range == clip.range)
+            .filter(|link| {
+                link.range.camera == clip.range.camera && window_covers(&link.range, time)
+            })
             .map(|link| link.source.clone()),
         None => None,
     }
@@ -1590,6 +1951,25 @@ mod tests {
                     < f64::EPSILON
             );
         }
+    }
+
+    #[test]
+    fn a_late_answer_clears_only_the_ask_it_answers() {
+        let held = RecordingRange {
+            camera: "front".to_owned(),
+            start_time: 100.0,
+            end_time: 200.0,
+        };
+        let stale = RecordingRange {
+            camera: "front".to_owned(),
+            start_time: 20.0,
+            end_time: 60.0,
+        };
+        let mut key = Some(held.clone());
+        clear_stale_key(&mut key, &stale);
+        assert_eq!(key, Some(held.clone()));
+        clear_stale_key(&mut key, &held);
+        assert_eq!(key, None);
     }
 
     #[test]
@@ -1833,6 +2213,84 @@ mod tests {
         assert_eq!(source.url, "/media/front/start/96/end/204/master.m3u8");
         assert!(source.playlist);
         assert!((source.start_time - 96.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_window_holds_half_a_minute_before_and_a_quarter_hour_after() {
+        let clip = RecordingRange {
+            camera: "front".to_owned(),
+            start_time: 0.0,
+            end_time: 43_200.0,
+        };
+        let window = scrub_window(&clip, 20_000.0);
+        assert!((window.start_time - 19_970.0).abs() < f64::EPSILON);
+        assert!((window.end_time - 20_900.0).abs() < f64::EPSILON);
+        assert!((window.end_time - window.start_time - 930.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_window_stops_at_the_recorded_footage_at_both_ends() {
+        let clip = RecordingRange {
+            camera: "front".to_owned(),
+            start_time: 100.0,
+            end_time: 1_050.0,
+        };
+        let early = scrub_window(&clip, 110.0);
+        assert!((early.start_time - 100.0).abs() < f64::EPSILON);
+        assert!((early.end_time - 1_010.0).abs() < f64::EPSILON);
+        let late = scrub_window(&clip, 1_040.0);
+        assert!((late.start_time - 1_010.0).abs() < f64::EPSILON);
+        assert!((late.end_time - 1_050.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_moment_only_takes_its_source_from_the_window_covering_it() {
+        let clips = vec![RecordingClip {
+            range: RecordingRange {
+                camera: "front".to_owned(),
+                start_time: 0.0,
+                end_time: 43_200.0,
+            },
+        }];
+        let link = AppliedClipLink {
+            range: RecordingRange {
+                camera: "front".to_owned(),
+                start_time: 970.0,
+                end_time: 1_900.0,
+            },
+            source: PlaybackSource {
+                url: "/media/front/start/966/end/1904/master.m3u8".to_owned(),
+                poster: None,
+                start_time: 966.0,
+                end_time: 1_904.0,
+                playlist: true,
+            },
+            playlist: String::new(),
+        };
+        let inside = playback_source(&clips, &[], 1_000.0, false, Some(&link))
+            .expect("the window covering the moment answers it");
+        assert_eq!(inside.url, "/media/front/start/966/end/1904/master.m3u8");
+        assert!(playback_source(&clips, &[], 2_500.0, false, Some(&link)).is_none());
+    }
+
+    #[test]
+    fn a_pause_seeks_inside_the_window_and_only_swaps_when_far_outside() {
+        let loaded = RecordingRange {
+            camera: "front".to_owned(),
+            start_time: 1_000.0,
+            end_time: 1_930.0,
+        };
+        assert_eq!(
+            pause_action(Some(&loaded), 1_500.0),
+            PauseAction::SeekLoaded
+        );
+        assert_eq!(pause_action(Some(&loaded), 940.1), PauseAction::Hold);
+        assert_eq!(pause_action(Some(&loaded), 1_990.0), PauseAction::Hold);
+        assert_eq!(
+            pause_action(Some(&loaded), 1_990.1),
+            PauseAction::SwapWindow
+        );
+        assert_eq!(pause_action(None, 1_500.0), PauseAction::Hold);
     }
 
     #[test]
