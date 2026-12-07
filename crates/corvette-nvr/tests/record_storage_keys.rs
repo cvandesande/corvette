@@ -198,7 +198,7 @@ event_retention_days = 45
 [cameras.scrub]
 enabled = true
 retention_days = 21
-interval_seconds = 2
+pictures_per_second = 2
 
 [storage]
 retention_enforce = true
@@ -224,7 +224,7 @@ fn a_camera_file_with_every_formerly_refused_key_parses_in_both_parsers() {
     );
     assert!(front.scrub.enabled);
     assert_eq!(front.scrub.retention_days, 21);
-    assert_eq!(front.scrub.interval_seconds, 2);
+    assert_eq!(front.scrub.pictures_per_second, 2);
     let back = &record.cameras[0];
     assert!(back.scrub.enabled);
     assert_eq!(
@@ -237,11 +237,27 @@ fn a_camera_file_with_every_formerly_refused_key_parses_in_both_parsers() {
 
 #[test]
 fn detection_refuses_an_unknown_key_under_scrub() {
-    let text = format!("{TWO_CAMERAS}{FORMERLY_REFUSED}")
-        .replace("interval_seconds = 2", "interval_seconds = 2\nbogus = 1");
+    let text = format!("{TWO_CAMERAS}{FORMERLY_REFUSED}").replace(
+        "pictures_per_second = 2",
+        "pictures_per_second = 2\nbogus = 1",
+    );
     let error = Config::from_toml(&text).expect_err("scrub takes only its own keys");
     assert!(
         error.to_string().contains("cameras[1].scrub.bogus"),
         "{error} must name the key"
+    );
+}
+
+#[test]
+fn detection_refuses_the_replaced_scrub_density_key() {
+    let text = format!("{TWO_CAMERAS}{FORMERLY_REFUSED}")
+        .replace("pictures_per_second = 2", "interval_seconds = 2");
+    let error = Config::from_toml(&text)
+        .err()
+        .unwrap_or_else(|| panic!("the replaced key must be refused, got Ok"))
+        .to_string();
+    assert!(
+        error.contains("cameras[1].scrub.interval_seconds"),
+        "{error} must name the refused key"
     );
 }

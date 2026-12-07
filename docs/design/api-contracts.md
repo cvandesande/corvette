@@ -1994,7 +1994,7 @@ writer's tick in `crates/corvette-media-bridge/src/gate_pass.rs`.
 | `storage.staging.max_mb` | `640` | staging cap in MiB, 16-65536 |
 | `scrub.enabled` | `true` | the camera keeps low-quality scrub pictures of its recorded pieces |
 | `scrub.retention_days` | the camera's `record.retention_days` | how long scrub pictures are kept, 0-3650; `0` keeps pictures forever |
-| `scrub.interval_seconds` | `1` | the minimum gap in seconds between kept pictures of one piece, 1-60 |
+| `scrub.pictures_per_second` | `5` | pictures kept per second of footage, 1-30 |
 
 `record.keep_motion` is recommended on per camera where the investigation scenario
 applies, so a motion moment that never became an event is kept as playable video beside

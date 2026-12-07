@@ -84,7 +84,7 @@ const RECORD_KEYS: &[&str] = &[
     "when_detection_down",
     "gate_enforce",
 ];
-const SCRUB_KEYS: &[&str] = &["enabled", "retention_days", "interval_seconds"];
+const SCRUB_KEYS: &[&str] = &["enabled", "retention_days", "pictures_per_second"];
 const STORAGE_KEYS: &[&str] = &["staging", "block", "retention_enforce"];
 const STAGING_KEYS: &[&str] = &["path", "max_mb"];
 pub const REQUIRED_CAMERA_KEYS: &[&str] = &["name", "width", "height", "fps"];

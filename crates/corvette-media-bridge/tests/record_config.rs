@@ -449,14 +449,14 @@ fn events_without_a_staging_path_is_refused_naming_both_keys() {
 }
 
 #[test]
-fn absent_scrub_keys_default_to_enabled_one_picture_per_second() {
+fn absent_scrub_keys_default_to_enabled_five_pictures_per_second() {
     let text = "[[cameras]]\nname = \"front\"\n\n[cameras.source.main]\nhost = \"127.0.0.1\"\n\n[storage.block]\npath = \"/srv/corvette\"\n";
     let config = record_config::parse(text).expect("scrub defaults parse");
 
     let scrub = &config.cameras[0].scrub;
     assert!(scrub.enabled);
     assert_eq!(scrub.retention_days, 7);
-    assert_eq!(scrub.interval_seconds, 1);
+    assert_eq!(scrub.pictures_per_second, 5);
 }
 
 #[test]
@@ -492,7 +492,7 @@ name = "front"
 [cameras.scrub]
 enabled = false
 retention_days = 0
-interval_seconds = 60
+pictures_per_second = 30
 
 [storage.block]
 path = "/srv/corvette"
@@ -502,7 +502,7 @@ path = "/srv/corvette"
     let scrub = &config.cameras[0].scrub;
     assert!(!scrub.enabled);
     assert_eq!(scrub.retention_days, 0);
-    assert_eq!(scrub.interval_seconds, 60);
+    assert_eq!(scrub.pictures_per_second, 30);
 }
 
 #[test]
@@ -529,14 +529,14 @@ fn each_bad_scrub_setting_is_refused_naming_camera_and_key() {
             "scrub.retention_days",
         ),
         (
-            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\ninterval_seconds = 0\n",
+            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\npictures_per_second = 0\n",
             "front",
-            "scrub.interval_seconds",
+            "scrub.pictures_per_second",
         ),
         (
-            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\ninterval_seconds = 61\n",
+            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\npictures_per_second = 31\n",
             "front",
-            "scrub.interval_seconds",
+            "scrub.pictures_per_second",
         ),
     ];
     for (text, camera, key) in refusals {

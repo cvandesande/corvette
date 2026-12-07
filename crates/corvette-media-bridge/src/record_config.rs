@@ -16,8 +16,8 @@ pub const MAX_PIECE_SPAN_MS: u32 = MAX_PIECE_SECONDS * 2_000;
 const MAX_RETENTION_DAYS: u32 = 3650;
 const DEFAULT_PRE_ROLL_SECONDS: u32 = 5;
 const MAX_PRE_ROLL_SECONDS: u32 = 60;
-const DEFAULT_SCRUB_INTERVAL_SECONDS: u32 = 1;
-const MAX_SCRUB_INTERVAL_SECONDS: u32 = 60;
+const DEFAULT_SCRUB_PICTURES_PER_SECOND: u32 = 5;
+const MAX_SCRUB_PICTURES_PER_SECOND: u32 = 30;
 const MIN_STAGING_MAX_MB: u32 = 16;
 const MAX_STAGING_MAX_MB: u32 = 65536;
 const DEFAULT_STAGING_MAX_MB: u32 = 640;
@@ -113,7 +113,7 @@ impl Default for Review {
 pub struct Scrub {
     pub enabled: bool,
     pub retention_days: u32,
-    pub interval_seconds: u32,
+    pub pictures_per_second: u32,
 }
 
 impl Default for Scrub {
@@ -121,7 +121,7 @@ impl Default for Scrub {
         Self {
             enabled: true,
             retention_days: DEFAULT_RETENTION_DAYS,
-            interval_seconds: DEFAULT_SCRUB_INTERVAL_SECONDS,
+            pictures_per_second: DEFAULT_SCRUB_PICTURES_PER_SECOND,
         }
     }
 }
@@ -471,23 +471,23 @@ fn scrub_at(table: &Table, name: &str, retention_default: u32) -> Result<Scrub, 
                 )
             })?,
     };
-    let interval_seconds = match int_at(table, "scrub.interval_seconds", name)? {
-        None => defaults.interval_seconds,
+    let pictures_per_second = match int_at(table, "scrub.pictures_per_second", name)? {
+        None => defaults.pictures_per_second,
         Some(value) => u32::try_from(value)
             .ok()
-            .filter(|seconds| *seconds >= 1 && *seconds <= MAX_SCRUB_INTERVAL_SECONDS)
+            .filter(|rate| *rate >= 1 && *rate <= MAX_SCRUB_PICTURES_PER_SECOND)
             .ok_or_else(|| {
                 field(
                     name,
-                    "scrub.interval_seconds",
-                    "expected an integer in 1 to 60",
+                    "scrub.pictures_per_second",
+                    "expected an integer in 1 to 30",
                 )
             })?,
     };
     Ok(Scrub {
         enabled,
         retention_days,
-        interval_seconds,
+        pictures_per_second,
     })
 }
 
