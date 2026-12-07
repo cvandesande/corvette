@@ -1,7 +1,6 @@
 //! The recording timeline and the single player that follows its playhead.
 
 use crate::api::{ActivityReview, fetch_clip_link, fetch_playlist, media_time, playlist_window};
-use corvette_api::PreviewClip;
 use leptos::prelude::*;
 use leptos::reactive::owner::LocalStorage;
 use std::cell::Cell;
@@ -96,13 +95,11 @@ struct TimelineControls {
     view: RwSignal<TimelineView>,
     active_activity: RwSignal<Option<TimelineActivity>>,
     selected_time: RwSignal<f64>,
-    uses_preview: RwSignal<bool>,
 }
 
 impl TimelineControls {
     fn select(self, activity: Option<TimelineActivity>, time: f64) {
         self.active_activity.set(activity);
-        self.uses_preview.set(true);
         self.selected_time.set(time);
     }
 
@@ -120,16 +117,24 @@ pub(crate) fn RecordingTimeline(
     camera: String,
     clips: Vec<RecordingClip>,
     motion_ranges: Vec<RecordingRange>,
-    previews: Vec<PreviewClip>,
     reviews: Vec<ActivityReview>,
 ) -> impl IntoView {
     let playback_activities = timeline_activities(&motion_ranges, &reviews, range_start, range_end);
     let active_activity = RwSignal::new(None::<TimelineActivity>);
     let selected_time = RwSignal::new(playable_time(&clips, range_start));
-    let uses_preview = RwSignal::new(true);
+    let started = RwSignal::new(false);
     let scrub_camera = camera.clone();
     let scrub = ScrubDrive::new(vec![camera], selected_time);
     on_cleanup(move || scrub.release());
+    // Before the first play the cursor asks its chunk through the drive's own
+    // path; during a drag the scrubber's effect feeds it.
+    Effect::new(move |_| {
+        if started.get() || scrub.dragging().get() {
+            return;
+        }
+        let time = selected_time.get();
+        scrub.note_cursor(time);
+    });
     let enlarged = RwSignal::new(false);
     let step_target = move |camera: &str, forward: bool| -> Option<f64> {
         let time = selected_time.get_untracked();
@@ -137,13 +142,12 @@ pub(crate) fn RecordingTimeline(
     };
     let apply_step = move |camera: String, forward: bool| {
         if let Some(target) = step_target(&camera, forward) {
-            uses_preview.set(false);
             selected_time.set(target);
         }
     };
-    let back_camera = scrub_camera.clone();
+    let step_camera = scrub_camera.clone();
+    let prev_camera = scrub_camera.clone();
     let next_camera = scrub_camera.clone();
-    let key_camera = scrub_camera.clone();
     let focus_camera = scrub_camera.clone();
     let focus_drive = scrub;
 
@@ -160,13 +164,10 @@ pub(crate) fn RecordingTimeline(
                     return;
                 }
                 match event.key().as_str() {
-                    "ArrowLeft" => {
+                    "ArrowLeft" | "ArrowRight" => {
+                        let forward = event.key() == "ArrowRight";
                         event.prevent_default();
-                        apply_step(key_camera.clone(), false);
-                    }
-                    "ArrowRight" => {
-                        event.prevent_default();
-                        apply_step(key_camera.clone(), true);
+                        apply_step(step_camera.clone(), forward);
                     }
                     _ => {}
                 }
@@ -180,19 +181,23 @@ pub(crate) fn RecordingTimeline(
                 reviews
                 active_activity
                 selected_time
-                uses_preview
                 scrub=scrub
                 playhead_aria_label="Recording playhead".to_string()
             />
             <div class="scrub-stage">
                 <TimelinePlayer
                     clips
-                    previews
                     activities=playback_activities
                     active_activity
                     selected_time
-                    uses_preview
                     scrub=scrub
+                    started
+                />
+                <PrePlayStill
+                    drive=scrub
+                    camera=scrub_camera.clone()
+                    selected_time
+                    started
                 />
                 {move || scrub.overlay(&scrub_camera)}
                 <EnlargedPicture drive=focus_drive camera=focus_camera selected_time enlarged />
@@ -201,7 +206,7 @@ pub(crate) fn RecordingTimeline(
                 <button
                     type="button"
                     aria-label="Previous picture"
-                    on:click=move |_| apply_step(back_camera.clone(), false)
+                    on:click=move |_| apply_step(prev_camera.clone(), false)
                 >"Previous picture"</button>
                 <button
                     type="button"
@@ -215,6 +220,32 @@ pub(crate) fn RecordingTimeline(
                 >{move || if enlarged.get() { "Show the player" } else { "Enlarge picture" }}</button>
             </div>
         </section>
+    }
+}
+
+#[component]
+fn PrePlayStill(
+    drive: ScrubDrive,
+    camera: String,
+    selected_time: RwSignal<f64>,
+    started: RwSignal<bool>,
+) -> impl IntoView {
+    move || {
+        let _ = drive.tick().get();
+        let shown = drive.shown_at(&camera, selected_time.get());
+        match pre_play_still(started.get(), drive.dragging().get(), &shown) {
+            Some((blob_url, picture_time)) => view! { <div class="scrub-picture">
+                <img
+                    class="scrub-picture-image"
+                    src=blob_url
+                    data-picture-time=format!("{picture_time:.3}")
+                    alt=""
+                />
+                <span class="scrub-picture-time">{format_event_time(selected_time.get())}</span>
+            </div> }
+            .into_any(),
+            None => ().into_any(),
+        }
     }
 }
 
@@ -272,7 +303,6 @@ pub(crate) fn RecordingScrubber(
     reviews: Vec<ActivityReview>,
     active_activity: RwSignal<Option<TimelineActivity>>,
     selected_time: RwSignal<f64>,
-    uses_preview: RwSignal<bool>,
     /// When set, a single-pointer drag shows stored scrub pictures.
     #[prop(optional)]
     scrub: Option<ScrubDrive>,
@@ -288,7 +318,6 @@ pub(crate) fn RecordingScrubber(
         view: RwSignal::new(bounds),
         active_activity,
         selected_time,
-        uses_preview,
     };
     let view_window = controls.view;
     let track = NodeRef::<leptos::html::Div>::new();
@@ -987,7 +1016,7 @@ const SOURCE_END_EPSILON_SECONDS: f64 = 0.001;
 #[derive(Clone, Copy)]
 struct SeekReconciler {
     video: NodeRef<leptos::html::Video>,
-    sources: StoredValue<(Vec<RecordingClip>, Vec<PreviewClip>)>,
+    sources: StoredValue<Vec<RecordingClip>>,
     active_source: RwSignal<Option<PlaybackSource>>,
     pending_seek: RwSignal<Option<f64>>,
     tracks_playback: RwSignal<bool>,
@@ -1016,15 +1045,9 @@ impl SeekReconciler {
             .and_then(|link| media_time(&link.playlist, selected_time))
     }
 
-    fn reconcile(self, selected_time: f64, uses_preview: bool) {
-        let next_source = self.sources.with_value(|(clips, previews)| {
-            playback_source(
-                clips,
-                previews,
-                selected_time,
-                uses_preview,
-                self.clip_link.get().as_ref(),
-            )
+    fn reconcile(self, selected_time: f64) {
+        let next_source = self.sources.with_value(|clips| {
+            playback_source(clips, selected_time, self.clip_link.get().as_ref())
         });
         let Some(next_source) = next_source else {
             return; // A moment no source maps to yet keeps the frame shown.
@@ -1099,12 +1122,10 @@ impl SeekReconciler {
     }
 }
 
-/// Owns the play/pause and `play`/`timeupdate` reaction signals: the first
-/// real play on a muted preview switches to the full-resolution clip.
+/// Owns the play/pause and `play`/`timeupdate` reaction signals.
 #[derive(Clone, Copy)]
 struct PlaybackControl {
     video: NodeRef<leptos::html::Video>,
-    uses_preview: RwSignal<bool>,
     starts_after_load: RwSignal<bool>,
     is_playing: RwSignal<bool>,
     playback_error: RwSignal<Option<String>>,
@@ -1124,9 +1145,8 @@ impl PlaybackControl {
         self.playback_error.set(None);
         self.ladder_failed.set(false);
         if video.paused() {
-            if self.uses_preview.get_untracked() {
+            if video.ready_state() == 0 {
                 self.starts_after_load.set(true);
-                self.uses_preview.set(false);
                 return;
             }
             if let Err(error) = video.play() {
@@ -1139,20 +1159,7 @@ impl PlaybackControl {
         }
     }
 
-    /// A muted preview pauses itself and swaps to the full-res clip.
     fn on_play(self) {
-        if self.uses_preview.get_untracked() {
-            if let Some(video) = self.video.get()
-                && let Err(error) = video.pause()
-            {
-                self.playback_error
-                    .set(Some(format!("The preview could not pause: {error:?}")));
-                return;
-            }
-            self.starts_after_load.set(true);
-            self.uses_preview.set(false);
-            return;
-        }
         self.is_playing.set(true);
     }
 
@@ -1231,9 +1238,8 @@ fn clear_stale_key(key: &mut Option<RecordingRange>, asked: &RecordingRange) {
 /// One window build at a time: the clip link and playlist around a moment, never the whole clip.
 #[derive(Clone, Copy)]
 struct FullQualityFetch {
-    sources: StoredValue<(Vec<RecordingClip>, Vec<PreviewClip>)>,
+    sources: StoredValue<Vec<RecordingClip>>,
     selected_time: RwSignal<f64>,
-    uses_preview: RwSignal<bool>,
     clip_link: RwSignal<Option<AppliedClipLink>>,
     /// The window most recently asked for; repeats inside it are not re-asked.
     fetch_key: StoredValue<Option<RecordingRange>>,
@@ -1251,9 +1257,8 @@ pub(crate) struct AppliedClipLink {
 }
 
 fn full_quality_links(
-    sources: StoredValue<(Vec<RecordingClip>, Vec<PreviewClip>)>,
+    sources: StoredValue<Vec<RecordingClip>>,
     selected_time: RwSignal<f64>,
-    uses_preview: RwSignal<bool>,
     clip_link: RwSignal<Option<AppliedClipLink>>,
     starts_after_load: RwSignal<bool>,
     playback_error: RwSignal<Option<String>>,
@@ -1261,7 +1266,6 @@ fn full_quality_links(
     FullQualityFetch {
         sources,
         selected_time,
-        uses_preview,
         clip_link,
         fetch_key: StoredValue::new(None::<RecordingRange>),
         failed_ask: StoredValue::new(None::<FailedAsk>),
@@ -1301,10 +1305,7 @@ impl FullQualityFetch {
 
     fn ask(self) {
         let time = self.selected_time.get();
-        let choice = self.sources.with_value(|(clips, previews)| {
-            playback_choice(clips, previews, time, self.uses_preview.get())
-        });
-        let Some(PlaybackChoice::Full(clip)) = choice else {
+        let Some(clip) = self.sources.with_value(|clips| clip_at_time(clips, time)) else {
             self.starts_after_load.set(false);
             return;
         };
@@ -1328,7 +1329,6 @@ impl FullQualityFetch {
             playback_error,
             sources,
             selected_time,
-            uses_preview,
         ) = (
             self.clip_link,
             self.fetch_key,
@@ -1337,7 +1337,6 @@ impl FullQualityFetch {
             self.playback_error,
             self.sources,
             self.selected_time,
-            self.uses_preview,
         );
         leptos::task::spawn_local(async move {
             let answered = if let Some(answer) =
@@ -1367,11 +1366,8 @@ impl FullQualityFetch {
             }
             let time = selected_time.get_untracked();
             let still_wanted = sources
-                .try_with_value(|(clips, previews)| {
-                    matches!(
-                        playback_choice(clips, previews, time, uses_preview.get_untracked()),
-                        Some(PlaybackChoice::Full(_)),
-                    ) && window_covers(&window, time)
+                .try_with_value(|clips| {
+                    clip_at_time(clips, time).is_some() && window_covers(&window, time)
                 })
                 .unwrap_or(false);
             if !still_wanted {
@@ -1401,7 +1397,6 @@ struct PlayerIntents {
     seek: SeekReconciler,
     links: FullQualityFetch,
     clip_link: RwSignal<Option<AppliedClipLink>>,
-    uses_preview: RwSignal<bool>,
     starts_after_load: RwSignal<bool>,
     selected_time: RwSignal<f64>,
     active_source: RwSignal<Option<PlaybackSource>>,
@@ -1422,8 +1417,8 @@ fn watch_player_base(scrub: Option<ScrubDrive>, player: &PlayerIntents) {
             return;
         }
         player.links.ask();
-        let (time, preview) = (player.selected_time.get(), player.uses_preview.get());
-        player.seek.reconcile(time, preview);
+        let time = player.selected_time.get();
+        player.seek.reconcile(time);
     });
 }
 
@@ -1479,13 +1474,12 @@ impl PlayerIntents {
             ScrubIntentKind::Paused | ScrubIntentKind::Released => {}
         }
         let released = intent.kind() == ScrubIntentKind::Released;
-        self.uses_preview.set(false);
         let loaded = self.clip_link.get_untracked();
         if loaded
             .as_ref()
             .is_some_and(|link| window_covers(&link.range, time))
         {
-            self.seek.reconcile(time, false);
+            self.seek.reconcile(time);
             if let Some(video) = self.video.get() {
                 let element: &web_sys::Element = video.as_ref();
                 let _ = element.set_attribute("data-seek-time", &format!("{time:.3}"));
@@ -1514,11 +1508,12 @@ impl PlayerIntents {
 #[component]
 pub(crate) fn TimelinePlayer(
     clips: Vec<RecordingClip>,
-    previews: Vec<PreviewClip>,
     activities: Vec<TimelineActivity>,
     active_activity: RwSignal<Option<TimelineActivity>>,
     selected_time: RwSignal<f64>,
-    uses_preview: RwSignal<bool>,
+    /// Set when the first real play starts, so a caller can drop its pre-play frame.
+    #[prop(optional)]
+    started: Option<RwSignal<bool>>,
     /// While its drag is held the player keeps showing what it showed before.
     #[prop(optional)]
     scrub: Option<ScrubDrive>,
@@ -1527,9 +1522,8 @@ pub(crate) fn TimelinePlayer(
     settled: Option<RwSignal<bool>>,
 ) -> impl IntoView {
     let video = NodeRef::<leptos::html::Video>::new();
-    let initial_source =
-        playback_source(&clips, &previews, selected_time.get_untracked(), true, None);
-    let sources = StoredValue::new((clips, previews));
+    let initial_source = playback_source(&clips, selected_time.get_untracked(), None);
+    let sources = StoredValue::new(clips);
     let activities = StoredValue::new(activities);
     let active_source = RwSignal::new(initial_source);
     let clip_link = RwSignal::new(None::<AppliedClipLink>);
@@ -1563,7 +1557,6 @@ pub(crate) fn TimelinePlayer(
     };
     let control = PlaybackControl {
         video,
-        uses_preview,
         starts_after_load,
         is_playing,
         playback_error,
@@ -1578,7 +1571,6 @@ pub(crate) fn TimelinePlayer(
     let links = full_quality_links(
         sources,
         selected_time,
-        uses_preview,
         clip_link,
         starts_after_load,
         playback_error,
@@ -1590,7 +1582,6 @@ pub(crate) fn TimelinePlayer(
         seek,
         links,
         clip_link,
-        uses_preview,
         starts_after_load,
         selected_time,
         active_source,
@@ -1612,7 +1603,12 @@ pub(crate) fn TimelinePlayer(
             muted
             controls
             playsinline
-            on:play=move |_| control.on_play()
+            on:play=move |_| {
+                if let Some(started) = started {
+                    started.set(true);
+                }
+                control.on_play();
+            }
             on:pause=move |_| is_playing.set(false)
             on:ended=move |_| control.on_ended()
             on:loadedmetadata=move |_| control.on_loaded_metadata()
@@ -1665,7 +1661,7 @@ fn attach_ladder(
 
 #[derive(Clone, Copy)]
 struct ActivityPlaybackState {
-    sources: StoredValue<(Vec<RecordingClip>, Vec<PreviewClip>)>,
+    sources: StoredValue<Vec<RecordingClip>>,
     activities: StoredValue<Vec<TimelineActivity>>,
     active_source: RwSignal<Option<PlaybackSource>>,
     active_activity: RwSignal<Option<TimelineActivity>>,
@@ -1695,16 +1691,10 @@ impl ActivityPlaybackState {
         if let Some(next_activity) = next_activity {
             let next_time = self
                 .sources
-                .with_value(|(clips, _)| playable_time(clips, next_activity.start_time));
-            let source_changes = self.sources.with_value(|(clips, previews)| {
-                playback_source(
-                    clips,
-                    previews,
-                    next_time,
-                    false,
-                    self.clip_link.get_untracked().as_ref(),
-                )
-                .is_none_or(|next_source| next_source.url != source.url)
+                .with_value(|clips| playable_time(clips, next_activity.start_time));
+            let source_changes = self.sources.with_value(|clips| {
+                playback_source(clips, next_time, self.clip_link.get_untracked().as_ref())
+                    .is_none_or(|next_source| next_source.url != source.url)
             });
             if source_changes {
                 self.starts_after_load.set(true);
@@ -1735,50 +1725,29 @@ pub(crate) struct PlaybackSource {
     playlist: bool,
 }
 
-/// Which side a moment plays from: preview track while scrubbing, else the span's clip-link window.
-enum PlaybackChoice {
-    Preview(PreviewClip),
-    Full(RecordingClip),
-}
-
-fn playback_choice(
-    clips: &[RecordingClip],
-    previews: &[PreviewClip],
-    time: f64,
-    uses_preview: bool,
-) -> Option<PlaybackChoice> {
-    if uses_preview
-        && let Some(preview) = previews
-            .iter()
-            .find(|preview| preview.start <= time && time < preview.end)
-    {
-        return Some(PlaybackChoice::Preview(preview.clone()));
-    }
-    clip_at_time(clips, time).map(PlaybackChoice::Full)
-}
-
 /// Full-quality sources stay `None` until a built window covers the moment.
 pub(crate) fn playback_source(
     clips: &[RecordingClip],
-    previews: &[PreviewClip],
     time: f64,
-    uses_preview: bool,
     clip_link: Option<&AppliedClipLink>,
 ) -> Option<PlaybackSource> {
-    match playback_choice(clips, previews, time, uses_preview) {
-        Some(PlaybackChoice::Preview(preview)) => Some(PlaybackSource {
-            url: preview.src,
-            poster: None,
-            start_time: preview.start,
-            end_time: preview.end,
-            playlist: false,
-        }),
-        Some(PlaybackChoice::Full(clip)) => clip_link
-            .filter(|link| {
-                link.range.camera == clip.range.camera && window_covers(&link.range, time)
-            })
-            .map(|link| link.source.clone()),
-        None => None,
+    let clip = clip_at_time(clips, time)?;
+    clip_link
+        .filter(|link| link.range.camera == clip.range.camera && window_covers(&link.range, time))
+        .map(|link| link.source.clone())
+}
+
+/// The pre-play frame: the nearest held scrub picture, unless a drag paints one.
+fn pre_play_still(started: bool, dragging: bool, shown: &ScrubShown) -> Option<(String, f64)> {
+    if started || dragging {
+        return None;
+    }
+    match shown {
+        ScrubShown::Picture {
+            picture_time,
+            blob_url,
+        } => Some((blob_url.clone(), *picture_time)),
+        ScrubShown::NoPreview | ScrubShown::KeepLast => None,
     }
 }
 
@@ -2158,28 +2127,39 @@ mod tests {
     }
 
     #[test]
-    fn timeline_prefers_frigate_preview_media_for_scrubbing() {
-        let clips = vec![RecordingClip {
-            range: RecordingRange {
-                camera: "front".to_owned(),
-                start_time: 100.0,
-                end_time: 200.0,
-            },
-        }];
-        let previews = vec![PreviewClip {
-            camera: "front".to_owned(),
-            src: "/corvette/api/v1/previews/front/90-210.mp4".to_owned(),
-            media_type: "video/mp4".to_owned(),
-            start: 90.0,
-            end: 210.0,
-        }];
+    fn before_the_first_play_the_frame_is_the_nearest_scrub_picture() {
+        let mut store = crate::scrub::ScrubStore::new(1);
+        let (fetches, _) = store.note_cursor(120.0);
+        store.finish_fetch(
+            fetches[0],
+            crate::scrub::ChunkAnswer::Pictures(vec![
+                (121.0, "a".to_owned()),
+                (150.0, "b".to_owned()),
+            ]),
+        );
 
-        let source = playback_source(&clips, &previews, 150.0, true, None)
-            .expect("recorded timestamp should have a playback source");
+        let shown = store.shown_at(0, 145.0);
+        let (blob_url, picture_time) =
+            pre_play_still(false, false, &shown).expect("a held picture answers a still");
+        assert_eq!(blob_url, "b");
+        assert!((picture_time - 150.0).abs() < f64::EPSILON);
+    }
 
-        assert_eq!(source.url, "/corvette/api/v1/previews/front/90-210.mp4");
-        assert!(source.poster.is_none());
-        assert!((source.start_time - 90.0).abs() < f64::EPSILON);
+    #[test]
+    fn the_pre_play_still_yields_once_play_starts_or_a_drag_paints() {
+        let shown = ScrubShown::Picture {
+            picture_time: 121.0,
+            blob_url: "a".to_owned(),
+        };
+        assert!(pre_play_still(true, false, &shown).is_none());
+        assert!(pre_play_still(false, true, &shown).is_none());
+    }
+
+    #[test]
+    fn a_failing_or_empty_scrub_answer_keeps_the_shown_frame() {
+        // Neither answer paints anything: a scrub miss never blanks the frame.
+        assert!(pre_play_still(false, false, &ScrubShown::KeepLast).is_none());
+        assert!(pre_play_still(false, false, &ScrubShown::NoPreview).is_none());
     }
 
     #[test]
@@ -2191,7 +2171,7 @@ mod tests {
                 end_time: 200.0,
             },
         }];
-        assert!(playback_source(&clips, &[], 150.0, false, None).is_none());
+        assert!(playback_source(&clips, 150.0, None).is_none());
 
         let link = AppliedClipLink {
             range: RecordingRange {
@@ -2208,7 +2188,7 @@ mod tests {
             },
             playlist: String::new(),
         };
-        let source = playback_source(&clips, &[], 150.0, false, Some(&link))
+        let source = playback_source(&clips, 150.0, Some(&link))
             .expect("the answered span plays from its issued playlist");
         assert_eq!(source.url, "/media/front/start/96/end/204/master.m3u8");
         assert!(source.playlist);
@@ -2267,10 +2247,10 @@ mod tests {
             },
             playlist: String::new(),
         };
-        let inside = playback_source(&clips, &[], 1_000.0, false, Some(&link))
+        let inside = playback_source(&clips, 1_000.0, Some(&link))
             .expect("the window covering the moment answers it");
         assert_eq!(inside.url, "/media/front/start/966/end/1904/master.m3u8");
-        assert!(playback_source(&clips, &[], 2_500.0, false, Some(&link)).is_none());
+        assert!(playback_source(&clips, 2_500.0, Some(&link)).is_none());
     }
 
     #[test]

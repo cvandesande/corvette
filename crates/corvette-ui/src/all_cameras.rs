@@ -1,8 +1,8 @@
 //! The "All cameras" grid on `/recordings`: one tile per camera, each with
-//! its own `TimelinePlayer`, driven by shared `selected_time`/`uses_preview`.
+//! its own `TimelinePlayer`, driven by a shared `selected_time`.
 
 use crate::api::ActivityReview;
-use corvette_api::{Camera, PreviewClip};
+use corvette_api::Camera;
 use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -12,7 +12,7 @@ use web_sys::{Element, ResizeObserver, ResizeObserverEntry};
 use crate::local_time::format_event_time;
 use crate::media::{RecordingMedia, RecordingRange, merge_recording_media, recording_media};
 use crate::monitor_layout::{TileRect, pack_tiles};
-use crate::scrub::ScrubDrive;
+use crate::scrub::{ScrubDrive, ScrubShown};
 use crate::shell::{Status, StatusGlyph};
 use crate::timeline::{RecordingScrubber, TimelinePlayer, clip_at_time, playable_time};
 
@@ -23,7 +23,6 @@ pub(crate) fn AllCamerasPlayback(
     start_time: f64,
     end_time: f64,
     cameras: LocalResource<Result<Vec<Camera>, String>>,
-    preview_clips: LocalResource<Result<Vec<PreviewClip>, String>>,
     review_activity: LocalResource<Result<Vec<ActivityReview>, String>>,
     motion: LocalResource<Result<Vec<RecordingRange>, String>>,
 ) -> impl IntoView {
@@ -33,30 +32,25 @@ pub(crate) fn AllCamerasPlayback(
         format_event_time(end_time),
     );
     let selected_time = RwSignal::new(start_time);
-    let uses_preview = RwSignal::new(true);
-    let preview_status: Memo<Option<Result<(), String>>> =
-        Memo::new(move |_| preview_clips.get().map(|result| result.map(|_| ())));
 
     view! {
         <div class="playback-heading"><h2>"All cameras"</h2><p>{detail}</p></div>
-        {move || match (cameras.get(), preview_status.get()) {
-            (None, _) | (_, None) => view! {
+        {move || match cameras.get() {
+            None => view! {
                 <Status heading="Loading cameras" detail="Connecting to the Frigate API." glyph=StatusGlyph::Camera/>
             }.into_any(),
-            (Some(Err(error)), _) | (_, Some(Err(error))) => view! {
+            Some(Err(error)) => view! {
                 <Status heading="Cameras unavailable" detail=error glyph=StatusGlyph::Camera/>
             }.into_any(),
-            (Some(Ok(cameras)), _) if cameras.is_empty() => view! {
+            Some(Ok(cameras)) if cameras.is_empty() => view! {
                 <Status heading="No cameras configured" detail="Add or enable a camera in Frigate, then reload this page." glyph=StatusGlyph::Camera/>
             }.into_any(),
-            (Some(Ok(cameras)), Some(Ok(()))) => view! {
+            Some(Ok(cameras)) => view! {
                 <AllCamerasGrid
                     cameras
-                    previews=preview_clips
                     start_time
                     end_time
                     selected_time
-                    uses_preview
                     review_activity
                     motion
                 />
@@ -68,11 +62,9 @@ pub(crate) fn AllCamerasPlayback(
 #[component]
 fn AllCamerasGrid(
     cameras: Vec<Camera>,
-    previews: LocalResource<Result<Vec<PreviewClip>, String>>,
     start_time: f64,
     end_time: f64,
     selected_time: RwSignal<f64>,
-    uses_preview: RwSignal<bool>,
     review_activity: LocalResource<Result<Vec<ActivityReview>, String>>,
     motion: LocalResource<Result<Vec<RecordingRange>, String>>,
 ) -> impl IntoView {
@@ -82,6 +74,15 @@ fn AllCamerasGrid(
         selected_time,
     );
     on_cleanup(move || scrub.release());
+    // Tiles answer the moment from held pictures without waiting for a drag;
+    // while dragging the scrubber's own effect feeds the cursor.
+    Effect::new(move |_| {
+        if scrub.dragging().get() {
+            return;
+        }
+        let time = selected_time.get();
+        scrub.note_cursor(time);
+    });
     let camera_dims: Vec<(u32, u32)> = cameras
         .iter()
         .map(|camera| (camera.width, camera.height))
@@ -163,7 +164,6 @@ fn AllCamerasGrid(
                         reviews=reviews.unwrap_or_default()
                         active_activity=RwSignal::new(None)
                         selected_time
-                        uses_preview
                         scrub=scrub
                         playhead_aria_label="All-cameras playhead".to_string()
                     />
@@ -186,9 +186,7 @@ fn AllCamerasGrid(
                         index=index
                         layout=layout
                         media
-                        previews
                         selected_time
-                        uses_preview
                         scrub
                     />
                 }
@@ -244,9 +242,7 @@ fn AllCameraTile(
     index: usize,
     layout: RwSignal<Vec<TileRect>>,
     media: LocalResource<Result<RecordingMedia, String>>,
-    previews: LocalResource<Result<Vec<PreviewClip>, String>>,
     selected_time: RwSignal<f64>,
-    uses_preview: RwSignal<bool>,
     scrub: ScrubDrive,
 ) -> impl IntoView {
     let Camera {
@@ -269,27 +265,20 @@ fn AllCameraTile(
             <h2>{display_name}</h2>
             {
                 let camera_name = content_camera_name;
-                move || match (recording_clips.get(), previews.get()) {
-                    (Some(Err(error)), _) => view! {
+                move || match recording_clips.get() {
+                    Some(Err(error)) => view! {
                         <p class="all-cameras-tile-error" role="alert">{error}</p>
                     }.into_any(),
-                    (Some(Ok(media)), Some(Ok(list))) => {
-                        let camera_previews = list
-                            .into_iter()
-                            .filter(|preview| preview.camera == camera_name)
-                            .collect::<Vec<_>>();
-                        view! {
-                            <AllCameraTileContent
-                                media
-                                previews=camera_previews
-                                camera_name=camera_name.clone()
-                                selected_time
-                                uses_preview
-                            />
-                        }
-                        .into_any()
+                    Some(Ok(media)) => view! {
+                        <AllCameraTileContent
+                            media
+                            camera_name=camera_name.clone()
+                            selected_time
+                            scrub
+                        />
                     }
-                    _ => ().into_any(),
+                    .into_any(),
+                    None => ().into_any(),
                 }
             }
             {
@@ -300,57 +289,67 @@ fn AllCameraTile(
     }
 }
 
-/// Gap/live switch: no clips -> placeholder or nearest preview (previews are
-/// pruned independently of clips, so they outlive them); gap inside clips ->
-/// nearest poster. The `Memo` keeps a mounted player alive across ticks.
+/// The two shapes a tile with no clips answers with: the nearest held scrub
+/// picture, or the plain no-recordings note while no picture is held.
+enum EmptyRange {
+    Still {
+        blob_url: String,
+        offset_seconds: f64,
+    },
+    NoRecordings,
+}
+
+fn empty_range_still(shown: &ScrubShown, selected_time: f64) -> EmptyRange {
+    match shown {
+        ScrubShown::Picture {
+            picture_time,
+            blob_url,
+        } => EmptyRange::Still {
+            blob_url: blob_url.clone(),
+            offset_seconds: picture_time - selected_time,
+        },
+        ScrubShown::NoPreview | ScrubShown::KeepLast => EmptyRange::NoRecordings,
+    }
+}
+
+/// Gap/live switch: no clips -> nearest held scrub picture or the plain note;
+/// gap inside clips -> nearest poster. The `Memo` keeps a mounted player alive
+/// across ticks.
 #[component]
 fn AllCameraTileContent(
     media: RecordingMedia,
-    previews: Vec<PreviewClip>,
     camera_name: String,
     selected_time: RwSignal<f64>,
-    uses_preview: RwSignal<bool>,
+    scrub: ScrubDrive,
 ) -> impl IntoView {
     if media.clips.is_empty() {
-        if previews.is_empty() {
-            return view! {
-                <div class="all-cameras-tile-no-recordings" role="status">
-                    <p>"No recordings for this camera in this range."</p>
-                </div>
-            }
-            .into_any();
-        }
-
         return view! {
             {move || {
-                let Some((preview, nearest_time)) =
-                    nearest_preview(&previews, selected_time.get())
-                else {
-                    // Unreachable: renders only with non-empty previews.
-                    return ().into_any();
-                };
-                let offset_seconds = nearest_time - selected_time.get();
-                // Pause the preview at the nearest instant via a Media
-                // Fragments URI (#t=); snapshot lookup needs a clip we lack.
-                let offset_in_preview = (nearest_time - preview.start).max(0.0);
-                let video_src = format!("{}#t={offset_in_preview:.3}", preview.src);
-                view! {
-                    <div class="all-cameras-tile-gap">
-                        <video
-                            class="all-cameras-tile-gap-preview"
-                            src=video_src
-                            muted
-                            playsinline
-                            preload="auto"
-                        ></video>
-                        <p class="all-cameras-tile-gap-offset">
-                            "No recording at this exact time (nearest "
-                            {format_gap_offset(offset_seconds)}
-                            ")"
-                        </p>
-                    </div>
+                let _ = scrub.tick().get();
+                let time = selected_time.get();
+                let shown = scrub.shown_at(&camera_name, time);
+                match empty_range_still(&shown, time) {
+                    EmptyRange::Still {
+                        blob_url,
+                        offset_seconds,
+                    } => view! {
+                        <div class="all-cameras-tile-gap">
+                            <img class="all-cameras-tile-gap-preview" src=blob_url alt="" />
+                            <p class="all-cameras-tile-gap-offset">
+                                "No recording at this exact time (nearest "
+                                {format_gap_offset(offset_seconds)}
+                                ")"
+                            </p>
+                        </div>
+                    }
+                    .into_any(),
+                    EmptyRange::NoRecordings => view! {
+                        <div class="all-cameras-tile-no-recordings" role="status">
+                            <p>"No recordings for this camera in this range."</p>
+                        </div>
+                    }
+                    .into_any(),
                 }
-                .into_any()
             }}
         }
         .into_any();
@@ -387,11 +386,9 @@ fn AllCameraTileContent(
             view! {
                 <TimelinePlayer
                     clips=clips.clone()
-                    previews=previews.clone()
                     activities=Vec::new()
                     active_activity=RwSignal::new(None)
                     selected_time
-                    uses_preview
                     settled=settled
                 />
                 {move || (!settled.get()).then(|| view! {
@@ -409,78 +406,43 @@ fn format_gap_offset(offset_seconds: f64) -> String {
     format!("{offset_seconds:+.0}s")
 }
 
-/// A preview's `end` is exclusive when playing, so stay this far short of it.
-const PREVIEW_END_MARGIN_SECONDS: f64 = 1.0;
-
-/// Previews-only stand-in for `playable_time`, which panics on empty clips.
-fn nearest_preview(previews: &[PreviewClip], requested_time: f64) -> Option<(PreviewClip, f64)> {
-    if let Some(preview) = previews
-        .iter()
-        .find(|preview| preview.start <= requested_time && requested_time < preview.end)
-    {
-        return Some((preview.clone(), requested_time));
-    }
-
-    previews
-        .iter()
-        .map(|preview| {
-            let last_playable_time = (preview.end - PREVIEW_END_MARGIN_SECONDS).max(preview.start);
-            (
-                preview.clone(),
-                requested_time.clamp(preview.start, last_playable_time),
-            )
-        })
-        .min_by(|(_, left), (_, right)| {
-            (left - requested_time)
-                .abs()
-                .total_cmp(&(right - requested_time).abs())
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn preview(camera: &str, start: f64, end: f64) -> PreviewClip {
-        PreviewClip {
-            camera: camera.to_owned(),
-            src: format!("/corvette/api/v1/previews/{camera}/{start}-{end}.mp4"),
-            media_type: "video/mp4".to_owned(),
-            start,
-            end,
-        }
+    #[test]
+    fn a_no_recording_tile_shows_the_nearest_scrub_still() {
+        let mut store = crate::scrub::ScrubStore::new(1);
+        let (fetches, _) = store.note_cursor(120.0);
+        store.finish_fetch(
+            fetches[0],
+            crate::scrub::ChunkAnswer::Pictures(vec![
+                (121.0, "a".to_owned()),
+                (150.0, "b".to_owned()),
+            ]),
+        );
+
+        let shown = store.shown_at(0, 145.0);
+        let EmptyRange::Still {
+            blob_url,
+            offset_seconds,
+        } = empty_range_still(&shown, 145.0)
+        else {
+            panic!("the held picture answers a still");
+        };
+        assert_eq!(blob_url, "b");
+        assert!((offset_seconds - 5.0).abs() < f64::EPSILON);
     }
 
     #[test]
-    fn nearest_preview_returns_the_requested_time_when_already_covered() {
-        let previews = vec![preview("front", 100.0, 200.0)];
-        let (found, nearest_time) = nearest_preview(&previews, 150.0).unwrap();
-        assert_eq!(found.src, previews[0].src);
-        assert!((nearest_time - 150.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn nearest_preview_snaps_to_the_nearest_covering_preview_on_a_gap() {
-        let previews = vec![
-            preview("front", 100.0, 120.0),
-            preview("front", 150.0, 180.0),
-        ];
-
-        let (found, nearest_time) = nearest_preview(&previews, 140.0).unwrap();
-        assert_eq!(found.src, previews[1].src);
-        assert!((nearest_time - 150.0).abs() < f64::EPSILON);
-
-        let (found, nearest_time) = nearest_preview(&previews, 125.0).unwrap();
-        assert_eq!(found.src, previews[0].src);
-        assert!((nearest_time - 119.0).abs() < f64::EPSILON);
-
-        let (found, nearest_time) = nearest_preview(&previews, 180.5).unwrap();
-        assert_eq!(found.src, previews[1].src);
-        assert!((nearest_time - 179.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn nearest_preview_returns_none_for_no_previews() {
-        assert!(nearest_preview(&[], 100.0).is_none());
+    fn a_tile_without_a_held_picture_names_no_recordings() {
+        assert!(matches!(
+            empty_range_still(&ScrubShown::NoPreview, 100.0),
+            EmptyRange::NoRecordings
+        ));
+        assert!(matches!(
+            empty_range_still(&ScrubShown::KeepLast, 100.0),
+            EmptyRange::NoRecordings
+        ));
     }
 }

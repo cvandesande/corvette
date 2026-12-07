@@ -176,6 +176,36 @@ async fn authenticated_requests_to_unknown_routes_are_not_found() {
 }
 
 #[tokio::test]
+async fn the_retired_previews_paths_answer_exactly_like_unknown_routes() {
+    let server = start_server(CONNECTION_TIMEOUT);
+    let unknown = exchange(
+        &server.socket,
+        &get(
+            "/corvette/api/v1/unknown-path",
+            &["Remote-User: alice", "Remote-Role: viewer"],
+        ),
+    )
+    .await;
+    for path in [
+        "/corvette/api/v1/previews?camera=front&start=1000&end=2000",
+        "/corvette/api/v1/previews/front/1000.0-1060.0.mp4",
+    ] {
+        let answer = exchange(
+            &server.socket,
+            &get(path, &["Remote-User: alice", "Remote-Role: viewer"]),
+        )
+        .await;
+        assert_error_shape(&answer, "404", "not_found");
+        assert_eq!(
+            http_parts(&answer).2,
+            http_parts(&unknown).2,
+            "{path} differs from an unknown route"
+        );
+    }
+    server.finish();
+}
+
+#[tokio::test]
 async fn the_remote_user_header_name_is_case_insensitive() {
     let server = start_server(CONNECTION_TIMEOUT);
     // A non-401 answer proves the header passed the identity gate.

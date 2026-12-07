@@ -23,9 +23,8 @@ struct FrigateAuth {
 }
 
 impl FrigateConfig {
-    /// The same config assembled from plain data instead of a fetched answer:
-    /// `roles` maps role names to camera-name lists in `auth.roles`' shape, and
-    /// an empty `roles` means what an absent `auth` means, that no role sees anything.
+    /// The same config from plain data: `roles` maps role names to camera-name
+    /// lists in `auth.roles`' shape, and an empty `roles` means no role sees anything.
     #[must_use]
     pub fn from_camera_entries(
         cameras: impl IntoIterator<Item = CameraEntry>,
@@ -303,16 +302,6 @@ pub struct RecordingSegment {
     pub motion: Option<f64>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct PreviewClip {
-    pub camera: String,
-    pub src: String,
-    #[serde(rename = "type")]
-    pub media_type: String,
-    pub start: f64,
-    pub end: f64,
-}
-
 /// Frigate's review activity classifications, in ascending order of importance.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -351,19 +340,6 @@ pub struct MediaLink {
 pub struct ClipLinkAnswer {
     pub url: String,
     pub still: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct PreviewEntry {
-    pub camera: String,
-    pub start: f64,
-    pub end: f64,
-    pub url: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct PreviewList {
-    pub previews: Vec<PreviewEntry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -998,23 +974,5 @@ mod tests {
         assert!((activity.start_time - 1_785_770_490.0).abs() < f64::EPSILON);
         assert!((activity.motion - 100.0).abs() < f64::EPSILON);
         assert_eq!(activity.camera, "back,front");
-    }
-
-    #[test]
-    fn preview_clip_deserializes_frigate_media_contract() {
-        let preview: PreviewClip = serde_json::from_str(
-            r#"{
-                "camera": "front",
-                "src": "/clips/previews/front/1785764400.0.mp4",
-                "type": "video/mp4",
-                "start": 1785764400.0,
-                "end": 1785768000.0
-            }"#,
-        )
-        .expect("Frigate preview clip should deserialize");
-
-        assert_eq!(preview.camera, "front");
-        assert_eq!(preview.media_type, "video/mp4");
-        assert_eq!(preview.src, "/clips/previews/front/1785764400.0.mp4");
     }
 }

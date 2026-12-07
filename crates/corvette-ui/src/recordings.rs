@@ -1,6 +1,6 @@
 //! The `/recordings` page: choosing continuous footage and playing it back.
 
-use corvette_api::{Camera, PreviewClip};
+use corvette_api::Camera;
 use leptos::prelude::*;
 use leptos::reactive::owner::LocalStorage;
 
@@ -115,16 +115,6 @@ pub(crate) fn RecordingBrowser() -> impl IntoView {
                 .map(|segments| recording_media(&range, segments))
         }
     });
-    let preview_clips = LocalResource::new(move || {
-        let range = recording_range.get();
-        async move {
-            let Some(range) = range else {
-                return Ok(Vec::new());
-            };
-            crate::api::fetch_preview_clips(&range.camera, range.start_time, range.end_time).await
-        }
-    });
-
     Effect::new(move |_| {
         let event_id = web_sys::window()
             .and_then(|window| window.location().search().ok())
@@ -161,7 +151,6 @@ pub(crate) fn RecordingBrowser() -> impl IntoView {
         recording_days,
         recording_clips,
         window_motion,
-        preview_clips,
         downloads,
     });
 
@@ -193,7 +182,6 @@ struct RecordingContext {
     recording_days: LocalResource<Result<std::collections::BTreeMap<String, bool>, String>>,
     recording_clips: LocalResource<Result<RecordingMedia, String>>,
     window_motion: LocalResource<Result<Vec<RecordingRange>, String>>,
-    preview_clips: LocalResource<Result<Vec<PreviewClip>, String>>,
     downloads: StoredValue<DownloadSelection, LocalStorage>,
 }
 
@@ -360,7 +348,6 @@ fn RecordingPlayback() -> impl IntoView {
                         start_time=range.start_time
                         end_time=range.end_time
                         cameras=context.cameras
-                        preview_clips=context.preview_clips
                         review_activity=context.review_activity
                         motion=context.window_motion
                     />
@@ -442,32 +429,29 @@ fn RangePlayback(range: RecordingRange) -> impl IntoView {
         <div class="playback-heading"><h2>{heading}</h2><p>{detail}</p></div>
         {move || match (
             context.recording_clips.get(),
-            context.preview_clips.get(),
             context.review_activity.get(),
             context.window_motion.get(),
         ) {
-            (None, _, _, _) | (_, None, _, _) | (_, _, None, _) | (_, _, _, None) => view! { <Status
+            (None, _, _) | (_, None, _) | (_, _, None) => view! { <Status
                 heading="Loading recordings"
                 detail="Checking retained footage and activity in the selected range."
                 glyph=StatusGlyph::Recording
             /> }.into_any(),
-            (Some(Err(error)), _, _, _) | (_, Some(Err(error)), _, _)
-            | (_, _, Some(Err(error)), _) | (_, _, _, Some(Err(error))) => {
+            (Some(Err(error)), _, _) | (_, Some(Err(error)), _) | (_, _, Some(Err(error))) => {
                 view! { <p class="recording-error" role="alert">{error}</p> }.into_any()
             }
-            (Some(Ok(media)), _, _, _) if media.clips.is_empty() => view! {
+            (Some(Ok(media)), _, _) if media.clips.is_empty() => view! {
                 <p class="recording-error" role="alert">
                     "Frigate has no retained recordings for this camera and time range."
                 </p>
             }.into_any(),
-            (Some(Ok(media)), Some(Ok(previews)), Some(Ok(reviews)), Some(Ok(motion))) => view! {
+            (Some(Ok(media)), Some(Ok(reviews)), Some(Ok(motion))) => view! {
                 <RecordingTimeline
                     range_start=range.start_time
                     range_end=range.end_time
                     camera=range.camera.clone()
                     clips=media.clips
                     motion_ranges=motion
-                    previews
                     reviews
                 />
                 {move || context.playback_failed.get().then(|| view! {

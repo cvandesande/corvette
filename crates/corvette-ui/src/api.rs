@@ -8,7 +8,7 @@ use crate::calendar::recording_day_flags;
 use crate::local_time::{CalendarDay, next_local_day};
 use corvette_api::{
     Camera, CameraEntry, CameraList, CameraStatus, CameraStatusList, ClipLinkAnswer, MediaLink,
-    PreviewClip, PreviewEntry, PreviewList, ReviewSeverity,
+    ReviewSeverity,
 };
 use gloo_net::http::{Request, RequestBuilder};
 use serde::Deserialize;
@@ -23,7 +23,6 @@ const CLIP_LINK_PATH: &str = "/corvette/api/v1/clip-link";
 const MEDIA_PATH: &str = "/corvette/api/v1/media";
 const EVENTS_PATH: &str = "/corvette/api/v1/events";
 const RECORDINGS_PATH: &str = "/corvette/api/v1/recordings";
-const PREVIEWS_PATH: &str = "/corvette/api/v1/previews";
 const SCRUB_PATH: &str = "/corvette/api/v1/scrub";
 
 // One request's bare path and its query pairs, kept apart: the request builder appends `&`
@@ -234,8 +233,8 @@ fn event_detail_path(id: i64) -> String {
 // The events route names its own window size; the main page asks for it whole.
 const EVENTS_WINDOW_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 
-/// The reviews the recent list shows: those with footage, alerts ahead of the
-/// rest, newest first inside each group, capped at the shown count.
+/// The recent list's reviews: those with footage, alerts ahead, newest first
+/// inside each group, capped at the shown count.
 pub(crate) fn recent_reviews(mut reviews: Vec<EventReview>) -> Vec<EventReview> {
     reviews.retain(|review| review.media.clip.is_some());
     reviews.sort_by(|left, right| {
@@ -307,9 +306,8 @@ pub(crate) fn range_still_url(camera: &str, start: f64, end: f64, height: u32) -
     format!("{path}?{}", pairs.join("&"))
 }
 
-/// The recorded window an issued media address names through its `start` and `end`
-/// path segments, padding included. Anchored on the issued tail, so a camera named
-/// `start` cannot mislead it; `None` for negative, non-finite, inverted or absent.
+/// The window a media address names in its `start`/`end` segments, padding
+/// kept; tail-anchored so a camera named `start` cannot mislead; else `None`.
 pub(crate) fn playlist_window(url: &str) -> Option<(f64, f64)> {
     let segments: Vec<&str> = url.split('/').collect();
     let tail = segments.len().checked_sub(5)?;
@@ -348,9 +346,9 @@ pub(crate) async fn fetch_playlist(master_url: &str) -> Result<String, String> {
 const MEDIA_EDGE_TOLERANCE_SECONDS: f64 = 1.0;
 
 /// The media offset an HLS player reports for `wall_time` within `index.m3u8`:
-/// pieces sit end to end by stored durations, so media time keeps accumulating
-/// across discontinuities rather than restarting; a time in a gap or outside
-/// the playlist maps to the nearest segment edge within 1.0 s, else `None`.
+/// pieces sit end to end by stored durations, so media time accumulates across
+/// discontinuities; a time in a gap or outside maps to the nearest edge within
+/// `MEDIA_EDGE_TOLERANCE_SECONDS`, else `None`.
 pub(crate) fn media_time(playlist_text: &str, wall_time: f64) -> Option<f64> {
     let mut segments: Vec<(f64, f64, f64)> = Vec::new();
     let mut wall_start: Option<f64> = None;
@@ -390,8 +388,7 @@ pub(crate) fn media_time(playlist_text: &str, wall_time: f64) -> Option<f64> {
         .map(|(_, media)| media)
 }
 
-/// Unix seconds for the served `YYYY-MM-DDTHH:MM:SS.mmmZ` form; any other
-/// spelling is refused.
+/// Unix seconds from `YYYY-MM-DDTHH:MM:SS.mmmZ`; any other spelling is refused.
 fn parse_utc_millis(stamp: &str) -> Option<f64> {
     let bytes = stamp.as_bytes();
     let shape_ok = bytes.len() == 24
@@ -467,15 +464,6 @@ fn recordings_camera_request(camera: &str, start: f64, end: f64) -> RequestQuery
         ("end", end.to_string()),
     ];
     (RECORDINGS_PATH.to_string(), params)
-}
-
-fn previews_request(camera: &str, start: f64, end: f64) -> RequestQuery {
-    let params = vec![
-        ("camera", camera.to_string()),
-        ("start", start.to_string()),
-        ("end", end.to_string()),
-    ];
-    (PREVIEWS_PATH.to_string(), params)
 }
 
 pub(super) async fn fetch_reviews(after: f64, before: f64) -> Result<Vec<ActivityReview>, String> {
@@ -614,37 +602,17 @@ pub(super) async fn fetch_recording_segments(
     Ok(answer.ranges)
 }
 
-pub(super) async fn fetch_preview_clips(
-    camera: &str,
-    after: f64,
-    before: f64,
-) -> Result<Vec<PreviewClip>, String> {
-    let (request, path) = get_with_query(previews_request(camera, after, before));
-    let answer: PreviewList = fetch_json(request, &path).await?;
-    Ok(answer.previews.into_iter().map(preview_clip).collect())
-}
-
-fn preview_clip(entry: PreviewEntry) -> PreviewClip {
-    PreviewClip {
-        camera: entry.camera,
-        src: entry.url,
-        media_type: "video/mp4".to_owned(),
-        start: entry.start,
-        end: entry.end,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         EVENTS_WINDOW_SECONDS, EventReview, EventReviewList, RecordedRange, RecordedRanges,
         RequestQuery, activity_camera_request, activity_request, clip_link_request,
         event_detail_path, events_request, index_playlist_url, media_time, parse_utc_millis,
-        playlist_window, preview_clip, previews_request, recent_reviews,
-        recordings_calendar_requests, recordings_camera_request, review_title,
+        playlist_window, recent_reviews, recordings_calendar_requests, recordings_camera_request,
+        review_title,
     };
     use crate::api::ActivityReviewMedia;
-    use corvette_api::{MediaLink, PreviewClip, PreviewList, ReviewSeverity};
+    use corvette_api::{MediaLink, ReviewSeverity};
 
     // The url the browser issues from a builder: `?` then `&`-joined pairs.
     fn issued(query: &RequestQuery) -> String {
@@ -661,7 +629,6 @@ mod tests {
             clip_link_request("front yard", 100.0, 130.0, 360),
             events_request(1000.0, 87400.0),
             recordings_camera_request("front", 1000.0, 2000.0),
-            previews_request("front", 1000.0, 2000.0),
         ];
         requests.extend(recordings_calendar_requests(
             &["front".to_owned(), "back".to_owned()],
@@ -763,64 +730,6 @@ mod tests {
         assert_eq!(
             issued(&recordings_camera_request("front", 1_000.0, 2_000.0)),
             "/corvette/api/v1/recordings?camera=front&start=1000&end=2000"
-        );
-    }
-
-    #[test]
-    fn previews_url_names_one_camera_and_its_window() {
-        assert_eq!(
-            issued(&previews_request("front", 1_000.0, 2_000.0)),
-            "/corvette/api/v1/previews?camera=front&start=1000&end=2000"
-        );
-    }
-
-    #[test]
-    fn previews_camera_with_a_space_and_an_ampersand_stays_one_query_value() {
-        let (path, params) = previews_request("front & yard", 100.0, 130.0);
-        assert!(!path.contains('?'), "query left the path: {path}");
-        assert_eq!(
-            params,
-            [
-                ("camera", "front & yard".to_owned()),
-                ("start", "100".to_owned()),
-                ("end", "130".to_owned()),
-            ],
-            "the camera name stays one value, not path text"
-        );
-    }
-
-    #[test]
-    fn preview_entries_decode_the_contract_body_and_map_to_clips() {
-        let answer: PreviewList = serde_json::from_str(
-            r#"{"previews":[{"camera":"front","start":1000.0,"end":1060.0,
-                "url":"/corvette/api/v1/previews/front/1000.0-1060.0.mp4"}]}"#,
-        )
-        .expect("contract body decodes");
-        assert_eq!(answer.previews.len(), 1);
-        let clips: Vec<PreviewClip> = answer.previews.into_iter().map(preview_clip).collect();
-        assert_eq!(
-            clips,
-            [PreviewClip {
-                camera: "front".to_owned(),
-                src: "/corvette/api/v1/previews/front/1000.0-1060.0.mp4".to_owned(),
-                media_type: "video/mp4".to_owned(),
-                start: 1000.0,
-                end: 1060.0,
-            }]
-        );
-    }
-
-    #[test]
-    fn empty_previews_list_maps_to_no_clips() {
-        let answer: PreviewList =
-            serde_json::from_str(r#"{"previews":[]}"#).expect("empty contract body decodes");
-        assert!(
-            answer
-                .previews
-                .into_iter()
-                .map(preview_clip)
-                .next()
-                .is_none()
         );
     }
 

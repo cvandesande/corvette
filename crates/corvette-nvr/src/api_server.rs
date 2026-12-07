@@ -23,7 +23,6 @@ pub mod detection_config;
 pub mod download;
 pub mod events;
 pub mod playlist;
-pub mod previews;
 pub mod range_still;
 pub mod rebase;
 pub mod recordings;
@@ -148,7 +147,6 @@ pub(crate) struct ConnectionContext {
     timeout: Duration,
     detection: detection::Relay,
     config: Arc<ConfigSource>,
-    db_path: PathBuf,
     index_path: PathBuf,
     media_root: PathBuf,
     clock: Clock,
@@ -193,7 +191,7 @@ impl std::fmt::Debug for ApiServer {
 
 impl ApiServer {
     /// Binds the socket at `socket_path`, removing a stale file first; accepts
-    /// nothing until [`Self::serve_until`]. `db_path` is opened read-only.
+    /// nothing until [`Self::serve_until`].
     ///
     /// # Errors
     ///
@@ -204,6 +202,7 @@ impl ApiServer {
         config: Arc<ConfigSource>,
         db_path: &Path,
     ) -> std::io::Result<Self> {
+        let step = crate::startup::Step::begin("api", "api-bind", crate::startup::API_BIND_DOING);
         // A crashed run can leave the socket file here; bind would fail on it.
         if socket_path.exists() {
             std::fs::remove_file(socket_path)?;
@@ -212,7 +211,7 @@ impl ApiServer {
         // nginx lacks CAP_DAC_OVERRIDE, so it needs write access to the socket
         // file itself; the socket's directory is the access boundary.
         std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666))?;
-        Ok(Self {
+        let server = Self {
             listener,
             socket_path: socket_path.to_path_buf(),
             connection_timeout,
@@ -234,7 +233,9 @@ impl ApiServer {
             identity: Arc::new(auth::identity::IdentityState::headers()),
             login_limiter: Arc::new(auth::rate_limit::RateLimiter::new()),
             proxy_depth: auth::rate_limit::DEFAULT_PROXY_DEPTH,
-        })
+        };
+        step.end(format_args!("socket={}", socket_path.display()));
+        Ok(server)
     }
 
     #[must_use]
@@ -304,7 +305,7 @@ impl ApiServer {
             socket_path,
             connection_timeout,
             config,
-            db_path,
+            db_path: _,
             index_path,
             media_root,
             clock,
@@ -320,7 +321,6 @@ impl ApiServer {
             timeout: connection_timeout,
             detection,
             config,
-            db_path,
             index_path,
             media_root,
             clock,
@@ -760,12 +760,11 @@ pub enum Route {
     DetectionStatus,
     Events,
     Health,
-    Previews,
     Recordings,
 }
 
 impl Route {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::Activity,
         Self::CameraStatus,
         Self::Cameras,
@@ -773,7 +772,6 @@ impl Route {
         Self::DetectionStatus,
         Self::Events,
         Self::Health,
-        Self::Previews,
         Self::Recordings,
     ];
 
@@ -787,7 +785,6 @@ impl Route {
             Self::DetectionStatus => format!("{API_PREFIX}detection/status"),
             Self::Events => format!("{API_PREFIX}events"),
             Self::Health => format!("{API_PREFIX}health"),
-            Self::Previews => format!("{API_PREFIX}previews"),
             Self::Recordings => format!("{API_PREFIX}recordings"),
         }
     }
@@ -899,7 +896,6 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
     let ConnectionContext {
         detection,
         config,
-        db_path,
         index_path,
         media_root,
         clock,
@@ -937,9 +933,6 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
     if let Some(media) = playlist::media_parts(&request.path) {
         return playlist::handle(request, config, index_path, media).await;
     }
-    if let Some((camera, name)) = previews::preview_parts(&request.path) {
-        return previews::bytes(request, config, media_root, camera, name).await;
-    }
     if let Some(address) = scrub::chunk_parts(&request.path) {
         return scrub::handle(request, config, media_root, address, scrub_chunks).await;
     }
@@ -972,7 +965,6 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
         }
         Route::Events => events_list(request, config, index_path, clock).await,
         Route::Health => health(config, index_path).await,
-        Route::Previews => previews::list(request, config, db_path).await,
         Route::Recordings => recordings(request, config, index_path).await,
     }
 }

@@ -721,7 +721,7 @@ where `code` is a stable machine value to branch on and `message` describes the 
   for a camera that does not exist or that the caller's role may not see.
 - `config_unavailable` (`503`): the activity, range-link, scrub chunk, still, status,
   objects or detection status route has no usable Frigate configuration.
-- `database_unavailable` (`503`): the range-link or preview route could not read the
+- `database_unavailable` (`503`): the range-link route could not read the
   recording store it opens. The underlying error is logged, not returned.
 - `recording_unavailable` (`503`): the recordings route, the events routes, the activity
   route or the scrub chunk route could not read
@@ -1077,11 +1077,11 @@ location blanks `Remote-User` and `Remote-Role`; the client's `Cookie` and
 `/recordings/`, `/exports/`, `/ws`, `/live/jsmpeg/`) keep Frigate's login, and so
 does `/live/mse/ws/` — Corvette's own fMP4-over-WebSocket repackager route, unused
 by the UI, which keeps Frigate's login until retired. The service's own socket
-routes enforce the caller's role camera grants when they answer — previews, camera
+routes enforce the caller's role camera grants when they answer — camera
 still, clip link and the playlist, download and range-still handlers each refuse a
 camera outside the caller's grants (`playlist.rs:191`, `download.rs:42`,
-`range_still.rs:262`, `previews.rs:171` in
-`crates/corvette-nvr/src/api_server/`; `api_server.rs:1043,1170,1277` in `crates/corvette-nvr/src/`). Through the front that coverage is narrower: the
+`range_still.rs:262` in
+`crates/corvette-nvr/src/api_server/`; `api_server.rs:1036,1161,1230` in `crates/corvette-nvr/src/`). Through the front that coverage is narrower: the
 vod location answers recorded playback itself — its mapping lookup and file reads
 never reach the service — and the session check on `/live/hls/` and on the vod
 location proves the user, not the camera: the session route answers user and role,
@@ -1106,9 +1106,9 @@ vod lookup its own fixed identity.
 Every request through the page's request helpers reports failure as a `String`
 naming the path and what went wrong, for display to the reader. Exactly two
 absences are reported as an empty result rather than as an error, and only
-these two: a camera that has not been chosen yet, and a preview range the
-backing answers `404` for because it has no preview videos. Every other
-unsuccessful status is an error.
+these two: a camera that has not been chosen yet, and a scrub span that holds
+no picture, which the scrub chunk route answers `404 no_preview` for. Every
+other unsuccessful status is an error.
 
 ## A recorded range plays through one playlist route
 
@@ -1469,69 +1469,19 @@ recordings summary routes; this contract replaces them.
 The route accepts `GET` only, with the identity rules "Corvette's own API lives
 under `/corvette/api/v1/`" states for every route.
 
-## Scrub previews answer as one list and its clip files
+## The previews list and clip routes are retired
 
-These routes answer the backing's preview clips, the short, low-bitrate clips a
-scrub bar draws moving thumbnails from; Corvette's own scrub pictures answer as
-one chunk per span in the next section. The
-contract is two routes: the clips covering a range, and each clip's bytes. The
-list reads the backing's `previews` table through the same strictly read-only
-connection as the activity route (`CORVETTE_API_DB_PATH`, default
-`/config/frigate.db`); the bytes come from the media volume mounted at
-`CORVETTE_API_MEDIA_ROOT` (default `/media/frigate`). The routes avoid the
-`/corvette/api/v1/media/` prefix because the deployed nginx answers that prefix
-from the video-on-demand mapping of "nginx-vod mapping remains available".
+The list route `GET /corvette/api/v1/previews?camera=&start=&end=` and the
+clip route `GET /corvette/api/v1/previews/<camera>/<name>.mp4` are retired.
+Their only data was the backing's `previews` table and preview files, which
+have no Corvette backing; on the swapped deployment the list read answered
+`503`. Both paths now answer exactly what any unknown route answers — `404`
+`not_found` to a signed-in caller — and a caller with no usable identity is
+turned away by the shared `401` rule every route states.
 
-`GET /corvette/api/v1/previews?camera=&start=&end=` answers
-`{"previews":[{"camera","start","end","url"}, ...]}`:
-
-- `camera` is required and names one camera. `start` and `end` are required
-  Unix seconds, decimal fractions allowed, finite and not negative, with
-  `start <= end` and a span of at most 31 days (2678400 s). A missing,
-  unknown, repeated or value-less parameter, an empty camera, or a value
-  outside these rules answers `400` `bad_request`, checked before any read.
-- A clip overlaps the range when its start is in the range, its end is in the
-  range, or it spans the range — the backing's rule, both bounds inclusive.
-  The answer carries the stored `start` and `end` as Unix seconds, ordered by
-  `start` ascending.
-- Each entry's `url` is built from the stored path's final component only:
-  `/corvette/api/v1/previews/<camera>/<name>.mp4`, the camera name
-  percent-encoded. A row whose stored path does not end
-  `/previews/<camera>/<name>.mp4` with `<name>` matching
-  `^[0-9]+(\.[0-9]+)?-[0-9]+(\.[0-9]+)?\.mp4$` is skipped.
-- A camera the caller's role may not see, and one that does not exist, answer
-  `200` with an empty list: the route never distinguishes them and never
-  answers `404`. An empty list also answers when nothing overlaps.
-- `Cache-Control: no-store`, and beyond `400` only the shared `503`
-  `config_unavailable` and `database_unavailable` the cameras and activity
-  routes state.
-
-`GET /corvette/api/v1/previews/<camera>/<name>.mp4` answers the stored file at
-`<media root>/clips/previews/<camera>/<name>`:
-
-- `<camera>` is percent-decoded and must be a plain directory name (no `/`, no
-  `..`, no leading dot) that the caller's role may see; otherwise the answer
-  is `404` `not_found`, byte-identical to a missing file. `<name>` must match
-  the regex above exactly, as written — a percent escape in it is not a name
-  byte — and anything else answers the same `404`.
-- The joined path is canonicalised and must stay under the media root: a
-  symlink leading outside answers the same `404`.
-- Answers carry `Content-Type: video/mp4` and `Cache-Control: no-store`; a full
-  answer also carries `Accept-Ranges: bytes`. The playlist route's range machinery: `206`
-  with `Content-Range`, or `416` `range_unsatisfiable` with
-  `Content-Range: bytes */<total>`.
-- A malformed percent escape in `<camera>` answers `400` `bad_request`. No usable
-  configuration copy answers `503` `config_unavailable` under the condition the
-  cameras route documents. A file that exists but cannot be read answers `503`
-  `preview_unavailable`; a missing file answers the `404` above.
-
-Both routes accept `GET` only, with the identity rules "Corvette's own API
-lives under `/corvette/api/v1/`" states for every route.
-
-**Current backing**: while Frigate runs, these are Frigate's own preview files
-(`clips/previews/<camera>/<start>-<end>.mp4`) and Frigate's `previews` table.
-Frigate's matching endpoint answered the empty case `404`; this contract
-replaces that with the empty list.
+"Scrub pictures answer as one chunk per span" is the scrub answer that stands
+after this retirement: the recordings page draws its pre-play frame and the
+still on a no-recording tile from that store.
 
 ## Scrub pictures answer as one chunk per span
 
@@ -1817,7 +1767,7 @@ camera it belongs to. `corvette_api::ReviewSegment` (`crates/corvette-api/src/li
 declare a `camera` field, so `serde` silently dropped the column on deserialization.
 
 Corvette's contract: `ReviewSegment.camera` is Frigate's own `camera` column verbatim, carried the
-same way `ReviewEvent.camera` and `PreviewClip.camera` already are, so a future consumer needing
+same way `ReviewEvent.camera` already is, so a future consumer needing
 per-camera review attribution has the data without a wire-format change.
 
 ## Overlapping detections are suppressed on corner coordinates read as position and size
