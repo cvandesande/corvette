@@ -137,6 +137,8 @@ async fn every_route_requires_remote_user() {
     // Paths come from the table itself, so a new route is checked here.
     let mut paths: Vec<String> = Route::ALL.map(Route::path).to_vec();
     paths.push("/corvette/api/v1/unknown-path".to_owned());
+    // The scrub chunk address is parameterized, so it joins the table by hand.
+    paths.push("/corvette/api/v1/scrub/front/1000/1300".to_owned());
     for path in &paths {
         let response = exchange(&server.socket, &get(path, &[])).await;
         assert_error_shape(&response, "401", "unauthorized");

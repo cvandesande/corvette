@@ -27,6 +27,7 @@ pub mod previews;
 pub mod range_still;
 pub mod rebase;
 pub mod recordings;
+pub mod scrub;
 pub mod status;
 pub mod still;
 pub mod window_still;
@@ -154,6 +155,7 @@ pub(crate) struct ConnectionContext {
     status_state: Arc<StatusState>,
     range_stills: Arc<range_still::RangeStills>,
     window_stills: Arc<window_still::WindowStills>,
+    scrub_chunks: Arc<scrub::ScrubChunks>,
     identity: Arc<auth::identity::IdentityState>,
     login_limiter: Arc<auth::rate_limit::RateLimiter>,
     proxy_depth: usize,
@@ -325,6 +327,7 @@ impl ApiServer {
             status_state,
             range_stills: Arc::new(range_still::RangeStills::new(&ffmpeg_program)),
             window_stills,
+            scrub_chunks: Arc::new(scrub::ScrubChunks::default()),
             identity,
             login_limiter,
             proxy_depth,
@@ -903,6 +906,7 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
         status_state,
         range_stills,
         window_stills,
+        scrub_chunks,
         ..
     } = context;
     if context.identity.mode() != auth::identity::IdentityMode::Headers
@@ -935,6 +939,9 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
     }
     if let Some((camera, name)) = previews::preview_parts(&request.path) {
         return previews::bytes(request, config, media_root, camera, name).await;
+    }
+    if let Some(address) = scrub::chunk_parts(&request.path) {
+        return scrub::handle(request, config, media_root, address, scrub_chunks).await;
     }
     if let Some(segment) = events::review_id_segment(&request.path) {
         return event_detail(request, config, index_path, segment, clock).await;

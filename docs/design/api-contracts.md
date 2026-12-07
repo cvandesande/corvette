@@ -698,11 +698,13 @@ upstream cannot hold a request open, and in size, so an oversized response is a 
 upstream and not a configuration worth parsing.
 
 Every response the service sends — success and error alike — is JSON with
-`Content-Type: application/json`, with two exceptions: the still route's `200` is the
+`Content-Type: application/json`, with three exceptions: the still route's `200` is the
 camera's picture, `Content-Type: image/jpeg`, while every error the still route sends is
 JSON like every other route's; the errors the configuration routes answer are
 `application/problem+json`, the RFC 9457 problem details the configuration routes
-define. Every response carries `Cache-Control: no-store` and
+define; the scrub chunk route's `200` carries the stored pictures,
+`Content-Type: application/octet-stream`, while every error it sends is JSON like every
+other route's. Every response carries `Cache-Control: no-store` and
 closes the connection. Responses nginx generates itself — `401` from a failed identity check, `403`
 for a refused method, `502` when the service is unreachable — carry nginx's own HTML
 body instead. The other service errors share one shape, `{"code": ..., "message": ...}`,
@@ -717,13 +719,15 @@ where `code` is a stable machine value to branch on and `message` describes the 
   answering for a camera that does not exist, that the caller's role may not see, or that
   has no recorded footage overlapping the requested range, or the still route answering
   for a camera that does not exist or that the caller's role may not see.
-- `config_unavailable` (`503`): the activity, range-link, still, status, objects or detection status route
-  has no usable Frigate configuration.
+- `config_unavailable` (`503`): the activity, range-link, scrub chunk, still, status,
+  objects or detection status route has no usable Frigate configuration.
 - `database_unavailable` (`503`): the range-link or preview route could not read the
   recording store it opens. The underlying error is logged, not returned.
-- `recording_unavailable` (`503`): the recordings route, the events routes or the activity
-  route could not read
-  Corvette's recording index, because the file is absent, unreadable or corrupt. No answer or log line carries
+- `recording_unavailable` (`503`): the recordings route, the events routes, the activity
+  route or the scrub chunk route could not read
+  Corvette's recording index or its stored scrub pictures, because the index file is absent,
+  unreadable or corrupt, or a picture listing or picture file cannot be read; pictures that
+  are simply not stored answer `no_preview`, not this code. No answer or log line carries
   the underlying error or names the index path. A read-only mount of the index cannot be
   served between recorder runs, after the recorder closes it cleanly, until the recorder
   reopens it; that case answers this code. The status route answers the same failure
@@ -732,6 +736,8 @@ where `code` is a stable machine value to branch on and `message` describes the 
   `Range` header on a segment; the answer names the total length and nothing else.
 - `no_picture` (`404`): the still route found a camera the caller may see that is switched
   off.
+- `no_preview` (`404`): the scrub chunk route found no stored picture in the requested
+  span.
 - `picture_unavailable` (`503`): the still route could not get a usable picture from the
   backing; the reason is logged, not returned.
 - `frame_unavailable` (`503`): the range-still route could not decode a frame, because the
@@ -1465,7 +1471,9 @@ under `/corvette/api/v1/`" states for every route.
 
 ## Scrub previews answer as one list and its clip files
 
-A scrub bar draws moving thumbnails from short, low-bitrate preview clips. The
+These routes answer the backing's preview clips, the short, low-bitrate clips a
+scrub bar draws moving thumbnails from; Corvette's own scrub pictures answer as
+one chunk per span in the next section. The
 contract is two routes: the clips covering a range, and each clip's bytes. The
 list reads the backing's `previews` table through the same strictly read-only
 connection as the activity route (`CORVETTE_API_DB_PATH`, default
@@ -1524,6 +1532,43 @@ lives under `/corvette/api/v1/`" states for every route.
 (`clips/previews/<camera>/<start>-<end>.mp4`) and Frigate's `previews` table.
 Frigate's matching endpoint answered the empty case `404`; this contract
 replaces that with the empty list.
+
+## Scrub pictures answer as one chunk per span
+
+`GET /corvette/api/v1/scrub/<camera>/<start>/<end>` answers the low-quality
+pictures Corvette keeps for a camera between `start` and `end`, Unix seconds with
+`start <= end` and a span of at most 300 s, as one `200`
+`application/octet-stream` body: a header listing each picture's offset in
+milliseconds from `start` and its length in bytes, then the JPEG pictures in time
+order. Corvette makes pictures for every recorded piece, including footage the
+recording gate did not keep, while the camera's `scrub.retention_days` window holds
+them and `scrub.enabled` is set; a failed run, a full queue or a pressure removal
+leaves a span with no pictures, so a span may hold pictures and no playable
+footage, or neither. The answer carries `Cache-Control: no-store`, because picture
+retention, pressure deletion, logout and grant changes must take effect
+immediately. A malformed segment or a span over 300 s answers `400`
+`bad_request`; a camera that does not exist or that the caller's role may not see
+answers `404` `not_found` "No such camera."; a span with no picture answers `404`
+`no_preview`; pictures that cannot be listed or read answer `503`
+`recording_unavailable`, and so does a span whose overlapping picture files together
+exceed 64 MiB — their total is measured before anything is read, so the route never
+reads more than that. No usable configuration copy answers `503`
+`config_unavailable` under the condition the cameras route documents. A picture file
+that does not parse is skipped and logged, and the rest of the span is served.
+Identical in-flight requests — same camera, `start` and `end` — are coalesced
+server-side: a duplicate waits for the in-flight answer instead of building a second
+one.
+
+The header is exact: the four bytes `SCRH`, version `1` as a 4-byte big-endian
+integer, the picture count as a 4-byte big-endian integer, then per picture its
+offset in milliseconds from `start` as an 8-byte big-endian integer and its length
+in bytes as a 4-byte big-endian integer; the JPEG pictures follow the header
+concatenated in the header's order. The route reads the picture tree under
+`<media root>/scrub/<camera>/<YYYY-MM-DD>/<HH>/` — directory listings and picture
+files only — and spans it widened at the front by the longest piece a picture can
+cover, so a piece that started before `start` contributes its in-span pictures.
+The route accepts `GET` only and ignores a query string, with the identity rules
+"Corvette's own API lives under `/corvette/api/v1/`" states for every route.
 
 ## Reviews list through `/corvette/api/v1/events`
 
