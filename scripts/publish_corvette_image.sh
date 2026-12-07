@@ -35,9 +35,10 @@ if ! ./scripts/check_site_shape.sh target/site-publish; then
   echo "publish_corvette_image: target/site-publish failed scripts/check_site_shape.sh" >&2
   exit 1
 fi
+BUILD_COMMIT="$(git -C "$REPO" rev-parse --short=12 HEAD)"
 
 if [[ "$push_requested" -eq 0 ]]; then
-  podman build --file "$DOCKERFILE" --tag "$TAG" "$REPO"
+  podman build --file "$DOCKERFILE" --tag "$TAG" --build-arg CORVETTE_BUILD_COMMIT="$BUILD_COMMIT" "$REPO"
   mkdir -p "$(dirname "$OCI_DEST")"
   podman save --format oci-archive --output "$OCI_DEST" "$TAG"
   ./scripts/check_corvette_oci_layout.sh "$OCI_DEST"
@@ -46,7 +47,7 @@ if [[ "$push_requested" -eq 0 ]]; then
 fi
 
 echo "publish_corvette_image: push mode requested for $TAG" >&2
-echo "publish_corvette_image: command that would run: podman build --file $DOCKERFILE --tag $TAG $REPO" >&2
+echo "publish_corvette_image: command that would run: podman build --file $DOCKERFILE --tag $TAG --build-arg CORVETTE_BUILD_COMMIT=$BUILD_COMMIT $REPO" >&2
 echo "publish_corvette_image: command that would run: podman save --format oci-archive --output $OCI_DEST $TAG" >&2
 echo "publish_corvette_image: command that would run: ./scripts/check_corvette_oci_layout.sh $OCI_DEST" >&2
 echo "publish_corvette_image: command that would run: podman push --digestfile <tempfile> $TAG" >&2
@@ -57,7 +58,7 @@ if [[ "$confirm" != "$TAG" ]]; then
   exit 1
 fi
 
-podman build --file "$DOCKERFILE" --tag "$TAG" "$REPO"
+podman build --file "$DOCKERFILE" --tag "$TAG" --build-arg CORVETTE_BUILD_COMMIT="$BUILD_COMMIT" "$REPO"
 mkdir -p "$(dirname "$OCI_DEST")"
 podman save --format oci-archive --output "$OCI_DEST" "$TAG"
 ./scripts/check_corvette_oci_layout.sh "$OCI_DEST"

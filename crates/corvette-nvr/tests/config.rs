@@ -1687,12 +1687,38 @@ fn mqtt_defaults_hold_and_keys_still_validate_when_disabled() {
     assert_eq!(mqtt.discovery_prefix, "homeassistant");
     assert_eq!(mqtt.stats_interval, 60);
     assert_eq!(mqtt.event_qos, 0);
+    assert_eq!(mqtt.still_interval_seconds, 10);
     assert!(!mqtt.commands);
     assert_eq!(mqtt.username, None);
     assert!(mqtt.tls.is_none());
     let refusal = Config::from_toml(&mqtt_file("[mqtt]\nenabled = false\nbogus = 1\n"))
         .expect_err("unknown key refuses even when disabled");
     assert_eq!(refusal.to_string(), "mqtt.bogus: unknown key");
+}
+
+#[test]
+fn mqtt_still_interval_zero_loads_and_one_and_301_are_refused() {
+    let config = Config::from_toml(&mqtt_file(
+        "[mqtt]\nenabled = false\nstill_interval_seconds = 0\n",
+    ))
+    .expect("zero switches the still loop off");
+    assert_eq!(config.mqtt.expect("table").still_interval_seconds, 0);
+    let one = Config::from_toml(&mqtt_file(
+        "[mqtt]\nenabled = false\nstill_interval_seconds = 1\n",
+    ))
+    .expect_err("one second sits between off and the floor");
+    assert_eq!(
+        one.to_string(),
+        "mqtt.still_interval_seconds: expected 0 (off) or 2-300, found 1"
+    );
+    let high = Config::from_toml(&mqtt_file(
+        "[mqtt]\nenabled = false\nstill_interval_seconds = 301\n",
+    ))
+    .expect_err("301 passes the ceiling");
+    assert_eq!(
+        high.to_string(),
+        "mqtt.still_interval_seconds: expected 0 (off) or 2-300, found 301"
+    );
 }
 
 #[test]

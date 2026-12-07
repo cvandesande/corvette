@@ -11,7 +11,9 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use corvette_detect_worker::{NcnnEngine, ProcessExit, ServeEnd, serve};
+use corvette_detect_worker::{
+    MODEL_LOAD_DOING, NcnnEngine, ProcessExit, ServeEnd, model_load_line, serve,
+};
 use corvette_ncnn::Device;
 
 const USAGE: &str = "\
@@ -192,6 +194,8 @@ fn run_serve(config: &ServeConfig) -> ExitCode {
             .map(|info| info.name),
     };
     eprintln!("{}", format_device_line(device, name.as_deref()));
+    eprintln!("corvette-detect-worker: {MODEL_LOAD_DOING}");
+    let started = std::time::Instant::now();
     let mut engine = match NcnnEngine::load(&config.param, &config.bin, device) {
         Ok(engine) => engine,
         Err(error) => {
@@ -199,6 +203,16 @@ fn run_serve(config: &ServeConfig) -> ExitCode {
             return ExitCode::from(EXIT_STARTUP);
         }
     };
+    let device_label = match device {
+        Device::Cpu => "cpu".to_owned(),
+        Device::Vulkan { index } => {
+            format!("{index} {}", name.unwrap_or_else(|| "unknown".to_owned()))
+        }
+    };
+    eprintln!(
+        "{}",
+        model_load_line(&config.param, &config.bin, &device_label, started.elapsed())
+    );
     let listener = match claim_socket(&config.socket) {
         Ok(listener) => listener,
         Err(reason) => {

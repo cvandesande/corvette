@@ -10,6 +10,7 @@ use crate::recorder::{PieceRecorder, RecorderSettings};
 use crate::recovery::{self, RecoveryError};
 use crate::review_transitions::{self, ReviewReceiver};
 use crate::scrub_pictures::{self, CameraPictures, ScrubSender, ScrubSettings, ScrubStore};
+use crate::startup;
 use crate::supervise::{self, Supervised, log_event};
 use corvette_rtsp_client::client::Client;
 use corvette_rtsp_client::depacketize::Frame as ClientFrame;
@@ -323,6 +324,21 @@ pub async fn record_task(
     run_record(name, frames, recorder, WATCHDOG_SILENCE, stop, settled).await;
 }
 
+fn run_startup_recovery(root: &Path, index: &mut Index) -> Result<(), RecordSetupError> {
+    let report = recovery::scan(root, index).map_err(|source| RecordSetupError::Scan { source })?;
+    eprintln!(
+        "corvette-media-bridge: record recovery inserted={} rows-dropped={} parts-removed={} trash-removed={} quarantined={} skipped-dirs={} rows-refused={}",
+        report.inserted,
+        report.rows_dropped,
+        report.part_removed,
+        report.trash_removed,
+        report.quarantined,
+        report.skipped_dirs,
+        report.rows_refused
+    );
+    Ok(())
+}
+
 /// # Errors
 pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, RecordSetupError> {
     let cameras: Vec<(String, u32)> = record
@@ -341,23 +357,15 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
     let root = block_path.clone();
     std::fs::create_dir_all(root.join("recordings"))
         .map_err(|source| RecordSetupError::CreateRoot { source })?;
+    let index_step = startup::Step::begin("index", "index-open", startup::INDEX_OPEN_DOING);
     let mut index = Index::open(&root.join("index.sqlite"), &cameras)
         .map_err(|source| RecordSetupError::Index { source })?;
-    let report =
-        recovery::scan(&root, &mut index).map_err(|source| RecordSetupError::Scan { source })?;
-    eprintln!(
-        "corvette-media-bridge: record recovery inserted={} rows-dropped={} parts-removed={} trash-removed={} quarantined={} skipped-dirs={} rows-refused={}",
-        report.inserted,
-        report.rows_dropped,
-        report.part_removed,
-        report.trash_removed,
-        report.quarantined,
-        report.skipped_dirs,
-        report.rows_refused
-    );
+    index_step.end("");
+    run_startup_recovery(&root, &mut index)?;
     let retention_days = per_recording_camera(record, |camera| camera.retention_days);
     let event_retention_days = per_recording_camera(record, |camera| camera.event_retention_days);
     let enforce = record.storage.retention_enforce;
+    let expiry_step = startup::Step::begin("storage", "expiry", startup::EXPIRY_DOING);
     let expiry_report = expiry::run_pass(
         &root,
         &mut index,
@@ -368,6 +376,10 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
     )
     .map_err(|source| RecordSetupError::Expiry { source })?;
     note_startup_expiry(&expiry_report);
+    expiry_step.end(format_args!(
+        "deleted={} would-delete={} held={}",
+        expiry_report.deleted, expiry_report.would_delete, expiry_report.held
+    ));
     let review: HashMap<String, Review> = record
         .cameras
         .iter()

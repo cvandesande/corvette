@@ -2542,6 +2542,7 @@ number or a boolean, never text.
 | `stats_interval` | `60` | seconds between stats publishes |
 | `event_qos` | `0` | QoS for event messages, 0 or 1; event messages follow `event_qos`; snapshots use QoS 0 |
 | `max_snapshot_bytes` | `1048576` | largest snapshot in bytes the service publishes, valid 1024-16777216 |
+| `still_interval_seconds` | `10` | seconds between per-camera still publishes; `0` switches the loop off, other values are valid 2-300 |
 | `[mqtt.tls]`: `ca_file`, `client_cert`, `client_key` | none | parsed by the file reader; the service start refuses any `[mqtt.tls]` table — the message names the table and no path — until the TLS client lands (`crates/corvette-nvr/src/mqtt_source.rs:27`) |
 
 `commands = true` without a username runs and logs a loud startup warning: anyone reaching
@@ -2561,6 +2562,7 @@ payload other than ON/OFF, and a command past a full queue, is dropped and count
 | `<prefix>/<camera>/occupancy` | out | retained `ON`/`OFF` at QoS 1, `ON` while the camera holds any tracked object |
 | `<prefix>/<camera>/event` | out | not retained, published at the QoS `event_qos` selects: the review event JSON built by the NVR and published as received, carrying `event_type`, `type`, `id`, `camera`, `start`, `end`, `labels` and `zones` |
 | `<prefix>/<camera>/snapshot` | out | retained raw JPEG at QoS 0 — a newer picture supersedes — the camera's latest accepted picture; a publish above `max_snapshot_bytes` is skipped and counted in `skipped_snapshots`, a payload that does not begin with the JPEG start-of-image bytes is skipped and counted in `invalid_snapshots`; the runtime toggle landing on OFF publishes a retained empty payload, which clears the broker's copy so a disabled camera leaves no picture behind, and a camera that starts disabled gets that same clear at first connect so no stale picture outlives a restart |
+| `<prefix>/<camera>/still` | out | retained raw JPEG (not base64) at QoS 0 — the camera's current picture, captured with the still route's own in-process capture and published per camera every `still_interval_seconds` seconds. Captures are staggered across the interval and at most one runs per camera at a time; a camera switched off, a live window with no finished segment yet, and a failed or timed-out capture each publish nothing that cycle, leaving the retained picture standing — one line logs when a camera's failure streak starts and one when it ends. Cost: one short ffmpeg decode per camera per interval at height 540, served from the still route's five-second capture cache when a picture that young already exists |
 | `<prefix>/stats` | out | retained `{"published":N,"dropped":M,"skipped_snapshots":S,"invalid_snapshots":I,"dropped_events":E}` at QoS 0 every `stats_interval` seconds; `dropped_events` counts event publishes the client discarded because its publish queue was full |
 | `<discovery_prefix>/status` (default `homeassistant/status`) | in | `online`/`offline` from Home Assistant, subscribed at QoS 0 whenever MQTT is on |
 
@@ -2611,6 +2613,8 @@ identifier is the camera name and whose `unique_id` is `corvette:<camera>:<kind>
 - `binary_sensor/<camera>/occupancy` — `device_class: occupancy` over `<prefix>/<camera>/occupancy`.
 - `event/<camera>/event` — `event_types: ["alert","detection"]` over `<prefix>/<camera>/event`.
 - `image/<camera>/snapshot` — raw JPEG over `<prefix>/<camera>/snapshot`.
+- `camera/<camera>/still` — raw JPEG over `<prefix>/<camera>/still`, published only while
+  `still_interval_seconds` is not `0`.
 
 The NVR device — identifier `client_id`, name `Corvette NVR`, manufacturer `Corvette` —
 carries one config, published once per connect even with zero cameras:

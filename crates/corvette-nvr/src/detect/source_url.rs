@@ -367,6 +367,7 @@ mod tests {
             stats_interval: 60,
             event_qos: 0,
             max_snapshot_bytes: 1_048_576,
+            still_interval_seconds: 10,
             tls: None,
         }
     }

@@ -57,6 +57,7 @@ pub const MQTT_KEYS: &[&str] = &[
     "stats_interval",
     "event_qos",
     "max_snapshot_bytes",
+    "still_interval_seconds",
     "tls",
 ];
 pub const MQTT_TLS_KEYS: &[&str] = &["ca_file", "client_cert", "client_key"];
@@ -125,6 +126,10 @@ pub const DEFAULT_MQTT_EVENT_QOS: u8 = 0;
 pub const MIN_MQTT_MAX_SNAPSHOT_BYTES: u32 = 1024;
 pub const MAX_MQTT_MAX_SNAPSHOT_BYTES: u32 = 16_777_216;
 pub const DEFAULT_MQTT_MAX_SNAPSHOT_BYTES: u32 = 1_048_576;
+// The still interval accepts `0` (off) or this range; the off value is a sentinel, not a bound.
+pub const MIN_MQTT_STILL_INTERVAL_SECONDS: u32 = 2;
+pub const MAX_MQTT_STILL_INTERVAL_SECONDS: u32 = 300;
+pub const DEFAULT_MQTT_STILL_INTERVAL_SECONDS: u32 = 10;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -168,6 +173,7 @@ pub struct MqttConfig {
     pub stats_interval: u32,
     pub event_qos: u8,
     pub max_snapshot_bytes: u32,
+    pub still_interval_seconds: u32,
     pub tls: Option<MqttTls>,
 }
 
@@ -205,6 +211,7 @@ impl fmt::Debug for MqttConfig {
             .field("stats_interval", &self.stats_interval)
             .field("event_qos", &self.event_qos)
             .field("max_snapshot_bytes", &self.max_snapshot_bytes)
+            .field("still_interval_seconds", &self.still_interval_seconds)
             .field("tls", &self.tls)
             .finish()
     }
@@ -787,6 +794,7 @@ fn mqtt_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<MqttCo
         Some(DEFAULT_MQTT_MAX_SNAPSHOT_BYTES),
         out,
     );
+    let still_interval_seconds = mqtt_still_interval_at(object, at, out);
     let tls = object.get("tls").map_or(Some(None), |tls| {
         Some(mqtt_tls_at(tls, &dotted(base, "tls"), out))
     });
@@ -805,8 +813,49 @@ fn mqtt_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<MqttCo
         stats_interval: stats_interval?,
         event_qos: event_qos?,
         max_snapshot_bytes: max_snapshot_bytes?,
+        still_interval_seconds: still_interval_seconds?,
         tls: tls?,
     })
+}
+
+fn mqtt_still_interval_at(
+    object: &Map<String, Value>,
+    at: Locator<'_>,
+    out: &mut Vec<Violation>,
+) -> Option<u32> {
+    let key = "still_interval_seconds";
+    let Some(found) = object.get(key) else {
+        return Some(DEFAULT_MQTT_STILL_INTERVAL_SECONDS);
+    };
+    let Some(raw) = found.as_i64() else {
+        out.push(wrong_type_at(at.key(key), "an integer", found));
+        return None;
+    };
+    if raw == 0 {
+        return Some(0);
+    }
+    let seconds = u32::try_from(raw).ok().filter(|seconds| {
+        (MIN_MQTT_STILL_INTERVAL_SECONDS..=MAX_MQTT_STILL_INTERVAL_SECONDS).contains(seconds)
+    });
+    if let Some(seconds) = seconds {
+        return Some(seconds);
+    }
+    let allowed = Value::Array(vec![
+        Value::from(0),
+        bounds(
+            Value::from(i64::from(MIN_MQTT_STILL_INTERVAL_SECONDS)),
+            Value::from(i64::from(MAX_MQTT_STILL_INTERVAL_SECONDS)),
+        ),
+    ]);
+    out.push(ranged(
+        at.key(key),
+        format!(
+            "expected 0 (off) or {MIN_MQTT_STILL_INTERVAL_SECONDS}-{MAX_MQTT_STILL_INTERVAL_SECONDS}, found {raw}"
+        ),
+        found.clone(),
+        allowed,
+    ));
+    None
 }
 
 fn mqtt_host_at(

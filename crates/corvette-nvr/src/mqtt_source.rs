@@ -58,6 +58,9 @@ pub fn settings(
         stats_interval: Duration::from_secs(u64::from(mqtt.stats_interval)),
         max_snapshot_bytes: usize::try_from(mqtt.max_snapshot_bytes).unwrap_or(usize::MAX),
         event_qos: mqtt.event_qos,
+        still_interval: Duration::from_secs(u64::from(mqtt.still_interval_seconds)),
+        // The startup owner attaches the shared window stills here; without them the loop stays off.
+        stills: None,
         broker,
         cameras,
     }))
@@ -245,6 +248,12 @@ mod tests {
         assert_eq!(settings.stats_interval, std::time::Duration::from_secs(7));
         assert_eq!(settings.max_snapshot_bytes, 12345);
         assert_eq!(settings.event_qos, 1);
+        assert_eq!(
+            settings.still_interval,
+            std::time::Duration::from_secs(10),
+            "the still interval defaults to ten seconds"
+        );
+        assert!(settings.stills.is_none(), "no capture rides the file alone");
         assert!(!settings.commands);
         let camera = &settings.cameras[0];
         assert_eq!(camera.name, "front");

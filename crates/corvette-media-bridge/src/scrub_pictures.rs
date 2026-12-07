@@ -5,6 +5,7 @@ use crate::index::Index;
 use crate::piece_walk::{self, PieceSamples};
 use crate::record_config::Decode;
 use crate::recorder::PieceRecorder;
+use crate::startup::{self, PassProgress};
 use crate::supervise::log_event;
 use crate::utc::{hour_start_ms, utc_parts};
 use corvette_api::scrub;
@@ -200,7 +201,11 @@ pub struct ScrubStore {
     hours: Arc<Mutex<HashMap<String, BTreeMap<i64, u64>>>>,
     planned: Arc<Mutex<BTreeSet<(String, i64)>>>,
     retention_days: HashMap<String, u32>,
+    mismatch_lines: Arc<Mutex<HashMap<String, (i64, u64)>>>,
 }
+
+/// Minimum time between two mismatch lines for one camera, in milliseconds.
+pub const MISMATCH_INTERVAL_MS: i64 = 300_000;
 
 impl ScrubStore {
     #[must_use]
@@ -209,6 +214,7 @@ impl ScrubStore {
             hours: Arc::new(Mutex::new(HashMap::new())),
             planned: Arc::new(Mutex::new(BTreeSet::new())),
             retention_days,
+            mismatch_lines: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -458,6 +464,34 @@ pub fn run_expiry_pass<S: BuildHasher>(
     report
 }
 
+/// Counts one count mismatch and logs at most one line per camera per [`MISMATCH_INTERVAL_MS`], carrying the count suppressed since the last line.
+fn note_mismatch(
+    settings: &ScrubSettings,
+    camera: &str,
+    start_ms: i64,
+    planned: usize,
+    actual: usize,
+) {
+    let now_ms = (settings.clock)();
+    let mut lines = settings
+        .store
+        .mismatch_lines
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let entry = lines.entry(camera.to_owned()).or_insert((i64::MIN, 0));
+    entry.1 += 1;
+    if entry.0 == i64::MIN || now_ms >= entry.0.saturating_add(MISMATCH_INTERVAL_MS) {
+        let detail = format!(
+            "camera={camera} start={start_ms} planned={planned} actual={actual} pieces={}",
+            entry.1
+        );
+        log_event(camera, "scrub-count-mismatch", detail);
+        entry.0 = now_ms;
+        entry.1 = 0;
+    }
+    drop(lines);
+}
+
 fn run_job(job: &ScrubJob, settings: &ScrubSettings) -> Result<(), String> {
     let camera = settings
         .cameras
@@ -477,14 +511,13 @@ fn run_job(job: &ScrubJob, settings: &ScrubSettings) -> Result<(), String> {
         ));
     }
     if ranges.len() != plan.count {
-        let detail = format!(
-            "camera={} start={} planned={} actual={}",
-            job.camera,
+        note_mismatch(
+            settings,
+            &job.camera,
             job.start_ms,
             plan.count,
-            ranges.len()
+            ranges.len(),
         );
-        log_event(&job.camera, "scrub-count-mismatch", detail);
     }
     let pictures: Vec<scrub::Picture<'_>> = plan
         .offsets_ms
@@ -803,21 +836,38 @@ fn publish(part_path: &Path, final_path: &Path, body: &[u8]) -> Result<(), Strin
 /// Removes every leftover temporary name under `scrub/.part/` and nothing else; an unremovable name is logged and skipped.
 #[must_use]
 pub fn sweep_parts(root: &Path) -> usize {
+    sweep_parts_with_interval(root, startup::PROGRESS_INTERVAL)
+}
+
+/// [`sweep_parts`] with the progress line interval set; the production entry passes the constant.
+fn sweep_parts_with_interval(root: &Path, progress_interval: Duration) -> usize {
+    let step = startup::Step::begin("scrub", "scrub-scan", startup::SCRUB_SWEEP_DOING);
+    let mut progress = PassProgress::new(
+        "scrub",
+        "scrub-scan-progress",
+        startup::SCRUB_SWEEP_DOING,
+        progress_interval,
+    );
     let part_dir = root.join(TREE_DIR).join(PART_DIR);
     let entries = match fs::read_dir(&part_dir) {
         Ok(entries) => entries,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            step.end("removed=0");
+            return 0;
+        }
         Err(source) => {
             log_event(
                 "scrub",
                 "scrub-sweep",
                 format!("{}: {source}", part_dir.display()),
             );
+            step.end("removed=0");
             return 0;
         }
     };
     let mut removed = 0usize;
     for entry in entries {
+        progress.tick(None);
         let path = match entry {
             Ok(entry) => entry.path(),
             Err(source) => {
@@ -838,6 +888,7 @@ pub fn sweep_parts(root: &Path) -> usize {
             ),
         }
     }
+    step.end(format_args!("removed={removed}"));
     removed
 }
 
@@ -1231,5 +1282,62 @@ mod tests {
         assert_eq!(super::round_div(14, 10), 1);
         assert_eq!(super::round_div(15, 10), 2);
         assert_eq!(super::round_div(0, 7), 0);
+    }
+
+    #[test]
+    fn the_scrub_sweep_logs_begin_end_and_one_progress_line_per_interval() {
+        use std::fs;
+        use std::time::Duration;
+        let root =
+            std::env::temp_dir().join(format!("corvette-startup-scrub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let parts = root.join(super::TREE_DIR).join(super::PART_DIR);
+        fs::create_dir_all(&parts).expect("part dir created");
+        for i in 0..4 {
+            fs::write(parts.join(format!("leftover{i}")), b"x").expect("part file written");
+        }
+        let removed = super::sweep_parts_with_interval(&root, Duration::ZERO);
+        assert_eq!(removed, 4);
+        let logs = crate::supervise::captured_logs();
+        let begin = logs
+            .iter()
+            .rposition(|l| l.contains("event=scrub-scan-begin "))
+            .expect("begin");
+        let end = logs
+            .iter()
+            .rposition(|l| l.contains("event=scrub-scan-end "))
+            .expect("end");
+        assert!(begin < end);
+        assert!(logs[begin].contains("scrub picture"), "{}", logs[begin]);
+        assert!(
+            logs[end].contains("removed=4") && logs[end].contains("elapsed_ms="),
+            "{}",
+            logs[end]
+        );
+        let progress = logs
+            .iter()
+            .filter(|l| l.contains("event=scrub-scan-progress "))
+            .count();
+        assert_eq!(progress, 4, "one line per file at the zero interval");
+        for i in 0..2 {
+            fs::write(parts.join(format!("late{i}")), b"x").expect("part file written");
+        }
+        let before = logs
+            .iter()
+            .filter(|l| l.contains("event=scrub-scan-progress "))
+            .count();
+        assert_eq!(
+            super::sweep_parts_with_interval(&root, Duration::from_secs(100_000)),
+            2
+        );
+        assert_eq!(
+            crate::supervise::captured_logs()
+                .iter()
+                .filter(|l| l.contains("event=scrub-scan-progress "))
+                .count(),
+            before,
+            "a huge interval logs no progress line"
+        );
+        fs::remove_dir_all(&root).expect("temp root removed");
     }
 }

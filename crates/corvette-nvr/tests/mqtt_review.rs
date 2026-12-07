@@ -116,6 +116,8 @@ async fn start_service(
         stats_interval: Duration::from_hours(1),
         max_snapshot_bytes,
         event_qos: 0,
+        still_interval: Duration::ZERO,
+        stills: None,
         broker: corvette_nvr::mqtt::client::Settings {
             broker_addr: broker.addr(),
             ..Default::default()

@@ -41,6 +41,7 @@ env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git init -q "$SCRATCH/repo"
 env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C "$SCRATCH/repo" \
   -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m test
 SCRATCH_HEAD="$(git -C "$SCRATCH/repo" rev-parse HEAD)"
+SCRATCH_SHORT="$(git -C "$SCRATCH/repo" rev-parse --short=12 HEAD)"
 SCRATCH_SCRIPT="$SCRATCH/repo/scripts/publish_corvette_image.sh"
 DIGEST_LOG_PATH="$SCRATCH/repo/.agents/issue-1/evidence/corvette-digest.txt"
 failed=0
@@ -107,6 +108,8 @@ elif ! grep -qF -- 'docker/Dockerfile.corvette' "$log"; then
   problem="line lacks the merged Dockerfile: $(cat "$log")"
 elif ! grep -qF -- "$TAG" "$log"; then
   problem="line lacks today's tag: $(cat "$log")"
+elif ! grep -qF -- "--build-arg CORVETTE_BUILD_COMMIT=$SCRATCH_SHORT" "$log"; then
+  problem="line lacks the build commit arg: $(cat "$log")"
 elif [ "$before" != "$after" ]; then
   problem="evidence tree changed: before[$before] after[$after]"
 fi

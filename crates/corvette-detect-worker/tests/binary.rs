@@ -275,3 +275,54 @@ fn a_regular_file_at_a_socket_path_is_refused_and_left_alone() {
         "the file is left alone"
     );
 }
+
+#[test]
+fn the_worker_logs_the_loaded_model_with_its_files_and_load_time() {
+    let socket = socket_path("model-report");
+    let (param_path, bin_path) = write_net("net-report", PARAM);
+    let param_bytes = fs::metadata(&param_path).expect("param readable").len();
+    let mut child = ProcessCommand::new(env!("CARGO_BIN_EXE_corvette-detect-worker"))
+        .arg("--param")
+        .arg(&param_path)
+        .arg("--bin")
+        .arg(&bin_path)
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--max-deadline-ms")
+        .arg("500")
+        .arg("--device")
+        .arg("cpu")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the worker starts");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    wait_ready(&socket);
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut text = String::new();
+    stderr.read_to_string(&mut text).expect("stderr readable");
+    assert!(
+        text.contains("loading the detection model"),
+        "begin sentence missing: {text}"
+    );
+    assert!(
+        text.contains("model=net loaded"),
+        "model line missing: {text}"
+    );
+    assert!(text.contains("device=cpu"), "device missing: {text}");
+    assert!(
+        text.contains("param=net.param"),
+        "param name missing: {text}"
+    );
+    assert!(
+        text.contains(&format!("param_bytes={param_bytes}")),
+        "param size missing: {text}"
+    );
+    assert!(text.contains("bin=net.bin"), "bin name missing: {text}");
+    assert!(text.contains("bin_bytes=0"), "bin size missing: {text}");
+    assert!(text.contains("input=640x640"), "input size missing: {text}");
+    assert!(text.contains("classes=46"), "class count missing: {text}");
+    assert!(text.contains("load_ms="), "load time missing: {text}");
+}

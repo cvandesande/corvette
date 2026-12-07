@@ -3,8 +3,10 @@
 
 use crate::index::{Index, IndexError, PieceRow};
 use crate::piece_walk;
+use crate::startup::{self, PROGRESS_INTERVAL, PassProgress};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ScanReport {
@@ -108,34 +110,71 @@ struct PiecePlace<'a> {
 /// index write fails; a file that cannot be read or parsed is quarantined
 /// rather than an error.
 pub fn scan(root: &Path, index: &mut Index) -> Result<ScanReport, RecoveryError> {
+    scan_with_interval(root, index, PROGRESS_INTERVAL)
+}
+
+/// [`scan`] with the progress line interval set; the production entry passes [`PROGRESS_INTERVAL`].
+///
+/// # Errors
+/// As [`scan`].
+pub(crate) fn scan_with_interval(
+    root: &Path,
+    index: &mut Index,
+    progress_interval: Duration,
+) -> Result<ScanReport, RecoveryError> {
+    let step = startup::Step::begin("recorder", "recovery", startup::RECOVERY_DOING);
+    let mut progress = PassProgress::new(
+        "recorder",
+        "recovery-progress",
+        startup::RECOVERY_DOING,
+        progress_interval,
+    );
     let mut report = ScanReport::default();
     sweep(
         root.join("recordings/.part"),
         "part-removed",
         &mut report.part_removed,
+        &mut progress,
     )?;
     sweep(
         root.join(".trash"),
         "trash-removed",
         &mut report.trash_removed,
+        &mut progress,
     )?;
     let rows = index.all_pieces().map_err(index_error)?;
     let indexed: HashSet<(String, u64)> = rows
         .iter()
         .map(|row| (row.camera.clone(), row.seq))
         .collect();
-    scan_camera_tree(root, &indexed, index, &mut report)?;
-    drop_dangling_rows(root, index, &mut report)?;
+    scan_camera_tree(root, &indexed, index, &mut report, &mut progress)?;
+    drop_dangling_rows(root, index, &mut report, &mut progress)?;
+    step.end(format_args!(
+        "inserted={} rows-dropped={} parts-removed={} trash-removed={} quarantined={} skipped-dirs={} rows-refused={}",
+        report.inserted,
+        report.rows_dropped,
+        report.part_removed,
+        report.trash_removed,
+        report.quarantined,
+        report.skipped_dirs,
+        report.rows_refused
+    ));
     Ok(report)
 }
 
-fn sweep(dir: PathBuf, outcome: &str, count: &mut u32) -> Result<(), RecoveryError> {
+fn sweep(
+    dir: PathBuf,
+    outcome: &str,
+    count: &mut u32,
+    progress: &mut PassProgress,
+) -> Result<(), RecoveryError> {
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(source) if missing_directory(&source) => return Ok(()),
         Err(source) => return Err(io_error("list", dir, source)),
     };
     for entry in entries {
+        progress.tick(None);
         let entry = entry.map_err(|source| io_error("list", dir.clone(), source))?;
         if !entry
             .file_type()
@@ -185,6 +224,7 @@ fn scan_camera_tree(
     indexed: &HashSet<(String, u64)>,
     index: &mut Index,
     report: &mut ScanReport,
+    progress: &mut PassProgress,
 ) -> Result<(), RecoveryError> {
     for (camera, camera_dir) in sub_entries(&root.join("recordings"), true, "list cameras")? {
         if camera == ".part" {
@@ -200,7 +240,7 @@ fn scan_camera_tree(
             camera: &camera,
             camera_dir: &camera_dir,
         };
-        scan_camera(place_root, indexed, index, report)?;
+        scan_camera(place_root, indexed, index, report, progress)?;
     }
     Ok(())
 }
@@ -217,10 +257,12 @@ fn scan_camera(
     indexed: &HashSet<(String, u64)>,
     index: &mut Index,
     report: &mut ScanReport,
+    progress: &mut PassProgress,
 ) -> Result<(), RecoveryError> {
     for (date, date_dir) in sub_entries(scope.camera_dir, true, "list dates")? {
         for (hour, hour_dir) in sub_entries(&date_dir, true, "list hours")? {
             for (name, path) in sub_entries(&hour_dir, false, "list pieces")? {
+                progress.tick(None);
                 let place = PiecePlace {
                     root: scope.root,
                     camera: scope.camera,
@@ -339,9 +381,12 @@ fn drop_dangling_rows(
     root: &Path,
     index: &mut Index,
     report: &mut ScanReport,
+    progress: &mut PassProgress,
 ) -> Result<(), RecoveryError> {
     let rows = index.all_pieces().map_err(index_error)?;
+    let total = rows.len() as u64;
     for row in rows {
+        progress.tick(Some(total));
         if !stored_path_is_safe(&row.path) {
             report.rows_refused += 1;
             eprintln!(
@@ -365,4 +410,131 @@ fn drop_dangling_rows(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::Index;
+    use crate::supervise::captured_logs;
+    use std::sync::Mutex;
+
+    static STARTUP_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+    fn temp_store(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("corvette-startup-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp store created");
+        dir
+    }
+
+    fn open_index(dir: &Path) -> Index {
+        Index::open(&dir.join("index.sqlite"), &[("cam".to_string(), 10)]).expect("index opened")
+    }
+
+    fn event_lines(event: &str) -> Vec<String> {
+        captured_logs()
+            .into_iter()
+            .filter(|line| line.contains(&format!("event={event} ")))
+            .collect()
+    }
+
+    fn junk_files(dir: &Path, first: u32, count: u32) {
+        std::fs::create_dir_all(dir).expect("hour dir created");
+        for i in first..first + count {
+            std::fs::write(dir.join(format!("junk{i}.mp4")), b"x").expect("junk file written");
+        }
+    }
+
+    #[test]
+    fn the_recovery_pass_logs_begin_with_an_explanation_then_end_with_counts() {
+        let _guard = STARTUP_LOG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = temp_store("recovery-order");
+        let mut index = open_index(&dir);
+        scan(&dir, &mut index).expect("empty store scans clean");
+        let logs = captured_logs();
+        let begin = logs
+            .iter()
+            .rposition(|l| l.contains("event=recovery-begin "))
+            .expect("begin line");
+        let end = logs
+            .iter()
+            .rposition(|l| l.contains("event=recovery-end "))
+            .expect("end line");
+        assert!(begin < end, "the begin line must precede the end line");
+        assert!(
+            logs[begin].contains("recorded file") && logs[begin].contains("index"),
+            "begin must name the step in words: {}",
+            logs[begin]
+        );
+        assert!(
+            logs[end].contains("elapsed_ms=") && logs[end].contains("inserted=0"),
+            "{}",
+            logs[end]
+        );
+        std::fs::remove_dir_all(&dir).expect("temp store removed");
+    }
+
+    #[test]
+    fn an_empty_store_logs_begin_and_end_only() {
+        let _guard = STARTUP_LOG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = event_lines("recovery-begin").len()
+            + event_lines("recovery-end").len()
+            + event_lines("recovery-progress").len();
+        let dir = temp_store("recovery-empty");
+        let mut index = open_index(&dir);
+        scan(&dir, &mut index).expect("empty store scans clean");
+        let after = event_lines("recovery-begin").len()
+            + event_lines("recovery-end").len()
+            + event_lines("recovery-progress").len();
+        assert_eq!(
+            after - before,
+            2,
+            "an empty store logs the begin and end lines only"
+        );
+        std::fs::remove_dir_all(&dir).expect("temp store removed");
+    }
+
+    #[test]
+    fn a_pass_over_a_temp_store_logs_one_progress_line_per_injected_interval() {
+        let _guard = STARTUP_LOG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hour = temp_store("recovery-progress").join("recordings/cam/2026-12-07/12");
+        let root = &hour
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        junk_files(&hour, 0, 12);
+        let mut index = open_index(root);
+        let before = event_lines("recovery-progress").len();
+        scan_with_interval(root, &mut index, Duration::ZERO).expect("junk files quarantine");
+        let after = event_lines("recovery-progress");
+        assert_eq!(
+            after.len() - before,
+            12,
+            "one line per file at the zero interval"
+        );
+        assert!(after.last().is_some_and(|l| l.contains("done=12")));
+        assert!(after.iter().all(|l| !l.contains("total=")));
+        junk_files(&hour, 100, 5);
+        let before = event_lines("recovery-progress").len();
+        scan_with_interval(root, &mut index, Duration::from_secs(100_000)).expect("scan");
+        assert_eq!(
+            event_lines("recovery-progress").len(),
+            before,
+            "a huge interval logs no progress line"
+        );
+        std::fs::remove_dir_all(root).expect("temp store removed");
+    }
 }

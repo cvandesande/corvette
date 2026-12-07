@@ -24,9 +24,26 @@ where
     Supervised { supervisor }
 }
 
+#[cfg(test)]
+pub(crate) static TEST_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// One structured log line on stderr; this workspace has no logging framework to add.
 pub fn log_event(unit: &str, event: &str, detail: impl std::fmt::Display) {
-    eprintln!("corvette-media-bridge unit=\"{unit}\" event={event} detail=\"{detail}\"");
+    let line = format!("corvette-media-bridge unit=\"{unit}\" event={event} detail=\"{detail}\"");
+    eprintln!("{line}");
+    #[cfg(test)]
+    TEST_LOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(line);
+}
+
+#[cfg(test)]
+pub(crate) fn captured_logs() -> Vec<String> {
+    TEST_LOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 #[derive(Debug)]

@@ -2464,3 +2464,46 @@ fn backfill_rows_with_their_pieces_log_no_skip_line() {
     let stderr = logged_stderr(SKIP_CLEAN_TEST);
     assert_eq!(stderr.matches("event=scrub-backfill-skip").count(), 0);
 }
+
+const SUPPRESS_TEST: &str = "suppressed_mismatches_are_counted_and_reported_in_the_next_line";
+static SUPPRESS_CLOCK: AtomicI64 = AtomicI64::new(CLOCK_BASE);
+
+fn stub_clock() -> i64 {
+    SUPPRESS_CLOCK.load(Ordering::SeqCst)
+}
+
+#[test]
+fn suppressed_mismatches_are_counted_and_reported_in_the_next_line() {
+    if std::env::var(CHILD_ENV).unwrap_or_default() == SUPPRESS_TEST {
+        let mut rig = Rig::new("count-suppress");
+        rig.settings.ffmpeg_program = rig.stub("count-stub", &printer(EXPECTED_PICTURES + 2));
+        rig.settings.clock = stub_clock;
+        let thread = rig.spawn_thread();
+        let slots = [CLOCK_BASE, CLOCK_BASE + 2_000, CLOCK_BASE + 4_000];
+        let clocks = [CLOCK_BASE, CLOCK_BASE + 100_000, CLOCK_BASE + 400_001];
+        for (index, start) in slots.iter().enumerate() {
+            SUPPRESS_CLOCK.store(clocks[index], Ordering::SeqCst);
+            let job = rig.job_at("front", index as u64 + 1, *start);
+            let done = rig.final_path("front", job.start_ms, job.end_ms);
+            assert!(rig.submit(job));
+            wait_until(&format!("piece {index} published"), || done.exists());
+        }
+        rig.close_queue();
+        thread.join().expect("the picture thread ended");
+        return;
+    }
+    let stderr = logged_stderr(SUPPRESS_TEST);
+    assert_eq!(
+        stderr.matches("event=scrub-count-mismatch").count(),
+        2,
+        "one line at the first piece, the next only after the interval\n{stderr}"
+    );
+    assert!(
+        stderr.contains("pieces=1"),
+        "the first line counts its own piece\n{stderr}"
+    );
+    assert!(
+        stderr.contains("pieces=2"),
+        "the second line carries the suppressed piece\n{stderr}"
+    );
+}

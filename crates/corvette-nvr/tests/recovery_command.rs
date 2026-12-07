@@ -159,6 +159,19 @@ fn stderr(output: &Output) -> String {
         .to_owned()
 }
 
+fn stderr_after_starting_line(output: &Output) -> String {
+    let text = stderr(output);
+    let (first, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+    assert!(
+        first.starts_with(
+            "corvette-nvr unit=\"startup\" event=starting detail=\"name=corvette-nvr version="
+        ) && first.contains(" commit=")
+            && first.ends_with('\"'),
+        "unexpected first line: {first:?}"
+    );
+    rest.to_owned()
+}
+
 fn assert_quiet(output: &Output) {
     let printed = format!("{}{}", stdout(output), stderr(output));
     assert!(
@@ -420,7 +433,7 @@ async fn merged_binary_short_password_exits_four_and_changes_nothing() {
     );
     assert_eq!(code(&output), 4);
     assert_eq!(
-        stderr(&output),
+        stderr_after_starting_line(&output),
         "corvette-nvr: password shorter than 12 characters"
     );
     assert_eq!(store_files(&dir), before);
@@ -434,6 +447,6 @@ async fn merged_binary_list_users_prints_name_and_role_lines() {
     let output = run_nvr(&["list-users"], "", &dir);
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     assert_eq!(stdout(&output), "admin admin\n");
-    assert!(stderr(&output).is_empty());
+    assert!(stderr_after_starting_line(&output).is_empty());
     std::fs::remove_dir_all(dir).expect("cleanup");
 }

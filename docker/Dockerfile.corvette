@@ -36,6 +36,8 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates crates
 COPY vendor vendor
 COPY docs/design/detection-config.schema.json docs/design/detection-config.schema.json
+ARG CORVETTE_BUILD_COMMIT
+ENV CORVETTE_BUILD_COMMIT=$CORVETTE_BUILD_COMMIT
 RUN cargo build --release --locked \
         --bin corvette-api-server \
         --bin corvette-media-bridge \

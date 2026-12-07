@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,6 +13,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Interval, interval, sleep_until, timeout};
 
+use crate::api_server::window_still::WindowStills;
 use crate::mqtt::client::{self, Client, ClientEvent, InboundMessage};
 use crate::mqtt::discovery::{self, Config};
 use crate::mqtt::packet::{LastWill, QoS, Subscription};
@@ -28,6 +30,27 @@ const OFFLINE: &[u8] = b"offline";
 const ON: &[u8] = b"ON";
 const OFF: &[u8] = b"OFF";
 const JPEG_START: [u8; 2] = [0xFF, 0xD8]; // JPEG start-of-image marker
+
+/// Picture height of the periodic still: the dashboard tile size, above the still route's default.
+const STILL_HEIGHT: u32 = 540;
+
+pub fn log_still_line(line: &str) {
+    eprintln!("corvette-nvr: mqtt {line}");
+}
+
+#[derive(Debug)]
+struct StillCycle {
+    camera: String,
+    next_due: Instant,
+    in_flight: bool,
+    failures: u32,
+}
+
+#[derive(Debug, Default)]
+struct StillLoop {
+    armed: bool,
+    cycles: Vec<StillCycle>,
+}
 
 /// One camera row; `enabled` is the state the toggle starts from.
 #[derive(Debug, Clone)]
@@ -79,6 +102,10 @@ pub struct ServiceSettings {
     pub stats_interval: Duration,
     pub max_snapshot_bytes: usize,
     pub event_qos: u8,
+    /// Seconds between per-camera still publishes; zero switches the still loop off.
+    pub still_interval: Duration,
+    /// The still route's shared capture; the still loop stays off while this is absent.
+    pub stills: Option<Arc<WindowStills>>,
     pub broker: client::Settings,
     pub cameras: Vec<CameraInfo>,
 }
@@ -179,6 +206,36 @@ pub struct ServiceHandle {
     counters: Arc<Counters>,
     task: JoinHandle<()>,
     control_task: JoinHandle<()>,
+    still_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+fn abort_stills(still_tasks: &Mutex<Vec<JoinHandle<()>>>) {
+    let mut tasks = still_tasks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for task in tasks.drain(..) {
+        task.abort();
+    }
+}
+
+fn still_cycles(settings: &ServiceSettings) -> StillLoop {
+    let on = settings.still_interval > Duration::ZERO && settings.stills.is_some();
+    let cycles = on
+        .then(|| {
+            settings.cameras.iter().map(|camera| StillCycle {
+                camera: camera.name.clone(),
+                next_due: Instant::now(),
+                in_flight: false,
+                failures: 0,
+            })
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+    StillLoop {
+        armed: false,
+        cycles,
+    }
 }
 
 impl ServiceHandle {
@@ -204,6 +261,7 @@ impl ServiceHandle {
         self.client.stop().await;
         self.task.abort();
         self.control_task.abort();
+        abort_stills(&self.still_tasks);
     }
 }
 
@@ -211,6 +269,7 @@ impl Drop for ServiceHandle {
     fn drop(&mut self) {
         self.task.abort();
         self.control_task.abort();
+        abort_stills(&self.still_tasks);
     }
 }
 
@@ -220,13 +279,14 @@ pub struct Service;
 impl Service {
     /// Publishes on every connect, applies `updates`, and with `commands`
     /// on routes the exact per-camera set topics to `control`.
+    /// With `stills` set it also captures and publishes one still per camera per interval, as tasks the handle aborts.
     #[must_use]
     pub fn start(
         settings: ServiceSettings,
         control: Arc<dyn CameraControl>,
         updates: mpsc::Receiver<StateUpdate>,
     ) -> ServiceHandle {
-        Self::start_with_seed(settings, control, updates, system_seed)
+        Self::start_with_seed(settings, control, updates, system_seed, log_still_line)
     }
 
     fn start_with_seed(
@@ -234,6 +294,7 @@ impl Service {
         control: Arc<dyn CameraControl>,
         updates: mpsc::Receiver<StateUpdate>,
         seed: fn() -> u64,
+        still_log: fn(&str),
     ) -> ServiceHandle {
         let prefix = settings.prefix.clone();
         let availability_topic = format!("{prefix}/available");
@@ -281,6 +342,9 @@ impl Service {
         let (control_done_tx, control_done_rx) = mpsc::unbounded_channel();
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
         let control_task = tokio::spawn(control_worker(control, control_done_tx, control_rx));
+        let still_loop = still_cycles(&settings);
+        let (still_report_tx, still_report_rx) = mpsc::unbounded_channel();
+        let still_tasks = Arc::new(Mutex::new(Vec::new()));
         let context = Context {
             settings,
             control_queue: control_tx,
@@ -299,14 +363,25 @@ impl Service {
                 last_run: None,
             },
             seed,
+            still_report_tx,
+            still_tasks: Arc::clone(&still_tasks),
+            still_log,
         };
-        let task = tokio::spawn(run(context, client, control_done_rx, updates));
+        let task = tokio::spawn(run(
+            context,
+            client,
+            control_done_rx,
+            updates,
+            still_loop,
+            still_report_rx,
+        ));
         ServiceHandle {
             availability_topic,
             client: client_handle,
             counters,
             task,
             control_task,
+            still_tasks,
         }
     }
 }
@@ -324,6 +399,9 @@ struct Context {
     stats_topic: String,
     birth: Birth,
     seed: fn() -> u64,
+    still_report_tx: mpsc::UnboundedSender<(String, Result<Vec<u8>, String>)>,
+    still_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    still_log: fn(&str),
 }
 
 impl Context {
@@ -339,6 +417,7 @@ impl Context {
             &self.settings.client_id,
             self.settings.commands,
             &self.settings.cameras,
+            self.stills_active(),
         );
         for config in configs {
             self.publish(&config.topic, &config.payload, QoS::AtLeastOnce, true);
@@ -417,6 +496,109 @@ impl Context {
             self.counters.dropped_events.load(Ordering::Relaxed),
         );
         self.publish(&self.stats_topic, payload.as_bytes(), QoS::AtMostOnce, true);
+    }
+
+    fn stills_active(&self) -> bool {
+        self.settings.still_interval > Duration::ZERO && self.settings.stills.is_some()
+    }
+
+    fn still_topic(&self, camera: &str) -> String {
+        format!("{}/{}/still", self.settings.prefix, camera)
+    }
+
+    fn arm_stills(&self, loop_state: &mut StillLoop) {
+        if loop_state.armed || loop_state.cycles.is_empty() {
+            return;
+        }
+        loop_state.armed = true;
+        let now = Instant::now();
+        let count = u32::try_from(loop_state.cycles.len()).unwrap_or(1).max(1);
+        for (index, cycle) in loop_state.cycles.iter_mut().enumerate() {
+            let place = u32::try_from(index).unwrap_or(0);
+            cycle.next_due = now + self.settings.still_interval * place / count;
+        }
+    }
+
+    /// Each due time rolls to the next slot: lost cycles are skipped, never queued.
+    fn on_still_due(&self, loop_state: &mut StillLoop) {
+        let now = Instant::now();
+        let Some(stills) = &self.settings.stills else {
+            return;
+        };
+        let interval = self.settings.still_interval;
+        let interval_secs = interval.as_secs().max(1);
+        for cycle in &mut loop_state.cycles {
+            if cycle.next_due > now {
+                continue;
+            }
+            let elapsed = now.saturating_duration_since(cycle.next_due);
+            let slots = u32::try_from(elapsed.as_secs() / interval_secs + 1).unwrap_or(u32::MAX);
+            cycle.next_due += interval * slots;
+            if cycle.in_flight
+                || !self
+                    .states
+                    .get(&cycle.camera)
+                    .is_some_and(|state| state.enabled)
+            {
+                continue;
+            }
+            cycle.in_flight = true;
+            let camera = cycle.camera.clone();
+            let stills = Arc::clone(stills);
+            let report = self.still_report_tx.clone();
+            let task = tokio::spawn(async move {
+                let outcome = stills.picture(&camera, STILL_HEIGHT).await;
+                let _noted = report.send((camera, outcome));
+            });
+            self.still_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(task);
+        }
+    }
+
+    /// A captured still publishes retained; a failure streak logs once when it starts and once when it ends.
+    fn on_still_report(
+        &self,
+        loop_state: &mut StillLoop,
+        report: Option<(String, Result<Vec<u8>, String>)>,
+    ) {
+        self.still_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|task| !task.is_finished());
+        let Some((camera, outcome)) = report else {
+            return;
+        };
+        let Some(cycle) = loop_state
+            .cycles
+            .iter_mut()
+            .find(|cycle| cycle.camera == camera)
+        else {
+            return;
+        };
+        cycle.in_flight = false;
+        match outcome {
+            Ok(jpeg) => {
+                if cycle.failures > 0 {
+                    (self.still_log)(&format!(
+                        "the still capture for camera {camera} recovered after {} failures",
+                        cycle.failures
+                    ));
+                    cycle.failures = 0;
+                }
+                let topic = self.still_topic(&camera);
+                self.publish(&topic, &jpeg, QoS::AtMostOnce, true);
+            }
+            Err(detail) => {
+                cycle.failures += 1;
+                if cycle.failures == 1 {
+                    (self.still_log)(&format!(
+                        "the still capture for camera {camera} is failing: {detail}"
+                    ));
+                }
+            }
+        }
     }
 
     fn on_message(&mut self, message: &InboundMessage) {
@@ -586,6 +768,8 @@ async fn run(
     mut client: Client,
     mut control_done: mpsc::UnboundedReceiver<(String, Result<bool, ControlError>)>,
     mut updates: mpsc::Receiver<StateUpdate>,
+    mut still_loop: StillLoop,
+    mut still_reports: mpsc::UnboundedReceiver<(String, Result<Vec<u8>, String>)>,
 ) {
     let mut ticker = (context.settings.stats_interval > Duration::ZERO)
         .then(|| interval(context.settings.stats_interval));
@@ -597,7 +781,10 @@ async fn run(
         tokio::select! {
             event = client.events.recv(), if events_open => {
                 match event {
-                    Some(ClientEvent::Connected) => context.publish_all(),
+                    Some(ClientEvent::Connected) => {
+                        context.publish_all();
+                        context.arm_stills(&mut still_loop);
+                    }
                     Some(_) => {}
                     None => events_open = false,
                 }
@@ -617,14 +804,23 @@ async fn run(
             outcome = control_done.recv() => {
                 context.on_control_outcome(outcome);
             }
+            report = still_reports.recv() => context.on_still_report(&mut still_loop, report),
             () = sleep_until(context.birth.due), if context.birth.armed => {
                 context.on_birth_due();
             }
+            () = still_due(&still_loop), if still_loop.armed => context.on_still_due(&mut still_loop),
             () = stats_due(&mut ticker) => context.publish_stats(),
         }
         if !events_open && !messages_open {
             return;
         }
+    }
+}
+
+async fn still_due(loop_state: &StillLoop) {
+    match loop_state.cycles.iter().map(|cycle| cycle.next_due).min() {
+        Some(due) => sleep_until(due).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -643,5 +839,7 @@ fn system_seed() -> u64 {
         .map_or(0, |since_epoch| u64::from(since_epoch.subsec_nanos()))
 }
 
+#[cfg(test)]
+mod still_tests;
 #[cfg(test)]
 mod tests;

@@ -170,6 +170,14 @@
           "default": 60,
           "description": "Seconds between stats publishes."
         },
+        "still_interval_seconds": {
+          "anyOf": [
+            { "const": 0 },
+            { "type": "integer", "minimum": 2, "maximum": 300 }
+          ],
+          "default": 10,
+          "description": "Seconds between per-camera still publishes; 0 switches the loop off."
+        },
         "event_qos": {
           "type": "integer",
           "enum": [0, 1],

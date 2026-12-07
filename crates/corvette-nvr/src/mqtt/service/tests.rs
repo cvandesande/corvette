@@ -55,6 +55,8 @@ fn settings_for(broker: &FakeBroker, cameras: Vec<CameraInfo>, commands: bool) -
         stats_interval: Duration::from_hours(1),
         max_snapshot_bytes: 1_048_576,
         event_qos: 0,
+        still_interval: Duration::ZERO,
+        stills: None,
         broker: Settings {
             broker_addr: broker.addr(),
             ..Default::default()
@@ -835,7 +837,7 @@ async fn three_onlines_in_one_second_republish_once_and_a_later_online_republish
     let mut settings = settings_for(&broker, vec![camera("front", false)], false);
     settings.broker.keepalive_secs = 0;
     settings.stats_interval = Duration::from_hours(10);
-    let handle = Service::start_with_seed(settings, control, rx, || 10);
+    let handle = Service::start_with_seed(settings, control, rx, || 10, log_still_line);
     // A paused runtime only moves the clock on explicit advances or an armed
     // timer; token waits carry no timer so loopback bytes keep flowing.
     await_fresh(&broker, &mut notes, 9).await;
@@ -882,7 +884,7 @@ async fn the_stats_payload_matches_the_golden_bytes() {
     let mut settings = settings_for(&broker, vec![camera("front", false)], false);
     settings.broker.keepalive_secs = 0;
     settings.stats_interval = Duration::from_hours(10);
-    let handle = Service::start_with_seed(settings, control, rx, || 10);
+    let handle = Service::start_with_seed(settings, control, rx, || 10, log_still_line);
     await_fresh(&broker, &mut notes, 9).await;
     tokio::time::advance(Duration::from_hours(10)).await;
     wait_until("stats publish", || {
@@ -1024,7 +1026,13 @@ async fn a_birth_inside_the_cooldown_window_waits_for_the_window_end() {
     let mut settings = settings_for(&broker, vec![camera("front", false)], false);
     settings.stats_interval = Duration::ZERO;
     settings.broker.keepalive_secs = 0;
-    let handle = Service::start_with_seed(settings, Arc::new(MockControl::new()), rx, || 0);
+    let handle = Service::start_with_seed(
+        settings,
+        Arc::new(MockControl::new()),
+        rx,
+        || 0,
+        log_still_line,
+    );
     await_fresh(&broker, &mut notes, 9).await;
     broker.inject_publish("homeassistant/status", b"online", QoS::AtMostOnce, false);
     tokio::time::advance(Duration::from_millis(5)).await;

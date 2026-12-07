@@ -22,6 +22,7 @@ pub mod rtp_clock;
 pub mod scrub_pictures;
 pub mod shutdown;
 pub mod staging_move;
+pub mod startup;
 pub mod supervise;
 pub mod utc;
 pub mod ws_repackager;

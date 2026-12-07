@@ -10,6 +10,7 @@ pub mod motion;
 pub mod mqtt;
 pub mod mqtt_source;
 pub mod review_publisher;
+pub mod startup;
 pub mod track;
 
 use std::ffi::OsString;
@@ -70,14 +71,17 @@ pub async fn run(
     let (detect_stop, detect_stop_rx) = watch::channel(false);
     let window_stills = Arc::clone(&components.window_stills);
     let mut api_task = tokio::spawn(components.api.serve_until(wait_flag(api_stop_rx)));
-    let bridge = corvette_media_bridge::start_with_recording(
+    let media_step = startup::Step::begin("bridge", "bridge-start", startup::BRIDGE_DOING);
+    let mut bridge_task = start_bridge(
         components.bridge_config,
         components.bridge_recording,
         components.bridge_hls_store,
         bridge_stop,
     )
     .await?;
-    let mut bridge_task = tokio::spawn(bridge);
+    media_step.end("");
+    let detection_step =
+        startup::Step::begin("detection", "detection-start", startup::DETECTION_DOING);
     let (mut done_rx, detect_ready_rx) = spawn_detection(
         components.detect_args,
         components.detect_env_socket,
@@ -85,12 +89,16 @@ pub async fn run(
         detect_stop_rx,
     );
     let detect_handle = detect_ready_rx.await.ok();
+    detection_step.end(format_args!("ready={}", detect_handle.is_some()));
     let mqtt = start_mqtt(
         components.mqtt,
         detect_handle.as_ref(),
         components.review_transitions,
         &window_stills,
     );
+    let mqtt_state = if mqtt.is_some() { "on" } else { "off" };
+    let serving = format!("{} mqtt={mqtt_state}", startup::READY_SERVING);
+    startup::announce_ready(&serving);
 
     let mut ended_first: Option<&'static str> = None;
     tokio::select! {
@@ -135,10 +143,7 @@ pub async fn run(
     if let Some(mqtt) = mqtt {
         mqtt.stop().await;
     }
-    let hold_ms = std::env::var("CORVETTE_NVR_DRAIN_HOLD_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0);
+    let hold_ms = drain_hold_ms();
     if hold_ms > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
     }
@@ -161,6 +166,34 @@ pub async fn run(
             ExitCode::FAILURE
         },
     })
+}
+
+/// Optional extra drain hold from the environment, in milliseconds; zero when unset or unparsable.
+fn drain_hold_ms() -> u64 {
+    std::env::var("CORVETTE_NVR_DRAIN_HOLD_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Binds the bridge listeners and spawns its task; the returned handle ends when the drain completes.
+///
+/// # Errors
+/// A bridge listener failed to bind.
+async fn start_bridge(
+    bridge_config: config::Config,
+    bridge_recording: Option<Arc<record_role::RecordingRuntime>>,
+    bridge_hls_store: Arc<corvette_media_bridge::hls::MultiCameraHlsStore>,
+    bridge_stop: shutdown::Shutdown,
+) -> Result<tokio::task::JoinHandle<BridgeExit>, std::io::Error> {
+    let bridge = corvette_media_bridge::start_with_recording(
+        bridge_config,
+        bridge_recording,
+        bridge_hls_store,
+        bridge_stop,
+    )
+    .await?;
+    Ok(tokio::spawn(bridge))
 }
 
 /// Runs the detection service on its own thread; the thread ends when `run_until_with_ready` returns after the stop.
@@ -218,11 +251,33 @@ fn start_mqtt(
     reviews: Option<corvette_media_bridge::review_transitions::ReviewReceiver>,
     window_stills: &Arc<api_server::window_still::WindowStills>,
 ) -> Option<MqttRun> {
-    let mut settings = settings?;
+    let settings = settings?;
+    let step = startup::Step::begin("mqtt", "mqtt-start", startup::MQTT_DOING);
+    let run = build_mqtt(settings, handle, reviews, window_stills);
+    step.end("");
+    run
+}
+
+fn attach_stills(
+    settings: &mut crate::mqtt::service::ServiceSettings,
+    window_stills: &Arc<api_server::window_still::WindowStills>,
+) {
+    if settings.still_interval > std::time::Duration::ZERO {
+        settings.stills = Some(Arc::clone(window_stills));
+    }
+}
+
+fn build_mqtt(
+    mut settings: crate::mqtt::service::ServiceSettings,
+    handle: Option<&crate::detect_service::DetectionHandle>,
+    reviews: Option<corvette_media_bridge::review_transitions::ReviewReceiver>,
+    window_stills: &Arc<api_server::window_still::WindowStills>,
+) -> Option<MqttRun> {
     let Some(handle) = handle else {
         eprintln!("corvette-nvr: detection did not come up, so the mqtt service did not start");
         return None;
     };
+    attach_stills(&mut settings, window_stills);
     let live = handle.enabled_snapshot();
     for camera in &mut settings.cameras {
         camera.enabled = live.iter().any(|(name, on)| *name == camera.name && *on);
@@ -243,4 +298,147 @@ fn start_mqtt(
         enabled,
         review,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::path::Path;
+    use std::time::Duration;
+
+    const MINIMAL_CAMERA_FILE: &str = r#"worker_socket = "/s"
+labels = "l.txt"
+deadline_ms = 100
+[[cameras]]
+name = "a"
+width = 640
+height = 480
+fps = 5
+enabled = false
+"#;
+
+    #[tokio::test]
+    async fn the_ready_line_follows_every_step_end_line() {
+        let dir =
+            std::env::temp_dir().join(format!("corvette-nvr-startup-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir created");
+        let before = startup::captured_logs().len();
+        let camera_file = crate::detect::Config::from_toml(MINIMAL_CAMERA_FILE)
+            .expect("the minimal camera file parses");
+        let hls_store = Arc::new(corvette_media_bridge::hls::MultiCameraHlsStore::default());
+        let window_stills = Arc::new(api_server::window_still::WindowStills::new(
+            Path::new(api_server::range_still::DEFAULT_PROGRAM),
+            api_server::window_still::FRESH_WINDOW,
+            api_server::window_still::DECODE_DEADLINE,
+            HashMap::new(),
+            api_server::window_still::bridge_picture_source(Arc::clone(&hls_store)),
+        ));
+        let config_source = Arc::new(api_server::config::ConfigSource::with_config(
+            crate::api_source::from_camera_file(&camera_file),
+            "127.0.0.1:1".to_owned(),
+        ));
+        let api = ApiServer::bind(
+            &dir.join("api.sock"),
+            Duration::from_secs(30),
+            config_source,
+            &dir.join("db.sqlite"),
+        )
+        .expect("the api socket binds");
+        let local: SocketAddr = "127.0.0.1:0".parse().expect("a port-zero address parses");
+        let outcome = run(
+            Components {
+                api,
+                bridge_config: config::Config {
+                    rtsp_bind_addr: local,
+                    fmp4_ws_bind_addr: local,
+                    hls_bind_addr: local,
+                    cameras: Vec::new(),
+                },
+                bridge_hls_store: hls_store,
+                bridge_recording: None,
+                review_transitions: None,
+                window_stills,
+                detect_args: vec![std::ffi::OsString::from("--bogus-detect-arg")],
+                detect_env_socket: None,
+                detect_env_ipc_socket: None,
+                mqtt: None,
+            },
+            async {},
+        )
+        .await
+        .expect("run drains on the immediate stop");
+        let logs: Vec<String> = startup::captured_logs().into_iter().skip(before).collect();
+        let ready = logs
+            .iter()
+            .rposition(|l| l.contains("event=startup-ready "))
+            .expect("the ready line was logged");
+        assert!(
+            logs[ready].contains("elapsed_ms=") && logs[ready].contains("serving="),
+            "{}",
+            logs[ready]
+        );
+        for step in ["api-bind", "bridge-start", "detection-start"] {
+            let end = logs
+                .iter()
+                .rposition(|l| l.contains(&format!("event={step}-end ")))
+                .unwrap_or_else(|| panic!("no {step}-end line in {logs:?}"));
+            assert!(
+                end < ready,
+                "the {step}-end line must precede startup-ready"
+            );
+        }
+        for (step, words) in [("bridge-start", "camera"), ("detection-start", "model")] {
+            let begin = logs
+                .iter()
+                .rposition(|l| l.contains(&format!("event={step}-begin ")))
+                .expect("each step logs a begin line");
+            assert!(
+                logs[begin].contains(words),
+                "the begin line must say what the step does: {}",
+                logs[begin]
+            );
+        }
+        let _ = outcome.exit;
+        std::fs::remove_dir_all(&dir).expect("temp dir removed");
+    }
+
+    fn wired_settings(still_interval: Duration) -> crate::mqtt::service::ServiceSettings {
+        crate::mqtt::service::ServiceSettings {
+            prefix: "corvette".to_owned(),
+            discovery_prefix: "homeassistant".to_owned(),
+            client_id: "test".to_owned(),
+            commands: false,
+            stats_interval: Duration::from_secs(30),
+            max_snapshot_bytes: 1_000_000,
+            event_qos: 0,
+            still_interval,
+            stills: None,
+            broker: crate::mqtt::client::Settings::default(),
+            cameras: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_mqtt_wiring_carries_the_shared_stills_only_above_a_zero_interval() {
+        let hls_store = Arc::new(corvette_media_bridge::hls::MultiCameraHlsStore::default());
+        let stills = Arc::new(api_server::window_still::WindowStills::new(
+            Path::new(api_server::range_still::DEFAULT_PROGRAM),
+            api_server::window_still::FRESH_WINDOW,
+            api_server::window_still::DECODE_DEADLINE,
+            HashMap::new(),
+            api_server::window_still::bridge_picture_source(hls_store),
+        ));
+        let mut on = wired_settings(Duration::from_secs(5));
+        attach_stills(&mut on, &stills);
+        assert!(
+            on.stills.is_some(),
+            "a positive interval carries the capture"
+        );
+        let mut off = wired_settings(Duration::ZERO);
+        attach_stills(&mut off, &stills);
+        assert!(off.stills.is_none(), "a zero interval keeps the loop off");
+    }
 }

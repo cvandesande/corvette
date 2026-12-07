@@ -21,6 +21,7 @@ const BIN: &str = "corvette-nvr";
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    corvette_nvr::startup::announce_start();
     let command_args: Vec<String> = std::env::args().collect();
     if let Some(code) = operator_subcommand(BIN, &command_args).await {
         return code;
