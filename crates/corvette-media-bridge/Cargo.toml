@@ -11,6 +11,7 @@ name = "corvette-media-bridge"
 path = "src/main.rs"
 
 [dependencies]
+corvette-api = { path = "../corvette-api" }
 corvette-rtsp-client = { path = "../corvette-rtsp-client" }
 corvette-detect-proto = { path = "../corvette-detect-proto" }
 rtsp-restream = { path = "../rtsp-restream" }

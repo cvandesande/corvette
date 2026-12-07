@@ -54,6 +54,8 @@ fn recording_config(root: &Path) -> RecordConfig {
             piece_seconds: 4,
             retention_days: 7,
             event_retention_days: 30,
+            decode: corvette_media_bridge::record_config::Decode::Cpu,
+            render_node: "/dev/dri/renderD128".to_owned(),
             gating: Gating {
                 mode: RecordMode::All,
                 keep: RecordKeep::Detections,

@@ -19,6 +19,7 @@ pub mod restream_provider;
 pub mod review_transitions;
 pub mod reviews;
 pub mod rtp_clock;
+pub mod scrub_pictures;
 pub mod shutdown;
 pub mod staging_move;
 pub mod supervise;

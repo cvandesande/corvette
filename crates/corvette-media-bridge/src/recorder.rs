@@ -3,6 +3,7 @@
 use crate::fmp4::{Fragmenter, InitSegmentTracker};
 use crate::index::{IndexWrite, PieceRow, SeqAllocator};
 use crate::rtp_clock::VIDEO_CLOCK_RATE_HZ;
+use crate::scrub_pictures::ScrubJob;
 use crate::supervise::log_event;
 use crate::utc::utc_parts;
 use corvette_rtsp_client::depacketize::Frame as ClientFrame;
@@ -46,6 +47,7 @@ pub struct PieceRecorder {
     open: Option<OpenPiece>,
     write_blocked: bool,
     captured: Option<crate::gate_pass::CapturedBytes>,
+    scrub: Option<crate::scrub_pictures::ScrubSender>,
 }
 
 impl std::fmt::Debug for PieceRecorder {
@@ -74,6 +76,7 @@ impl PieceRecorder {
             open: None,
             write_blocked: false,
             captured: None,
+            scrub: None,
         }
     }
 
@@ -81,6 +84,13 @@ impl PieceRecorder {
     #[must_use]
     pub fn with_captured(mut self, captured: crate::gate_pass::CapturedBytes) -> Self {
         self.captured = Some(captured);
+        self
+    }
+
+    /// Offers every closed piece of this camera to the picture thread, after its row.
+    #[must_use]
+    pub fn with_scrub(mut self, scrub: crate::scrub_pictures::ScrubSender) -> Self {
+        self.scrub = Some(scrub);
         self
     }
 
@@ -220,27 +230,26 @@ impl PieceRecorder {
         let span_ms = ticks.saturating_mul(1_000) / u64::from(VIDEO_CLOCK_RATE_HZ);
         let duration_ms = i64::try_from(span_ms).expect("a piece's millisecond span fits i64");
         let camera = &self.settings.camera;
-        let (final_path, block_tree) = if let Some(dir) = &self.settings.staging {
-            let end_ms = start_ms.saturating_add(duration_ms);
-            (
-                dir.join(camera)
-                    .join(format!("{start_ms}-{seq}-{end_ms}.mp4")),
-                None,
-            )
-        } else {
-            let parts = utc_parts(start_ms);
-            let date = format!("{:04}-{:02}-{:02}", parts.year, parts.month, parts.day);
-            let hour = format!("{:02}", parts.hour);
-            let path = self
-                .settings
-                .root
-                .join("recordings")
-                .join(camera)
-                .join(&date)
-                .join(&hour)
-                .join(format!("{start_ms}-{seq}.mp4"));
-            (path, Some((date, hour)))
-        };
+        let end_ms = start_ms.saturating_add(duration_ms);
+        let parts = utc_parts(start_ms);
+        let date = format!("{:04}-{:02}-{:02}", parts.year, parts.month, parts.day);
+        let hour = format!("{:02}", parts.hour);
+        let block_path = self
+            .settings
+            .root
+            .join("recordings")
+            .join(camera)
+            .join(&date)
+            .join(&hour)
+            .join(format!("{start_ms}-{seq}.mp4"));
+        let staged = self.settings.staging.as_ref().map(|dir| {
+            dir.join(camera)
+                .join(format!("{start_ms}-{seq}-{end_ms}.mp4"))
+        });
+        let (final_path, block_tree) = staged.as_ref().map_or_else(
+            || (block_path.clone(), Some((date, hour))),
+            |path| (path.clone(), None),
+        );
         if let Err((step, error)) = close_and_move(file, &part_path, &final_path) {
             abandon_part(&part_path);
             self.note_write_failure(format_args!(
@@ -268,7 +277,7 @@ impl PieceRecorder {
             camera: camera.clone(),
             seq,
             start_ms,
-            end_ms: start_ms.saturating_add(duration_ms),
+            end_ms,
             duration_s: Duration::from_millis(
                 u64::try_from(duration_ms).expect("a piece's duration is never negative"),
             )
@@ -280,6 +289,18 @@ impl PieceRecorder {
         };
         if self.rows.try_send(IndexWrite::Piece(row)).is_err() {
             log_event(camera, "record-index-queue-full", "");
+        }
+        if let Some(scrub) = &self.scrub
+            && !scrub.submit(ScrubJob {
+                camera: camera.clone(),
+                seq,
+                start_ms,
+                end_ms,
+                staged,
+                block: block_path,
+            })
+        {
+            log_event(camera, "scrub-refused", format_args!("seq={seq}"));
         }
     }
 
@@ -314,8 +335,7 @@ fn close_and_move(
 
 /// Reads the `stsd` sample-entry fourcc, the same field `crate::piece_walk::walk` reads, so a row's codec matches what the stored file itself declares.
 fn codec_from_init(init: &[u8]) -> Option<&'static str> {
-    // The fourcc sits 16 bytes after the `stsd` type field: version and flags,
-    // entry count, and the sample entry's own size come first.
+    // The fourcc sits 16 bytes after the `stsd` type field: version and flags, entry count, and the sample entry's own size come first.
     let fourcc = init
         .windows(4)
         .position(|window| window == *b"stsd")

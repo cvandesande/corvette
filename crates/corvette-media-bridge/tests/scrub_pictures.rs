@@ -1,0 +1,1252 @@
+//! What the picture thread owes: one `ffmpeg` child at a time bounded by its own
+//! timeout, the oldest job first, a ledger saying what each run is doing, and a
+//! picture file that appears whole at its hour path or not at all.
+
+use bytes::Bytes;
+use corvette_api::scrub;
+use corvette_media_bridge::fmp4::{Fragmenter, InitSegmentTracker};
+use corvette_media_bridge::index::{Index, IndexWrite, PieceRow};
+use corvette_media_bridge::piece_walk::{self, PieceSamples};
+use corvette_media_bridge::record_config::Decode;
+use corvette_media_bridge::recorder::{PieceRecorder, RecorderSettings};
+use corvette_media_bridge::recovery;
+use corvette_media_bridge::scrub_pictures::{
+    self, CameraPictures, QUEUE_CAPACITY, RunState, ScrubJob, ScrubLedger, ScrubSettings,
+};
+use corvette_media_bridge::utc::utc_parts;
+use corvette_rtsp_client::depacketize::{Codec, Frame};
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::time::{Duration, Instant};
+
+const SPS: &[u8] = &[
+    0x67, 0x42, 0xc0, 0x1f, 0xdc, 0x42, 0x6c, 0x04, 0x40, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
+    0x40, 0x00, 0x00, 0x0f, 0x03, 0xc6, 0x0c, 0xe0,
+];
+const PPS: &[u8] = &[0x68, 0xce, 0x0f, 0x2c, 0x80];
+const IDR: &[u8] = &[
+    0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28, 0x00, 0x0c, 0xc4, 0xc7, 0x00, 0x01, 0x7d, 0x68, 0xe0,
+    0x00, 0x22, 0x43, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x80,
+];
+const NON_IDR: &[u8] = &[0x41, 0x9a, 0x24, 0x6c];
+
+const CLOCK_BASE: i64 = 1_795_478_400_000;
+const SAMPLE_STEP: u32 = 3_600;
+const SAMPLE_COUNT: usize = 50;
+/// The fixture spans 50 samples of 3600 ticks at 90 kHz, two seconds; at five pictures a
+/// second the piece owes ten.
+const EXPECTED_PICTURES: usize = 10;
+const CHILD_ENV: &str = "CORVETTE_SCRUB_CHILD_RUN";
+const STREAK_TOKEN: &str = "streak-child";
+const STREAK_TEST: &str = "a_failure_streak_logs_once_and_a_new_streak_logs_again";
+const WAIT: Duration = Duration::from_secs(15);
+const PICTURE_PRINTER: &str =
+    "i=0; while [ $i -lt 10 ]; do printf '\\377\\330\\377\\331'; i=$((i+1)); done";
+
+fn frame(nal: &[u8], timestamp: u32) -> Frame {
+    let mut payload = Vec::with_capacity(nal.len() + 4);
+    payload.extend_from_slice(&[0, 0, 0, 1]);
+    payload.extend_from_slice(nal);
+    Frame {
+        codec: Codec::H264,
+        timestamp,
+        payload: Bytes::from(payload),
+    }
+}
+
+/// Assembles init segment plus one fragment per sample from per-NAL frames, which is the
+/// shape `PieceRecorder` writes: the `trun` carries every sample's own duration.
+fn assemble(frames: &[(&[u8], u32)]) -> Vec<u8> {
+    let mut tracker = InitSegmentTracker::default();
+    let mut fragmenter = Fragmenter::default();
+    let mut init: Option<Vec<u8>> = None;
+    let mut fragments = Vec::new();
+    for (nal, timestamp) in frames {
+        let seen = tracker.observe(&frame(nal, *timestamp));
+        if init.is_none() {
+            init = seen.map(|bytes| bytes.to_vec());
+        }
+        if let Some(fragment) = fragmenter.next(&frame(nal, *timestamp)) {
+            fragments.extend_from_slice(&fragment.bytes);
+        }
+    }
+    let mut piece = init.expect("the frames carried a complete init segment");
+    piece.extend_from_slice(&fragments);
+    piece
+}
+
+/// A recorder-shaped piece of fake slices: enough for the sample table, not for decoding.
+fn fixture_piece() -> Vec<u8> {
+    let mut frames: Vec<(&[u8], u32)> = vec![(SPS, 0), (PPS, 0)];
+    for index in 0..SAMPLE_COUNT {
+        let nal: &[u8] = if index % 5 == 0 { IDR } else { NON_IDR };
+        let timestamp = u32::try_from(index).expect("a test piece fits u32") * SAMPLE_STEP;
+        frames.push((nal, timestamp));
+    }
+    assemble(&frames)
+}
+
+/// The same shape from a real encoded stream, so `ffmpeg` can actually decode it.
+fn real_video_piece() -> Vec<u8> {
+    let dir = temp_dir("real-video");
+    fs::create_dir_all(&dir).expect("temp dir created");
+    let stream = dir.join("video.h264");
+    let made = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=25",
+            "-frames:v",
+            "50",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-bf",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "5",
+            "-f",
+            "h264",
+        ])
+        .arg(&stream)
+        .status()
+        .expect("ffmpeg runs");
+    assert!(made.success(), "the real video fixture encoded");
+    let bytes = fs::read(&stream).expect("the encoded stream is readable");
+    let _ = fs::remove_dir_all(&dir);
+    let mut frames: Vec<(&[u8], u32)> = Vec::new();
+    let mut timestamp = 0u32;
+    let mut slices = 0usize;
+    for nal in nals(&bytes) {
+        let kind = nal.first().copied().unwrap_or_default() & 0x1f;
+        frames.push((nal, timestamp));
+        if kind == 5 || kind == 1 {
+            slices += 1;
+            timestamp = timestamp.saturating_add(SAMPLE_STEP);
+        }
+    }
+    assert_eq!(slices, SAMPLE_COUNT, "the encoded stream held 50 slices");
+    assemble(&frames)
+}
+
+/// Every NAL body in an Annex-B stream, in order, with its start code and any
+/// trailing zero padding removed. Emulation prevention keeps the pattern out of
+/// a NAL's own bytes, so a `00 00 01` match always names a boundary.
+fn nals(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut codes: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0usize;
+    while at + 3 <= bytes.len() {
+        if bytes[at] == 0 && bytes[at + 1] == 0 && bytes[at + 2] == 1 {
+            let mut code_start = at;
+            while code_start > 0 && bytes[code_start - 1] == 0 {
+                code_start -= 1;
+            }
+            codes.push((code_start, at + 3));
+            at += 3;
+        } else {
+            at += 1;
+        }
+    }
+    let mut bodies = Vec::with_capacity(codes.len());
+    for (index, (_, body_start)) in codes.iter().enumerate() {
+        let end = codes.get(index + 1).map_or(bytes.len(), |(next, _)| *next);
+        let mut body = bytes.get(*body_start..end).unwrap_or(&[]);
+        while body.last() == Some(&0) {
+            body = &body[..body.len() - 1];
+        }
+        bodies.push(body);
+    }
+    bodies
+}
+
+/// One ISO box with a fixed-size body, for pieces assembled by hand.
+fn box_of(kind: [u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = u32::try_from(body.len() + 8)
+        .expect("a hand-built test box fits u32")
+        .to_be_bytes()
+        .to_vec();
+    out.extend_from_slice(&kind);
+    out.extend_from_slice(body);
+    out
+}
+
+/// A piece whose `mdhd` declares timescale 1 and whose second fragment starts at 2^61 ticks,
+/// so the times imply a picture count of about 2^61 — four samples cannot owe that many.
+fn absurd_timescale_piece() -> Vec<u8> {
+    let mdhd = box_of(
+        *b"mdhd",
+        &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+    );
+    let fragment = |base: u64| {
+        let head = [0x01, 0, 0, 0];
+        let mut traf = box_of(*b"tfdt", &[&head[..], &base.to_be_bytes()[..]].concat());
+        // trun: per-sample-duration flag, then two samples of one tick each.
+        traf.extend_from_slice(&box_of(
+            *b"trun",
+            &[0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1],
+        ));
+        box_of(*b"moof", &box_of(*b"traf", &traf))
+    };
+    [
+        box_of(*b"ftyp", &[0, 0, 0, 0]),
+        box_of(*b"moov", &box_of(*b"trak", &box_of(*b"mdia", &mdhd))),
+        fragment(0),
+        box_of(*b"mdat", &[0]),
+        fragment(1 << 61),
+        box_of(*b"mdat", &[0]),
+    ]
+    .concat()
+}
+
+/// Millis for a piece-length slot after the clock base.
+fn slot_ms(slot: u64) -> i64 {
+    i64::try_from(slot).expect("a test slot fits i64")
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("corvette-scrub-{tag}-{}", std::process::id()))
+}
+
+struct Rig {
+    root: PathBuf,
+    settings: ScrubSettings,
+    ledger: ScrubLedger,
+    sender: Option<scrub_pictures::ScrubSender>,
+    receiver: Option<Receiver<ScrubJob>>,
+    log: PathBuf,
+    argv: PathBuf,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Rig {
+    fn new(test: &str) -> Self {
+        Self::built(test, &[("front", 5, Decode::Cpu)])
+    }
+
+    fn built(test: &str, cameras: &[(&str, u32, Decode)]) -> Self {
+        let root = temp_dir(test);
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("temp root created");
+        let map: std::collections::HashMap<String, CameraPictures> = cameras
+            .iter()
+            .map(|(name, rate, decode)| {
+                (
+                    (*name).to_owned(),
+                    CameraPictures {
+                        pictures_per_second: *rate,
+                        decode: *decode,
+                        render_node: "/dev/dri/renderD128".to_owned(),
+                    },
+                )
+            })
+            .collect();
+        let mut settings = ScrubSettings::new(root.clone(), map);
+        settings.nice_program = PathBuf::from("nice");
+        let (sender, receiver) = scrub_pictures::queue();
+        let ledger = sender.ledger().clone();
+        Self {
+            log: root.join("child.log"),
+            argv: root.join("child.argv"),
+            root,
+            settings,
+            ledger,
+            sender: Some(sender),
+            receiver: Some(receiver),
+        }
+    }
+
+    fn submit(&self, job: ScrubJob) -> bool {
+        self.sender.as_ref().expect("the queue is open").submit(job)
+    }
+
+    fn close_queue(&mut self) {
+        let _ = self.sender.take();
+    }
+
+    fn drain(&mut self) {
+        let receiver = self.receiver.take().expect("the receiver runs once");
+        scrub_pictures::run(&receiver, &self.settings, &self.ledger);
+    }
+
+    fn spawn_thread(&mut self) -> std::thread::JoinHandle<()> {
+        let receiver = self.receiver.take().expect("the receiver runs once");
+        let settings = self.settings.clone();
+        let ledger = self.ledger.clone();
+        std::thread::spawn(move || scrub_pictures::run(&receiver, &settings, &ledger))
+    }
+
+    /// Writes the stub under a scratch name and renames it into place: a file that was
+    /// just truncated can still answer `exec` with ETXTBSY.
+    fn stub(&self, name: &str, body: &str) -> PathBuf {
+        let path = self.root.join(name);
+        let staged = self.root.join(format!("{name}.staged"));
+        fs::write(&staged, format!("#!/bin/sh\n{body}\n")).expect("stub written");
+        fs::set_permissions(&staged, Permissions::from_mode(0o755)).expect("stub made executable");
+        fs::rename(&staged, &path).expect("stub put in place");
+        path
+    }
+
+    /// A stub answering the fixture's picture count, logging its argv and its start.
+    fn picture_stub(&self, name: &str) -> PathBuf {
+        self.stub(
+            name,
+            &format!(
+                "printf '%s\\n' \"$*\" >> {argv}\nprintf 'run\\n' >> {log}\n{print}",
+                argv = self.argv.display(),
+                log = self.log.display(),
+                print = PICTURE_PRINTER,
+            ),
+        )
+    }
+
+    /// A stub that fails for any input path holding `bad` and answers the fixture count otherwise.
+    fn conditional_stub(&self, name: &str, on_bad: &str) -> PathBuf {
+        self.stub(
+            name,
+            &format!(
+                "printf '%s\\n' \"$*\" >> {argv}\ncase \"$*\" in *bad*) {bad} ;; esac\n{print}",
+                argv = self.argv.display(),
+                bad = on_bad,
+                print = PICTURE_PRINTER,
+            ),
+        )
+    }
+
+    /// The `slot`-th piece-length slot after the clock base, as a job for `seq`.
+    fn slot_job(&self, camera: &str, seq: u64, slot: u64) -> ScrubJob {
+        let slot_ms = i64::try_from(slot).expect("a test slot fits i64");
+        self.job_at(camera, seq, CLOCK_BASE + slot_ms * 2_000)
+    }
+
+    fn block_path(&self, camera: &str, start_ms: i64, end_ms: i64) -> PathBuf {
+        let parts = utc_parts(start_ms);
+        self.root
+            .join("recordings")
+            .join(camera)
+            .join(format!(
+                "{:04}-{:02}-{:02}",
+                parts.year, parts.month, parts.day
+            ))
+            .join(format!("{:02}", parts.hour))
+            .join(format!("{start_ms}-{end_ms}.mp4"))
+    }
+
+    fn final_path(&self, camera: &str, start_ms: i64, end_ms: i64) -> PathBuf {
+        let parts = utc_parts(start_ms);
+        self.root
+            .join("scrub")
+            .join(camera)
+            .join(format!(
+                "{:04}-{:02}-{:02}",
+                parts.year, parts.month, parts.day
+            ))
+            .join(format!("{:02}", parts.hour))
+            .join(format!("{start_ms}-{end_ms}.scrub"))
+    }
+
+    /// A job on the fixture piece at `start_ms`, written where the block copy belongs.
+    fn job_at(&self, camera: &str, seq: u64, start_ms: i64) -> ScrubJob {
+        self.job_with(camera, seq, start_ms, &fixture_piece())
+    }
+
+    fn job_with(&self, camera: &str, seq: u64, start_ms: i64, piece: &[u8]) -> ScrubJob {
+        let end_ms = start_ms + 2_000;
+        let block = self.block_path(camera, start_ms, end_ms);
+        fs::create_dir_all(block.parent().expect("a piece path names a directory"))
+            .expect("the hour dir was created");
+        fs::write(&block, piece).expect("the piece was written");
+        ScrubJob {
+            camera: camera.to_owned(),
+            seq,
+            start_ms,
+            end_ms,
+            staged: None,
+            block,
+        }
+    }
+
+    /// A job whose block copy sits under a path holding `bad`, for a stub that only fails there.
+    fn bad_job(&self, camera: &str, seq: u64, start_ms: i64) -> ScrubJob {
+        let end_ms = start_ms + 2_000;
+        let block = self.root.join("bad").join(format!("{seq}.mp4"));
+        fs::create_dir_all(block.parent().expect("a bad path names a directory"))
+            .expect("the bad dir was created");
+        fs::write(&block, fixture_piece()).expect("the piece was written");
+        ScrubJob {
+            camera: camera.to_owned(),
+            seq,
+            start_ms,
+            end_ms,
+            staged: None,
+            block,
+        }
+    }
+
+    fn log_lines(&self) -> Vec<String> {
+        read_lines(&self.log)
+    }
+
+    fn argv_lines(&self) -> Vec<String> {
+        read_lines(&self.argv)
+    }
+}
+
+fn read_lines(path: &Path) -> Vec<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => text.lines().map(str::to_owned).collect(),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(source) => panic!("{} is unreadable: {source}", path.display()),
+    }
+}
+
+fn wait_until(label: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {label}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn parsed_count(path: &Path) -> usize {
+    let body = fs::read(path).expect("the picture file is readable");
+    scrub::parse(&body)
+        .expect("the picture file parses")
+        .pictures()
+        .len()
+}
+
+fn part_dir(root: &Path) -> PathBuf {
+    root.join("scrub").join(".part")
+}
+
+fn dir_is_empty(path: &Path) -> bool {
+    match fs::read_dir(path) {
+        Ok(entries) => entries.count() == 0,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => true,
+        Err(source) => panic!("{} is unreadable: {source}", path.display()),
+    }
+}
+
+fn ffmpeg_present() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
+#[test]
+fn the_shipped_settings_name_the_default_programs_and_child_bound() {
+    let settings = ScrubSettings::new(
+        PathBuf::from("/srv/blocks"),
+        std::collections::HashMap::new(),
+    );
+    assert_eq!(settings.ffmpeg_program, PathBuf::from("ffmpeg"));
+    assert_eq!(settings.nice_program, PathBuf::from("/usr/bin/nice"));
+    assert_eq!(settings.child_timeout, Duration::from_secs(20));
+    assert_eq!(QUEUE_CAPACITY, 256);
+}
+
+#[test]
+fn one_picture_child_runs_at_a_time_across_a_burst() {
+    let mut rig = Rig::new("one-child");
+    rig.settings.ffmpeg_program = rig.stub(
+        "overlap-stub",
+        &format!(
+            "printf 'start\\n' >> {log}\nsleep 0.01\nprintf 'end\\n' >> {log}\n",
+            log = rig.log.display()
+        ),
+    );
+    for seq in 1..=50 {
+        assert!(rig.submit(rig.slot_job("front", seq, seq)));
+    }
+    let thread = rig.spawn_thread();
+    wait_until("every queued run finished", || rig.ledger.is_empty());
+    rig.close_queue();
+    thread.join().expect("the picture thread ended cleanly");
+    let mut live = 0i32;
+    let mut starts = 0i32;
+    for line in rig.log_lines() {
+        match line.as_str() {
+            "start" => {
+                live += 1;
+                starts += 1;
+                assert!(live <= 1, "two picture children ran at once");
+            }
+            "end" => live -= 1,
+            other => panic!("unexpected child log line {other}"),
+        }
+    }
+    assert_eq!(starts, 50, "every queued piece ran exactly once");
+    assert_eq!(live, 0, "every child logged its own end");
+}
+
+#[test]
+fn the_queue_runs_the_oldest_job_first() {
+    let mut rig = Rig::new("oldest-first");
+    rig.settings.ffmpeg_program = rig.picture_stub("order-stub");
+    let jobs: Vec<ScrubJob> = (1..=3).map(|seq| rig.slot_job("front", seq, seq)).collect();
+    let wanted: Vec<String> = jobs
+        .iter()
+        .map(|job| job.block.display().to_string())
+        .collect();
+    for job in jobs {
+        assert!(rig.submit(job));
+    }
+    rig.close_queue();
+    rig.drain();
+    let seen: Vec<String> = rig
+        .argv_lines()
+        .iter()
+        .map(|line| {
+            line.split_whitespace()
+                .skip_while(|word| *word != "-i")
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        seen, wanted,
+        "the pieces ran in the order they were offered"
+    );
+}
+
+#[test]
+fn a_queue_at_its_bound_refuses_the_newest_offer() {
+    let mut rig = Rig::new("queue-bound");
+    rig.settings.ffmpeg_program = rig.stub(
+        "count-stub",
+        &format!("printf 'run\\n' >> {log}\n", log = rig.log.display()),
+    );
+    let shared = rig.block_path("front", CLOCK_BASE, CLOCK_BASE + 2_000);
+    fs::create_dir_all(shared.parent().expect("a piece path names a directory")).expect("hour dir");
+    fs::write(&shared, fixture_piece()).expect("the piece was written");
+    let mut accepted = 0usize;
+    for seq in 1..=u64::try_from(QUEUE_CAPACITY).expect("capacity fits u64") + 1 {
+        let job = ScrubJob {
+            camera: "front".to_owned(),
+            seq,
+            start_ms: CLOCK_BASE,
+            end_ms: CLOCK_BASE + 2_000,
+            staged: None,
+            block: shared.clone(),
+        };
+        if rig.submit(job) {
+            accepted += 1;
+        }
+    }
+    assert_eq!(
+        accepted, QUEUE_CAPACITY,
+        "one offer past the bound was refused"
+    );
+    assert_eq!(
+        rig.ledger.len(),
+        QUEUE_CAPACITY,
+        "only kept offers are pending"
+    );
+    rig.close_queue();
+    rig.drain();
+    assert_eq!(rig.log_lines().len(), QUEUE_CAPACITY, "every kept job ran");
+    assert!(
+        rig.ledger.is_empty(),
+        "the ledger emptied as the runs ended"
+    );
+}
+
+#[test]
+fn a_failure_streak_logs_once_and_a_new_streak_logs_again() {
+    if std::env::var(CHILD_ENV).unwrap_or_default() == STREAK_TOKEN {
+        let mut rig = Rig::new("streak-child");
+        rig.settings.ffmpeg_program =
+            rig.conditional_stub("streak-stub", "printf 'broken\\n' >&2; exit 3");
+        for seq in 1..=3 {
+            assert!(rig.submit(rig.bad_job("front", seq, CLOCK_BASE + slot_ms(seq) * 4_000)));
+        }
+        let good = rig.job_at("front", 4, CLOCK_BASE + 16_000);
+        let good_path = rig.final_path("front", good.start_ms, good.end_ms);
+        assert!(rig.submit(good));
+        for seq in 5..=6 {
+            assert!(rig.submit(rig.bad_job("front", seq, CLOCK_BASE + slot_ms(seq) * 4_000)));
+        }
+        rig.close_queue();
+        rig.drain();
+        assert!(
+            good_path.exists(),
+            "the run between the streaks published its file"
+        );
+        assert!(rig.ledger.is_empty(), "every run left the ledger");
+        return;
+    }
+    let output = Command::new(std::env::current_exe().expect("the test binary path"))
+        .arg("--exact")
+        .arg(STREAK_TEST)
+        .arg("--nocapture")
+        .env_remove(CHILD_ENV)
+        .env(CHILD_ENV, STREAK_TOKEN)
+        .output()
+        .expect("the child test runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the child run failed:\n{stderr}");
+    assert_eq!(
+        stderr.matches("event=scrub-failed").count(),
+        2,
+        "one line per failure streak, not per failure\n{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("unit=\"front\" event=scrub-failed").count(),
+        2,
+        "both lines name the camera"
+    );
+}
+
+#[test]
+fn the_ledger_holds_a_pending_entry_until_the_run_ends() {
+    let mut rig = Rig::new("ledger-lifecycle");
+    let gate = rig.root.join("release");
+    let started = rig.root.join("started");
+    rig.settings.ffmpeg_program = rig.stub(
+        "blocking-stub",
+        &format!(
+            "printf x > {started}\nwhile [ ! -f {gate} ]; do sleep 0.05; done\n",
+            started = started.display(),
+            gate = gate.display()
+        ),
+    );
+    let job = rig.job_at("front", 1, CLOCK_BASE);
+    let final_path = rig.final_path("front", job.start_ms, job.end_ms);
+    assert!(rig.submit(job));
+    assert_eq!(
+        rig.ledger.state("front", 1),
+        Some(RunState::Pending),
+        "the offer entered the ledger as pending"
+    );
+    let thread = rig.spawn_thread();
+    wait_until("the child started", || started.exists());
+    assert_eq!(
+        rig.ledger.state("front", 1),
+        Some(RunState::Pending),
+        "the entry stays pending while the child runs"
+    );
+    fs::write(&gate, "").expect("the release was written");
+    wait_until("the run ended", || rig.ledger.is_empty());
+    assert_eq!(
+        rig.ledger.state("front", 1),
+        None,
+        "the run removed its own entry"
+    );
+    assert!(
+        !final_path.exists(),
+        "a child with no pictures made no file"
+    );
+    rig.close_queue();
+    thread.join().expect("the picture thread ended cleanly");
+}
+
+#[test]
+fn a_marked_failed_job_is_skipped_and_its_entry_removed() {
+    let mut rig = Rig::new("marked-failed");
+    rig.settings.ffmpeg_program = rig.picture_stub("skip-stub");
+    let first = rig.job_at("front", 1, CLOCK_BASE);
+    let second = rig.job_at("front", 2, CLOCK_BASE + 2_000);
+    let second_path = rig.final_path("front", second.start_ms, second.end_ms);
+    assert!(rig.submit(first));
+    assert!(rig.submit(second));
+    assert!(
+        rig.ledger.mark_failed("front", 2),
+        "a pending run can be marked failed"
+    );
+    assert!(
+        !rig.ledger.mark_failed("front", 2),
+        "a marked run is marked once"
+    );
+    rig.close_queue();
+    rig.drain();
+    assert_eq!(rig.log_lines().len(), 1, "only the unmarked job ran");
+    assert!(!second_path.exists(), "the marked job made no picture file");
+    assert!(
+        rig.ledger.is_empty(),
+        "the skipped job's entry was removed too"
+    );
+}
+
+#[test]
+fn the_staged_copy_is_read_when_it_opens() {
+    let mut rig = Rig::new("staged-wins");
+    rig.settings.ffmpeg_program = rig.picture_stub("input-stub");
+    let mut job = rig.job_at("front", 1, CLOCK_BASE);
+    let staged = rig.root.join("staged-front.mp4");
+    fs::write(&staged, fixture_piece()).expect("the staged piece was written");
+    job.staged = Some(staged.clone());
+    assert!(rig.submit(job));
+    rig.close_queue();
+    rig.drain();
+    let argv = rig.argv_lines().join(" ");
+    assert!(
+        argv.contains(&staged.display().to_string()),
+        "the staged copy was the one opened: {argv}"
+    );
+    assert_eq!(
+        parsed_count(&rig.final_path("front", CLOCK_BASE, CLOCK_BASE + 2_000)),
+        EXPECTED_PICTURES
+    );
+}
+
+#[test]
+fn the_block_copy_is_read_when_the_staged_copy_is_gone() {
+    let mut rig = Rig::new("block-fallback");
+    rig.settings.ffmpeg_program = rig.picture_stub("input-stub");
+    let mut job = rig.job_at("front", 1, CLOCK_BASE);
+    let block = job.block.display().to_string();
+    job.staged = Some(rig.root.join("never-written.mp4"));
+    assert!(rig.submit(job));
+    rig.close_queue();
+    rig.drain();
+    assert!(
+        rig.argv_lines().join(" ").contains(&block),
+        "the block copy was the one opened"
+    );
+}
+
+#[test]
+fn a_piece_that_cannot_be_read_fails_the_run_without_a_panic() {
+    let mut rig = Rig::new("both-gone");
+    rig.settings.ffmpeg_program = rig.picture_stub("unused-stub");
+    let mut job = rig.job_at("front", 1, CLOCK_BASE);
+    fs::remove_file(&job.block).expect("the block copy was removed");
+    job.staged = Some(rig.root.join("never-written.mp4"));
+    assert!(rig.submit(job));
+    rig.close_queue();
+    rig.drain();
+    assert!(
+        rig.argv_lines().is_empty(),
+        "no child ran for an unreadable piece"
+    );
+    assert!(rig.ledger.is_empty(), "the failed run left the ledger");
+}
+
+#[test]
+fn the_command_carries_the_cameras_own_vaapi_arm() {
+    let mut rig = Rig::built("vaapi-arm", &[("front", 5, Decode::Vaapi)]);
+    rig.settings.ffmpeg_program = rig.picture_stub("vaapi-stub");
+    assert!(rig.submit(rig.job_at("front", 1, CLOCK_BASE)));
+    rig.close_queue();
+    rig.drain();
+    let argv = rig.argv_lines().join(" ");
+    assert!(
+        argv.contains(
+            "-hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -hwaccel_output_format vaapi -hwaccel_flags allow_profile_mismatch -i"
+        ),
+        "the vaapi arm named this camera's own render node: {argv}"
+    );
+    assert!(
+        argv.contains("fps=5,scale_vaapi=320:-2,hwdownload,format=nv12"),
+        "the gpu arm scaled on the gpu: {argv}"
+    );
+    assert!(
+        argv.contains("-nostdin -loglevel error"),
+        "the child ran non-interactively and quietly: {argv}"
+    );
+    assert!(
+        argv.contains("-f image2pipe -c:v mjpeg -q:v 10 pipe:1"),
+        "the jpeg arm encoded on the cpu: {argv}"
+    );
+}
+
+#[test]
+fn the_command_names_the_render_node_of_the_camera_that_declares_one() {
+    let mut rig = Rig::built("own-node", &[("front", 5, Decode::Vaapi)]);
+    rig.settings
+        .cameras
+        .get_mut("front")
+        .expect("the camera is configured")
+        .render_node = "/dev/dri/renderD143".to_owned();
+    rig.settings.ffmpeg_program = rig.picture_stub("node-stub");
+    assert!(rig.submit(rig.job_at("front", 1, CLOCK_BASE)));
+    rig.close_queue();
+    rig.drain();
+    let argv = rig.argv_lines().join(" ");
+    assert!(
+        argv.contains("-hwaccel_device /dev/dri/renderD143"),
+        "the camera's own node reached the child: {argv}"
+    );
+    assert!(
+        !argv.contains("renderD128"),
+        "no other node was named: {argv}"
+    );
+}
+
+#[test]
+fn the_command_carries_the_plain_arm_when_the_decode_key_is_absent() {
+    let mut rig = Rig::new("plain-arm");
+    rig.settings.ffmpeg_program = rig.picture_stub("plain-stub");
+    assert!(rig.submit(rig.job_at("front", 1, CLOCK_BASE)));
+    rig.close_queue();
+    rig.drain();
+    let argv = rig.argv_lines().join(" ");
+    assert!(
+        !argv.contains("-hwaccel"),
+        "the plain arm named no hardware accelerator: {argv}"
+    );
+    assert!(
+        !argv.contains("renderD"),
+        "the plain arm named no render node: {argv}"
+    );
+    assert!(
+        argv.contains("fps=5,scale=320:-2"),
+        "the cpu arm scaled on the cpu: {argv}"
+    );
+    assert!(
+        argv.starts_with("-nostdin -loglevel error -i"),
+        "the argv head is the shipped command shape: {argv}"
+    );
+}
+
+#[test]
+fn a_camera_pictures_at_its_own_rate() {
+    let mut rig = Rig::built("own-rate", &[("front", 2, Decode::Cpu)]);
+    rig.settings.ffmpeg_program = rig.stub(
+        "rate-stub",
+        &format!(
+            "printf '%s\\n' \"$*\" >> {argv}\n{print}",
+            argv = rig.argv.display(),
+            print = PICTURE_PRINTER
+        ),
+    );
+    assert!(rig.submit(rig.job_at("front", 1, CLOCK_BASE)));
+    rig.close_queue();
+    rig.drain();
+    let argv = rig.argv_lines().join(" ");
+    assert!(
+        argv.contains("fps=2,scale=320:-2"),
+        "the rate key set the filter rate: {argv}"
+    );
+}
+
+#[test]
+fn the_picture_module_carries_no_decode_choice_and_syncs_before_it_is_renamed() {
+    let source = include_str!("../src/scrub_pictures.rs");
+    assert!(
+        !source.contains("/dev/dri"),
+        "no render node is written into the module"
+    );
+    assert!(
+        !source.contains("scrub.decode"),
+        "no scrub-specific decode key"
+    );
+    assert!(!source.contains("skip_frame"), "no keyframe-only shortcut");
+    let sync_at = source.find("sync_all").expect("the sync step is there");
+    let rename_at = source.find("fs::rename").expect("the rename step is there");
+    assert!(
+        sync_at < rename_at,
+        "the file is synced before it is renamed"
+    );
+}
+
+#[test]
+fn a_picture_count_that_does_not_match_the_piece_times_fails_the_run() {
+    let mut rig = Rig::new("count-mismatch");
+    rig.settings.ffmpeg_program = rig.stub(
+        "short-stub",
+        "printf '\\377\\330\\377\\331\\377\\330\\377\\331'",
+    );
+    let job = rig.job_at("front", 1, CLOCK_BASE);
+    let final_path = rig.final_path("front", job.start_ms, job.end_ms);
+    assert!(rig.submit(job));
+    rig.close_queue();
+    rig.drain();
+    assert!(
+        !final_path.exists(),
+        "a short picture stream published no file"
+    );
+    assert!(
+        dir_is_empty(&part_dir(&rig.root)),
+        "no temp name was left behind"
+    );
+    assert_eq!(
+        rig.ledger.state("front", 1),
+        None,
+        "the failed run left the ledger"
+    );
+}
+
+#[test]
+fn a_piece_whose_times_imply_an_absurd_picture_count_fails_the_run_without_a_panic() {
+    let mut rig = Rig::new("absurd-count");
+    rig.settings.ffmpeg_program = rig.picture_stub("absurd-stub");
+    let piece = absurd_timescale_piece();
+    let job = rig.job_with("front", 1, CLOCK_BASE, &piece);
+    let final_path = rig.final_path("front", job.start_ms, job.end_ms);
+    assert!(rig.submit(job));
+    rig.close_queue();
+    rig.drain();
+    assert!(!final_path.exists(), "an absurd count published no file");
+    assert!(rig.argv_lines().is_empty(), "no child ran for it either");
+    assert!(rig.ledger.is_empty(), "the run left the ledger");
+}
+
+#[test]
+fn a_finished_run_lands_at_its_hour_path_with_no_temp_name_left() {
+    let mut rig = Rig::new("published");
+    rig.settings.ffmpeg_program = rig.picture_stub("publish-stub");
+    let job = rig.job_at("front", 7, CLOCK_BASE);
+    let (start_ms, end_ms) = (job.start_ms, job.end_ms);
+    let final_path = rig.final_path("front", start_ms, end_ms);
+    assert!(rig.submit(job));
+    rig.close_queue();
+    rig.drain();
+    assert_eq!(parsed_count(&final_path), EXPECTED_PICTURES);
+    assert!(
+        dir_is_empty(&part_dir(&rig.root)),
+        "the temp name was renamed away"
+    );
+    let body = fs::read(&final_path).expect("the file reads back");
+    let file = scrub::parse(&body).expect("the file parses");
+    let offsets: Vec<u64> = file
+        .pictures()
+        .iter()
+        .map(|picture| picture.offset_ms)
+        .collect();
+    assert_eq!(offsets.len(), EXPECTED_PICTURES);
+    assert_eq!(
+        offsets.first(),
+        Some(&0),
+        "the first picture sits at the piece start"
+    );
+    for pair in offsets.windows(2) {
+        assert!(pair[1] > pair[0], "picture times rise: {offsets:?}");
+    }
+    assert_eq!(
+        offsets.last().copied().unwrap_or_default(),
+        1_800,
+        "the last picture sits one period before the piece end"
+    );
+}
+
+#[test]
+fn a_hung_child_is_killed_at_its_bound_and_the_thread_goes_on() {
+    let mut rig = Rig::new("hung-child");
+    rig.settings.child_timeout = Duration::from_millis(200);
+    rig.settings.ffmpeg_program = rig.conditional_stub("hung-stub", "exec sleep 10");
+    let hung = rig.bad_job("front", 1, CLOCK_BASE);
+    let good = rig.job_at("front", 2, CLOCK_BASE + 2_000);
+    let good_path = rig.final_path("front", good.start_ms, good.end_ms);
+    assert!(rig.submit(hung));
+    assert!(rig.submit(good));
+    rig.close_queue();
+    let began = Instant::now();
+    rig.drain();
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "the hung child was killed at its bound, not waited out",
+    );
+    assert!(
+        good_path.exists(),
+        "the run after a killed child still published its file"
+    );
+    assert!(rig.ledger.is_empty(), "both runs left the ledger");
+    let running = Command::new("ps")
+        .args(["-eo", "args"])
+        .output()
+        .expect("ps runs");
+    let text = String::from_utf8_lossy(&running.stdout);
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.trim_end().ends_with("sleep 10")),
+        "the killed child left nothing running"
+    );
+}
+
+#[test]
+fn a_missing_picture_program_never_stops_the_recorder() {
+    let root = temp_dir("recorder-carries-on");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("temp root created");
+    let cameras = [("front", 5u32), ("back", 5u32)]
+        .into_iter()
+        .map(|(name, rate)| {
+            (
+                name.to_owned(),
+                CameraPictures {
+                    pictures_per_second: rate,
+                    decode: Decode::Cpu,
+                    render_node: "/dev/dri/renderD128".to_owned(),
+                },
+            )
+        })
+        .collect();
+    let mut settings = ScrubSettings::new(root.clone(), cameras);
+    settings.ffmpeg_program = root.join("no-such-ffmpeg");
+    let (sender, receiver) = scrub_pictures::queue();
+    let ledger = sender.ledger().clone();
+    let watched = ledger.clone();
+    let thread = std::thread::spawn(move || scrub_pictures::run(&receiver, &settings, &ledger));
+    let index = Index::open(
+        &root.join("index.sqlite"),
+        &[("front".to_owned(), 4u32), ("back".to_owned(), 4u32)],
+    )
+    .expect("the index opens");
+    let seqs = index.allocator();
+    drop(index);
+    let (rows, inbox): (SyncSender<IndexWrite>, Receiver<IndexWrite>) = mpsc::sync_channel(64);
+    let mut recorder =
+        recorder_for("front", &root, CLOCK_BASE, &seqs, &rows).with_scrub(sender.clone());
+    let mut second = recorder_for("back", &root, CLOCK_BASE, &seqs, &rows);
+    feed(&mut recorder);
+    feed(&mut second);
+    recorder.finish();
+    second.finish();
+    drop(recorder);
+    drop(second);
+    drop(sender);
+    let rows = drain_rows(&inbox);
+    assert!(rows.len() >= 2, "both cameras still offered their rows");
+    for row in &rows {
+        let path = root.join(&row.path);
+        assert!(
+            path.exists(),
+            "the piece named by its row is on disk: {}",
+            row.path
+        );
+    }
+    wait_until("the picture thread finished every refused run", || {
+        watched.is_empty()
+    });
+    assert!(
+        !root.join("scrub").exists(),
+        "a missing program published no picture tree"
+    );
+    drop(inbox);
+    thread.join().expect("the picture thread ended cleanly");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A recorder whose clock steps five seconds per frame, so each piece closes quickly.
+fn recorder_for(
+    camera: &str,
+    root: &Path,
+    base: i64,
+    seqs: &corvette_media_bridge::index::SeqAllocator,
+    rows: &SyncSender<IndexWrite>,
+) -> PieceRecorder {
+    let clock = AtomicI64::new(base);
+    PieceRecorder::new(
+        RecorderSettings {
+            camera: camera.to_owned(),
+            root: root.to_path_buf(),
+            piece_seconds: 4,
+            staging: None,
+        },
+        seqs.clone(),
+        rows.clone(),
+        Box::new(move || clock.fetch_add(5_000, Ordering::SeqCst)),
+    )
+}
+
+fn feed(recorder: &mut PieceRecorder) {
+    recorder.push(&frame(SPS, 0));
+    recorder.push(&frame(PPS, 0));
+    for index in 0..60u32 {
+        let nal: &[u8] = if index % 5 == 0 { IDR } else { NON_IDR };
+        recorder.push(&frame(nal, index * SAMPLE_STEP));
+    }
+}
+
+fn drain_rows(rows: &Receiver<IndexWrite>) -> Vec<PieceRow> {
+    let mut seen = Vec::new();
+    while let Ok(write) = rows.try_recv() {
+        if let IndexWrite::Piece(row) = write {
+            seen.push(row);
+        }
+    }
+    seen
+}
+
+#[test]
+fn piece_bytes_and_rows_are_identical_with_pictures_on() {
+    let (plain_rows, plain_bytes) = record_pair(false);
+    let (scrub_rows, scrub_bytes) = record_pair(true);
+    let plain: Vec<String> = plain_rows.iter().map(|row| format!("{row:?}")).collect();
+    let scrubbed: Vec<String> = scrub_rows.iter().map(|row| format!("{row:?}")).collect();
+    assert_eq!(plain, scrubbed, "the same rows were offered either way");
+    assert_eq!(
+        plain_bytes, scrub_bytes,
+        "the same piece bytes were written either way"
+    );
+}
+
+/// Records the same frames twice into one root and hands back the rows and piece bytes.
+fn record_pair(with_pictures: bool) -> (Vec<PieceRow>, Vec<Vec<u8>>) {
+    let root = temp_dir(&format!(
+        "parity-{}",
+        if with_pictures { "on" } else { "off" }
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("temp root created");
+    let index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
+        .expect("index opens");
+    let seqs = index.allocator();
+    drop(index);
+    let (rows, received) = mpsc::sync_channel::<IndexWrite>(64);
+    let clock = AtomicI64::new(CLOCK_BASE);
+    let mut recorder = PieceRecorder::new(
+        RecorderSettings {
+            camera: "front".to_owned(),
+            root: root.clone(),
+            piece_seconds: 4,
+            staging: None,
+        },
+        seqs,
+        rows,
+        Box::new(move || clock.fetch_add(5_000, Ordering::SeqCst)),
+    );
+    let queue = with_pictures.then(scrub_pictures::queue);
+    if let Some((sender, _receiver)) = &queue {
+        recorder = recorder.with_scrub(sender.clone());
+    }
+    feed(&mut recorder);
+    recorder.finish();
+    drop(recorder);
+    let received_rows = drain_rows(&received);
+    let mut bytes = Vec::new();
+    for row in &received_rows {
+        bytes.push(fs::read(root.join(&row.path)).expect("the piece is readable"));
+    }
+    let _ = fs::remove_dir_all(&root);
+    (received_rows, bytes)
+}
+
+#[test]
+fn the_start_up_sweep_removes_only_temp_names() {
+    let rig = Rig::new("sweep");
+    let parts = part_dir(&rig.root);
+    fs::create_dir_all(&parts).expect("the part dir was created");
+    fs::write(parts.join("front-1.scrub.part"), b"leftover").expect("the first part was written");
+    fs::write(parts.join("front-2.scrub.part"), b"leftover").expect("the second part was written");
+    let kept = rig.final_path("front", CLOCK_BASE, CLOCK_BASE + 2_000);
+    fs::create_dir_all(kept.parent().expect("a picture path names a directory")).expect("hour dir");
+    fs::write(&kept, b"pictures").expect("the picture file was written");
+    assert_eq!(
+        scrub_pictures::sweep_parts(&rig.root),
+        2,
+        "both temp names went"
+    );
+    assert!(
+        dir_is_empty(&parts),
+        "nothing but the temp names was there to go"
+    );
+    assert!(kept.exists(), "a finished picture file stays");
+    assert_eq!(
+        scrub_pictures::sweep_parts(&rig.root),
+        0,
+        "an empty sweep finds nothing"
+    );
+}
+
+#[test]
+fn piece_recovery_leaves_the_picture_tree_alone() {
+    let rig = Rig::new("recovery");
+    let kept = rig.final_path("front", CLOCK_BASE, CLOCK_BASE + 2_000);
+    fs::create_dir_all(kept.parent().expect("a picture path names a directory")).expect("hour dir");
+    fs::write(&kept, b"pictures").expect("the picture file was written");
+    let mut index = Index::open(
+        &rig.root.join("index.sqlite"),
+        &[("front".to_owned(), 4u32)],
+    )
+    .expect("the index opens");
+    let report = recovery::scan(&rig.root, &mut index).expect("recovery ran");
+    assert_eq!(report.inserted, 0, "the picture tree offered no piece rows");
+    assert!(kept.exists(), "recovery removed no picture file");
+}
+
+#[test]
+fn a_piece_owing_no_picture_fails_the_run_without_a_child() {
+    let mut rig = Rig::new("tiny-piece");
+    rig.settings.ffmpeg_program = rig.picture_stub("tiny-stub");
+    let frames: Vec<(&[u8], u32)> = vec![(SPS, 0), (PPS, 0), (IDR, 0), (NON_IDR, 1_000)];
+    let piece = assemble(&frames);
+    let samples: PieceSamples =
+        piece_walk::sample_times(&piece).expect("the short piece lists its samples");
+    assert_eq!(
+        samples.times_ticks.len(),
+        2,
+        "the short piece holds two samples"
+    );
+    let job = rig.job_with("front", 1, CLOCK_BASE, &piece);
+    let final_path = rig.final_path("front", job.start_ms, job.end_ms);
+    assert!(rig.submit(job));
+    rig.close_queue();
+    rig.drain();
+    assert!(
+        !final_path.exists(),
+        "a piece owing no picture published no file"
+    );
+    assert!(rig.argv_lines().is_empty(), "no child ran for it either");
+    assert!(rig.ledger.is_empty(), "the run left the ledger");
+}
+
+#[test]
+fn a_real_ffmpeg_run_makes_one_picture_per_period_on_the_plain_arm() {
+    if !ffmpeg_present() {
+        eprintln!("skipping: ffmpeg is not on PATH");
+        return;
+    }
+    let piece = real_video_piece();
+    let samples = piece_walk::sample_times(&piece).expect("the real piece lists its samples");
+    assert_eq!(
+        samples.times_ticks.len(),
+        SAMPLE_COUNT,
+        "one sample per encoded slice"
+    );
+    assert_eq!(
+        samples.timescale, 90_000,
+        "the recorder writes a 90 kHz track"
+    );
+    let mut rig = Rig::new("real-ffmpeg");
+    let job = rig.job_with("front", 1, CLOCK_BASE, &piece);
+    let final_path = rig.final_path("front", job.start_ms, job.end_ms);
+    assert!(rig.submit(job));
+    rig.close_queue();
+    rig.drain();
+    assert_eq!(
+        parsed_count(&final_path),
+        EXPECTED_PICTURES,
+        "five pictures a second over two seconds"
+    );
+    let body = fs::read(&final_path).expect("the file reads back");
+    let file = scrub::parse(&body).expect("the file parses");
+    for picture in file.pictures() {
+        assert!(
+            picture.jpeg.starts_with(&[0xFF, 0xD8]),
+            "a picture starts with a JPEG head"
+        );
+        assert!(
+            picture.jpeg.ends_with(&[0xFF, 0xD9]),
+            "a picture ends with a JPEG tail"
+        );
+        assert!(picture.jpeg.len() > 1_000, "a real jpeg frame is in there");
+    }
+    assert!(
+        dir_is_empty(&part_dir(&rig.root)),
+        "the temp name was renamed away"
+    );
+}

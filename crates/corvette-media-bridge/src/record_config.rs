@@ -18,6 +18,7 @@ const DEFAULT_PRE_ROLL_SECONDS: u32 = 5;
 const MAX_PRE_ROLL_SECONDS: u32 = 60;
 const DEFAULT_SCRUB_PICTURES_PER_SECOND: u32 = 5;
 const MAX_SCRUB_PICTURES_PER_SECOND: u32 = 30;
+const DEFAULT_RENDER_NODE: &str = "/dev/dri/renderD128";
 const MIN_STAGING_MAX_MB: u32 = 16;
 const MAX_STAGING_MAX_MB: u32 = 65536;
 const DEFAULT_STAGING_MAX_MB: u32 = 640;
@@ -53,8 +54,18 @@ pub struct CameraRecord {
     pub event_retention_days: u32,
     pub gating: Gating,
     pub scrub: Scrub,
+    pub decode: Decode,
+    pub render_node: String,
     pub streams: Streams,
     pub review: Review,
+}
+
+/// Which decoder the camera's `decode` key names; detection and the picture pass both ride this one choice, so no feature carries a decode default of its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Decode {
+    #[default]
+    Cpu,
+    Vaapi,
 }
 
 /// What the gating decisions use: whether to gate at all, what a gate keeps, and for how long.
@@ -389,6 +400,7 @@ fn camera_from(
     };
     let gating = gating_at(table, &name)?;
     let scrub = scrub_at(table, &name, retention_days)?;
+    let (decode, render_node) = decode_at(table, &name)?;
     let alert_labels =
         string_array_at(table, "review.alert_labels", &name)?.unwrap_or_else(default_alert_labels);
     let detection_labels = string_array_at(table, "review.detection_labels", &name)?;
@@ -401,6 +413,8 @@ fn camera_from(
         event_retention_days,
         gating,
         scrub,
+        decode,
+        render_node,
         streams: Streams {
             main: has_stream(table, "main"),
             sub: has_stream(table, "sub"),
@@ -410,6 +424,23 @@ fn camera_from(
             detection_labels,
         },
     })
+}
+
+fn decode_at(table: &Table, name: &str) -> Result<(Decode, String), RecordConfigError> {
+    let decode = match choice_at(table, "decode", name, &["cpu", "vaapi"])? {
+        None => Decode::default(),
+        Some("vaapi") => Decode::Vaapi,
+        Some(_) => Decode::Cpu,
+    };
+    let render_node = match lookup(table, "render_node", name)? {
+        None => DEFAULT_RENDER_NODE.to_owned(),
+        Some(item) => item
+            .as_str()
+            .filter(|node| !node.is_empty())
+            .ok_or_else(|| field(name, "render_node", "expected a non-empty path"))?
+            .to_owned(),
+    };
+    Ok((decode, render_node))
 }
 
 /// Parses one camera's `record` gating keys; an absent key takes its default.

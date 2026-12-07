@@ -1,11 +1,18 @@
-//! Reads one stored piece's own box bytes to recover the facts a missing
-//! index row needs: the fragment-summed duration and the codec name.
+//! Reads one stored piece's own box bytes for the facts a missing index row needs: the fragment-summed duration, the codec name, and the sample times a picture run times its pictures by.
 
 /// What a piece's bytes declare about themselves.
 #[derive(Debug)]
 pub struct PieceFacts {
     pub duration_ms: i64,
     pub codec: &'static str,
+}
+
+/// Every sample's presentation time in media ticks, from the piece's own start.
+#[derive(Debug)]
+pub struct PieceSamples {
+    pub times_ticks: Vec<u64>,
+    pub timescale: u64,
+    pub span_ticks: u64,
 }
 
 /// Why a piece's bytes did not yield their facts.
@@ -21,6 +28,7 @@ pub enum WalkError {
     TimescaleZero,
     MissingTfdt,
     TrunMalformed,
+    MissingTrunDuration,
     MissingStsd,
     SpanInvalid,
 }
@@ -54,6 +62,10 @@ impl std::fmt::Display for WalkError {
                     "a 'trun' is malformed or its sample table runs past the box"
                 )
             }
+            Self::MissingTrunDuration => write!(
+                f,
+                "a 'trun' declares no per-sample durations, so sample times cannot be listed"
+            ),
             Self::MissingStsd => {
                 write!(
                     f,
@@ -218,7 +230,7 @@ fn sample_entry_codec(bytes: &[u8], moov: BoxRef) -> Result<&'static str, WalkEr
     Ok("unknown")
 }
 
-fn fragment_facts(bytes: &[u8], moof: BoxRef) -> Result<(u64, u64), WalkError> {
+fn fragment_base(bytes: &[u8], moof: BoxRef) -> Result<(BoxRef, u64), WalkError> {
     let traf = first_child(bytes, moof, *b"traf").ok_or(WalkError::MissingTfdt)?;
     let tfdt = first_child(bytes, traf, *b"tfdt").ok_or(WalkError::MissingTfdt)?;
     let body = bytes
@@ -230,6 +242,11 @@ fn fragment_facts(bytes: &[u8], moof: BoxRef) -> Result<(u64, u64), WalkError> {
         1 => read_u64(body, 12).ok_or(WalkError::MissingTfdt)?,
         _ => return Err(WalkError::MissingTfdt),
     };
+    Ok((traf, base))
+}
+
+fn fragment_facts(bytes: &[u8], moof: BoxRef) -> Result<(u64, u64), WalkError> {
+    let (traf, base) = fragment_base(bytes, moof)?;
     Ok((base, trun_duration_sum(bytes, traf)?))
 }
 
@@ -249,6 +266,13 @@ fn trun_duration_sum(bytes: &[u8], traf: BoxRef) -> Result<u64, WalkError> {
 }
 
 fn trun_durations(bytes: &[u8], trun: BoxRef) -> Result<u64, WalkError> {
+    trun_sample_durations(bytes, trun)?
+        .into_iter()
+        .try_fold(0_u64, u64::checked_add)
+        .ok_or(WalkError::SpanInvalid)
+}
+
+fn trun_sample_durations(bytes: &[u8], trun: BoxRef) -> Result<Vec<u64>, WalkError> {
     let body = trun
         .start
         .checked_add(BOX_HEADER_LEN)
@@ -263,7 +287,7 @@ fn trun_durations(bytes: &[u8], trun: BoxRef) -> Result<u64, WalkError> {
         table += 4;
     }
     if flags & TRUN_SAMPLE_DURATION == 0 {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let mut entry_len = 4;
     if flags & TRUN_SAMPLE_SIZE != 0 {
@@ -285,25 +309,21 @@ fn trun_durations(bytes: &[u8], trun: BoxRef) -> Result<u64, WalkError> {
     let samples = bytes
         .get(table..table_end)
         .ok_or(WalkError::TrunMalformed)?;
-    let mut total = 0u64;
-    for entry in samples.chunks_exact(entry_len) {
-        let duration: [u8; 4] = entry
-            .get(..4)
-            .and_then(|window| <[u8; 4]>::try_from(window).ok())
-            .ok_or(WalkError::TrunMalformed)?;
-        total = total
-            .checked_add(u64::from(u32::from_be_bytes(duration)))
-            .ok_or(WalkError::SpanInvalid)?;
-    }
-    Ok(total)
+    samples
+        .chunks_exact(entry_len)
+        .map(|entry| {
+            let duration: [u8; 4] = entry
+                .get(..4)
+                .and_then(|window| <[u8; 4]>::try_from(window).ok())
+                .ok_or(WalkError::TrunMalformed)?;
+            Ok(u64::from(u32::from_be_bytes(duration)))
+        })
+        .collect()
 }
 
 /// Reads a stored piece's own boxes and returns its duration and codec.
-///
 /// # Errors
-/// Returns a [`WalkError`] when the bytes are not a complete tile of `ftyp`,
-/// `moov`, and at least one `moof` `mdat` pair, or the fragments do not state
-/// a positive duration.
+/// Returns a [`WalkError`] when the bytes are not a complete tile of `ftyp`, `moov`, and at least one `moof` `mdat` pair, or the fragments state no positive duration.
 pub fn walk(bytes: &[u8]) -> Result<PieceFacts, WalkError> {
     let layout = piece_layout(bytes)?;
     let timescale = media_timescale(bytes, layout.moov)?;
@@ -325,4 +345,46 @@ pub fn walk(bytes: &[u8]) -> Result<PieceFacts, WalkError> {
         .ok_or(WalkError::SpanInvalid)?;
     let duration_ms = i64::try_from(millis).map_err(|_| WalkError::SpanInvalid)?;
     Ok(PieceFacts { duration_ms, codec })
+}
+
+/// Reads a stored piece's sample table and returns every sample's presentation time in ticks from the piece's first fragment, in strict order.
+/// # Errors
+/// Returns a [`WalkError`] for the same malformed pieces as [`walk`], plus [`WalkError::MissingTrunDuration`] when a fragment keeps its durations outside its own `trun`.
+pub fn sample_times(bytes: &[u8]) -> Result<PieceSamples, WalkError> {
+    let layout = piece_layout(bytes)?;
+    let timescale = media_timescale(bytes, layout.moov)?;
+    let first = *layout.moofs.first().ok_or(WalkError::NoFragments)?;
+    let (_, first_base) = fragment_base(bytes, first)?;
+    let mut times_ticks = Vec::new();
+    let mut end = first_base;
+    for moof in layout.moofs {
+        let (traf, base) = fragment_base(bytes, moof)?;
+        let mut at = base;
+        let mut start = traf.start + BOX_HEADER_LEN;
+        while start < traf.end {
+            let child = read_box(bytes, start, traf.end).map_err(|_| WalkError::TrunMalformed)?;
+            if child.kind == *b"trun" {
+                let durations = trun_sample_durations(bytes, child)?;
+                if durations.is_empty() {
+                    return Err(WalkError::MissingTrunDuration);
+                }
+                for duration in durations {
+                    let tick = at.checked_sub(first_base).ok_or(WalkError::SpanInvalid)?;
+                    if times_ticks.last().is_some_and(|last| *last >= tick) {
+                        return Err(WalkError::SpanInvalid);
+                    }
+                    times_ticks.push(tick);
+                    at = at.checked_add(duration).ok_or(WalkError::SpanInvalid)?;
+                }
+            }
+            start = child.end;
+        }
+        end = at;
+    }
+    let span_ticks = end.checked_sub(first_base).ok_or(WalkError::SpanInvalid)?;
+    Ok(PieceSamples {
+        times_ticks,
+        timescale,
+        span_ticks,
+    })
 }
