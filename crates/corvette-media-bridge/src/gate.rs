@@ -46,6 +46,12 @@ impl StagedPiece {
             .saturating_add(lead_in_ms(gating))
             .saturating_add(SETTLE_EXTRA_MS)
     }
+
+    /// The last moment anything can hold the piece in staging: the settle deadline plus [`GRACE_MS`], the one deadline both the drop proof and the picture run wait on.
+    #[must_use]
+    pub fn grace_deadline(&self, gating: &Gating) -> i64 {
+        self.settled_at(gating).saturating_add(GRACE_MS)
+    }
 }
 
 /// What one decision pass observed for a piece: `now_ms` from the caller's clock, `processed_ms` how far detection proved it processed, `covered` over the piece's proof span, and the review and motion overlap answers (motion only consulted while `keep_motion`).
@@ -91,7 +97,7 @@ pub fn decide(piece: &StagedPiece, inputs: &GateInputs, gating: &Gating) -> Deci
     if drop_ready {
         return enforce(gating);
     }
-    if inputs.now_ms < settled_at.saturating_add(GRACE_MS) {
+    if inputs.now_ms < piece.grace_deadline(gating) {
         return Decision::Wait;
     }
     if gating.when_detection_down == WhenDetectionDown::Drop {

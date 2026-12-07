@@ -316,6 +316,7 @@ pub fn run(queue: &Receiver<ScrubJob>, settings: &ScrubSettings, ledger: &ScrubL
         .store
         .replace(tally_picture_bytes(&settings.root, &settings.cameras));
     let mut streaks: HashSet<String> = HashSet::new();
+    let mut tree_shapes: HashSet<String> = HashSet::new();
     let mut backfill = Backfill::default();
     let mut next_expiry = Instant::now();
     loop {
@@ -332,6 +333,7 @@ pub fn run(queue: &Receiver<ScrubJob>, settings: &ScrubSettings, ledger: &ScrubL
                         &settings.store,
                         settings.enforce,
                         now_ms,
+                        &mut tree_shapes,
                     );
                 }
                 match backfill.next_job(queue, settings, now_ms) {
@@ -373,6 +375,7 @@ pub fn run_expiry_pass<S: BuildHasher>(
     store: &ScrubStore,
     enforce: bool,
     now_ms: i64,
+    tree_shapes: &mut HashSet<String, S>,
 ) -> ExpiryReport {
     let mut report = ExpiryReport::default();
     if !enforce {
@@ -391,16 +394,27 @@ pub fn run_expiry_pass<S: BuildHasher>(
             return report;
         }
     };
-    let mut names: Vec<String> = camera_dirs
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            entry
-                .file_type()
-                .ok()?
-                .is_dir()
-                .then(|| entry.file_name().to_string_lossy().into_owned())
-        })
-        .collect();
+    let mut names: Vec<String> = Vec::new();
+    for entry in camera_dirs {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(source) => {
+                let detail = format!("entry {}: {source}", tree.display());
+                log_event("scrub", "scrub-expiry-failed", detail);
+                continue;
+            }
+        };
+        match entry.file_type() {
+            Ok(file_type) if file_type.is_dir() => {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+            Ok(_) => {}
+            Err(source) => {
+                let detail = format!("{}: {source}", entry.path().display());
+                log_event("scrub", "scrub-expiry-failed", detail);
+            }
+        }
+    }
     names.sort();
     for camera in names {
         let Some(camera_settings) = cameras.get(&camera) else {
@@ -409,7 +423,7 @@ pub fn run_expiry_pass<S: BuildHasher>(
         let Some(cutoff) = cutoff_ms(now_ms, Some(camera_settings.retention_days)) else {
             continue;
         };
-        let hours = picture_hours(&tree.join(&camera), &camera);
+        let hours = picture_hours(&tree.join(&camera), &camera, tree_shapes);
         let total = hours.len();
         let expired: Vec<(&PathBuf, i64)> = hours
             .iter()
@@ -822,6 +836,7 @@ struct Backfill {
     index: Option<Index>,
     jobs: VecDeque<ScrubJob>,
     last_build: Option<Instant>,
+    missing_logged: HashSet<(String, i64)>,
 }
 
 impl Backfill {
@@ -852,7 +867,7 @@ impl Backfill {
                 .ok();
         }
         if let Some(index) = &self.index {
-            self.jobs = backfill_candidates(index, settings, now_ms);
+            self.jobs = backfill_candidates(index, settings, now_ms, &mut self.missing_logged);
         }
     }
 }
@@ -867,7 +882,12 @@ fn take_backfill(jobs: &mut VecDeque<ScrubJob>, queue: &Receiver<ScrubJob>) -> O
 }
 
 /// Pieces with a row, a camera that has picture settings, a start inside that camera's retention window and no picture file of the same start, newest first; a gate-dropped piece has no row.
-fn backfill_candidates(index: &Index, settings: &ScrubSettings, now_ms: i64) -> VecDeque<ScrubJob> {
+fn backfill_candidates(
+    index: &Index,
+    settings: &ScrubSettings,
+    now_ms: i64,
+    missing_logged: &mut HashSet<(String, i64)>,
+) -> VecDeque<ScrubJob> {
     let Ok(rows) = index.all_pieces() else {
         log_event(
             "scrub",
@@ -888,6 +908,10 @@ fn backfill_candidates(index: &Index, settings: &ScrubSettings, now_ms: i64) -> 
             continue;
         }
         let Some(block) = visible_piece_path(&settings.root, &row.path) else {
+            if missing_logged.insert((row.camera.clone(), row.start_ms)) {
+                let detail = format!("start={}", row.start_ms);
+                log_event(&row.camera, "scrub-backfill-skip", detail);
+            }
             continue;
         };
         let hour_dir = hour_picture_dir(&settings.root, &row.camera, row.start_ms);
@@ -926,7 +950,11 @@ fn listed_starts(hour_dir: &Path) -> HashSet<i64> {
 }
 
 /// The hour directories of one camera as `(path, hour end)`; names that do not parse as the layout never expire.
-fn picture_hours(camera_dir: &Path, camera: &str) -> Vec<(PathBuf, i64)> {
+fn picture_hours<S: BuildHasher>(
+    camera_dir: &Path,
+    camera: &str,
+    tree_shapes: &mut HashSet<String, S>,
+) -> Vec<(PathBuf, i64)> {
     let Ok(dates) = fs::read_dir(camera_dir) else {
         return Vec::new();
     };
@@ -935,10 +963,12 @@ fn picture_hours(camera_dir: &Path, camera: &str) -> Vec<(PathBuf, i64)> {
         let Ok(date_type) = date.file_type() else {
             continue;
         };
+        let date_path = date.path();
         if !date_type.is_dir() {
+            note_tree_shape(camera, &date_path, date_type, tree_shapes);
             continue;
         }
-        let date_path = date.path();
+        tree_shapes.remove(&date_path.display().to_string());
         let Some(date_name) = date.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -960,10 +990,12 @@ fn picture_hours(camera_dir: &Path, camera: &str) -> Vec<(PathBuf, i64)> {
             let Ok(hour_type) = hour.file_type() else {
                 continue;
             };
+            let hour_path = hour.path();
             if !hour_type.is_dir() {
+                note_tree_shape(camera, &hour_path, hour_type, tree_shapes);
                 continue;
             }
-            let hour_path = hour.path();
+            tree_shapes.remove(&hour_path.display().to_string());
             let Some(hour_name) = hour.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
@@ -980,6 +1012,25 @@ fn picture_hours(camera_dir: &Path, camera: &str) -> Vec<(PathBuf, i64)> {
     hours
 }
 
+/// One line per shape the tree layout cannot walk, the set keeping a persistent skip to one line per path across the hourly passes.
+fn note_tree_shape<S: BuildHasher>(
+    camera: &str,
+    path: &Path,
+    file_type: fs::FileType,
+    tree_shapes: &mut HashSet<String, S>,
+) {
+    let kind = if file_type.is_symlink() {
+        "symlink"
+    } else {
+        "not-a-directory"
+    };
+    let shown = path.display().to_string();
+    if tree_shapes.insert(shown.clone()) {
+        let detail = format!("path={shown} kind={kind}");
+        log_event(camera, "scrub-tree-shape", detail);
+    }
+}
+
 /// The picture bytes of every tallied hour as `(camera, hour end, bytes)`; only cameras with picture settings are walked, so a directory for any other camera is tallied never, a camera directory that is not a real directory is tallied never, and a missing tree tallies nothing.
 pub fn tally_picture_bytes<S: BuildHasher>(
     root: &Path,
@@ -991,10 +1042,15 @@ pub fn tally_picture_bytes<S: BuildHasher>(
     let mut walked = Vec::new();
     for camera in names {
         let camera_dir = tree.join(camera);
-        if !fs::symlink_metadata(&camera_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+        let Ok(meta) = fs::symlink_metadata(&camera_dir) else {
+            continue;
+        };
+        let mut shapes = HashSet::new();
+        if !meta.file_type().is_dir() {
+            note_tree_shape(camera, &camera_dir, meta.file_type(), &mut shapes);
             continue;
         }
-        for (dir, hour_end) in picture_hours(&camera_dir, camera) {
+        for (dir, hour_end) in picture_hours(&camera_dir, camera, &mut shapes) {
             walked.push((camera.clone(), hour_end, hour_dir_bytes(&dir, camera)));
         }
     }

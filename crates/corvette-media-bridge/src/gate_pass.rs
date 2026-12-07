@@ -9,6 +9,7 @@ use crate::index::{
 };
 use crate::pressure::{self, PressureBudget};
 use crate::record_config::{Gating, RecordKeep};
+use crate::scrub_pictures::{RunState, ScrubLedger};
 use crate::staging_move::{self, MoveError, MoveOutcome, StagedFile};
 use crate::supervise::log_event;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -126,11 +127,13 @@ pub struct GatePass {
     gating: HashMap<String, Gating>,
     max_staged_bytes: u64,
     captured: CapturedBytes,
+    scrub_ledger: Option<ScrubLedger>,
+    staging_unreadable: Mutex<HashSet<String>>,
 }
 
 impl GatePass {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         staging_root: PathBuf,
         block_root: PathBuf,
         gating: HashMap<String, Gating>,
@@ -143,7 +146,15 @@ impl GatePass {
             gating,
             max_staged_bytes,
             captured,
+            scrub_ledger: None,
+            staging_unreadable: Mutex::new(HashSet::new()),
         }
+    }
+
+    #[must_use]
+    pub fn with_scrub_ledger(mut self, ledger: ScrubLedger) -> Self {
+        self.scrub_ledger = Some(ledger);
+        self
     }
 
     #[must_use]
@@ -187,8 +198,15 @@ impl GatePass {
         cameras.sort();
         for camera in cameras {
             let dir = self.staging_root.join(camera);
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(source) => {
+                    if source.kind() != std::io::ErrorKind::NotFound {
+                        let detail = format!("{} when=startup", source.kind());
+                        log_event(camera, "gate-staging-unreadable", detail);
+                    }
+                    continue;
+                }
             };
             let mut paths: Vec<PathBuf> = entries
                 .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -261,7 +279,12 @@ impl GatePass {
                             true
                         }),
             };
-            match gate::decide(&entry.piece, &inputs, gating) {
+            let decision = gate::decide(&entry.piece, &inputs, gating);
+            if self.defer_for_picture(decision, &entry.piece, gating, now_ms) {
+                report.waiting += 1;
+                continue;
+            }
+            match decision {
                 Decision::Keep(_) => {
                     self.act_move(index, &mut report, entry, None);
                 }
@@ -307,11 +330,57 @@ impl GatePass {
         (report, remaining)
     }
 
+    /// One ledger check or flip per piece: a piece whose decision takes it out of staging waits while its picture run is `pending`, and past the grace deadline the pass marks the entry failed and lets the piece go, so the wait can never extend staging time past settle plus grace.
+    fn defer_for_picture(
+        &self,
+        decision: Decision,
+        piece: &StagedPiece,
+        gating: &Gating,
+        now_ms: i64,
+    ) -> bool {
+        if matches!(decision, Decision::Wait) {
+            return false;
+        }
+        let Some(ledger) = &self.scrub_ledger else {
+            return false;
+        };
+        if ledger.state(&piece.camera, piece.seq) != Some(RunState::Pending) {
+            return false;
+        }
+        if now_ms < piece.grace_deadline(gating) {
+            return true;
+        }
+        if ledger.mark_failed(&piece.camera, piece.seq) {
+            let detail = format!("seq={} start={}", piece.seq, piece.start_ms);
+            log_event(&piece.camera, "scrub-picture-timeout", detail);
+        }
+        false
+    }
+
     fn staged_entries(&self, camera: &str) -> Vec<StagedEntry> {
         let dir = self.staging_root.join(camera);
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return Vec::new();
+        let mut unreadable = self
+            .staging_unreadable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => {
+                if unreadable.remove(camera) {
+                    log_event(camera, "gate-staging-readable", "");
+                }
+                entries
+            }
+            Err(source) => {
+                // A staging directory that was never created is normal; a listing that fails another way hides the pieces from every rule.
+                if source.kind() == std::io::ErrorKind::NotFound {
+                    unreadable.remove(camera);
+                } else if unreadable.insert(camera.to_owned()) {
+                    log_event(camera, "gate-staging-unreadable", source.kind());
+                }
+                return Vec::new();
+            }
         };
+        drop(unreadable);
         let mut staged: Vec<StagedEntry> = entries
             .filter_map(|entry| {
                 let path = entry.ok()?.path();
@@ -511,7 +580,7 @@ fn writer_loop(
                 &wiring.event_retention_days,
                 wiring.enforce,
             ) {
-                eprintln!("corvette-media-bridge: expiry pass failed: {error}");
+                log_event("storage", "expiry-pass-failed", error);
             }
         }
         if let Some(pass) = gate
@@ -552,7 +621,7 @@ fn writer_loop(
                         ),
                     };
                     if let Err(error) = outcome {
-                        eprintln!("corvette-media-bridge: pressure pass failed: {error}");
+                        log_event("storage", "pressure-pass-failed", error);
                     }
                 }
             }

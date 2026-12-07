@@ -212,14 +212,17 @@ async fn serve_events(socket: PathBuf, track_seconds: HashMap<u64, char>, shed_g
     }
 }
 
-fn count_matching_files(dir: &Path, needle: &str) -> usize {
+fn count_matching_files_outside_scrub(dir: &Path, needle: &str) -> usize {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
     entries.flatten().fold(0, |count, entry| {
         let path = entry.path();
         if path.is_dir() {
-            count + count_matching_files(&path, needle)
+            if path.file_name().is_some_and(|name| name == "scrub") {
+                return count;
+            }
+            count + count_matching_files_outside_scrub(&path, needle)
         } else if path.to_string_lossy().contains(needle) {
             count + 1
         } else {
@@ -322,7 +325,7 @@ fn assert_outcome(block: &Path, index: &Index, coverage: &Coverage, start: i64, 
         );
     }
     assert_eq!(
-        count_matching_files(block, "back"),
+        count_matching_files_outside_scrub(block, "back"),
         0,
         "a dropped piece never creates a block-root file"
     );
@@ -418,7 +421,10 @@ fn feed_lines_over_a_range_move_matched_keep_the_outage_and_drop_proven_footage(
     wait_for(
         "the writer-thread gate tick never decided every staged piece without touching the block root",
         Duration::from_secs(25),
-        || !staged.iter().any(|path| path.exists()) && count_matching_files(&block, "back") == 0,
+        || {
+            !staged.iter().any(|path| path.exists())
+                && count_matching_files_outside_scrub(&block, "back") == 0
+        },
     );
 
     stop_trigger.trigger();

@@ -382,13 +382,16 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
     let coverage = Coverage::new();
     let captured = CapturedBytes::default();
     let events_active = !staging_dirs.is_empty();
-    let gate = events_active
-        .then(|| start_up_gate(record, &staging_dirs, &root, &mut index, &seqs, &captured))
-        .flatten();
-    let pictures = pictures_for(record, &root);
-    if let Some(wiring) = &pictures {
-        index.attach_scrub_store(wiring.settings.store.clone());
-    }
+    let (pictures, ledger) = pictures_setup(record, &root, &mut index);
+    let gate = start_up_gate(
+        record,
+        &staging_dirs,
+        &root,
+        &mut index,
+        &seqs,
+        &captured,
+        ledger,
+    );
     let (rows, writer) = gate_pass::spawn_writer_with_gating(
         index,
         PIECE_CHANNEL_CAPACITY,
@@ -460,14 +463,26 @@ struct PictureWiring {
     ledger: scrub_pictures::ScrubLedger,
 }
 
-/// The queue, ledger and settings for every mode-`all` camera whose pictures are enabled, or `None` when no camera qualifies.
+/// Builds the picture wiring when any camera keeps pictures, attaches its store to the index for hour planning, and hands back the ledger the gate waits on.
+fn pictures_setup(
+    record: &RecordConfig,
+    root: &Path,
+    index: &mut Index,
+) -> (Option<PictureWiring>, Option<scrub_pictures::ScrubLedger>) {
+    let pictures = pictures_for(record, root);
+    let ledger = pictures.as_ref().map(|wiring| wiring.ledger.clone());
+    if let Some(wiring) = &pictures {
+        index.attach_scrub_store(wiring.settings.store.clone());
+    }
+    (pictures, ledger)
+}
+
+/// The queue, ledger and settings for every recording camera whose pictures are enabled, in either mode, or `None` when no camera qualifies.
 fn pictures_for(record: &RecordConfig, root: &Path) -> Option<PictureWiring> {
     let cameras: HashMap<String, CameraPictures> = record
         .cameras
         .iter()
-        .filter(|camera| {
-            camera.records() && camera.scrub.enabled && camera.gating.mode == RecordMode::All
-        })
+        .filter(|camera| camera.records() && camera.scrub.enabled)
         .map(|camera| {
             (
                 camera.name.clone(),
@@ -511,6 +526,7 @@ fn start_up_gate(
     index: &mut Index,
     seqs: &SeqAllocator,
     captured: &CapturedBytes,
+    picture_ledger: Option<scrub_pictures::ScrubLedger>,
 ) -> Option<GatePass> {
     let gating: HashMap<String, Gating> = record
         .cameras
@@ -529,6 +545,10 @@ fn start_up_gate(
         u64::from(record.storage.staging_max_mb).saturating_mul(1_048_576),
         captured.clone(),
     );
+    let pass = match picture_ledger {
+        Some(ledger) => pass.with_scrub_ledger(ledger),
+        None => pass,
+    };
     // The leftover move is the only piece-row writer before the writer thread starts.
     pass.startup_sweep(index, seqs);
     Some(pass)

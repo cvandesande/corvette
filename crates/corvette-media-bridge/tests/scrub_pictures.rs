@@ -47,6 +47,22 @@ const EXPECTED_PICTURES: usize = 10;
 const CHILD_ENV: &str = "CORVETTE_SCRUB_CHILD_RUN";
 const STREAK_TOKEN: &str = "streak-child";
 const STREAK_TEST: &str = "a_failure_streak_logs_once_and_a_new_streak_logs_again";
+const TREE_TEST: &str = "a_symlinked_camera_and_hour_are_logged_once_across_the_passes";
+const TREE_CLEAN_TEST: &str = "a_clean_picture_tree_logs_no_tree_shape_line";
+const SKIP_TEST: &str = "a_backfill_row_without_its_piece_is_logged_once";
+const SKIP_CLEAN_TEST: &str = "backfill_rows_with_their_pieces_log_no_skip_line";
+
+fn logged_stderr(test: &str) -> String {
+    let output = Command::new(std::env::current_exe().expect("the test binary path"))
+        .arg("--exact")
+        .arg(test)
+        .arg("--nocapture")
+        .env_remove(CHILD_ENV)
+        .env(CHILD_ENV, test)
+        .output()
+        .expect("the child test runs");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
 const WAIT: Duration = Duration::from_secs(15);
 const PICTURE_PRINTER: &str =
     "i=0; while [ $i -lt 10 ]; do printf '\\377\\330\\377\\331'; i=$((i+1)); done";
@@ -1339,6 +1355,7 @@ fn an_hour_ended_past_retention_goes_whole_and_the_hour_ending_at_the_cutoff_sta
         &ScrubStore::default(),
         true,
         CLOCK_BASE,
+        &mut HashSet::new(),
     );
     assert_eq!((report.removed_hours, report.refused_cameras), (1, 0));
     assert!(!old.exists(), "the hour that ended before the cutoff went");
@@ -1363,6 +1380,7 @@ fn zero_retention_keeps_picture_hours_forever() {
         &ScrubStore::default(),
         true,
         CLOCK_BASE,
+        &mut HashSet::new(),
     );
     assert_eq!((report.removed_hours, report.refused_cameras), (0, 0));
     assert!(old.exists(), "zero retention never expires an hour");
@@ -1378,6 +1396,7 @@ fn enforcement_off_removes_no_picture_hour() {
         &ScrubStore::default(),
         false,
         CLOCK_BASE,
+        &mut HashSet::new(),
     );
     assert_eq!(report, scrub_pictures::ExpiryReport::default());
     assert!(
@@ -1399,6 +1418,7 @@ fn a_pass_that_would_empty_a_camera_is_refused_and_exactly_nine_of_ten_runs() {
         &ScrubStore::default(),
         true,
         CLOCK_BASE,
+        &mut HashSet::new(),
     );
     assert_eq!(
         (refused.removed_hours, refused.refused_cameras),
@@ -1416,6 +1436,7 @@ fn a_pass_that_would_empty_a_camera_is_refused_and_exactly_nine_of_ten_runs() {
         &ScrubStore::default(),
         true,
         CLOCK_BASE,
+        &mut HashSet::new(),
     );
     assert_eq!(
         (allowed.removed_hours, allowed.refused_cameras),
@@ -1580,6 +1601,7 @@ fn a_symlinked_date_directory_expires_nothing_behind_the_link() {
         &ScrubStore::default(),
         true,
         CLOCK_BASE,
+        &mut HashSet::new(),
     );
     assert_eq!(
         (report.removed_hours, report.refused_cameras),
@@ -1628,6 +1650,7 @@ fn a_symlinked_hour_directory_stays_and_its_target_survives() {
         &ScrubStore::default(),
         true,
         CLOCK_BASE,
+        &mut HashSet::new(),
     );
     assert_eq!(
         (report.removed_hours, report.refused_cameras),
@@ -2145,4 +2168,127 @@ fn linked_hour_dir(outside: &Path, start_ms: i64) -> PathBuf {
         .join(format!("{:02}", parts.hour));
     fs::create_dir_all(&dir).expect("the linked hour dir exists");
     dir
+}
+
+#[test]
+fn a_symlinked_camera_and_hour_are_logged_once_across_the_passes() {
+    if std::env::var(CHILD_ENV).unwrap_or_default() == TREE_TEST {
+        let rig = Rig::built(
+            TREE_TEST,
+            &[("front", 5, Decode::Cpu), ("second", 5, Decode::Cpu)],
+        );
+        let target = rig.root.join("target");
+        fs::create_dir_all(rig.root.join("scrub")).expect("the tree root was created");
+        fs::create_dir_all(&target).expect("the link target was created");
+        std::os::unix::fs::symlink(&target, rig.root.join("scrub/front")).expect("camera link");
+        let hour_dir = write_picture_hour(&rig, "second", CLOCK_BASE - AN_HOUR);
+        let date_dir = PathBuf::from(hour_dir.parent().expect("an hour dir names its date"));
+        std::os::unix::fs::symlink(&target, date_dir.join("linked")).expect("hour link");
+        let map = retention_map(&[("front", 7), ("second", 7)]);
+        let store = ScrubStore::default();
+        let mut shapes = HashSet::new();
+        for _ in 0..2 {
+            let _ = scrub_pictures::run_expiry_pass(
+                &rig.root,
+                &map,
+                &store,
+                true,
+                CLOCK_BASE,
+                &mut shapes,
+            );
+        }
+        let tallied = scrub_pictures::tally_picture_bytes(&rig.root, &rig.settings.cameras);
+        assert!(
+            tallied.iter().all(|(camera, _, _)| camera == "second"),
+            "only second tallies"
+        );
+        return;
+    }
+    let stderr = logged_stderr(TREE_TEST);
+    assert_eq!(stderr.matches("linked kind=symlink").count(), 2);
+    assert_eq!(stderr.matches("scrub/front kind=symlink").count(), 1);
+}
+
+#[test]
+fn a_clean_picture_tree_logs_no_tree_shape_line() {
+    if std::env::var(CHILD_ENV).unwrap_or_default() == TREE_CLEAN_TEST {
+        let cams = [("front", 5, Decode::Cpu), ("second", 5, Decode::Cpu)];
+        let rig = Rig::built(TREE_CLEAN_TEST, &cams);
+        write_picture_hour(&rig, "front", CLOCK_BASE - AN_HOUR);
+        write_picture_hour(&rig, "second", CLOCK_BASE - AN_HOUR);
+        let map = retention_map(&[("front", 7), ("second", 7)]);
+        let store = ScrubStore::default();
+        let mut shapes = HashSet::new();
+        for _ in 0..2 {
+            let _ = scrub_pictures::run_expiry_pass(
+                &rig.root,
+                &map,
+                &store,
+                true,
+                CLOCK_BASE,
+                &mut shapes,
+            );
+        }
+        let _ = scrub_pictures::tally_picture_bytes(&rig.root, &rig.settings.cameras);
+        return;
+    }
+    let stderr = logged_stderr(TREE_CLEAN_TEST);
+    assert_eq!(stderr.matches("event=scrub-tree-shape").count(), 0);
+}
+
+#[test]
+fn a_backfill_row_without_its_piece_is_logged_once() {
+    if std::env::var(CHILD_ENV).unwrap_or_default() == SKIP_TEST {
+        let mut rig = Rig::new(SKIP_TEST);
+        rig.settings.ffmpeg_program = rig.picture_stub("skip-stub");
+        rig.settings.clock = thread_now;
+        let piece = fixture_piece();
+        let missing = CLOCK_BASE - 2 * A_DAY;
+        let present = CLOCK_BASE - 3 * A_DAY;
+        rig.write_block("front", present, present + 2_000, &piece);
+        let mut ghost = stored_row("front", 1, missing);
+        ghost.path = format!("recordings/front/outside-the-layout/{missing}.txt");
+        insert_rows(&rig.root, &[ghost, stored_row("front", 2, present)]);
+        let thread = rig.spawn_thread();
+        let ran = rig.final_path("front", present, present + 2_000);
+        wait_until("the present piece backfilled", || ran.exists());
+        std::thread::sleep(Duration::from_millis(1_500));
+        rig.close_queue();
+        thread.join().expect("the thread ended");
+        return;
+    }
+    let stderr = logged_stderr(SKIP_TEST);
+    assert_eq!(
+        stderr
+            .matches("event=scrub-backfill-skip detail=\"start=")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn backfill_rows_with_their_pieces_log_no_skip_line() {
+    if std::env::var(CHILD_ENV).unwrap_or_default() == SKIP_CLEAN_TEST {
+        let mut rig = Rig::new(SKIP_CLEAN_TEST);
+        rig.settings.ffmpeg_program = rig.picture_stub("clean-stub");
+        rig.settings.clock = thread_now;
+        let piece = fixture_piece();
+        let older = CLOCK_BASE - 3 * A_DAY;
+        let newer = CLOCK_BASE - 2 * A_DAY;
+        rig.write_block("front", older, older + 2_000, &piece);
+        rig.write_block("front", newer, newer + 2_000, &piece);
+        let rows = [stored_row("front", 1, older), stored_row("front", 2, newer)];
+        insert_rows(&rig.root, &rows);
+        let thread = rig.spawn_thread();
+        let older_file = rig.final_path("front", older, older + 2_000);
+        let newer_file = rig.final_path("front", newer, newer + 2_000);
+        wait_until("both pieces backfilled", || {
+            older_file.exists() && newer_file.exists()
+        });
+        rig.close_queue();
+        thread.join().expect("the thread ended");
+        return;
+    }
+    let stderr = logged_stderr(SKIP_CLEAN_TEST);
+    assert_eq!(stderr.matches("event=scrub-backfill-skip").count(), 0);
 }

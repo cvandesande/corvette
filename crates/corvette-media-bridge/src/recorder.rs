@@ -87,7 +87,7 @@ impl PieceRecorder {
         self
     }
 
-    /// Offers every closed piece of this camera to the picture thread, after its row.
+    /// Offers every closed piece of this camera to the picture thread, in mode `all` after its row.
     #[must_use]
     pub fn with_scrub(mut self, scrub: crate::scrub_pictures::ScrubSender) -> Self {
         self.scrub = Some(scrub);
@@ -271,6 +271,19 @@ impl PieceRecorder {
                     u64::try_from(bytes_written).unwrap_or(u64::MAX),
                 );
             }
+            if let Some(scrub) = &self.scrub {
+                let job = ScrubJob {
+                    camera: camera.clone(),
+                    seq,
+                    start_ms,
+                    end_ms,
+                    staged,
+                    block: block_path,
+                };
+                if !scrub.submit(job) {
+                    log_event(camera, "scrub-queue-refused", format_args!("seq={seq}"));
+                }
+            }
             return;
         };
         let row = PieceRow {
@@ -288,7 +301,7 @@ impl PieceRecorder {
             codec: codec.to_owned(),
         };
         if self.rows.try_send(IndexWrite::Piece(row)).is_err() {
-            log_event(camera, "record-index-queue-full", "");
+            log_event(camera, "record-index-queue-full", format!("seq={seq}"));
         }
         if let Some(scrub) = &self.scrub
             && !scrub.submit(ScrubJob {
@@ -300,7 +313,7 @@ impl PieceRecorder {
                 block: block_path,
             })
         {
-            log_event(camera, "scrub-refused", format_args!("seq={seq}"));
+            log_event(camera, "scrub-queue-refused", format_args!("seq={seq}"));
         }
     }
 
