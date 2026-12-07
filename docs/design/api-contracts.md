@@ -1635,7 +1635,7 @@ list route.
 ## The server serves a camera's current picture
 
 A client shows a camera's picture — a tile, a preview — without building a backing
-address: the route fetches the picture and the server checks the role.
+address: the server captures the picture itself and the route checks the role.
 
 `GET /corvette/api/v1/cameras/<name>/still.jpg?height=N` answers the camera's current
 picture, with `<name>` the camera's name percent-encoded (`+` stays `+`):
@@ -1656,22 +1656,25 @@ width following the camera's aspect ratio.
 A camera that does not exist and a camera the caller's role may not see each answer `404`
 `not_found` with the same `code` and `message` ("No such camera."), so the route reveals
 nothing about cameras the caller cannot see. A camera that is switched off answers `404`
-`no_picture` ("The camera is off and has no picture.") and the server asks the backing for
-nothing. No usable configuration copy answers `503` `config_unavailable` under the
-condition the cameras route states for it. A backing answer that is not a usable picture
-answers `503` `picture_unavailable` ("The camera's picture could not be fetched."); the
-backing's own status and body are never returned, and the reason is logged.
+`no_picture` ("The camera is off and has no picture.") and the server runs no capture.
+No usable configuration copy answers `503` `config_unavailable` under the
+condition the cameras route states for it. A camera whose live window holds no finished
+segment yet, and a capture that fails or runs past its bound, each answer `503`
+`picture_unavailable` ("The camera's picture could not be fetched."); the decoder's own
+detail is never returned, and the reason is logged.
 
-A usable picture is a `200` whose whole response is at most 1 MiB, carries no transfer or
-content encoding, has a body matching its `Content-Length`, begins with the three JPEG
-marker bytes `FF D8 FF`, and arrives within the fetch's 2-second bound.
+A usable picture is the JPEG of the server's own capture: the body begins with the three
+JPEG marker bytes `FF D8 FF`, stays under the decoder's 16 MiB read bound, and is produced
+by a capture whose decoder is killed if it runs past its internal 10-second bound; an HTTP
+caller waits at most its own 5-second connection timeout.
 
-**Current backing**: the picture is Frigate's `latest.jpg` for the camera, requested
-through Frigate's local API port at the requested height. A camera whose frames have
-stopped makes Frigate answer `200` with its own substituted error image, so the route
-forwards that image as a picture; the answer carries no frame time, so a client cannot
-tell from this route how old a picture is. `height=0` makes Frigate answer the picture
-at its detect-stream size, so the contract enforces its own 1-576 range.
+**Current backing**: none for the picture — the capture is Corvette's own. The picture is
+the newest finished segment of the media bridge's in-memory HLS window, which the bridge
+cuts at keyframes, so that segment's first frame is a keyframe; a short-lived local ffmpeg
+run decodes it to one JPEG scaled to the requested height, and a capture younger than 5 s
+answers every caller for the same camera and height without a new decode. The answer
+carries no frame time, so a client cannot tell from this route how old a picture is; the
+window runs a couple of seconds behind wall clock at best.
 
 The route accepts `GET` only, with the identity rules "Corvette's own API lives under
 `/corvette/api/v1/`" states for every route.
@@ -1740,9 +1743,9 @@ from Frigate's defaults. A camera switched off at runtime keeps its last non-zer
 rate in the stats — the deployed `living` camera shows 5.0 there while its configuration
 says `enabled: false` — so the route reads `enabled` and ignores the stats for an off
 camera. The stats body is about 14 KiB and the route reads it on every request. The
-evidence for `stale` is the outcome of the still route's fetches
-(`GET /api/<camera>/latest.jpg` on the backing), recorded in process memory, so a
-camera nobody fetches a picture for is never `stale` and a restart forgets the records.
+evidence for `stale` is the outcome of the still route's own picture captures, recorded
+in process memory, so a camera nobody fetches a picture for is never `stale` and a
+restart forgets the records.
 
 The route accepts `GET` only, with the identity rules "Corvette's own API lives under
 `/corvette/api/v1/`" states for every route.
@@ -2548,11 +2551,10 @@ commits:
 A snapshot publish precedes the event that triggered it — a new review, or an update that
 raises the severity to `alert` — so a consumer that reads the image when the event arrives
 finds it in the retained slot already. One still per camera is in flight at a time: the
-fetch asks the still backing at the still route's default height, bounded to 2 s overall,
-and a further trigger for the same camera while one is running skips its fetch and counts
-the skip. A failed or timed-out fetch still publishes the event and counts the failure; the
-fetch-failure log line appears at most once per 30 s and names no address. With the backing
-address empty, snapshots are skipped and counted once.
+capture takes the bridge's live window at the still route's default height, bounded to 2 s
+overall, and a further trigger for the same camera while one is running skips its capture
+and counts the skip. A failed or timed-out capture still publishes the event and counts the
+failure; the failure log line appears at most once per 30 s.
 
 ### Discovery entities
 

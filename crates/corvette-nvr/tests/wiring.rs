@@ -84,8 +84,20 @@ fn components(dir: &Path) -> Components {
             hls_bind_addr: local(0),
             cameras: Vec::<CameraSpec>::new(),
         },
+        bridge_hls_store: std::sync::Arc::new(
+            corvette_media_bridge::hls::MultiCameraHlsStore::default(),
+        ),
         bridge_recording: None,
         review_transitions: None,
+        window_stills: std::sync::Arc::new(
+            corvette_nvr::api_server::window_still::WindowStills::new(
+                Path::new("ffmpeg"),
+                Duration::from_secs(5),
+                corvette_nvr::api_server::window_still::DECODE_DEADLINE,
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(|_camera| None),
+            ),
+        ),
         detect_args,
         detect_env_socket: None,
         detect_env_ipc_socket: None,

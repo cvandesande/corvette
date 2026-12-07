@@ -25,8 +25,10 @@ use tokio::sync::watch;
 pub struct Components {
     pub api: ApiServer,
     pub bridge_config: config::Config,
+    pub bridge_hls_store: Arc<corvette_media_bridge::hls::MultiCameraHlsStore>,
     pub bridge_recording: Option<Arc<record_role::RecordingRuntime>>,
     pub review_transitions: Option<corvette_media_bridge::review_transitions::ReviewReceiver>,
+    pub window_stills: Arc<api_server::window_still::WindowStills>,
     pub detect_args: Vec<OsString>,
     pub detect_env_socket: Option<OsString>,
     pub detect_env_ipc_socket: Option<OsString>,
@@ -66,11 +68,12 @@ pub async fn run(
     let (api_stop, api_stop_rx) = watch::channel(false);
     let (bridge_trigger, bridge_stop) = shutdown::Shutdown::channel();
     let (detect_stop, detect_stop_rx) = watch::channel(false);
-    let backing_addr = components.api.backing_addr().to_owned();
+    let window_stills = Arc::clone(&components.window_stills);
     let mut api_task = tokio::spawn(components.api.serve_until(wait_flag(api_stop_rx)));
     let bridge = corvette_media_bridge::start_with_recording(
         components.bridge_config,
         components.bridge_recording,
+        components.bridge_hls_store,
         bridge_stop,
     )
     .await?;
@@ -86,7 +89,7 @@ pub async fn run(
         components.mqtt,
         detect_handle.as_ref(),
         components.review_transitions,
-        &backing_addr,
+        &window_stills,
     );
 
     let mut ended_first: Option<&'static str> = None;
@@ -213,7 +216,7 @@ fn start_mqtt(
     settings: Option<crate::mqtt::service::ServiceSettings>,
     handle: Option<&crate::detect_service::DetectionHandle>,
     reviews: Option<corvette_media_bridge::review_transitions::ReviewReceiver>,
-    backing_addr: &str,
+    window_stills: &Arc<api_server::window_still::WindowStills>,
 ) -> Option<MqttRun> {
     let mut settings = settings?;
     let Some(handle) = handle else {
@@ -230,8 +233,9 @@ fn start_mqtt(
     ));
     let (updates_tx, updates_rx) = tokio::sync::mpsc::channel(STATE_UPDATES_QUEUE);
     let feed = mqtt_source::spawn_track_feed(handle, updates_tx.clone());
-    let review =
-        reviews.map(|receiver| review_publisher::spawn(receiver, updates_tx.clone(), backing_addr));
+    let review = reviews.map(|receiver| {
+        review_publisher::spawn(receiver, updates_tx.clone(), Arc::clone(window_stills))
+    });
     let enabled = mqtt_source::spawn_enabled_feed(handle, updates_tx);
     Some(MqttRun {
         service: crate::mqtt::service::Service::start(settings, control, updates_rx),

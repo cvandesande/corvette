@@ -1,12 +1,8 @@
-//! Path and query parsing and the backing fetch for `GET /corvette/api/v1/cameras/<name>/still.jpg`.
-
-use crate::api_server::config::get_body;
+//! Path and query parsing for `GET /corvette/api/v1/cameras/<name>/still.jpg`.
 
 pub const DEFAULT_HEIGHT: u32 = 270;
 
 pub const MAX_HEIGHT: u32 = 576;
-
-pub const MAX_IMAGE_BYTES: usize = 1024 * 1024; // the largest picture measured on the current backing is 122138 bytes.
 
 pub(crate) fn camera_segment(path: &str) -> Option<&str> {
     let prefix = format!("{}cameras/", crate::api_server::API_PREFIX);
@@ -30,24 +26,6 @@ pub(crate) fn parse_height(query: &str) -> Result<u32, String> {
         _ => Err(format!(
             "`height` must be a whole number from 1 to {MAX_HEIGHT}"
         )),
-    }
-}
-
-/// Fetches the backing's current JPEG for `camera` at `height`; a failure names the cause, never a credential.
-///
-/// # Errors
-pub async fn fetch_still(addr: &str, camera: &str, height: u32) -> Result<Vec<u8>, String> {
-    let path = format!(
-        "/api/{}/latest.jpg?height={height}",
-        crate::api_server::activity::percent_encode_segment(camera)
-    );
-    let body = get_body(addr, &path, MAX_IMAGE_BYTES, "still")
-        .await
-        .map_err(|err| err.to_string())?;
-    if body.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Ok(body)
-    } else {
-        Err("backing answered 200 with a body that is not a JPEG".to_owned())
     }
 }
 

@@ -1,4 +1,4 @@
-//! Committed review transitions become MQTT event messages, with one backing snapshot fetched ahead of each event that raised them.
+//! Committed review transitions become MQTT event messages, with one live-window snapshot captured ahead of each event that raised them.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -7,6 +7,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::api_server::still::DEFAULT_HEIGHT;
+use crate::api_server::window_still::WindowStills;
 use crate::mqtt::discovery::escape;
 use crate::mqtt::service::StateUpdate;
 use corvette_media_bridge::review_transitions::{ReviewChange, ReviewReceiver, ReviewTransition};
@@ -34,7 +35,6 @@ pub struct PublisherCounters {
     pub fetch_failed: u64,
     pub in_flight_skipped: u64,
     pub updates_dropped: u64,
-    pub backing_unset: u64,
 }
 
 #[derive(Debug, Default)]
@@ -42,7 +42,6 @@ struct Counters {
     fetch_failed: AtomicU64,
     in_flight_skipped: AtomicU64,
     updates_dropped: AtomicU64,
-    backing_unset: AtomicU64,
     last_failure_log_ms: AtomicI64,
 }
 
@@ -86,7 +85,6 @@ impl ReviewPublisher {
             fetch_failed: self.counters.fetch_failed.load(Ordering::Relaxed),
             in_flight_skipped: self.counters.in_flight_skipped.load(Ordering::Relaxed),
             updates_dropped: self.counters.updates_dropped.load(Ordering::Relaxed),
-            backing_unset: self.counters.backing_unset.load(Ordering::Relaxed),
         }
     }
 
@@ -101,26 +99,25 @@ impl ReviewPublisher {
     }
 }
 
-/// Publishes each transition from `receiver` as an event update, fetching one snapshot first when the review is new or an update raised it to alert.
+/// Publishes each transition from `receiver` as an event update, capturing one snapshot first when the review is new or an update raised it to alert.
 ///
-/// A `backing_addr` too small to fetch from leaves snapshots skipped and counted once; fetches run one per camera at a time.
+/// The snapshot comes from `stills`, the bridge's live window; captures run one per camera at a time.
 #[must_use]
 pub fn spawn(
     receiver: ReviewReceiver,
     updates: mpsc::Sender<StateUpdate>,
-    backing_addr: &str,
+    stills: Arc<WindowStills>,
 ) -> ReviewPublisher {
     let counters = Arc::new(Counters::default());
     let stop = Arc::new(AtomicBool::new(false));
     let worker_counters = Arc::clone(&counters);
     let worker_stop = Arc::clone(&stop);
-    let backing = backing_addr.to_owned();
     let runtime = tokio::runtime::Handle::current();
     let worker = std::thread::spawn(move || {
         publish_loop(
             &receiver,
             &updates,
-            &backing,
+            &stills,
             &runtime,
             &worker_counters,
             &worker_stop,
@@ -136,7 +133,7 @@ pub fn spawn(
 fn publish_loop(
     receiver: &ReviewReceiver,
     updates: &mpsc::Sender<StateUpdate>,
-    backing: &str,
+    stills: &Arc<WindowStills>,
     runtime: &tokio::runtime::Handle,
     counters: &Counters,
     stop: &AtomicBool,
@@ -177,7 +174,7 @@ fn publish_loop(
                     in_flight: &mut in_flight,
                     done_tx: &done_tx,
                     updates,
-                    backing,
+                    stills,
                     runtime,
                     counters,
                 },
@@ -193,7 +190,7 @@ struct ReviewEffects<'a> {
     in_flight: &'a mut HashSet<String>,
     done_tx: &'a std::sync::mpsc::Sender<Done>,
     updates: &'a mpsc::Sender<StateUpdate>,
-    backing: &'a str,
+    stills: &'a Arc<WindowStills>,
     runtime: &'a tokio::runtime::Handle,
     counters: &'a Counters,
 }
@@ -225,14 +222,6 @@ fn handle_review(review: &ReviewTransition, effects: &mut ReviewEffects<'_>) {
         send_update(effects.updates, event(), effects.counters);
         return;
     }
-    if effects.backing.is_empty() {
-        effects
-            .counters
-            .backing_unset
-            .fetch_max(1, Ordering::Relaxed);
-        send_update(effects.updates, event(), effects.counters);
-        return;
-    }
     if !effects.in_flight.insert(review.camera.clone()) {
         effects
             .counters
@@ -241,15 +230,15 @@ fn handle_review(review: &ReviewTransition, effects: &mut ReviewEffects<'_>) {
         send_update(effects.updates, event(), effects.counters);
         return;
     }
-    // The snapshot must reach the broker before the event naming it, so the loop emits both when the fetch reports back.
+    // The snapshot must reach the broker before the event naming it, so the loop emits both when the capture reports back.
     let camera = review.camera.clone();
-    let addr = effects.backing.to_owned();
+    let stills = Arc::clone(effects.stills);
     let done = effects.done_tx.clone();
     let fetch_runtime = effects.runtime.clone();
     effects.runtime.spawn_blocking(move || {
         let picture = fetch_runtime.block_on(tokio::time::timeout(
             FETCH_TIMEOUT,
-            crate::api_server::still::fetch_still(&addr, &camera, DEFAULT_HEIGHT),
+            stills.picture(&camera, DEFAULT_HEIGHT),
         ));
         let reported = match picture {
             Ok(Ok(jpeg)) => Done::Ready {

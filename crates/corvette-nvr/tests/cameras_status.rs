@@ -1,11 +1,14 @@
-//! Tests the camera status route against a fixture backing serving config and a replaceable stats answer.
+//! Tests the camera status route against a fixture backing serving config and a replaceable stats answer,
+//! with picture captures driven through a stub decoder and a replaceable window cell.
 
 use corvette_api::ErrorBody;
 use corvette_nvr::api_server::config::ConfigSource;
+use corvette_nvr::api_server::window_still::{DECODE_DEADLINE, PictureBytes, WindowStills};
 use corvette_nvr::api_server::{ApiServer, CONNECTION_TIMEOUT};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,7 +52,7 @@ struct TestEnv {
     stats: Arc<Mutex<Vec<u8>>>,
     /// The exact bytes the backing answers `GET /api/config` with.
     config: Arc<Mutex<Vec<u8>>>,
-    /// The exact bytes the backing answers a picture request with.
+    /// The bytes the window holds for every camera; a run starting with FAIL fails the stub decoder.
     still: Arc<Mutex<Vec<u8>>>,
     clock: Arc<AtomicU64>,
 }
@@ -59,8 +62,7 @@ impl TestEnv {
         let stats = Arc::new(Mutex::new(default_stats()));
         let config = Arc::new(Mutex::new(config_response(&fixture_config())));
         let still = Arc::new(Mutex::new(default_still()));
-        let (addr, backing) =
-            start_backing(Arc::clone(&stats), Arc::clone(&config), Arc::clone(&still)).await;
+        let (addr, backing) = start_backing(Arc::clone(&stats), Arc::clone(&config)).await;
         Self::build(tag, addr, backing, stats, config, still)
     }
 
@@ -92,6 +94,27 @@ impl TestEnv {
         std::fs::create_dir_all(&dir).expect("create test directory");
         let socket = dir.join("api.sock");
         let db_path = dir.join("frigate.db");
+        let decoder = dir.join("stub-ffmpeg.sh");
+        std::fs::write(
+            &decoder,
+            "#!/bin/sh\nin=$(cat)\ncase \"$in\" in\nFAIL*) exit 1 ;;\nesac\nprintf '\\377\\330\\377\\340 status stub jpeg'\n",
+        )
+        .expect("write decoder stub");
+        std::fs::set_permissions(&decoder, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod decoder stub");
+        let window = Arc::clone(&still);
+        let source_bytes: PictureBytes = Arc::new(move |_camera| {
+            let bytes = window.lock().expect("still cell").clone();
+            (!bytes.is_empty()).then_some(bytes)
+        });
+        // A zero fresh window re-decodes every request, so a flipped cell takes effect at once.
+        let stills = Arc::new(WindowStills::new(
+            &decoder,
+            Duration::ZERO,
+            DECODE_DEADLINE,
+            HashMap::new(),
+            source_bytes,
+        ));
         let source = Arc::new(ConfigSource::new(addr, CACHE_TTL));
         let server = ApiServer::bind(&socket, CONNECTION_TIMEOUT, source, &db_path)
             .expect("bind")
@@ -99,7 +122,8 @@ impl TestEnv {
                 let clock = Arc::clone(&clock);
                 move || Duration::from_secs(clock.load(Ordering::Relaxed)).as_secs_f64()
             })
-            .with_index_path(&dir.join("index.sqlite"));
+            .with_index_path(&dir.join("index.sqlite"))
+            .with_window_stills(stills);
         let socket = server.socket_path().to_path_buf();
         let handle = tokio::spawn(server.serve_until(std::future::pending::<()>()));
         Self {
@@ -318,12 +342,10 @@ fn entry<'a>(answer: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("{name} is absent from {answer}"))
 }
 
-/// The backing: answers config, stats and picture requests from its cells, and records every
-/// request line.
+/// The backing: answers config and stats requests from its cells, and records every request line.
 async fn start_backing(
     stats: Arc<Mutex<Vec<u8>>>,
     config: Arc<Mutex<Vec<u8>>>,
-    still: Arc<Mutex<Vec<u8>>>,
 ) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -339,16 +361,11 @@ async fn start_backing(
             let recorded = Arc::clone(&recorded);
             let stats = Arc::clone(&stats);
             let config = Arc::clone(&config);
-            let still = Arc::clone(&still);
             tokio::spawn(async move {
                 let request_line = read_request_line(&mut stream).await;
                 recorded.lock().expect("record").push(request_line.clone());
                 let response = if request_line.starts_with("GET /api/config") {
                     config.lock().expect("config cell").clone()
-                } else if request_line.starts_with("GET /api/")
-                    && request_line.contains("/latest.jpg")
-                {
-                    still.lock().expect("still cell").clone()
                 } else {
                     stats.lock().expect("stats cell").clone()
                 };
@@ -440,22 +457,14 @@ fn default_stats() -> Vec<u8> {
     )
 }
 
-/// A healthy picture answer: a `200` whose body starts with the JPEG magic bytes.
+/// Window bytes the stub decoder captures to a JPEG: a camera with a live segment.
 fn default_still() -> Vec<u8> {
-    raw_response(
-        "HTTP/1.0 200 OK",
-        &["Content-Type: image/jpeg", "Content-Length: 4"],
-        &[0xFF, 0xD8, 0xFF, 0xD9],
-    )
+    b"live-window-segment".to_vec()
 }
 
-/// A picture answer that fails, so a test can drive a run of failures.
+/// Window bytes whose capture fails, so a test can drive a run of failures.
 fn still_failure() -> Vec<u8> {
-    raw_response(
-        "HTTP/1.0 500 Internal Server Error",
-        &["Content-Length: 7"],
-        b"failure",
-    )
+    b"FAIL-window-segment".to_vec()
 }
 
 /// Enables `front`, `back` and `back yard`; disables `living`; `ghost` names no camera.

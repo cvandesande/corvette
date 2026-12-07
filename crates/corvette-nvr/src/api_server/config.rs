@@ -119,7 +119,7 @@ impl ConfigSource {
             .find(|entry| entry.name == name))
     }
 
-    /// The backing's host and port: where the still and status routes fetch live facts.
+    /// The backing's host and port: where the status route's fps fetch reads live facts.
     #[must_use]
     pub fn backing_addr(&self) -> &str {
         &self.addr

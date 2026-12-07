@@ -1,7 +1,6 @@
 //! The expanded-view fallback's HLS transport: a video-only HTTP packager.
 //!
-//! Design rationale: `docs/design/api-contracts.md`, "The HLS packager serves a
-//! sliding-window CMAF playlist"; audio scope: that document's audio section.
+//! Design rationale and audio scope: the HLS packager section of `docs/design/api-contracts.md`.
 
 use crate::fmp4::{Fragment, Fragmenter, InitSegmentTracker};
 use crate::rtp_clock::VIDEO_CLOCK_RATE_HZ;
@@ -103,6 +102,18 @@ impl CameraHls {
         drop(state);
     }
 
+    /// Decodable byte pair at the live edge: init plus the newest finished segment, which starts at a keyframe.
+    fn newest_picture(&self) -> Option<(Bytes, Bytes)> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let init = state.init.clone();
+        let newest = state.segments.back().map(|segment| segment.bytes.clone());
+        drop(state);
+        Some((init?, newest?))
+    }
+
     fn init_bytes(&self) -> Option<Bytes> {
         self.state
             .lock()
@@ -198,6 +209,13 @@ impl MultiCameraHlsStore {
 
     fn camera(&self, name: &str) -> Option<Arc<CameraHls>> {
         self.cameras.get(name).cloned()
+    }
+
+    /// `name`'s init segment and newest finished segment as a decodable byte pair, or
+    /// `None` while the window holds no finished segment or `name` is unregistered.
+    #[must_use]
+    pub fn newest_picture(&self, name: &str) -> Option<(Bytes, Bytes)> {
+        self.camera(name)?.newest_picture()
     }
 }
 
@@ -688,6 +706,51 @@ mod tests {
             .expect("segment 0 named in the playlist must be fetchable");
         assert_eq!(&segment[4..8], b"moof");
 
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn newest_picture_answers_init_and_the_newest_finished_segment() {
+        let mut store = MultiCameraHlsStore::default();
+        store.register("cam");
+        let store = Arc::new(store);
+        assert!(store.newest_picture("ghost").is_none());
+        assert!(store.newest_picture("cam").is_none(), "no init yet");
+
+        let (sender, receiver) = broadcast::channel(64);
+        let worker = tokio::spawn(run_hls_segment("cam".to_string(), receiver, store.clone()));
+        sender.send(frame(0, SPS)).unwrap();
+        sender.send(frame(0, PPS)).unwrap();
+        sender.send(frame(0, IDR)).unwrap();
+        sender.send(frame(180_000, NON_IDR)).unwrap();
+        sender.send(frame(270_000, IDR)).unwrap();
+        sender.send(frame(450_000, NON_IDR)).unwrap();
+        sender.send(frame(540_000, IDR)).unwrap();
+
+        let camera = store.camera("cam").expect("registered above");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if camera.playlist_text().contains("segment-1.m4s") {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("two segments cut within the timeout");
+
+        let (init, newest) = store.newest_picture("cam").expect("window holds a picture");
+        assert_eq!(&init[4..8], b"ftyp");
+        assert!(
+            init.windows(4).any(|piece| piece == b"moov"),
+            "the init tile carries its moov"
+        );
+        assert_eq!(&newest[4..8], b"moof");
+        assert_eq!(
+            newest,
+            camera.segment_bytes(1).expect("second segment"),
+            "the newest finished segment is the back of the window"
+        );
         worker.abort();
     }
 

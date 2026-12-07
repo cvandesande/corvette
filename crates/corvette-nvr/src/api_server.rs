@@ -29,6 +29,7 @@ pub mod rebase;
 pub mod recordings;
 pub mod status;
 pub mod still;
+pub mod window_still;
 
 use crate::api_server::activity::ActivityQuery;
 use crate::api_server::config::ConfigSource;
@@ -152,6 +153,7 @@ pub(crate) struct ConnectionContext {
     clock: Clock,
     status_state: Arc<StatusState>,
     range_stills: Arc<range_still::RangeStills>,
+    window_stills: Arc<window_still::WindowStills>,
     identity: Arc<auth::identity::IdentityState>,
     login_limiter: Arc<auth::rate_limit::RateLimiter>,
     proxy_depth: usize,
@@ -169,6 +171,7 @@ pub struct ApiServer {
     status_state: Arc<StatusState>,
     detection: detection::Relay,
     ffmpeg_program: PathBuf,
+    window_stills: Arc<window_still::WindowStills>,
     identity: Arc<auth::identity::IdentityState>,
     login_limiter: Arc<auth::rate_limit::RateLimiter>,
     proxy_depth: usize,
@@ -219,6 +222,13 @@ impl ApiServer {
             status_state: Arc::new(StatusState::default()),
             detection: detection::Relay::default(),
             ffmpeg_program: PathBuf::from(range_still::DEFAULT_PROGRAM),
+            window_stills: Arc::new(window_still::WindowStills::new(
+                Path::new(range_still::DEFAULT_PROGRAM),
+                window_still::FRESH_WINDOW,
+                window_still::DECODE_DEADLINE,
+                std::collections::HashMap::new(),
+                Arc::new(|_camera| None),
+            )),
             identity: Arc::new(auth::identity::IdentityState::headers()),
             login_limiter: Arc::new(auth::rate_limit::RateLimiter::new()),
             proxy_depth: auth::rate_limit::DEFAULT_PROXY_DEPTH,
@@ -243,10 +253,11 @@ impl ApiServer {
         self
     }
 
-    /// The backing's host and port the still and status routes fetch from.
+    /// The live-window source behind the still route and the review publisher's snapshots.
     #[must_use]
-    pub fn backing_addr(&self) -> &str {
-        self.config.backing_addr()
+    pub fn with_window_stills(mut self, stills: Arc<window_still::WindowStills>) -> Self {
+        self.window_stills = stills;
+        self
     }
 
     #[must_use]
@@ -298,6 +309,7 @@ impl ApiServer {
             status_state,
             detection,
             ffmpeg_program,
+            window_stills,
             identity,
             login_limiter,
             proxy_depth,
@@ -312,6 +324,7 @@ impl ApiServer {
             clock,
             status_state,
             range_stills: Arc::new(range_still::RangeStills::new(&ffmpeg_program)),
+            window_stills,
             identity,
             login_limiter,
             proxy_depth,
@@ -889,6 +902,7 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
         clock,
         status_state,
         range_stills,
+        window_stills,
         ..
     } = context;
     if context.identity.mode() != auth::identity::IdentityMode::Headers
@@ -908,7 +922,7 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
         return camera_enabled::forward(request, segment, user, detection).await;
     }
     if let Some(segment) = still::camera_segment(&request.path) {
-        return still_picture(request, config, segment, clock, status_state).await;
+        return still_picture(request, config, segment, clock, status_state, window_stills).await;
     }
     if let Some(segment) = detection::objects_segment(&request.path) {
         return detection::objects(request, config, segment, detection).await;
@@ -1132,6 +1146,7 @@ async fn still_picture(
     segment: &str,
     clock: &Clock,
     status_state: &StatusState,
+    window_stills: &window_still::WindowStills,
 ) -> Response {
     let camera = match activity::percent_decode(segment) {
         Ok(camera) => camera,
@@ -1152,7 +1167,7 @@ async fn still_picture(
     if !entry.enabled {
         return no_picture();
     }
-    match still::fetch_still(config.backing_addr(), &camera, height).await {
+    match window_stills.picture(&camera, height).await {
         Ok(bytes) => {
             status_state.still_delivered(&entry.name);
             Response::jpeg(bytes)

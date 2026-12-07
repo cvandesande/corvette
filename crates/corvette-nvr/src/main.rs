@@ -72,9 +72,6 @@ async fn main() -> ExitCode {
         eprintln!("corvette-nvr: cannot watch stop signals: {err}");
         return ExitCode::FAILURE;
     }
-    let Some(api) = api_server(&camera_file) else {
-        return ExitCode::FAILURE;
-    };
     let bridge_config =
         match corvette_nvr::bridge_source::bridge_config(&camera_file, &secret_lookup) {
             Ok(config) => config,
@@ -83,6 +80,15 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+    let mut hls_store = corvette_media_bridge::hls::MultiCameraHlsStore::default();
+    for camera in &bridge_config.cameras {
+        hls_store.register(&camera.name);
+    }
+    let hls_store = Arc::new(hls_store);
+    let window_stills = window_stills(&camera_file, Arc::clone(&hls_store));
+    let Some(api) = api_server(&camera_file, Arc::clone(&window_stills)) else {
+        return ExitCode::FAILURE;
+    };
     let Ok(recording) = record_setup() else {
         return ExitCode::FAILURE;
     };
@@ -94,8 +100,10 @@ async fn main() -> ExitCode {
         corvette_nvr::Components {
             api,
             bridge_config,
+            bridge_hls_store: Arc::clone(&hls_store),
             bridge_recording: recording,
             review_transitions,
+            window_stills: Arc::clone(&window_stills),
             detect_args: args,
             detect_env_socket: env_socket,
             detect_env_ipc_socket: env_ipc_socket,
@@ -136,7 +144,38 @@ fn load_camera_file(path: &Path) -> Result<corvette_nvr::detect::Config, String>
     })
 }
 
-fn api_server(camera_file: &corvette_nvr::detect::Config) -> Option<ApiServer> {
+/// The still source for the live window: one decode arm per camera, the bridge store as
+/// the byte source.
+fn window_stills(
+    camera_file: &corvette_nvr::detect::Config,
+    hls_store: Arc<corvette_media_bridge::hls::MultiCameraHlsStore>,
+) -> Arc<corvette_nvr::api_server::window_still::WindowStills> {
+    let decode = camera_file
+        .cameras
+        .iter()
+        .map(|camera| {
+            (
+                camera.name.clone(),
+                corvette_nvr::api_server::window_still::DecodeArm {
+                    decode: camera.decode,
+                    render_node: camera.render_node.clone(),
+                },
+            )
+        })
+        .collect();
+    Arc::new(corvette_nvr::api_server::window_still::WindowStills::new(
+        Path::new(corvette_nvr::api_server::range_still::DEFAULT_PROGRAM),
+        corvette_nvr::api_server::window_still::FRESH_WINDOW,
+        corvette_nvr::api_server::window_still::DECODE_DEADLINE,
+        decode,
+        corvette_nvr::api_server::window_still::bridge_picture_source(hls_store),
+    ))
+}
+
+fn api_server(
+    camera_file: &corvette_nvr::detect::Config,
+    window_stills: Arc<corvette_nvr::api_server::window_still::WindowStills>,
+) -> Option<ApiServer> {
     let Ok(socket_path) = std::env::var(SOCKET_PATH_ENV) else {
         eprintln!(
             "corvette-nvr: {SOCKET_PATH_ENV} is not set; it must name the Unix socket to listen on"
@@ -170,7 +209,8 @@ fn api_server(camera_file: &corvette_nvr::detect::Config) -> Option<ApiServer> {
             .with_media_root(Path::new(&media_root))
             .with_index_path(Path::new(&index_path))
             .with_identity(setup.identity)
-            .with_proxy_depth(setup.proxy_depth),
+            .with_proxy_depth(setup.proxy_depth)
+            .with_window_stills(window_stills),
         Err(err) => {
             eprintln!("corvette-nvr: failed to bind {socket_path}: {err}");
             return None;

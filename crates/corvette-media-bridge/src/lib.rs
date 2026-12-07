@@ -55,7 +55,6 @@ struct CameraRoles<'a> {
     stop: &'a shutdown::Shutdown,
 }
 
-/// Spawns one camera's restream, fMP4, HLS and (when recording) record roles.
 fn spawn_camera_roles(
     camera: &CameraSpec,
     client: &Arc<Client>,
@@ -123,12 +122,17 @@ pub async fn start(
     config: Config,
     stop: shutdown::Shutdown,
 ) -> std::io::Result<impl std::future::Future<Output = shutdown::BridgeExit>> {
-    start_with_recording(config, None, stop).await
+    let mut hls_store = MultiCameraHlsStore::default();
+    for camera in &config.cameras {
+        hls_store.register(&camera.name);
+    }
+    start_with_recording(config, None, Arc::new(hls_store), stop).await
 }
 
-/// Starts the camera units, the recording runtime and the three serving sockets.
+/// Starts the camera units, the recording runtime and the three serving sockets, ending with the exit reason.
 ///
-/// The future ends with the reason to exit: a serving task, or `stop` draining.
+/// `hls_store` must already hold [`hls::MultiCameraHlsStore::register`]ed entries for every
+/// camera in `config`; a camera missing from it panics its segment task.
 ///
 /// # Errors
 ///
@@ -136,19 +140,17 @@ pub async fn start(
 pub async fn start_with_recording(
     config: Config,
     recording: Option<Arc<record_role::RecordingRuntime>>,
+    hls_store: Arc<MultiCameraHlsStore>,
     stop: shutdown::Shutdown,
 ) -> std::io::Result<impl std::future::Future<Output = shutdown::BridgeExit>> {
     if let Some(runtime) = &recording {
         runtime.warn_unknown_cameras(config.cameras.iter().map(|camera| camera.name.as_str()));
     }
     let mut provider = MultiCameraProvider::default();
-    let mut hls_store = MultiCameraHlsStore::default();
     for camera in &config.cameras {
         provider.register(&camera.name);
-        hls_store.register(&camera.name);
     }
     let provider = Arc::new(provider);
-    let hls_store = Arc::new(hls_store);
     let (fmp4_store, fmp4_handles) =
         MultiCameraFmp4Store::new(config.cameras.iter().map(|camera| camera.name.clone()));
     let fmp4_store = Arc::new(fmp4_store);

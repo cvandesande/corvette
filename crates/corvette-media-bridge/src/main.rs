@@ -55,9 +55,14 @@ async fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
 
+    let mut hls_store = corvette_media_bridge::hls::MultiCameraHlsStore::default();
+    for camera in &config.cameras {
+        hls_store.register(&camera.name);
+    }
     let outcome = match corvette_media_bridge::start_with_recording(
         config,
         runtime.map(std::sync::Arc::new),
+        std::sync::Arc::new(hls_store),
         stop,
     )
     .await
