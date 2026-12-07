@@ -4,11 +4,15 @@ use crate::api::{ActivityReview, fetch_clip_link, fetch_playlist, media_time, pl
 use corvette_api::PreviewClip;
 use leptos::prelude::*;
 use leptos::reactive::owner::LocalStorage;
+use std::cell::Cell;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
 
 use crate::activity::{severity_class, severity_label};
 use crate::clip_ladder::ClipLadder;
 use crate::local_time::{format_clock_time, format_event_time};
 use crate::media::{RecordingClip, RecordingRange};
+use crate::scrub::ScrubDrive;
 
 /// The poster height the player asks the clip-link route for.
 const CLIP_STILL_HEIGHT: u32 = 720;
@@ -59,6 +63,7 @@ impl TimelineControls {
 pub(crate) fn RecordingTimeline(
     range_start: f64,
     range_end: f64,
+    camera: String,
     clips: Vec<RecordingClip>,
     motion_ranges: Vec<RecordingRange>,
     previews: Vec<PreviewClip>,
@@ -68,6 +73,9 @@ pub(crate) fn RecordingTimeline(
     let active_activity = RwSignal::new(None::<TimelineActivity>);
     let selected_time = RwSignal::new(playable_time(&clips, range_start));
     let uses_preview = RwSignal::new(true);
+    let scrub_camera = camera.clone();
+    let scrub = ScrubDrive::new(vec![camera], selected_time);
+    on_cleanup(move || scrub.release());
 
     view! {
         <section class="recording-timeline" aria-label="Recording timeline">
@@ -80,22 +88,26 @@ pub(crate) fn RecordingTimeline(
                 active_activity
                 selected_time
                 uses_preview
+                scrub=scrub
                 playhead_aria_label="Recording playhead".to_string()
             />
-            <TimelinePlayer
-                clips
-                previews
-                activities=playback_activities
-                active_activity
-                selected_time
-                uses_preview
-            />
+            <div class="scrub-stage">
+                <TimelinePlayer
+                    clips
+                    previews
+                    activities=playback_activities
+                    active_activity
+                    selected_time
+                    uses_preview
+                    scrub=scrub
+                />
+                {move || scrub.overlay(&scrub_camera)}
+            </div>
         </section>
     }
 }
 
-/// The track UI: heading, availability/motion/review spans, playhead, scale.
-/// Owns its pan/zoom window internally; nothing outside reads it.
+/// The track UI; owns its pan/zoom window internally.
 #[component]
 pub(crate) fn RecordingScrubber(
     range_start: f64,
@@ -106,6 +118,9 @@ pub(crate) fn RecordingScrubber(
     active_activity: RwSignal<Option<TimelineActivity>>,
     selected_time: RwSignal<f64>,
     uses_preview: RwSignal<bool>,
+    /// When set, a single-pointer drag shows stored scrub pictures.
+    #[prop(optional)]
+    scrub: Option<ScrubDrive>,
     playhead_aria_label: String,
 ) -> impl IntoView {
     let selectable_clips = clips.clone();
@@ -128,6 +143,23 @@ pub(crate) fn RecordingScrubber(
         track,
         fingers: StoredValue::new(PinchGesture::default()),
     };
+    let drag = scrub.map(|drive| ScrubDrag {
+        drive,
+        view: view_window,
+        bounds,
+        track,
+        state: StoredValue::new_local(ScrubDragState::default()),
+    });
+    if let Some(drag) = drag {
+        on_cleanup(move || drag.on_unmount());
+        let drive = drag.drive;
+        Effect::new(move |_| {
+            let time = selected_time.get();
+            if drive.dragging().get() {
+                drive.note_cursor(time);
+            }
+        });
+    }
 
     view! {
         <div class="timeline-heading">
@@ -137,11 +169,34 @@ pub(crate) fn RecordingScrubber(
         <div
             class="timeline-track"
             node_ref=track
+            data-view-start=move || format!("{}", view_window.get().start_time)
+            data-view-end=move || format!("{}", view_window.get().end_time)
+            data-cursor-time=move || format!("{:.3}", selected_time.get())
             on:wheel=move |event| gestures.wheel(&event)
-            on:pointerdown=move |event| gestures.finger_down(&event)
-            on:pointermove=move |event| gestures.finger_moved(&event)
-            on:pointerup=move |event| gestures.finger_lifted(&event)
-            on:pointercancel=move |event| gestures.finger_lifted(&event)
+            on:pointerdown=move |event| {
+                gestures.finger_down(&event);
+                if let Some(drag) = drag {
+                    drag.pointer_down(&event);
+                }
+            }
+            on:pointermove=move |event| {
+                gestures.finger_moved(&event);
+                if let Some(drag) = drag {
+                    drag.pointer_moved(&event);
+                }
+            }
+            on:pointerup=move |event| {
+                gestures.finger_lifted(&event);
+                if let Some(drag) = drag {
+                    drag.pointer_lifted(&event);
+                }
+            }
+            on:pointercancel=move |event| {
+                gestures.finger_lifted(&event);
+                if let Some(drag) = drag {
+                    drag.pointer_lifted(&event);
+                }
+            }
         >
             <AvailabilitySpans clips=clips.clone() controls/>
             <MotionSpans motion_ranges clips=clips.clone() controls/>
@@ -168,8 +223,7 @@ pub(crate) fn RecordingScrubber(
     }
 }
 
-/// Turns wheel and two-finger gestures into movements of the view window.
-/// They need the track laid out on screen, so all no-op until then.
+/// Wheel and two-finger gestures move the view window; no-op before layout.
 #[derive(Clone, Copy)]
 struct TimelineGestures {
     bounds: TimelineView,
@@ -245,6 +299,233 @@ impl TimelineGestures {
             .get_untracked()
             .map(|element| element.get_bounding_client_rect())
             .filter(|track| track.width() > 0.0)
+    }
+}
+
+/// Shown when a clip's MSE playback fails in this browser.
+const CLIP_PLAYBACK_ERROR: &str = "This clip did not play in this browser.";
+
+/// Pointer travel before a press becomes a drag; below it a release is a click.
+const DRAG_THRESHOLD_PIXELS: f64 = 4.0;
+/// How near the track's edge counts as an edge hold for auto-scroll.
+const EDGE_ZONE_PIXELS: f64 = 24.0;
+
+/// Per animation frame, an edge-held drag pans this much of the view.
+const EDGE_PAN_VIEW_FRACTION: f64 = 0.02;
+
+/// Signed pan depth at a held pointer: ±1.0 at a track border, `None` at or
+/// inside a zone boundary; an off-track pointer is clamped to the border.
+fn edge_pan_depth(x: f64, left: f64, right: f64, zone: f64) -> Option<f64> {
+    let clamped = x.clamp(left, right);
+    let left_zone = left + zone;
+    let right_zone = right - zone;
+    if clamped >= left_zone && clamped <= right_zone {
+        return None;
+    }
+    if clamped < left_zone {
+        Some(-((left_zone - clamped) / zone))
+    } else {
+        Some((clamped - right_zone) / zone)
+    }
+}
+
+fn is_playhead_press(event: &web_sys::PointerEvent) -> bool {
+    event
+        .target()
+        .and_then(|target| target.dyn_into::<web_sys::HtmlElement>().ok())
+        .is_some_and(|element| element.tag_name() == "INPUT")
+}
+
+/// A single-pointer drag on the track: the cursor follows the pointer and
+/// the chunk drive follows the cursor; an edge hold pans the view.
+#[derive(Clone, Copy)]
+struct ScrubDrag {
+    drive: ScrubDrive,
+    view: RwSignal<TimelineView>,
+    bounds: TimelineView,
+    track: NodeRef<leptos::html::Div>,
+    state: StoredValue<ScrubDragState, LocalStorage>,
+}
+
+/// Drag session state, in a `StoredValue` so the handle stays `Copy`.
+struct ScrubDragState {
+    pressed: Cell<Option<i32>>,
+    pointer_x: Cell<f64>,
+    origin_x: Cell<f64>,
+    started: Cell<bool>,
+    edge_frame: Cell<i32>,
+    edge_callback: Option<Closure<dyn FnMut(f64)>>,
+}
+
+impl Default for ScrubDragState {
+    fn default() -> Self {
+        Self {
+            pressed: Cell::new(None),
+            pointer_x: Cell::new(0.0),
+            origin_x: Cell::new(0.0),
+            started: Cell::new(false),
+            // -1 = no frame queued; a derived 0 would read as queued and never arm.
+            edge_frame: Cell::new(-1),
+            edge_callback: None,
+        }
+    }
+}
+
+impl ScrubDrag {
+    fn pointer_down(self, event: &web_sys::PointerEvent) {
+        let held = self.state.with_value(|state| state.pressed.get().is_some());
+        if held || is_playhead_press(event) {
+            return;
+        }
+        // A press stays click-shaped until the move threshold passes.
+        self.state.update_value(|state| {
+            state.pressed.set(Some(event.pointer_id()));
+            state.origin_x.set(f64::from(event.client_x()));
+            state.started.set(false);
+        });
+    }
+
+    fn pointer_moved(self, event: &web_sys::PointerEvent) {
+        let pressed = self.state.with_value(|state| state.pressed.get());
+        if pressed != Some(event.pointer_id()) {
+            return;
+        }
+        let x = f64::from(event.client_x());
+        let started = self
+            .state
+            .try_update_value(|state| {
+                if state.started.get() {
+                    return true;
+                }
+                if (x - state.origin_x.get()).abs() < DRAG_THRESHOLD_PIXELS {
+                    return false;
+                }
+                state.started.set(true);
+                true
+            })
+            .unwrap_or(false);
+        if !started {
+            return;
+        }
+        event.prevent_default();
+        if self
+            .state
+            .try_update_value(|state| state.edge_callback.is_none())
+            .unwrap_or(false)
+        {
+            self.begin_drag_actions(event);
+        }
+        self.set_cursor(x);
+    }
+
+    fn begin_drag_actions(self, event: &web_sys::PointerEvent) {
+        self.drive.begin_drag();
+        if let Some(element) = self.track.get_untracked() {
+            let _ = element.set_pointer_capture(event.pointer_id());
+        }
+        let callback = Closure::wrap(Box::new(move |_stamp: f64| {
+            self.state.update_value(|state| state.edge_frame.set(-1));
+            self.edge_step();
+            if self.state.with_value(|state| state.started.get()) {
+                self.arm_edge();
+            }
+        }) as Box<dyn FnMut(f64)>);
+        self.state
+            .update_value(|state| state.edge_callback = Some(callback));
+        self.arm_edge();
+    }
+
+    fn pointer_lifted(self, event: &web_sys::PointerEvent) {
+        let pressed = self.state.with_value(|state| state.pressed.get());
+        if pressed != Some(event.pointer_id()) {
+            return;
+        }
+        let started = self
+            .state
+            .try_update_value(|state| {
+                let was = state.started.get();
+                state.pressed.set(None);
+                state.started.set(false);
+                was
+            })
+            .unwrap_or(false);
+        if started {
+            self.drive.end_drag();
+        }
+        self.disarm_edge();
+    }
+
+    fn set_cursor(self, client_x: f64) {
+        self.state
+            .update_value(|state| state.pointer_x.set(client_x));
+        if let Some(track) = self.laid_out_track() {
+            let view = self.view.get_untracked();
+            self.drive.set_selected_time(time_at_client_x(
+                view,
+                track.left(),
+                track.width(),
+                client_x,
+            ));
+        }
+    }
+
+    fn laid_out_track(self) -> Option<web_sys::DomRect> {
+        self.track
+            .get_untracked()
+            .map(|element| element.get_bounding_client_rect())
+            .filter(|track| track.width() > 0.0)
+    }
+
+    fn edge_step(self) {
+        let Some(track) = self.laid_out_track() else {
+            return;
+        };
+        let zone = EDGE_ZONE_PIXELS.min(track.width() / 2.0);
+        let x = self.state.with_value(|state| state.pointer_x.get());
+        let Some(depth) = edge_pan_depth(x, track.left(), track.right(), zone) else {
+            return;
+        };
+        let view = self.view.get_untracked();
+        let seconds = depth * view.duration() * EDGE_PAN_VIEW_FRACTION;
+        let panned = pan_view(view, self.bounds, seconds);
+        if panned != view {
+            self.view.set(panned);
+        }
+        self.drive
+            .set_selected_time(time_at_client_x(panned, track.left(), track.width(), x));
+    }
+
+    fn arm_edge(self) {
+        self.state.update_value(|state| {
+            if state.edge_frame.get() != -1 {
+                return;
+            }
+            let handle = state.edge_callback.as_ref().and_then(|callback| {
+                // A `Closure` is a JavaScript function object.
+                let callback = callback.as_ref().unchecked_ref::<js_sys::Function>();
+                web_sys::window()?.request_animation_frame(callback).ok()
+            });
+            state.edge_frame.set(handle.unwrap_or(-1));
+        });
+    }
+
+    fn disarm_edge(self) {
+        self.state.update_value(|state| {
+            let handle = state.edge_frame.get();
+            if handle != -1
+                && let Some(window) = web_sys::window()
+            {
+                let _ = window.cancel_animation_frame(handle);
+            }
+            state.edge_frame.set(-1);
+            state.edge_callback = None;
+        });
+    }
+
+    fn on_unmount(self) {
+        self.disarm_edge();
+        self.drive.end_drag();
+        self.state.update_value(|state| state.pressed.set(None));
     }
 }
 
@@ -358,20 +639,17 @@ fn ReviewMarkers(
         .collect_view()
 }
 
-/// Shortest zoomable window: a minute across the track is already finer
-/// per pixel than the playhead's one-second step can address.
+/// Shortest zoomable window; finer is below the playhead's 1 s step.
 const MINIMUM_VIEW_SECONDS: f64 = 60.0;
 
-/// Per-pixel zoom exponent: one 100-pixel notch changes the window by
-/// about a fifth, too small to overshoot the span a flick aims at.
+/// Per-pixel zoom exponent: a 100-pixel notch changes the window about a fifth.
 const WHEEL_ZOOM_PER_PIXEL: f64 = 0.002;
 
 /// Below this, a pinch is too coarse to scale from; zero divides.
 const MINIMUM_PINCH_SPAN_PIXELS: f64 = 8.0;
 
-/// Narrows (`scale` < 1.0) or widens `view` within `bounds`, keeping
-/// `anchor_time` under the same track point; never shorter than
-/// `MINIMUM_VIEW_SECONDS`, never longer than or outside `bounds`.
+/// Zoom `view` around `anchor_time` within `bounds`; never shorter than
+/// `MINIMUM_VIEW_SECONDS`, never outside `bounds`.
 fn zoom_view(
     view: TimelineView,
     bounds: TimelineView,
@@ -502,9 +780,8 @@ const CLIP_END_MARGIN_SECONDS: f64 = 1.0;
 /// Keeps a final reported time inside its source without moving it visibly.
 const SOURCE_END_EPSILON_SECONDS: f64 = 0.001;
 
-/// Owns the seek/settle signals `TimelinePlayer` handlers share: a new
-/// selected time swaps the source, seeks the `<video>`, or queues behind a
-/// seek already in flight (`pending_seek`, cleared on `seeked`).
+/// Seek/settle signals `TimelinePlayer` handlers share: a new selected time
+/// swaps the source, seeks the `<video>`, or queues in `pending_seek`.
 #[derive(Clone, Copy)]
 struct SeekReconciler {
     video: NodeRef<leptos::html::Video>,
@@ -754,6 +1031,25 @@ pub(crate) struct AppliedClipLink {
     playlist: String,
 }
 
+/// Whether `range` is still the full-quality clip the player would pick.
+fn still_chosen_full(
+    clips: &[RecordingClip],
+    previews: &[PreviewClip],
+    selected_time: &RwSignal<f64>,
+    uses_preview: &RwSignal<bool>,
+    range: &RecordingRange,
+) -> bool {
+    matches!(
+        playback_choice(
+            clips,
+            previews,
+            selected_time.get_untracked(),
+            uses_preview.get_untracked(),
+        ),
+        Some(PlaybackChoice::Full(chosen)) if chosen.range == *range
+    )
+}
+
 impl FullQualityFetch {
     fn ask(self) {
         let choice = self.sources.with_value(|(clips, previews)| {
@@ -827,17 +1123,11 @@ impl FullQualityFetch {
             } else {
                 None
             };
-            let still_selected = sources.with_value(|(clips, previews)| {
-                matches!(
-                    playback_choice(
-                        clips,
-                        previews,
-                        selected_time.get_untracked(),
-                        uses_preview.get_untracked(),
-                    ),
-                    Some(PlaybackChoice::Full(chosen)) if chosen.range == range
-                )
-            });
+            let Some(still_selected) = sources.try_with_value(|(clips, previews)| {
+                still_chosen_full(clips, previews, &selected_time, &uses_preview, &range)
+            }) else {
+                return; // The player was rebuilt while the link was in flight.
+            };
             if !still_selected {
                 fetch_key.set_value(None);
                 return;
@@ -866,6 +1156,9 @@ pub(crate) fn TimelinePlayer(
     active_activity: RwSignal<Option<TimelineActivity>>,
     selected_time: RwSignal<f64>,
     uses_preview: RwSignal<bool>,
+    /// While its drag is held the player keeps showing what it showed before.
+    #[prop(optional)]
+    scrub: Option<ScrubDrive>,
     /// Mirrors settle state for a caller's own "not yet settled" indicator.
     #[prop(optional)]
     settled: Option<RwSignal<bool>>,
@@ -931,14 +1224,13 @@ pub(crate) fn TimelinePlayer(
     };
     Effect::new(move |_| links.ask());
 
-    Effect::new(move |_| {
-        if ladder_failed.get() {
-            playback_error.set(Some("This clip did not play in this browser.".to_owned()));
-        }
-    });
+    watch_clip_playback_error(ladder_failed, playback_error);
 
     Effect::new(move |_| {
-        seek.reconcile(selected_time.get(), uses_preview.get());
+        // A held drag paints scrub pictures; the player waits for the release.
+        if !scrub.is_some_and(|scrub| scrub.dragging().get()) {
+            seek.reconcile(selected_time.get(), uses_preview.get());
+        }
     });
 
     let player = view! {
@@ -976,6 +1268,18 @@ pub(crate) fn TimelinePlayer(
     // The `src` attribute write must flush before the ladder takes the element.
     Effect::new(move |_| attach_ladder(&ladder, video, active_source.get(), ladder_failed));
     player
+}
+
+/// Reports a failed MSE clip as a playback error on the player.
+fn watch_clip_playback_error(
+    ladder_failed: RwSignal<bool>,
+    playback_error: RwSignal<Option<String>>,
+) {
+    Effect::new(move |_| {
+        if ladder_failed.get() {
+            playback_error.set(Some(CLIP_PLAYBACK_ERROR.to_owned()));
+        }
+    });
 }
 
 fn attach_ladder(
@@ -1144,8 +1448,7 @@ pub(crate) fn playable_time(clips: &[RecordingClip], requested_time: f64) -> f64
         .expect("recording timeline requires at least one clip")
 }
 
-/// Snaps via `playable_time`, or passes through when `clips` is empty --
-/// `playable_time` panics there, which merged All-cameras lists can be.
+/// Snaps via `playable_time`, or passes through on empty clips (it panics there).
 pub(crate) fn snap_or_raw(clips: &[RecordingClip], requested_time: f64) -> f64 {
     if clips.is_empty() {
         requested_time
@@ -1599,5 +1902,16 @@ mod tests {
         };
 
         assert!(!failed_ask_blocks(&range, None, 0.0));
+    }
+
+    #[test]
+    fn edge_pan_depth_boundary_is_still_and_off_track_is_clamped() {
+        assert_eq!(edge_pan_depth(100.0, 0.0, 1000.0, 100.0), None);
+        assert_eq!(edge_pan_depth(500.0, 0.0, 1000.0, 100.0), None);
+        assert_eq!(edge_pan_depth(900.0, 0.0, 1000.0, 100.0), None);
+        assert_eq!(edge_pan_depth(50.0, 0.0, 1000.0, 100.0), Some(-0.5));
+        assert_eq!(edge_pan_depth(950.0, 0.0, 1000.0, 100.0), Some(0.5));
+        assert_eq!(edge_pan_depth(-5000.0, 0.0, 1000.0, 100.0), Some(-1.0));
+        assert_eq!(edge_pan_depth(9000.0, 0.0, 1000.0, 100.0), Some(1.0));
     }
 }

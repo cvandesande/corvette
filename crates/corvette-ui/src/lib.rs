@@ -26,6 +26,7 @@ mod monitor_layout;
 mod recordings;
 mod rotation;
 mod rotation_fullscreen;
+mod scrub;
 mod shell;
 mod still_tile;
 mod timeline;

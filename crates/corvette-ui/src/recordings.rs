@@ -464,6 +464,7 @@ fn RangePlayback(range: RecordingRange) -> impl IntoView {
                 <RecordingTimeline
                     range_start=range.start_time
                     range_end=range.end_time
+                    camera=range.camera.clone()
                     clips=media.clips
                     motion_ranges=motion
                     previews

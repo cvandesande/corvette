@@ -24,6 +24,7 @@ const MEDIA_PATH: &str = "/corvette/api/v1/media";
 const EVENTS_PATH: &str = "/corvette/api/v1/events";
 const RECORDINGS_PATH: &str = "/corvette/api/v1/recordings";
 const PREVIEWS_PATH: &str = "/corvette/api/v1/previews";
+const SCRUB_PATH: &str = "/corvette/api/v1/scrub";
 
 // One request's bare path and its query pairs, kept apart: the request builder appends `&`
 // to a url that already has a query, and these routes answer 400 for that empty segment.
@@ -132,6 +133,47 @@ async fn fetch_json<T: DeserializeOwned>(request: RequestBuilder, path: &str) ->
     fetch_json_or_absent(request, path)
         .await?
         .ok_or_else(|| format!("request {path}: server returned HTTP 404"))
+}
+
+/// The scrub chunk route's address for a camera and whole-second span.
+pub(crate) fn scrub_chunk_url(camera: &str, start_seconds: f64, end_seconds: f64) -> String {
+    let camera = js_sys::encode_uri_component(camera);
+    format!("{SCRUB_PATH}/{camera}/{start_seconds}/{end_seconds}")
+}
+
+/// A scrub chunk answer; here with the other fetchers: `gloo_net` futures are not `Send`.
+pub(crate) async fn fetch_scrub_chunk(
+    url: &str,
+    chunk_start: f64,
+    signal: &web_sys::AbortSignal,
+) -> Result<Option<crate::scrub::ChunkAnswer>, String> {
+    let request = Request::get(url).abort_signal(Some(signal));
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("request {url}: {error}"))?;
+    if response.status() == 404 {
+        return Ok(None);
+    }
+    if response.status() == 401 {
+        crate::auth::note_unauthorized();
+    }
+    if !response.ok() {
+        return Err(format!(
+            "request {url}: server returned HTTP {}",
+            response.status()
+        ));
+    }
+    let body = response
+        .binary()
+        .await
+        .map_err(|error| format!("read {url} response: {error}"))?;
+    Ok(Some(crate::scrub::parse_chunk(&body).map_or(
+        crate::scrub::ChunkAnswer::Failed,
+        |pictures| {
+            crate::scrub::ChunkAnswer::Pictures(crate::scrub::blob_urls(&pictures, chunk_start))
+        },
+    )))
 }
 
 async fn fetch_text(request: RequestBuilder, path: &str) -> Result<String, String> {

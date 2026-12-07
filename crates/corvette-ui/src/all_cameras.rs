@@ -12,6 +12,7 @@ use web_sys::{Element, ResizeObserver, ResizeObserverEntry};
 use crate::local_time::format_event_time;
 use crate::media::{RecordingMedia, RecordingRange, merge_recording_media, recording_media};
 use crate::monitor_layout::{TileRect, pack_tiles};
+use crate::scrub::ScrubDrive;
 use crate::shell::{Status, StatusGlyph};
 use crate::timeline::{RecordingScrubber, TimelinePlayer, clip_at_time, playable_time};
 
@@ -76,6 +77,11 @@ fn AllCamerasGrid(
     motion: LocalResource<Result<Vec<RecordingRange>, String>>,
 ) -> impl IntoView {
     let grid_container = NodeRef::<html::Div>::new();
+    let scrub = ScrubDrive::new(
+        cameras.iter().map(|camera| camera.name.clone()).collect(),
+        selected_time,
+    );
+    on_cleanup(move || scrub.release());
     let camera_dims: Vec<(u32, u32)> = cameras
         .iter()
         .map(|camera| (camera.width, camera.height))
@@ -158,6 +164,7 @@ fn AllCamerasGrid(
                         active_activity=RwSignal::new(None)
                         selected_time
                         uses_preview
+                        scrub=scrub
                         playhead_aria_label="All-cameras playhead".to_string()
                     />
                 </section>
@@ -182,6 +189,7 @@ fn AllCamerasGrid(
                         previews
                         selected_time
                         uses_preview
+                        scrub
                     />
                 }
             }).collect_view()}
@@ -239,6 +247,7 @@ fn AllCameraTile(
     previews: LocalResource<Result<Vec<PreviewClip>, String>>,
     selected_time: RwSignal<f64>,
     uses_preview: RwSignal<bool>,
+    scrub: ScrubDrive,
 ) -> impl IntoView {
     let Camera {
         name: camera_name,
@@ -247,6 +256,7 @@ fn AllCameraTile(
     } = camera;
     let recording_clips = media;
     let content_camera_name = camera_name.clone();
+    let overlay_camera = camera_name.clone();
 
     view! {
         <div
@@ -281,6 +291,10 @@ fn AllCameraTile(
                     }
                     _ => ().into_any(),
                 }
+            }
+            {
+                let camera_name = overlay_camera;
+                move || scrub.overlay(&camera_name)
             }
         </div>
     }
