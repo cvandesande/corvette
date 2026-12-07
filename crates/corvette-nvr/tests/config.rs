@@ -10,7 +10,7 @@ use corvette_nvr::detect::{
     MIN_MQTT_MAX_SNAPSHOT_BYTES, MIN_MQTT_PORT, MIN_POLYGON_COORD, MIN_POLYGON_POINTS,
     MIN_STREAM_PORT, MQTT_KEYS, MQTT_TLS_KEYS, POINT_COORDINATES, REQUIRED_ACCESS_KEYS,
     REQUIRED_AREA_KEYS, REQUIRED_CAMERA_KEYS, REQUIRED_CONFIG_KEYS, REQUIRED_STREAM_KEYS,
-    SOURCE_KEYS, STREAM_KEYS,
+    SOURCE_KEYS, STREAM_KEYS, StreamSource,
 };
 use toml_edit::DocumentMut;
 
@@ -674,7 +674,13 @@ fn schema_agrees_with_the_source_and_stream_keys() {
         schema_names(stream["properties"].as_object().expect("stream properties")),
         sorted(STREAM_KEYS)
     );
-    assert_eq!(schema_strings(&stream["required"]), REQUIRED_STREAM_KEYS);
+    let forms: Vec<Vec<&str>> = stream["anyOf"]
+        .as_array()
+        .expect("stream url-or-host alternatives")
+        .iter()
+        .map(|form| schema_strings(&form["required"]))
+        .collect();
+    assert_eq!(forms, vec![vec!["url"], REQUIRED_STREAM_KEYS.to_vec()]);
     let port = &stream["properties"]["port"];
     assert_eq!(
         number(&port["minimum"]),
@@ -951,6 +957,7 @@ secret_env = "CAM_SUB_SECRET"
 "#;
 
 const SECRET_CANARY: &str = "p@ss:wor/d 1";
+const SECRET_URL_ENCODED: &str = "p%40ss%3awor%2fd%201";
 
 fn camera_source(streams: &str) -> String {
     format!(
@@ -1171,6 +1178,238 @@ fn a_stream_takes_at_most_one_credential_and_refusals_never_quote_it() {
             "the refusal echoed the credential: {refusal}"
         );
     }
+}
+
+fn main_stream(streams: &str) -> StreamSource {
+    let config = Config::from_toml(&camera_source(streams)).expect("a stream loads");
+    config.cameras[0]
+        .source
+        .as_ref()
+        .expect("source parsed")
+        .main
+        .as_ref()
+        .expect("main parsed")
+        .clone()
+}
+
+fn stream_table(keys: &str) -> String {
+    format!("[cameras.source.main]\n{keys}\n")
+}
+
+#[test]
+fn a_url_stream_reads_as_the_same_parts_as_the_equivalent_field_form() {
+    let cases = [
+        (
+            "url = \"rtsp://cam.test/live\"",
+            "host = \"cam.test\"\npath = \"/live\"",
+        ),
+        ("url = \"rtsp://cam.test\"", "host = \"cam.test\""),
+        (
+            "url = \"rtsp://cam.test:8554/live\"",
+            "host = \"cam.test\"\nport = 8554\npath = \"/live\"",
+        ),
+        (
+            "url = \"rtsp://op:p%40ss@cam.test/live\"",
+            "host = \"cam.test\"\npath = \"/live\"\nusername = \"op\"\npassword = \"p@ss\"",
+        ),
+        (
+            "url = \"rtsp://cam.test/cam/realmonitor?channel=1&subtype=1\"",
+            "host = \"cam.test\"\npath = \"/cam/realmonitor?channel=1&subtype=1\"",
+        ),
+        (
+            "url = \"rtsp://user%40name@cam.test/live\"",
+            "host = \"cam.test\"\npath = \"/live\"\nusername = \"user@name\"",
+        ),
+        (
+            "url = \"rtsp://user:pa@ss@cam.test/live\"",
+            "host = \"cam.test\"\npath = \"/live\"\nusername = \"user\"\npassword = \"pa@ss\"",
+        ),
+        (
+            "url = \"rtsp://user@name@cam.test/live\"",
+            "host = \"cam.test\"\npath = \"/live\"\nusername = \"user@name\"",
+        ),
+        (
+            "url = \"rtsp://[::1]:554/live\"",
+            "host = \"::1\"\nport = 554\npath = \"/live\"",
+        ),
+        (
+            "url = \"rtsp://op:@cam.test/live\"",
+            "host = \"cam.test\"\npath = \"/live\"\nusername = \"op\"\npassword = \"\"",
+        ),
+    ];
+    for (url_form, field_form) in cases {
+        let from_url = main_stream(&stream_table(url_form));
+        let from_fields = main_stream(&stream_table(field_form));
+        assert_eq!(from_url.host, from_fields.host, "{url_form}");
+        assert_eq!(from_url.port, from_fields.port, "{url_form}");
+        assert_eq!(from_url.path, from_fields.path, "{url_form}");
+        assert_eq!(from_url.username, from_fields.username, "{url_form}");
+        assert_eq!(from_url.password, from_fields.password, "{url_form}");
+    }
+}
+
+#[test]
+fn a_user_in_the_url_with_secret_env_is_the_password_free_form() {
+    let main = main_stream(&stream_table(
+        "url = \"rtsp://admin@cam.test/live\"\nsecret_env = \"CAM_SECRET\"",
+    ));
+    assert_eq!(main.username, "admin");
+    assert_eq!(main.password, None);
+    assert_eq!(main.secret_env.as_deref(), Some("CAM_SECRET"));
+}
+
+#[test]
+fn a_url_beside_a_field_key_is_refused_naming_the_camera_and_keys() {
+    for (field, value) in [
+        ("host", "host = \"cam.test\""),
+        ("port", "port = 554"),
+        ("path", "path = \"/live\""),
+        ("username", "username = \"op\""),
+    ] {
+        let streams = stream_table(&format!(
+            "url = \"rtsp://op:{SECRET_URL_ENCODED}@cam.test/live\"\n{value}"
+        ));
+        let refusal = Config::from_toml(&camera_source(&streams)).expect_err("refused");
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "camera front: source main: expected url or the field keys host, port, path, username, found url with {field}"
+            )
+        );
+    }
+}
+
+#[test]
+fn a_url_with_another_scheme_is_refused_naming_the_scheme_only() {
+    for (url, want) in [
+        (
+            "rtsps://op:{SECRET_CANARY}@cam.test/live",
+            "only the rtsp scheme is supported, found \"rtsps\"",
+        ),
+        (
+            "http://op:{SECRET_CANARY}@cam.test/live",
+            "only the rtsp scheme is supported, found \"http\"",
+        ),
+        ("cam.test/live", "expected a url with scheme rtsp"),
+        ("rtsp:/live", "expected a url with scheme rtsp"),
+    ] {
+        let url = url.replace("{SECRET_CANARY}", SECRET_CANARY);
+        let refusal = Config::from_toml(&camera_source(&stream_table(&format!("url = \"{url}\""))))
+            .expect_err("refused");
+        assert_eq!(
+            refusal.to_string(),
+            format!("camera front: source main: url: {want}")
+        );
+    }
+}
+
+#[test]
+fn a_password_in_the_url_refuses_a_credential_key_beside_it() {
+    for (key, value) in [
+        ("password", SECRET_CANARY),
+        ("secret_env", "CAM_SECRET"),
+        ("secret_file", "/run/secrets/cam"),
+    ] {
+        let streams = stream_table(&format!(
+            "url = \"rtsp://op:{SECRET_URL_ENCODED}@cam.test/live\"\n{key} = \"{value}\""
+        ));
+        let refusal = Config::from_toml(&camera_source(&streams)).expect_err("refused");
+        assert_eq!(
+            refusal.to_string(),
+            format!("camera front: source main: expected one password, found the url and {key}")
+        );
+    }
+}
+
+#[test]
+fn a_malformed_percent_escape_refuses_without_quoting_the_value() {
+    for url in [
+        "rtsp://op:canary%4@cam.test/live",
+        "rtsp://op:canary%4Q@cam.test/live",
+        "rtsp://op:%c3%28@cam.test/live",
+        "rtsp://canary%zz@cam.test/live",
+        "rtsp://canary?q@cam.test/live",
+        "rtsp://canary/q@cam.test/live",
+    ] {
+        let refusal = Config::from_toml(&camera_source(&stream_table(&format!("url = \"{url}\""))))
+            .expect_err("refused");
+        assert_eq!(
+            refusal.to_string(),
+            "camera front: source main: url: expected the user and password percent-encoded"
+        );
+        assert!(
+            !refusal.to_string().contains("canary"),
+            "the refusal echoed the value: {refusal}"
+        );
+    }
+}
+
+#[test]
+fn a_broken_url_host_or_port_refuses_naming_the_rule() {
+    for (url, want) in [
+        (
+            "rtsp://::1/live",
+            "expected one host; write an IPv6 address in brackets",
+        ),
+        ("rtsp://[::1/live", "expected a bracketed IPv6 host"),
+        (
+            "rtsp://[fe80%25eth0]:554/live",
+            "expected a bracketed IPv6 host",
+        ),
+        ("rtsp://[::1]x/live", "expected only :port after the host"),
+        (
+            "rtsp://cam.test:abc/live",
+            "expected a port of digits after the host",
+        ),
+        ("rtsp://cam.test:0/live", "expected a port within 1-65535"),
+        (
+            "rtsp://cam.test:70000/live",
+            "expected a port within 1-65535",
+        ),
+        (
+            "rtsp://cam.test/live#one",
+            "expected a url without a fragment",
+        ),
+        ("rtsp:///live", "expected a host"),
+    ] {
+        let refusal = Config::from_toml(&camera_source(&stream_table(&format!("url = \"{url}\""))))
+            .expect_err("refused");
+        assert_eq!(
+            refusal.to_string(),
+            format!("camera front: source main: url: {want}")
+        );
+    }
+}
+
+#[test]
+fn a_url_password_never_reaches_a_refusal_or_the_parsed_debug() {
+    let config = Config::from_toml(&camera_source(&stream_table(&format!(
+        "url = \"rtsp://op:{SECRET_URL_ENCODED}@cam.test:554/live\""
+    ))))
+    .expect("loads");
+    let main = config.cameras[0]
+        .source
+        .as_ref()
+        .expect("source parsed")
+        .main
+        .as_ref()
+        .expect("main parsed");
+    assert_eq!(main.password.as_deref(), Some(SECRET_CANARY));
+    let shown = format!("{config:?}");
+    assert!(
+        !shown.contains(SECRET_CANARY),
+        "the parsed config Debug carries the password"
+    );
+    assert!(
+        !shown.contains("rtsp://"),
+        "the parsed config Debug carries the url"
+    );
+    let refusal = Config::from_toml(&camera_source(&stream_table(&format!(
+        "url = \"rtsp://op:{SECRET_URL_ENCODED}@cam.test/live\"\nusername = \"op\""
+    ))))
+    .expect_err("refused");
+    assert!(!refusal.to_string().contains(SECRET_CANARY), "{refusal}");
+    assert!(!refusal.to_string().contains("rtsp://"), "{refusal}");
 }
 
 #[test]

@@ -516,6 +516,33 @@ fn removing_a_camera_keeps_the_survivor_password_byte_exact() {
     );
 }
 
+const URL_STREAM: &str = r#"worker_socket = "/s"
+labels = "l.txt"
+deadline_ms = 100
+
+[[cameras]]
+name = "front"
+width = 640
+height = 480
+fps = 5
+
+[cameras.source.main]
+url = "rtsp://op%40x@cam.test:554/live?channel=1&subtype=1"
+secret_env = "FRONT_SECRET"
+"#;
+
+#[test]
+fn toggling_a_camera_keeps_the_url_line_byte_identical() {
+    let mut config = Config::from_toml(URL_STREAM).expect("loads");
+    config.cameras[0].enabled = false;
+    let out = render(Some(URL_STREAM), &config).expect("renders");
+    let verbatim = "url = \"rtsp://op%40x@cam.test:554/live?channel=1&subtype=1\"";
+    assert!(out.contains(verbatim), "url line rewritten:\n{out}");
+    assert!(out.contains("secret_env = \"FRONT_SECRET\""), "{out}");
+    let reloaded = Config::from_toml(&out).expect("reloads");
+    assert!(!reloaded.cameras[0].enabled);
+}
+
 const MQTT_FILE: &str = r#"worker_socket = "/s"
 labels = "l.txt"
 deadline_ms = 100

@@ -99,8 +99,12 @@ pub const STREAM_KEYS: &[&str] = &[
     "password",
     "secret_env",
     "secret_file",
+    "url",
 ];
 pub const REQUIRED_STREAM_KEYS: &[&str] = &["host"];
+// A stream written as `url` carries these in the url itself, so a field key beside it is a contradiction.
+const URL_EXCLUSIVE_KEYS: &[&str] = &["host", "port", "path", "username"];
+const PERCENT_RULE: &str = "expected the user and password percent-encoded";
 pub const RESERVED_STREAM_KEYS: &[&str] = &["tls_fingerprint", "tls_ca_file", "tls_verify"];
 pub const CREDENTIAL_KEYS: &[&str] = &["password", "secret_env", "secret_file"];
 pub const MIN_CAMERA_NAME: usize = 1;
@@ -1013,7 +1017,6 @@ fn stream_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<Stre
             ));
         }
     }
-    require_present(object, at, REQUIRED_STREAM_KEYS, out);
     let chosen: Vec<&str> = CREDENTIAL_KEYS
         .iter()
         .copied()
@@ -1029,6 +1032,27 @@ fn stream_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<Stre
             ),
         ));
     }
+    let password = credential_at(object, at, "password", out);
+    let secret_env = credential_at(object, at, "secret_env", out);
+    let secret_file = credential_at(object, at, "secret_file", out);
+    if object.contains_key("url") {
+        return url_stream_at(
+            object,
+            at,
+            &chosen,
+            StreamSource {
+                host: String::new(),
+                port: DEFAULT_STREAM_PORT,
+                path: String::new(),
+                username: String::new(),
+                password,
+                secret_env,
+                secret_file,
+            },
+            out,
+        );
+    }
+    require_present(object, at, REQUIRED_STREAM_KEYS, out);
     let mut host = text_at(object, at, "host", out).map(str::to_owned);
     if host.as_deref() == Some("") {
         out.push(Violation {
@@ -1068,9 +1092,6 @@ fn stream_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<Stre
         None => Some(String::new()),
         Some(_) => text_at(object, at, "username", out).map(str::to_owned),
     };
-    let password = credential_at(object, at, "password", out);
-    let secret_env = credential_at(object, at, "secret_env", out);
-    let secret_file = credential_at(object, at, "secret_file", out);
     Some(StreamSource {
         host: host?,
         port: port?,
@@ -1080,6 +1101,252 @@ fn stream_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<Stre
         secret_env,
         secret_file,
     })
+}
+
+/// A stream written as `url`: the credential keys still apply, every other part comes from the url.
+fn url_stream_at(
+    object: &Map<String, Value>,
+    at: Locator<'_>,
+    chosen: &[&str],
+    mut credential: StreamSource,
+    out: &mut Vec<Violation>,
+) -> Option<StreamSource> {
+    let paired: Vec<&str> = URL_EXCLUSIVE_KEYS
+        .iter()
+        .copied()
+        .filter(|key| object.contains_key(*key))
+        .collect();
+    if !paired.is_empty() {
+        out.push(Violation::new(
+            at.base.to_owned(),
+            format!(
+                "expected url or the field keys {}, found url with {}",
+                URL_EXCLUSIVE_KEYS.join(", "),
+                paired.join(", ")
+            ),
+        ));
+        return None;
+    }
+    let text = text_at(object, at, "url", out)?;
+    let found = parse_stream_url(text, at, out)?;
+    if found.password.is_some() && !chosen.is_empty() {
+        out.push(Violation::new(
+            at.base.to_owned(),
+            format!(
+                "expected one password, found the url and {}",
+                chosen.join(", ")
+            ),
+        ));
+        return None;
+    }
+    found.host.clone_into(&mut credential.host);
+    credential.port = found.port;
+    found.path.clone_into(&mut credential.path);
+    credential.username = found.username;
+    credential.password = found.password.or(credential.password);
+    Some(credential)
+}
+
+/// One stream address split out of a `url`, in the same parts the field keys spell.
+struct StreamUrl<'a> {
+    host: &'a str,
+    port: u32,
+    path: &'a str,
+    username: String,
+    password: Option<String>,
+}
+
+/// Splits a stream `url` into those parts; a refusal names the rule, never the url, its user or its password.
+fn parse_stream_url<'u>(
+    text: &'u str,
+    at: Locator<'_>,
+    out: &mut Vec<Violation>,
+) -> Option<StreamUrl<'u>> {
+    let Some(rest) = rtsp_rest(text) else {
+        let named = text.split_once("://").is_some_and(|(scheme, _)| {
+            scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        });
+        let rule = if named {
+            let scheme = text.split_once("://").map_or("", |(scheme, _)| scheme);
+            format!("only the rtsp scheme is supported, found \"{scheme}\"")
+        } else {
+            "expected a url with scheme rtsp".to_owned()
+        };
+        out.push(Violation::new(at.key("url"), rule));
+        return None;
+    };
+    if rest.contains('#') {
+        out.push(Violation::new(
+            at.key("url"),
+            "expected a url without a fragment".to_owned(),
+        ));
+        return None;
+    }
+    let (authority, path) = rest.find('/').map_or((rest, DEFAULT_STREAM_PATH), |index| {
+        (&rest[..index], &rest[index..])
+    });
+    // A `?` before the last `@` or an `@` in the path means a raw separator sat in the userinfo.
+    let raw_separator = path.contains('@')
+        || authority
+            .find('?')
+            .is_some_and(|query| authority.rfind('@').is_some_and(|user| query < user));
+    if raw_separator {
+        out.push(Violation::new(at.key("url"), PERCENT_RULE.to_owned()));
+        return None;
+    }
+    if authority.contains('?') {
+        out.push(Violation::new(
+            at.key("url"),
+            "expected a path starting with /".to_owned(),
+        ));
+        return None;
+    }
+    let (userinfo, host_part) = authority.rfind('@').map_or(("", authority), |index| {
+        (&authority[..index], &authority[index + 1..])
+    });
+    let (username, password) = url_userinfo(userinfo, at, out)?;
+    let (host, port) = url_host_port(host_part, at, out)?;
+    Some(StreamUrl {
+        host,
+        port,
+        path,
+        username,
+        password,
+    })
+}
+
+/// The user and optional password of a url userinfo part, percent-decoded; refusals quote nothing.
+fn url_userinfo(
+    userinfo: &str,
+    at: Locator<'_>,
+    out: &mut Vec<Violation>,
+) -> Option<(String, Option<String>)> {
+    let (user_text, secret_text) = userinfo
+        .split_once(':')
+        .map_or((userinfo, None), |(user, secret)| (user, Some(secret)));
+    let Some(username) = percent_decode(user_text) else {
+        out.push(Violation::new(at.key("url"), PERCENT_RULE.to_owned()));
+        return None;
+    };
+    let password = match secret_text.map(percent_decode) {
+        None => None,
+        Some(Some(decoded)) => Some(decoded),
+        Some(None) => {
+            out.push(Violation::new(at.key("url"), PERCENT_RULE.to_owned()));
+            return None;
+        }
+    };
+    Some((username, password))
+}
+
+/// The host and port a url authority names; an IPv6 host only in brackets, the port defaulting to 554.
+fn url_host_port<'h>(
+    host_part: &'h str,
+    at: Locator<'_>,
+    out: &mut Vec<Violation>,
+) -> Option<(&'h str, u32)> {
+    let after_host = match host_part.strip_prefix('[') {
+        Some(bracketed) => {
+            let refusal = "expected a bracketed IPv6 host".to_owned();
+            let Some((host, after)) = bracketed.split_once(']') else {
+                out.push(Violation::new(at.key("url"), refusal));
+                return None;
+            };
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                out.push(Violation::new(at.key("url"), refusal));
+                return None;
+            }
+            match after.strip_prefix(':') {
+                Some(port) => (host, Some(port)),
+                None if after.is_empty() => (host, None),
+                None => {
+                    out.push(Violation::new(
+                        at.key("url"),
+                        "expected only :port after the host".to_owned(),
+                    ));
+                    return None;
+                }
+            }
+        }
+        None => match host_part.rsplit_once(':') {
+            Some((_, "")) => {
+                out.push(Violation::new(
+                    at.key("url"),
+                    "expected only :port after the host".to_owned(),
+                ));
+                return None;
+            }
+            Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => (host, Some(port)),
+            Some((_, _)) => {
+                out.push(Violation::new(
+                    at.key("url"),
+                    "expected a port of digits after the host".to_owned(),
+                ));
+                return None;
+            }
+            None => (host_part, None),
+        },
+    };
+    let (host, port_text) = after_host;
+    if host.is_empty() {
+        out.push(Violation::new(at.key("url"), "expected a host".to_owned()));
+        return None;
+    }
+    if !host_part.starts_with('[') && host.contains(':') {
+        out.push(Violation::new(
+            at.key("url"),
+            "expected one host; write an IPv6 address in brackets".to_owned(),
+        ));
+        return None;
+    }
+    let Some(port_text) = port_text else {
+        return Some((host, DEFAULT_STREAM_PORT));
+    };
+    match port_text.parse::<u32>() {
+        Ok(port) if (MIN_STREAM_PORT..=MAX_STREAM_PORT).contains(&port) => Some((host, port)),
+        _ => {
+            out.push(Violation::new(
+                at.key("url"),
+                format!("expected a port within {MIN_STREAM_PORT}-{MAX_STREAM_PORT}"),
+            ));
+            None
+        }
+    }
+}
+
+/// Returns the text after the scheme, only for the `rtsp` scheme the dialers can actually dial today.
+fn rtsp_rest(text: &str) -> Option<&str> {
+    let (scheme, rest) = text.split_once("://")?;
+    scheme.eq_ignore_ascii_case("rtsp").then_some(rest)
+}
+
+/// Decodes percent-escapes in one url userinfo part; `None` for a malformed escape or non-UTF-8 result.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while let Some(byte) = bytes.get(index) {
+        if *byte != b'%' {
+            decoded.push(*byte);
+            index += 1;
+            continue;
+        }
+        let [high, low] = <[u8; 2]>::try_from(bytes.get(index + 1..index + 3)?).ok()?;
+        decoded.push(nibble(high)? * 16 + nibble(low)?);
+        index += 3;
+    }
+    String::from_utf8(decoded).ok()
+}
+
+const fn nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Reads an optional credential key; a wrong type is refused without carrying the value.

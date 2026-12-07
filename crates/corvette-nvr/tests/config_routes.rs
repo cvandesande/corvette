@@ -1026,6 +1026,34 @@ async fn a_read_body_serves_none_of_the_file_only_keys_or_a_source_value() {
     assert!(!body(&response).contains("broker.test"));
 }
 
+const URL_STREAM_FILE: &str = r#"worker_socket = "/run/detect.sock"
+labels = "/run/labels.txt"
+deadline_ms = 5000
+
+[[cameras]]
+name = "front"
+width = 640
+height = 480
+fps = 5
+
+[cameras.source.main]
+url = "rtsp://op:sekret9canary@cam.test:554/live"
+"#;
+
+#[tokio::test]
+async fn a_read_body_serves_neither_the_url_nor_its_password_for_a_url_stream() {
+    let path = saved_file("read_url_stream", URL_STREAM_FILE);
+    let socket = start("read_url_stream", Some(path));
+    let response = request(&socket, &get(CONFIG_PATH)).await;
+    assert_eq!(status_code(&response), 200);
+    let value: Value = serde_json::from_str(body(&response)).expect("json body");
+    let camera = &value["cameras"][0];
+    assert!(camera.get("source").is_none());
+    assert!(!body(&response).contains("sekret9canary"), "{response}");
+    assert!(!body(&response).contains("rtsp://"), "{response}");
+    assert!(!body(&response).contains("cam.test"), "{response}");
+}
+
 #[tokio::test]
 async fn apply_of_a_body_enabling_a_source_less_camera_names_it_and_writes_nothing() {
     let path = saved_file("enable_no_source", DISABLED_WITHOUT_SOURCE);

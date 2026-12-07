@@ -9,9 +9,14 @@
     "stream": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["host"],
-      "description": "One direct stream address and at most one credential: inline password, secret_env, or secret_file.",
+      "anyOf": [{ "required": ["url"] }, { "required": ["host"] }],
+      "description": "One direct stream, written either as a url or as field keys from host, with at most one credential: inline password, secret_env, or secret_file.",
       "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^rtsp://",
+          "description": "Stream address copied from the camera's documentation: scheme rtsp (rtsps is refused until a dialer supports TLS), optional user and percent-encoded password, host (an IPv6 address in brackets), optional port (default 554), path with query kept verbatim, no fragment. A url refuses host, port, path and username beside it; a password inside the url refuses password, secret_env and secret_file beside it, and secret_env with a user in the url keeps the password out of the file."
+        },
         "host": {
           "type": "string",
           "pattern": "^[^/]+$",
