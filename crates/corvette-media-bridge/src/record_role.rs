@@ -469,6 +469,7 @@ fn pictures_for(record: &RecordConfig, root: &Path) -> Option<PictureWiring> {
                 camera.name.clone(),
                 CameraPictures {
                     pictures_per_second: camera.scrub.pictures_per_second,
+                    retention_days: camera.scrub.retention_days,
                     decode: camera.decode,
                     render_node: camera.render_node.clone(),
                 },
@@ -484,10 +485,12 @@ fn pictures_for(record: &RecordConfig, root: &Path) -> Option<PictureWiring> {
         .keys()
         .map(|name| (name.clone(), sender.clone()))
         .collect();
+    let mut settings = ScrubSettings::new(root.to_path_buf(), cameras);
+    settings.enforce = record.storage.retention_enforce;
     Some(PictureWiring {
         senders,
         receiver,
-        settings: ScrubSettings::new(root.to_path_buf(), cameras),
+        settings,
         ledger,
     })
 }

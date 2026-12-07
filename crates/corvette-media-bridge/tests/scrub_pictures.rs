@@ -1,6 +1,7 @@
 //! What the picture thread owes: one `ffmpeg` child at a time bounded by its own
 //! timeout, the oldest job first, a ledger saying what each run is doing, and a
-//! picture file that appears whole at its hour path or not at all.
+//! picture file that appears whole at its hour path or not at all. Also owed here: the
+//! age expiry of picture hours and the backfill of missing pictures.
 
 use bytes::Bytes;
 use corvette_api::scrub;
@@ -251,6 +252,7 @@ impl Rig {
                     (*name).to_owned(),
                     CameraPictures {
                         pictures_per_second: *rate,
+                        retention_days: 7,
                         decode: *decode,
                         render_node: "/dev/dri/renderD128".to_owned(),
                     },
@@ -368,10 +370,7 @@ impl Rig {
 
     fn job_with(&self, camera: &str, seq: u64, start_ms: i64, piece: &[u8]) -> ScrubJob {
         let end_ms = start_ms + 2_000;
-        let block = self.block_path(camera, start_ms, end_ms);
-        fs::create_dir_all(block.parent().expect("a piece path names a directory"))
-            .expect("the hour dir was created");
-        fs::write(&block, piece).expect("the piece was written");
+        let block = self.write_block(camera, start_ms, end_ms, piece);
         ScrubJob {
             camera: camera.to_owned(),
             seq,
@@ -380,6 +379,15 @@ impl Rig {
             staged: None,
             block,
         }
+    }
+
+    /// Writes the piece bytes where the block copy of `{start_ms}-{end_ms}` belongs.
+    fn write_block(&self, camera: &str, start_ms: i64, end_ms: i64, piece: &[u8]) -> PathBuf {
+        let block = self.block_path(camera, start_ms, end_ms);
+        fs::create_dir_all(block.parent().expect("a piece path names a directory"))
+            .expect("the hour dir was created");
+        fs::write(&block, piece).expect("the piece was written");
+        block
     }
 
     /// A job whose block copy sits under a path holding `bad`, for a stub that only fails there.
@@ -988,6 +996,7 @@ fn a_missing_picture_program_never_stops_the_recorder() {
                 name.to_owned(),
                 CameraPictures {
                     pictures_per_second: rate,
+                    retention_days: 7,
                     decode: Decode::Cpu,
                     render_node: "/dev/dri/renderD128".to_owned(),
                 },
@@ -1249,4 +1258,376 @@ fn a_real_ffmpeg_run_makes_one_picture_per_period_on_the_plain_arm() {
         dir_is_empty(&part_dir(&rig.root)),
         "the temp name was renamed away"
     );
+}
+
+const AN_HOUR: i64 = 3_600_000;
+const A_DAY: i64 = 86_400_000;
+
+/// The fixed wall clock a test installs as `settings.clock`.
+const fn thread_now() -> i64 {
+    CLOCK_BASE
+}
+
+fn insert_rows(root: &Path, rows: &[PieceRow]) {
+    let mut index = Index::open(&root.join("index.sqlite"), &[]).expect("the index opens");
+    for row in rows {
+        index.insert(row).expect("the row is stored");
+    }
+}
+
+/// A stored row for a fixture-length piece starting at `start_ms`.
+fn stored_row(camera: &str, seq: u64, start_ms: i64) -> PieceRow {
+    let end_ms = start_ms + 2_000;
+    let parts = utc_parts(start_ms);
+    PieceRow {
+        camera: camera.to_owned(),
+        seq,
+        start_ms,
+        end_ms,
+        duration_s: 2.0,
+        path: format!(
+            "recordings/{camera}/{:04}-{:02}-{:02}/{:02}/{start_ms}-{end_ms}.mp4",
+            parts.year, parts.month, parts.day, parts.hour
+        ),
+        size_bytes: 1,
+        codec: "h264".to_owned(),
+    }
+}
+
+fn retention_map(cameras: &[(&str, u32)]) -> std::collections::HashMap<String, CameraPictures> {
+    cameras
+        .iter()
+        .map(|(name, days)| {
+            (
+                (*name).to_owned(),
+                CameraPictures {
+                    pictures_per_second: 5,
+                    retention_days: *days,
+                    decode: Decode::Cpu,
+                    render_node: "/dev/dri/renderD128".to_owned(),
+                },
+            )
+        })
+        .collect()
+}
+
+/// Creates the picture hour directory that `{hour_start_ms}-...` falls in.
+fn write_picture_hour(rig: &Rig, camera: &str, hour_start_ms: i64) -> PathBuf {
+    let dir = rig
+        .final_path(camera, hour_start_ms, hour_start_ms + 2_000)
+        .parent()
+        .expect("a picture path names its hour directory")
+        .to_path_buf();
+    fs::create_dir_all(&dir).expect("the hour dir was created");
+    dir
+}
+
+#[test]
+fn an_hour_ended_past_retention_goes_whole_and_the_hour_ending_at_the_cutoff_stays() {
+    let rig = Rig::new("expiry-cutoff");
+    let cutoff = CLOCK_BASE - 7 * A_DAY;
+    let old = write_picture_hour(&rig, "front", cutoff - 2 * AN_HOUR);
+    let boundary = write_picture_hour(&rig, "front", cutoff - AN_HOUR);
+    let fresh = write_picture_hour(&rig, "front", CLOCK_BASE - AN_HOUR);
+    let ghost = write_picture_hour(&rig, "ghost", cutoff - 10 * AN_HOUR);
+    let report = scrub_pictures::run_expiry_pass(
+        &rig.root,
+        &retention_map(&[("front", 7)]),
+        true,
+        CLOCK_BASE,
+    );
+    assert_eq!((report.removed_hours, report.refused_cameras), (1, 0));
+    assert!(!old.exists(), "the hour that ended before the cutoff went");
+    assert!(
+        boundary.exists(),
+        "the hour ending exactly at the cutoff stays"
+    );
+    assert!(fresh.exists(), "a young hour stays");
+    assert!(
+        ghost.exists(),
+        "a camera without picture settings keeps its hours"
+    );
+}
+
+#[test]
+fn zero_retention_keeps_picture_hours_forever() {
+    let rig = Rig::new("expiry-forever");
+    let old = write_picture_hour(&rig, "front", CLOCK_BASE - 400 * A_DAY);
+    let report = scrub_pictures::run_expiry_pass(
+        &rig.root,
+        &retention_map(&[("front", 0)]),
+        true,
+        CLOCK_BASE,
+    );
+    assert_eq!((report.removed_hours, report.refused_cameras), (0, 0));
+    assert!(old.exists(), "zero retention never expires an hour");
+}
+
+#[test]
+fn enforcement_off_removes_no_picture_hour() {
+    let rig = Rig::new("expiry-enforce-off");
+    let old = write_picture_hour(&rig, "front", CLOCK_BASE - 30 * A_DAY);
+    let report = scrub_pictures::run_expiry_pass(
+        &rig.root,
+        &retention_map(&[("front", 7)]),
+        false,
+        CLOCK_BASE,
+    );
+    assert_eq!(report, scrub_pictures::ExpiryReport::default());
+    assert!(
+        old.exists(),
+        "with enforcement off the pass touches nothing"
+    );
+}
+
+#[test]
+fn a_pass_that_would_empty_a_camera_is_refused_and_exactly_nine_of_ten_runs() {
+    let full = Rig::new("expiry-guard-trips");
+    let base = CLOCK_BASE - 40 * A_DAY;
+    for index in 0..10 {
+        write_picture_hour(&full, "front", base + i64::from(index) * AN_HOUR);
+    }
+    let refused = scrub_pictures::run_expiry_pass(
+        &full.root,
+        &retention_map(&[("front", 7)]),
+        true,
+        CLOCK_BASE,
+    );
+    assert_eq!(
+        (refused.removed_hours, refused.refused_cameras),
+        (0, 1),
+        "ten of ten would empty the camera, so nothing goes"
+    );
+    let partial = Rig::new("expiry-guard-allows");
+    for index in 0..9 {
+        write_picture_hour(&partial, "front", base + i64::from(index) * AN_HOUR);
+    }
+    write_picture_hour(&partial, "front", CLOCK_BASE - AN_HOUR);
+    let allowed = scrub_pictures::run_expiry_pass(
+        &partial.root,
+        &retention_map(&[("front", 7)]),
+        true,
+        CLOCK_BASE,
+    );
+    assert_eq!(
+        (allowed.removed_hours, allowed.refused_cameras),
+        (9, 0),
+        "exactly ninety percent is not more than ninety percent"
+    );
+}
+
+#[test]
+fn the_picture_thread_expires_old_hours_when_it_starts() {
+    let mut rig = Rig::new("thread-expiry");
+    rig.settings.enforce = true;
+    rig.settings.clock = thread_now;
+    let old = write_picture_hour(&rig, "front", CLOCK_BASE - 30 * A_DAY);
+    let fresh = write_picture_hour(&rig, "front", CLOCK_BASE - AN_HOUR);
+    let thread = rig.spawn_thread();
+    wait_until("the expired hour gone", || !old.exists());
+    assert!(fresh.exists(), "the young hour stays");
+    rig.close_queue();
+    thread.join().expect("the thread ended");
+}
+
+#[test]
+fn backfill_publishes_stale_pieces_newest_first() {
+    let mut rig = Rig::new("backfill-order");
+    rig.settings.ffmpeg_program = rig.picture_stub("backfill-stub");
+    rig.settings.clock = thread_now;
+    let piece = fixture_piece();
+    let recent_start = CLOCK_BASE - 3 * A_DAY;
+    let older_start = CLOCK_BASE - 6 * A_DAY;
+    rig.write_block("front", recent_start, recent_start + 2_000, &piece);
+    rig.write_block("front", older_start, older_start + 2_000, &piece);
+    insert_rows(
+        &rig.root,
+        &[
+            stored_row("front", 1, recent_start),
+            stored_row("front", 2, older_start),
+        ],
+    );
+    let thread = rig.spawn_thread();
+    let recent_file = rig.final_path("front", recent_start, recent_start + 2_000);
+    let older_file = rig.final_path("front", older_start, older_start + 2_000);
+    wait_until("both backfilled files", || {
+        recent_file.exists() && older_file.exists()
+    });
+    let lines = rig.argv_lines();
+    let ran_at = |start_ms: i64| {
+        lines
+            .iter()
+            .position(|line| line.contains(&start_ms.to_string()))
+            .expect("the piece ran")
+    };
+    assert!(
+        ran_at(recent_start) < ran_at(older_start),
+        "the newer piece ran first"
+    );
+    assert_eq!(parsed_count(&recent_file), EXPECTED_PICTURES);
+    assert_eq!(parsed_count(&older_file), EXPECTED_PICTURES);
+    rig.close_queue();
+    thread.join().expect("the thread ended");
+}
+
+#[test]
+fn only_a_windowed_piece_without_a_picture_of_its_start_is_backfilled() {
+    let mut rig = Rig::new("backfill-filters");
+    rig.settings.ffmpeg_program = rig.picture_stub("filter-stub");
+    rig.settings.clock = thread_now;
+    let piece = fixture_piece();
+    let wanted = CLOCK_BASE - 2 * A_DAY;
+    let too_old = CLOCK_BASE - 30 * A_DAY;
+    let already = CLOCK_BASE - A_DAY;
+    let unlisted = CLOCK_BASE - 2 * A_DAY;
+    rig.write_block("front", wanted, wanted + 2_000, &piece);
+    rig.write_block("front", too_old, too_old + 2_000, &piece);
+    rig.write_block("front", already, already + 2_000, &piece);
+    rig.write_block("back", unlisted, unlisted + 2_000, &piece);
+    let standing = rig.final_path("front", already, already + 999_000);
+    fs::create_dir_all(
+        standing
+            .parent()
+            .expect("a picture path names its directory"),
+    )
+    .expect("the hour dir was created");
+    fs::write(&standing, b"a standing picture").expect("the standing picture was written");
+    insert_rows(
+        &rig.root,
+        &[
+            stored_row("front", 1, wanted),
+            stored_row("front", 2, too_old),
+            stored_row("front", 3, already),
+            stored_row("back", 4, unlisted),
+        ],
+    );
+    let thread = rig.spawn_thread();
+    let wanted_file = rig.final_path("front", wanted, wanted + 2_000);
+    wait_until("the one legal backfill file", || wanted_file.exists());
+    std::thread::sleep(Duration::from_millis(1_500));
+    let lines = rig.argv_lines();
+    assert_eq!(
+        lines.len(),
+        1,
+        "only the piece inside the window without a same-start picture ran: {lines:?}"
+    );
+    assert!(
+        lines[0].contains(&wanted.to_string()),
+        "the legal piece is the one that ran"
+    );
+    rig.close_queue();
+    thread.join().expect("the thread ended");
+}
+
+#[test]
+fn a_queued_live_piece_runs_before_a_backfill_piece() {
+    let mut rig = Rig::new("live-before-backfill");
+    rig.settings.ffmpeg_program = rig.picture_stub("order-stub");
+    rig.settings.clock = thread_now;
+    let piece = fixture_piece();
+    let candidate = CLOCK_BASE - 2 * A_DAY;
+    rig.write_block("front", candidate, candidate + 2_000, &piece);
+    insert_rows(&rig.root, &[stored_row("front", 7, candidate)]);
+    let live_start = CLOCK_BASE + AN_HOUR;
+    let live = rig.job_with("front", 41, live_start, &piece);
+    assert!(rig.submit(live));
+    let thread = rig.spawn_thread();
+    let live_file = rig.final_path("front", live_start, live_start + 2_000);
+    let backfill_file = rig.final_path("front", candidate, candidate + 2_000);
+    wait_until("live and backfilled files", || {
+        live_file.exists() && backfill_file.exists()
+    });
+    let lines = rig.argv_lines();
+    let live_at = lines
+        .iter()
+        .position(|line| line.contains(&live_start.to_string()))
+        .expect("the live piece ran");
+    let back_at = lines
+        .iter()
+        .position(|line| line.contains(&candidate.to_string()))
+        .expect("the backfill piece ran");
+    assert!(live_at < back_at, "the queued live piece went first");
+    rig.close_queue();
+    thread.join().expect("the thread ended");
+}
+
+#[test]
+fn a_symlinked_date_directory_expires_nothing_behind_the_link() {
+    let rig = Rig::new("expiry-symlink-date");
+    let outside = temp_dir("expiry-symlink-date-target");
+    let _ = fs::remove_dir_all(&outside);
+    for index in 0..9 {
+        fs::create_dir_all(outside.join(format!("{index:02}"))).expect("the hour dir was created");
+    }
+    let sentinel = outside.join("00").join("keep");
+    fs::write(&sentinel, b"real data outside the tree").expect("the sentinel was written");
+    let camera_dir = rig.root.join("scrub").join("front");
+    fs::create_dir_all(&camera_dir).expect("the camera dir was created");
+    let linked_date = camera_dir.join("2026-11-15");
+    std::os::unix::fs::symlink(&outside, &linked_date).expect("the date link was planted");
+    let kept = write_picture_hour(&rig, "front", CLOCK_BASE - 8 * A_DAY);
+    let report = scrub_pictures::run_expiry_pass(
+        &rig.root,
+        &retention_map(&[("front", 8)]),
+        true,
+        CLOCK_BASE,
+    );
+    assert_eq!(
+        (report.removed_hours, report.refused_cameras),
+        (0, 0),
+        "a date that is a link offers no hours to expire"
+    );
+    assert!(sentinel.exists(), "nothing behind the link was deleted");
+    assert!(
+        fs::symlink_metadata(&linked_date).is_ok_and(|meta| meta.file_type().is_symlink()),
+        "the planted date link is left alone"
+    );
+    assert!(kept.exists(), "the young real hour stays");
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn a_symlinked_hour_directory_stays_and_its_target_survives() {
+    let rig = Rig::new("expiry-symlink-hour");
+    let outside = temp_dir("expiry-symlink-hour-target");
+    let _ = fs::remove_dir_all(&outside);
+    fs::create_dir_all(&outside).expect("the target dir was created");
+    let sentinel = outside.join("keep");
+    fs::write(&sentinel, b"real data outside the tree").expect("the sentinel was written");
+    let old_hours: Vec<PathBuf> = (0..9)
+        .map(|index| {
+            write_picture_hour(
+                &rig,
+                "front",
+                CLOCK_BASE - 3 * A_DAY + i64::from(index) * AN_HOUR,
+            )
+        })
+        .collect();
+    let old_date = old_hours[0].parent().expect("an hour dir names its date");
+    let linked_hour = old_date.join("09");
+    std::os::unix::fs::symlink(&outside, &linked_hour).expect("the hour link was planted");
+    for index in 0..2 {
+        write_picture_hour(
+            &rig,
+            "front",
+            CLOCK_BASE - 2 * A_DAY + i64::from(index) * AN_HOUR,
+        );
+    }
+    let report = scrub_pictures::run_expiry_pass(
+        &rig.root,
+        &retention_map(&[("front", 2)]),
+        true,
+        CLOCK_BASE,
+    );
+    assert_eq!(
+        (report.removed_hours, report.refused_cameras),
+        (9, 0),
+        "the nine real old hours went and the link was never counted"
+    );
+    assert!(
+        fs::symlink_metadata(&linked_hour).is_ok_and(|meta| meta.file_type().is_symlink()),
+        "the planted hour link is left alone"
+    );
+    assert!(sentinel.exists(), "nothing behind the link was deleted");
+    let _ = fs::remove_dir_all(&outside);
 }

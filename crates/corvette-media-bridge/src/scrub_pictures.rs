@@ -1,16 +1,22 @@
-//! One `ffmpeg` child at a time turns a closed piece into its scrub picture file, and owns the queue and ledger of pending runs.
+//! One `ffmpeg` child at a time turns a closed piece into its scrub picture file, owns the queue and ledger of pending runs, expires picture hours past retention, and backfills missing pictures.
 
+use crate::expiry::{cutoff_ms, visible_piece_path};
+use crate::index::Index;
 use crate::piece_walk::{self, PieceSamples};
 use crate::record_config::Decode;
+use crate::recorder::PieceRecorder;
 use crate::supervise::log_event;
-use crate::utc::utc_parts;
+use crate::utc::{hour_start_ms, utc_parts};
 use corvette_api::scrub;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
+use std::hash::BuildHasher;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
+};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,6 +38,10 @@ const MAX_PICTURE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CHILD_DETAIL_BYTES: usize = 4096;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 const MILLIS_PER_SECOND: u64 = 1_000;
+const HOUR_MS: i64 = 3_600_000;
+const INDEX_NAME: &str = "index.sqlite";
+const EXPIRY_PERIOD: Duration = Duration::from_hours(1);
+const BACKFILL_REFILL_PERIOD: Duration = Duration::from_mins(5);
 
 #[derive(Clone, Debug)]
 pub struct ScrubJob {
@@ -142,6 +152,7 @@ pub fn queue() -> (ScrubSender, Receiver<ScrubJob>) {
 #[derive(Clone, Debug)]
 pub struct CameraPictures {
     pub pictures_per_second: u32,
+    pub retention_days: u32,
     pub decode: Decode,
     pub render_node: String,
 }
@@ -153,6 +164,8 @@ pub struct ScrubSettings {
     pub ffmpeg_program: PathBuf,
     pub nice_program: PathBuf,
     pub child_timeout: Duration,
+    pub enforce: bool,
+    pub clock: fn() -> i64,
 }
 
 impl ScrubSettings {
@@ -164,18 +177,40 @@ impl ScrubSettings {
             ffmpeg_program: PathBuf::from(DEFAULT_PROGRAM),
             nice_program: PathBuf::from(NICE_PROGRAM),
             child_timeout: CHILD_TIMEOUT,
+            enforce: false,
+            clock: PieceRecorder::wall_clock_ms,
         }
     }
 }
 
-/// The picture thread: one job at a time until every queue sender is gone, one child at
-/// a time killed at `settings.child_timeout`, and the only code that removes ledger entries.
+/// The picture thread: one job at a time until every queue sender is gone.
+///
+/// One child at a time, killed at `settings.child_timeout`; the only remover of ledger entries and
+/// of anything under `scrub/`. Between live jobs it expires picture hours every [`EXPIRY_PERIOD`]
+/// and, only while the live queue is empty, takes one backfill piece at a time, newest first.
 pub fn run(queue: &Receiver<ScrubJob>, settings: &ScrubSettings, ledger: &ScrubLedger) {
     let mut streaks: HashSet<String> = HashSet::new();
+    let mut backfill = Backfill::default();
+    let mut next_expiry = Instant::now();
     loop {
         let job = match queue.recv_timeout(QUEUE_POLL) {
             Ok(job) => job,
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                let now_ms = (settings.clock)();
+                if Instant::now() >= next_expiry {
+                    next_expiry = Instant::now() + EXPIRY_PERIOD;
+                    let _ = run_expiry_pass(
+                        &settings.root,
+                        &settings.cameras,
+                        settings.enforce,
+                        now_ms,
+                    );
+                }
+                match backfill.next_job(queue, settings, now_ms) {
+                    Some(job) => job,
+                    None => continue,
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => return,
         };
         if ledger.state(&job.camera, job.seq) == Some(RunState::Failed) {
@@ -194,6 +229,89 @@ pub fn run(queue: &Receiver<ScrubJob>, settings: &ScrubSettings, ledger: &ScrubL
         }
         ledger.remove(&job.camera, job.seq);
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExpiryReport {
+    pub removed_hours: usize,
+    pub refused_cameras: usize,
+}
+
+/// Removes whole hour directories under `scrub/` whose hour ended more than the camera's `retention_days` ago, keeping forever at `0` and touching nothing while `enforce` is off, and a pass removing more than 90 percent of a camera's hours is refused and logged so a clock jump cannot wipe the tree; cameras without picture settings and names that do not parse as the layout are left alone.
+#[must_use]
+pub fn run_expiry_pass<S: BuildHasher>(
+    root: &Path,
+    cameras: &HashMap<String, CameraPictures, S>,
+    enforce: bool,
+    now_ms: i64,
+) -> ExpiryReport {
+    let mut report = ExpiryReport::default();
+    if !enforce {
+        return report;
+    }
+    let tree = root.join(TREE_DIR);
+    let camera_dirs = match fs::read_dir(&tree) {
+        Ok(entries) => entries,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return report,
+        Err(source) => {
+            log_event(
+                "scrub",
+                "scrub-expiry-failed",
+                format!("{}: {source}", tree.display()),
+            );
+            return report;
+        }
+    };
+    let mut names: Vec<String> = camera_dirs
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            entry
+                .file_type()
+                .ok()?
+                .is_dir()
+                .then(|| entry.file_name().to_string_lossy().into_owned())
+        })
+        .collect();
+    names.sort();
+    for camera in names {
+        let Some(camera_settings) = cameras.get(&camera) else {
+            continue;
+        };
+        let Some(cutoff) = cutoff_ms(now_ms, Some(camera_settings.retention_days)) else {
+            continue;
+        };
+        let hours = picture_hours(&tree.join(&camera), &camera);
+        let total = hours.len();
+        let expired: Vec<&PathBuf> = hours
+            .iter()
+            .filter(|(_, hour_end)| *hour_end < cutoff)
+            .map(|(dir, _)| dir)
+            .collect();
+        let would_delete = expired.len();
+        if would_delete.saturating_mul(100) > total.saturating_mul(90) {
+            log_event(
+                &camera,
+                "scrub-refused",
+                format!("would_delete={would_delete} total={total}"),
+            );
+            report.refused_cameras += 1;
+            continue;
+        }
+        for dir in expired {
+            match fs::remove_dir_all(dir) {
+                Ok(()) => {
+                    log_event(&camera, "scrub-expired", format!("hour={}", dir.display()));
+                    report.removed_hours += 1;
+                }
+                Err(source) => log_event(
+                    &camera,
+                    "scrub-expiry-failed",
+                    format!("{}: {source}", dir.display()),
+                ),
+            }
+        }
+    }
+    report
 }
 
 fn run_job(job: &ScrubJob, settings: &ScrubSettings) -> Result<(), String> {
@@ -480,16 +598,20 @@ fn write_pictures(
     let part_path = tree
         .join(PART_DIR)
         .join(format!("{}-{}.scrub.part", job.camera, job.start_ms));
-    let parts = utc_parts(job.start_ms);
-    let final_path = tree
-        .join(&job.camera)
+    let final_path = hour_picture_dir(&settings.root, &job.camera, job.start_ms)
+        .join(format!("{}-{}.scrub", job.start_ms, job.end_ms));
+    publish(&part_path, &final_path, &body)
+}
+
+fn hour_picture_dir(root: &Path, camera: &str, start_ms: i64) -> PathBuf {
+    let parts = utc_parts(start_ms);
+    root.join(TREE_DIR)
+        .join(camera)
         .join(format!(
             "{:04}-{:02}-{:02}",
             parts.year, parts.month, parts.day
         ))
         .join(format!("{:02}", parts.hour))
-        .join(format!("{}-{}.scrub", job.start_ms, job.end_ms));
-    publish(&part_path, &final_path, &body)
 }
 
 fn publish(part_path: &Path, final_path: &Path, body: &[u8]) -> Result<(), String> {
@@ -560,8 +682,221 @@ pub fn sweep_parts(root: &Path) -> usize {
     removed
 }
 
+#[derive(Default)]
+struct Backfill {
+    index: Option<Index>,
+    jobs: VecDeque<ScrubJob>,
+    last_build: Option<Instant>,
+}
+
+impl Backfill {
+    /// The idle moment's job: a live job that landed is handed over whole, otherwise the next backfill job, newest first;
+    /// a build costs an index pass plus hour listings, so the backlog rebuilds when drained and once per [`BACKFILL_REFILL_PERIOD`].
+    fn next_job(
+        &mut self,
+        queue: &Receiver<ScrubJob>,
+        settings: &ScrubSettings,
+        now_ms: i64,
+    ) -> Option<ScrubJob> {
+        if self.jobs.is_empty()
+            && self
+                .last_build
+                .is_none_or(|last| last.elapsed() >= BACKFILL_REFILL_PERIOD)
+        {
+            self.rebuild(settings, now_ms);
+        }
+        take_backfill(&mut self.jobs, queue)
+    }
+
+    fn rebuild(&mut self, settings: &ScrubSettings, now_ms: i64) {
+        self.last_build = Some(Instant::now());
+        // This second WAL writer writes nothing once the schema is current, so it never stalls the recorder.
+        if self.index.is_none() {
+            self.index = Index::open(&settings.root.join(INDEX_NAME), &[])
+                .map_err(|source| log_event("scrub", "scrub-backfill", format!("index: {source}")))
+                .ok();
+        }
+        if let Some(index) = &self.index {
+            self.jobs = backfill_candidates(index, settings, now_ms);
+        }
+    }
+}
+
+/// A live job that landed is handed over whole so it runs first; otherwise the next backfill job moves, or nothing once senders are gone.
+fn take_backfill(jobs: &mut VecDeque<ScrubJob>, queue: &Receiver<ScrubJob>) -> Option<ScrubJob> {
+    match queue.try_recv() {
+        Ok(job) => Some(job),
+        Err(TryRecvError::Disconnected) => None,
+        Err(TryRecvError::Empty) => jobs.pop_front(),
+    }
+}
+
+/// Pieces with a row, a camera that has picture settings, a start inside that camera's retention window and no picture file of the same start, newest first; a gate-dropped piece has no row.
+fn backfill_candidates(index: &Index, settings: &ScrubSettings, now_ms: i64) -> VecDeque<ScrubJob> {
+    let Ok(rows) = index.all_pieces() else {
+        log_event(
+            "scrub",
+            "scrub-backfill",
+            "the recording index could not be read",
+        );
+        return VecDeque::new();
+    };
+    let mut listed: HashMap<PathBuf, HashSet<i64>> = HashMap::new();
+    let mut jobs: Vec<ScrubJob> = Vec::new();
+    for row in rows {
+        let Some(camera) = settings.cameras.get(&row.camera) else {
+            continue;
+        };
+        let in_window = cutoff_ms(now_ms, Some(camera.retention_days))
+            .is_none_or(|cutoff| row.start_ms >= cutoff);
+        if !in_window {
+            continue;
+        }
+        let Some(block) = visible_piece_path(&settings.root, &row.path) else {
+            continue;
+        };
+        let hour_dir = hour_picture_dir(&settings.root, &row.camera, row.start_ms);
+        let starts = listed
+            .entry(hour_dir.clone())
+            .or_insert_with(|| listed_starts(&hour_dir));
+        if starts.contains(&row.start_ms) {
+            continue;
+        }
+        jobs.push(ScrubJob {
+            camera: row.camera.clone(),
+            seq: row.seq,
+            start_ms: row.start_ms,
+            end_ms: row.end_ms,
+            staged: None,
+            block,
+        });
+    }
+    jobs.sort_by_key(|job| std::cmp::Reverse(job.start_ms));
+    jobs.into()
+}
+
+/// The piece starts already under one picture hour directory; unparseable names are no match, an unreadable directory has none.
+fn listed_starts(hour_dir: &Path) -> HashSet<i64> {
+    let Ok(entries) = fs::read_dir(hour_dir) else {
+        return HashSet::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let body = name.to_str()?.strip_suffix(".scrub")?;
+            body.split('-').next()?.parse().ok()
+        })
+        .collect()
+}
+
+/// The hour directories of one camera as `(path, hour end)`; names that do not parse as the layout never expire.
+fn picture_hours(camera_dir: &Path, camera: &str) -> Vec<(PathBuf, i64)> {
+    let Ok(dates) = fs::read_dir(camera_dir) else {
+        return Vec::new();
+    };
+    let mut hours = Vec::new();
+    for date in dates.flatten() {
+        let Ok(date_type) = date.file_type() else {
+            continue;
+        };
+        if !date_type.is_dir() {
+            continue;
+        }
+        let date_path = date.path();
+        let Some(date_name) = date.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some((year, month, day)) = parse_date(&date_name) else {
+            continue;
+        };
+        let hour_entries = match fs::read_dir(&date_path) {
+            Ok(entries) => entries,
+            Err(source) => {
+                log_event(
+                    camera,
+                    "scrub-expiry-failed",
+                    format!("{}: {source}", date_path.display()),
+                );
+                continue;
+            }
+        };
+        for hour in hour_entries.flatten() {
+            let Ok(hour_type) = hour.file_type() else {
+                continue;
+            };
+            if !hour_type.is_dir() {
+                continue;
+            }
+            let hour_path = hour.path();
+            let Some(hour_name) = hour.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(hour) = parse_hour(&hour_name) else {
+                continue;
+            };
+            if let Some(end) =
+                hour_start_ms(year, month, day, hour).and_then(|start| start.checked_add(HOUR_MS))
+            {
+                hours.push((hour_path, end));
+            }
+        }
+    }
+    hours
+}
+
+fn parse_date(name: &str) -> Option<(i32, u32, u32)> {
+    let mut parts = name.split('-');
+    let year = parts.next()?.parse().ok()?;
+    let month = parts.next()?.parse().ok()?;
+    let day = parts.next()?.parse().ok()?;
+    parts.next().is_none().then_some((year, month, day))
+}
+
+fn parse_hour(name: &str) -> Option<u32> {
+    if name.is_empty() || name.len() > 2 || !name.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    name.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_backfill_job_waits_while_the_live_queue_holds_a_job() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<super::ScrubJob>(4);
+        sender
+            .try_send(super::ScrubJob {
+                camera: "front".to_owned(),
+                seq: 1,
+                start_ms: 0,
+                end_ms: 2_000,
+                staged: None,
+                block: std::path::PathBuf::from("queued.mp4"),
+            })
+            .expect("a live job fits an open queue");
+        let mut backlog = std::collections::VecDeque::from([super::ScrubJob {
+            camera: "front".to_owned(),
+            seq: 2,
+            start_ms: 0,
+            end_ms: 2_000,
+            staged: None,
+            block: std::path::PathBuf::from("backfill.mp4"),
+        }]);
+        let first = super::take_backfill(&mut backlog, &receiver)
+            .expect("the queued live job is handed over");
+        assert_eq!(first.seq, 1, "the live job goes first");
+        assert_eq!(backlog.len(), 1, "the backfill job waits its turn");
+        let second = super::take_backfill(&mut backlog, &receiver)
+            .expect("the backlog moves once the live queue is empty");
+        assert_eq!(second.seq, 2);
+        drop(sender);
+        assert!(
+            super::take_backfill(&mut backlog, &receiver).is_none(),
+            "a queue whose senders are gone offers nothing"
+        );
+    }
+
     #[test]
     fn a_blocked_rename_leaves_the_body_under_the_temp_name_only() {
         let body: &[u8] = b"a whole scrub file";

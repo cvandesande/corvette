@@ -375,7 +375,7 @@ fn stage_piece(root: &Path, row: &PieceRow) -> Stage {
 }
 
 /// Only the recorder's five-component layout `recordings/<camera>/<date>/<hour>/<name>.mp4` is accepted; every other stored path is rejected here.
-fn visible_piece_path(root: &Path, stored: &str) -> Option<PathBuf> {
+pub(crate) fn visible_piece_path(root: &Path, stored: &str) -> Option<PathBuf> {
     let parts = Path::new(stored).components().collect::<Vec<_>>();
     let [
         Component::Normal(recordings),

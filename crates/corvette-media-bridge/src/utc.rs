@@ -55,9 +55,63 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year + i64::from(month <= 2), month, day)
 }
 
+/// The Unix-millisecond instant `year-month-day hour:00` starts at in UTC; `None` when a
+/// part is out of range or the instant does not fit an `i64`.
+#[must_use]
+pub fn hour_start_ms(year: i32, month: u32, day: u32, hour: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 {
+        return None;
+    }
+    let days = days_from_civil(i64::from(year), i64::from(month), i64::from(day));
+    let ms_per_hour: i64 = 3_600_000;
+    days.checked_mul(24 * ms_per_hour)?
+        .checked_add(i64::from(hour).checked_mul(ms_per_hour)?)
+}
+
+/// The inverse of [`civil_from_days`], from the same days-from-civil algorithm.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let shifted = year - i64::from(month <= 2);
+    let era = if shifted >= 0 { shifted } else { shifted - 399 } / 400;
+    let year_of_era = shifted - era * 400;
+    let shifted_month = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hour_start_ms_floors_every_instant_to_its_own_hour() {
+        for ms in [
+            0,
+            1,
+            -1,
+            3_599_999,
+            1_795_510_800_000,
+            -2_000_000_000_000,
+            4_107_542_400_000,
+        ] {
+            let parts = utc_parts(ms);
+            assert_eq!(
+                hour_start_ms(parts.year, parts.month, parts.day, parts.hour),
+                Some(ms - ms.rem_euclid(3_600_000)),
+                "{ms} names its own hour start"
+            );
+        }
+    }
+
+    #[test]
+    fn hour_start_ms_matches_known_instants_and_refuses_bad_parts() {
+        assert_eq!(hour_start_ms(1970, 1, 1, 0), Some(0));
+        assert_eq!(hour_start_ms(2000, 2, 29, 23), Some(951_865_200_000));
+        assert_eq!(hour_start_ms(2026, 11, 24, 9), Some(1_795_510_800_000));
+        assert_eq!(hour_start_ms(2026, 13, 1, 0), None);
+        assert_eq!(hour_start_ms(2026, 1, 32, 0), None);
+        assert_eq!(hour_start_ms(2026, 1, 1, 24), None);
+    }
 
     #[test]
     fn epoch_millisecond_is_1970_01_01_hour_00() {
