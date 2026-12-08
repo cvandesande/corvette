@@ -36,6 +36,7 @@ pub const CONFIG_KEYS: &[&str] = &[
     "access",
     "media",
     "mqtt",
+    "web",
     "cameras",
 ];
 pub const REQUIRED_CONFIG_KEYS: &[&str] = &["worker_socket", "labels", "deadline_ms", "cameras"];
@@ -61,6 +62,8 @@ pub const MQTT_KEYS: &[&str] = &[
     "tls",
 ];
 pub const MQTT_TLS_KEYS: &[&str] = &["ca_file", "client_cert", "client_key"];
+const WEB_KEYS: &[&str] = &["public_url"];
+const PUBLIC_URL_RULE: &str = "expected an absolute http or https URL with a host, no path, query, fragment or trailing slash";
 pub const CAMERA_KEYS: &[&str] = &[
     "name",
     "display",
@@ -147,6 +150,7 @@ pub struct Config {
     pub access: Option<AccessConfig>,
     pub media: Option<MediaConfig>,
     pub mqtt: Option<MqttConfig>,
+    pub web: Option<WebConfig>,
     pub cameras: Vec<CameraConfig>,
 }
 
@@ -223,6 +227,12 @@ impl fmt::Debug for MqttConfig {
             .field("tls", &self.tls)
             .finish()
     }
+}
+
+/// The `[web]` table: the absolute site root the deployment answers on.
+#[derive(Clone, Debug)]
+pub struct WebConfig {
+    pub public_url: String,
 }
 
 #[derive(Clone, Debug)]
@@ -399,6 +409,9 @@ impl Config {
         let mqtt = root
             .get("mqtt")
             .map_or(Some(None), |mqtt| Some(mqtt_at(mqtt, "mqtt", &mut out)));
+        let web = root
+            .get("web")
+            .map_or(Some(None), |web| Some(web_at(web, "web", &mut out)));
         let cameras = match root.get("cameras") {
             Some(Value::Array(list)) => {
                 if list.len() < MIN_CAMERAS {
@@ -431,7 +444,7 @@ impl Config {
                 }
             }
         }
-        match (worker_socket, labels, deadline, access, media, mqtt) {
+        match (worker_socket, labels, deadline, access, media, mqtt, web) {
             (
                 Some(worker_socket),
                 Some(labels),
@@ -439,6 +452,7 @@ impl Config {
                 Some(access),
                 Some(media),
                 Some(mqtt),
+                Some(web),
             ) if out.is_empty() => Ok(Self {
                 worker_socket,
                 labels,
@@ -446,6 +460,7 @@ impl Config {
                 access,
                 media,
                 mqtt,
+                web,
                 cameras: cameras_ok,
             }),
             _ => Err(out),
@@ -827,6 +842,66 @@ fn mqtt_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<MqttCo
         still_interval_seconds: still_interval_seconds?,
         tls: tls?,
     })
+}
+
+/// The `[web]` table: one key, the site root; with it absent nothing carries a link.
+fn web_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<WebConfig> {
+    let object = object_at(value, base, out)?;
+    let at = Locator { base, link: dotted };
+    reject_unknown(object, at, WEB_KEYS, out);
+    require_present(object, at, WEB_KEYS, out);
+    let public_url = text_at(object, at, "public_url", out)?;
+    if !public_url_is_site_root(public_url) {
+        out.push(Violation::new(
+            at.key("public_url"),
+            PUBLIC_URL_RULE.to_owned(),
+        ));
+        return None;
+    }
+    Some(WebConfig {
+        public_url: public_url.to_owned(),
+    })
+}
+
+/// True when the text is an absolute http or https URL carrying only a host and an optional port.
+fn public_url_is_site_root(text: &str) -> bool {
+    if text.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(authority) = text
+        .strip_prefix("http://")
+        .or_else(|| text.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+        return false;
+    }
+    let port = match authority.strip_prefix('[') {
+        Some(literal) => {
+            let Some(end) = literal.find(']') else {
+                return false;
+            };
+            if end == 0 {
+                return false;
+            }
+            let tail = &literal[end + 1..];
+            if tail.is_empty() {
+                None
+            } else {
+                let Some(port) = tail.strip_prefix(':') else {
+                    return false;
+                };
+                Some(port)
+            }
+        }
+        None => match authority.split_once(':') {
+            Some((host, port)) if !host.is_empty() => Some(port),
+            Some(_) => return false,
+            None => None,
+        },
+    };
+    port.is_none_or(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn mqtt_still_interval_at(

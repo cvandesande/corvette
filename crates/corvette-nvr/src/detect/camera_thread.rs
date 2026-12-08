@@ -15,6 +15,7 @@ use crate::detect::camera_runner::{
 };
 use crate::detect::clock::FrameClock;
 use crate::detect::ffmpeg::FrameSpec;
+use crate::detect::frame_ring::FrameRing;
 use crate::detect::frame_slot::{SlotCloser, SlotReceiver, SlotSender, frame_slot};
 use crate::detect::live_pipeline::{LivePipeline, PipelineCounters};
 use crate::detect::log_event;
@@ -87,6 +88,7 @@ pub struct CameraChannels {
     pub(crate) status: watch::Sender<CameraStatus>,
     pub(crate) objects: watch::Sender<CameraObjects>,
     pub(crate) health: watch::Sender<CameraHealth>,
+    pub(crate) frames: Arc<FrameRing>,
     slot: Arc<Mutex<Option<SlotReceiver>>>,
 }
 
@@ -103,6 +105,7 @@ impl CameraChannels {
             status: watch::channel(initial_status()).0,
             objects: watch::channel(CameraObjects::Cleared).0,
             health: watch::channel(CameraHealth::default()).0,
+            frames: Arc::new(FrameRing::new()),
             slot: Arc::new(Mutex::new(None)),
         }
     }
@@ -123,6 +126,12 @@ impl CameraChannels {
     #[must_use]
     pub fn health_receiver(&self) -> watch::Receiver<CameraHealth> {
         self.health.subscribe()
+    }
+
+    /// The camera's ring of recent detector frames, alive for the process: the runner writes it and the review publisher reads it.
+    #[must_use]
+    pub fn frames(&self) -> Arc<FrameRing> {
+        Arc::clone(&self.frames)
     }
 
     /// Points `produced_through_now` at this slot; a thread start attaches before its threads spawn, latest call wins.
@@ -150,6 +159,7 @@ impl CameraChannels {
 
     pub(crate) fn mark_stopped(&self) {
         let _ = self.objects.send(CameraObjects::Stopped);
+        self.frames.clear();
     }
 }
 

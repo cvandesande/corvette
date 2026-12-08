@@ -2597,7 +2597,7 @@ number or a boolean, never text.
 | `discovery_prefix` | `homeassistant` | Home Assistant Discovery prefix |
 | `stats_interval` | `60` | seconds between stats publishes |
 | `event_qos` | `0` | QoS for event messages, 0 or 1; event messages follow `event_qos`; snapshots use QoS 0 |
-| `max_snapshot_bytes` | `1048576` | largest snapshot in bytes the service publishes, valid 1024-16777216; today the bound counts the JPEG payload, and under the review picture contract it counts the whole packet inside the smaller of this and 1 MiB |
+| `max_snapshot_bytes` | `1048576` | largest snapshot in bytes the service publishes, valid 1024-16777216; the bound counts the whole encoded packet (framing, topic and picture) and holds the smaller of this and 1 MiB |
 | `still_interval_seconds` | `10` | seconds between per-camera still publishes; `0` switches the loop off, other values are valid 2-300 |
 | `[mqtt.tls]`: `ca_file`, `client_cert`, `client_key` | none | parsed by the file reader; the service start refuses any `[mqtt.tls]` table — the message names the table and no path — until the TLS client lands (`crates/corvette-nvr/src/mqtt_source.rs:27`) |
 

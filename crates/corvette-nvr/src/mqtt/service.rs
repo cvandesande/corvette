@@ -20,7 +20,6 @@ use crate::mqtt::packet::{LastWill, QoS, Subscription};
 
 /// At most one birth republish may run per this window.
 const BIRTH_COOLDOWN: Duration = Duration::from_secs(30);
-/// The stagger ceiling applied to a birth republish after an `online`.
 const BIRTH_MAX_SPREAD_MS: u64 = 5000;
 const STOP_DEADLINE: Duration = Duration::from_secs(2);
 const CONTROL_QUEUE: usize = 64;
@@ -33,6 +32,33 @@ const JPEG_START: [u8; 2] = [0xFF, 0xD8]; // JPEG start-of-image marker
 
 /// Picture height of the periodic still: the dashboard tile size, above the still route's default.
 const STILL_HEIGHT: u32 = 540;
+
+pub const MQTT_PACKET_CEILING: usize = 1024 * 1024; // the client's default max packet length
+
+/// The encoded wire length of the retained `QoS` 0 snapshot packet for
+/// `<prefix>/<camera>/snapshot`: header, remaining length, topic length, topic and payload.
+#[must_use]
+pub const fn snapshot_packet_len(prefix: &str, camera: &str, payload_len: usize) -> usize {
+    let remaining = 2 + prefix.len() + camera.len() + 10 + payload_len;
+    let varint = match remaining {
+        0..=127 => 1,
+        128..=16_383 => 2,
+        16_384..=2_097_151 => 3,
+        _ => 4,
+    };
+    1 + varint + remaining
+}
+
+/// Whether the whole snapshot packet fits the smaller of the key and the packet ceiling.
+#[must_use]
+pub fn snapshot_fits(
+    prefix: &str,
+    camera: &str,
+    payload_len: usize,
+    max_snapshot_bytes: usize,
+) -> bool {
+    snapshot_packet_len(prefix, camera, payload_len) <= max_snapshot_bytes.min(MQTT_PACKET_CEILING)
+}
 
 pub fn log_still_line(line: &str) {
     eprintln!("corvette-nvr: mqtt {line}");
@@ -100,6 +126,7 @@ pub struct ServiceSettings {
     pub client_id: String,
     pub commands: bool,
     pub stats_interval: Duration,
+    /// Bound on the whole snapshot packet published, capped at [`MQTT_PACKET_CEILING`].
     pub max_snapshot_bytes: usize,
     pub event_qos: u8,
     /// Seconds between per-camera still publishes; zero switches the still loop off.
@@ -557,7 +584,6 @@ impl Context {
         }
     }
 
-    /// A captured still publishes retained; a failure streak logs once when it starts and once when it ends.
     fn on_still_report(
         &self,
         loop_state: &mut StillLoop,
@@ -655,7 +681,6 @@ impl Context {
                 self.publish_enabled(&camera);
                 if !enabled {
                     self.snapshots.remove(&camera);
-                    // A retained empty payload clears the broker's copy.
                     let topic = self.snapshot_topic(&camera);
                     self.publish(&topic, &[], QoS::AtMostOnce, true);
                 }
@@ -680,7 +705,8 @@ impl Context {
                     self.counters.unknown_updates();
                     return;
                 }
-                if jpeg.len() > self.settings.max_snapshot_bytes {
+                let max_bytes = self.settings.max_snapshot_bytes;
+                if !snapshot_fits(&self.settings.prefix, &camera, jpeg.len(), max_bytes) {
                     self.counters.skipped_snapshots();
                     return;
                 }

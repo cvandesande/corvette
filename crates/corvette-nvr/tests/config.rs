@@ -734,6 +734,12 @@ fn schema_agrees_with_the_source_and_stream_keys() {
         number(&mqtt["properties"]["port"]["default"]),
         f64::from(DEFAULT_MQTT_PORT).to_bits(),
     );
+    let web = &schema["properties"]["web"];
+    assert_eq!(
+        schema_names(web["properties"].as_object().expect("web properties")),
+        sorted(&["public_url"])
+    );
+    assert_eq!(schema_strings(&web["required"]), vec!["public_url"]);
 }
 
 const TWO_AREAS: &str = r#"[[cameras]]
@@ -781,6 +787,7 @@ fn to_value_saturates_a_deadline_to_u64_max_milliseconds() {
         access: None,
         media: None,
         mqtt: None,
+        web: None,
         cameras: Vec::new(),
     };
     assert_eq!(huge.to_value()["deadline_ms"].as_u64(), Some(u64::MAX));
@@ -1939,5 +1946,82 @@ fn an_unknown_key_inside_a_camera_review_table_is_refused_by_name() {
     assert_eq!(
         refusal.to_string(),
         "cameras[0].review.alert_secondz: unknown key"
+    );
+}
+
+const WEB_SITE_ROOT_RULE: &str = "web.public_url: expected an absolute http or https URL with a host, no path, query, fragment or trailing slash";
+
+fn web_file(table: &str) -> String {
+    MINIMAL_AREA.replace("deadline_ms = 100", &format!("deadline_ms = 100\n{table}"))
+}
+
+#[test]
+fn web_absent_means_no_table() {
+    let config = Config::from_toml(MINIMAL_AREA).expect("loads");
+    assert!(config.web.is_none(), "absent table must stay absent");
+}
+
+#[test]
+fn web_accepts_site_root_addresses() {
+    for url in [
+        "https://nvr.example.com",
+        "http://192.168.1.5:8080",
+        "https://[::1]:8443",
+    ] {
+        let text = web_file(&format!("[web]\npublic_url = \"{url}\"\n"));
+        let config = Config::from_toml(&text).expect("loads");
+        assert_eq!(config.web.expect("table stored").public_url, url);
+    }
+}
+
+#[test]
+fn web_refusals_name_the_key_and_quote_no_text() {
+    for value in [
+        "nvr.example.com",
+        "ftp://x",
+        "https://",
+        "https://x/",
+        "https://x/path",
+        "https://x?q=1",
+        "https://x#f",
+        "https://u@x",
+        "https://x y",
+        "",
+    ] {
+        let text = web_file(&format!("[web]\npublic_url = \"{value}\"\n"));
+        let refusal = Config::from_toml(&text).expect_err("refused");
+        assert_eq!(refusal.to_string(), WEB_SITE_ROOT_RULE);
+        if !value.is_empty() {
+            assert!(
+                !refusal.to_string().contains(value),
+                "the message must quote no found text: {value}"
+            );
+        }
+    }
+    let integer = Config::from_toml(&web_file("[web]\npublic_url = 42\n")).expect_err("refused");
+    assert_eq!(
+        integer.to_string(),
+        "web.public_url: expected a string, found an integer"
+    );
+}
+
+#[test]
+fn web_unknown_key_and_missing_public_url_are_refused() {
+    let unknown = Config::from_toml(&web_file("[web]\npublic_url = \"https://x\"\nbogus = 1\n"))
+        .expect_err("refused");
+    assert_eq!(unknown.to_string(), "web.bogus: unknown key");
+    let missing = Config::from_toml(&web_file("[web]\n")).expect_err("refused");
+    assert_eq!(missing.to_string(), "web.public_url: missing");
+}
+
+#[test]
+fn web_refusal_never_quotes_a_canary_value() {
+    let canary = "https://canary.example.com/path";
+    let text = web_file(&format!("[web]\npublic_url = \"{canary}\"\n"));
+    let refusal = Config::from_toml(&text).expect_err("refused");
+    assert_eq!(refusal.to_string(), WEB_SITE_ROOT_RULE);
+    assert!(
+        !refusal.to_string().contains("canary"),
+        "the message must carry no found text"
     );
 }

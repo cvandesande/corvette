@@ -1,5 +1,6 @@
 //! The camera on and off state: persistent per-camera threads behind the status entries, one async toggle lock per camera, and the `POST /corvette/api/v1/cameras/<name>/enabled` answers.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -16,6 +17,7 @@ use crate::detect::camera_thread::{
 };
 use crate::detect::config::{CameraConfig, Config};
 use crate::detect::config_routes::{header, remote_user_is_auditable, unauthorized};
+use crate::detect::frame_ring::FrameRing;
 use crate::detect::log_event;
 use crate::detect::object_stage::CameraObjects;
 use crate::detect::record::json_string;
@@ -276,6 +278,18 @@ impl ToggleService {
             .iter()
             .find(|slot| slot.name == name)
             .cloned()
+    }
+
+    /// The ring of recent detector frames of every camera that has channels, keyed by camera name; rings live as long as the process, so a caller takes them once at startup.
+    #[must_use]
+    pub fn frame_rings(&self) -> HashMap<String, Arc<FrameRing>> {
+        cameras_locked(&self.cameras)
+            .iter()
+            .filter_map(|slot| {
+                let channels = slot.channels.as_ref()?;
+                Some((slot.name.clone(), channels.frames()))
+            })
+            .collect()
     }
 
     async fn toggle_off(
@@ -675,6 +689,7 @@ mod tests {
             access: None,
             media: None,
             mqtt: None,
+            web: None,
             cameras: vec![],
         }
     }

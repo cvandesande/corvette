@@ -15,6 +15,7 @@ mod config_schema;
 mod enabled;
 mod engine;
 mod ffmpeg;
+mod frame_ring;
 mod frame_slot;
 mod live_pipeline;
 pub mod object_events;
@@ -76,6 +77,7 @@ pub use ffmpeg::{
     DEFAULT_RENDER_NODE, Decode, FrameSpec, Input, MAX_FRAME_BYTES, SpecError, decode_command,
     decode_command_with_render_node,
 };
+pub use frame_ring::{FrameRing, RingFrame, RingObject};
 pub use frame_slot::{SlotCloser, SlotEvent, SlotReceiver, SlotSender, frame_slot};
 pub use live_pipeline::{FrameOutcome, LiveError, LivePipeline, PipelineCounters};
 pub use object_stage::{CameraObjects, FrameObjects, ObjectStage, ObjectStageError, TrackedObject};

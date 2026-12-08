@@ -212,6 +212,18 @@
         }
       }
     },
+    "web": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["public_url"],
+      "description": "The web link of this deployment; with this table absent, event messages carry no url key.",
+      "properties": {
+        "public_url": {
+          "type": "string",
+          "description": "Absolute http or https URL the deployment answers on, written as the site root: a host (an IPv6 address in brackets), optional port, no path, query, fragment or trailing slash."
+        }
+      }
+    },
     "cameras": {
       "type": "array",
       "minItems": 1,

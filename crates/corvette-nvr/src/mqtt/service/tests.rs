@@ -1,7 +1,7 @@
 use super::*;
 use crate::mqtt::client::Settings;
 use crate::mqtt::fake_broker::FakeBroker;
-use crate::mqtt::packet::{Publish, QoS};
+use crate::mqtt::packet::{self, Packet, Publish, QoS};
 use std::sync::Mutex;
 use tokio::time::{Duration, sleep, timeout};
 
@@ -511,6 +511,100 @@ async fn an_oversize_snapshot_is_skipped_and_counted() {
     assert!(publishes_on(&broker, "corvette/front/snapshot").is_empty());
     drop(tx);
     handle.stop().await;
+}
+
+async fn send_picture(updates: &mpsc::Sender<StateUpdate>, camera: &str, len: usize) {
+    let mut jpeg = vec![0u8; len];
+    jpeg[..2].copy_from_slice(&JPEG_START);
+    updates
+        .send(StateUpdate::Snapshot {
+            camera: camera.to_string(),
+            jpeg,
+        })
+        .await
+        .expect("picture accepted");
+}
+
+#[tokio::test]
+async fn a_picture_at_the_packet_bound_under_the_key_publishes_and_one_byte_more_is_skipped() {
+    let broker = FakeBroker::start().expect("broker");
+    let mut settings = settings_for(&broker, vec![camera("front", true)], false);
+    settings.max_snapshot_bytes = 200;
+    let (tx, rx) = mpsc::channel(16);
+    let handle = Service::start(settings, Arc::new(MockControl::new()), rx);
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
+    // Overhead here: header 1 + remaining length 2 + topic length field 2 + topic 23.
+    let topic = "corvette/front/snapshot";
+    let boundary = 200 - (topic.len() + 5);
+    assert!(topic.len() + 2 + boundary > 127 && topic.len() + 2 + boundary < 16_384);
+    send_picture(&tx, "front", boundary).await;
+    wait_until("publish", || !publishes_on(&broker, topic).is_empty()).await;
+    send_picture(&tx, "front", boundary + 1).await;
+    wait_until("skip", || handle.counters().skipped_snapshots == 1).await;
+    drop(tx);
+    handle.stop().await;
+}
+
+#[tokio::test]
+async fn the_one_mebibyte_ceiling_governs_a_snapshot_key_above_it() {
+    let broker = FakeBroker::start().expect("broker");
+    let mut settings = settings_for(&broker, vec![camera("front", true)], false);
+    settings.max_snapshot_bytes = 16_777_216;
+    let (tx, rx) = mpsc::channel(16);
+    let handle = Service::start(settings, Arc::new(MockControl::new()), rx);
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
+    // Ceiling here: header 1 + remaining length 3 + topic length field 2 + topic 23.
+    let topic = "corvette/front/snapshot";
+    let boundary = 1_048_576 - (topic.len() + 6);
+    send_picture(&tx, "front", boundary + 1).await;
+    wait_until("skip", || handle.counters().skipped_snapshots == 1).await;
+    drop(tx);
+    handle.stop().await;
+}
+
+#[tokio::test]
+async fn a_long_prefix_and_camera_shift_the_packet_bound_by_their_length() {
+    let broker = FakeBroker::start().expect("broker");
+    let prefix = "corvette/site/west/annex";
+    let long = "long_camera_name_01";
+    let mut settings = settings_for(&broker, vec![camera(long, true)], false);
+    settings.prefix = prefix.to_string();
+    settings.max_snapshot_bytes = 400;
+    let (tx, rx) = mpsc::channel(16);
+    let handle = Service::start(settings, Arc::new(MockControl::new()), rx);
+    wait_until("birth burst", || broker.record().publishes.len() >= 8).await;
+    let topic = format!("{prefix}/{long}/snapshot");
+    assert_eq!(topic.len(), 53);
+    let boundary = 400 - (topic.len() + 5);
+    assert_eq!(boundary, 342);
+    let short = "corvette/front/snapshot";
+    assert_eq!(400 - (short.len() + 5) - boundary, topic.len() - 23);
+    send_picture(&tx, long, boundary).await;
+    wait_until("publish", || !publishes_on(&broker, &topic).is_empty()).await;
+    send_picture(&tx, long, boundary + 1).await;
+    wait_until("skip", || handle.counters().skipped_snapshots == 1).await;
+    assert_eq!(publishes_on(&broker, &topic).len(), 1);
+    drop(tx);
+    handle.stop().await;
+}
+
+#[test]
+fn the_packet_length_function_matches_the_encoder_at_remaining_length_boundaries() {
+    let topic = "corvette/front/snapshot";
+    // Remaining length = 2 + topic + payload: the varint width switches at 128 and 16_384.
+    for payload_len in [102usize, 103, 16_358, 16_359] {
+        let wire = packet::encode(&Packet::Publish(Publish {
+            topic: topic.to_string(),
+            payload: vec![0xFF; payload_len],
+            qos: QoS::AtMostOnce,
+            retain: true,
+            dup: false,
+            packet_id: None,
+        }))
+        .expect("packet encodes");
+        let expected = snapshot_packet_len("corvette", "front", payload_len);
+        assert_eq!(wire.len(), expected);
+    }
 }
 
 #[tokio::test]

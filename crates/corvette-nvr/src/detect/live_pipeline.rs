@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::motion::Region;
+use crate::motion::{Region, Shape};
 
 use crate::detect::candidate_stage::{CandidateError, CandidateStage, Infer};
 use crate::detect::object_stage::{FrameObjects, ObjectStage, ObjectStageError};
@@ -149,5 +149,10 @@ impl<'a, E: Infer> LivePipeline<'a, E> {
     #[must_use]
     pub const fn counters(&self) -> PipelineCounters {
         self.counters
+    }
+
+    #[must_use]
+    pub const fn frame_shape(&self) -> Shape {
+        self.regions.frame_shape()
     }
 }

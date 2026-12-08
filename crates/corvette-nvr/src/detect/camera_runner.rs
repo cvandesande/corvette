@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
@@ -5,12 +6,14 @@ use tokio::sync::watch;
 use crate::detect::camera_events::transition_event;
 use crate::detect::camera_thread::CameraChannels;
 use crate::detect::candidate_stage::Infer;
+use crate::detect::frame_ring::{FrameRing, RingFrame, RingObject};
 use crate::detect::frame_slot::{SlotEvent, SlotReceiver};
 use crate::detect::live_pipeline::{FrameOutcome, LiveError, LivePipeline, PipelineCounters};
 use crate::detect::log_event;
 use crate::detect::object_events::ObjectLog;
-use crate::detect::object_stage::CameraObjects;
+use crate::detect::object_stage::{CameraObjects, FrameObjects};
 use crate::detect::rate_window::RateWindow;
+use crate::detect::reader::Frame;
 use crate::detect::shared_link::LinkTimings;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,6 +113,7 @@ pub struct CameraRunner<'a, E: Infer> {
     object_log: ObjectLog,
     last_state: Option<CameraState>,
     left_running: Option<Instant>,
+    frames: Arc<FrameRing>,
 }
 
 impl<'a, E: Infer> CameraRunner<'a, E> {
@@ -153,6 +157,7 @@ impl<'a, E: Infer> CameraRunner<'a, E> {
                 object_log: ObjectLog::new(),
                 last_state: None,
                 left_running: None,
+                frames: Arc::new(FrameRing::new()),
             },
             CameraHandle {
                 status: status_rx,
@@ -174,6 +179,7 @@ impl<'a, E: Infer> CameraRunner<'a, E> {
         self.status = channels.status.clone();
         self.objects = channels.objects.clone();
         self.health_tx = channels.health.clone();
+        self.frames = channels.frames();
         self.runner_restarts = restarts;
         self.publish(CameraState::WaitingForFrames);
         self
@@ -203,6 +209,8 @@ impl<'a, E: Infer> CameraRunner<'a, E> {
                         }
                         let time_ms = u64::try_from(frame.time.as_millis()).unwrap_or(u64::MAX);
                         self.observe(frame.index, time_ms);
+                        let ring_time_ms = i64::try_from(time_ms).unwrap_or(i64::MAX);
+                        self.retain_frame(frame, ring_time_ms, &objects);
                         let _ = self.objects.send_replace(CameraObjects::Frame(objects));
                         self.publish(CameraState::Running);
                         Ok(StepEnd::Frame)
@@ -257,6 +265,32 @@ impl<'a, E: Infer> CameraRunner<'a, E> {
         self.health.produced_through = self.slot.arrived().saturating_sub(1);
         self.last_frame = Some((index, time_ms));
         let _ = self.health_tx.send_replace(self.health);
+    }
+
+    /// Keeps the frame in the ring when at least one object is confirmed and seen in it, moving the buffer in rather than copying it; the age bound is pruned with the frame's own time on every call, so an idle stretch empties the ring. An unseen tracked object keeps its older `last_seen`, so `last_seen` matching this frame's time means "seen now".
+    fn retain_frame(&self, frame: Frame, time_ms: i64, observed: &FrameObjects) {
+        self.frames.prune(time_ms);
+        let mut confirmed: Vec<RingObject> = Vec::new();
+        for object in &observed.objects {
+            if object.confirmed && object.last_seen.to_bits() == observed.frame_time.to_bits() {
+                confirmed.push(RingObject {
+                    label: object.label.clone(),
+                    score: object.score,
+                    edges: object.edges,
+                });
+            }
+        }
+        if confirmed.is_empty() {
+            return;
+        }
+        let shape = self.pipeline.frame_shape();
+        self.frames.push(RingFrame {
+            time_ms,
+            width: u32::try_from(shape.width()).unwrap_or(u32::MAX),
+            height: u32::try_from(shape.height()).unwrap_or(u32::MAX),
+            data: Arc::new(frame.data),
+            objects: confirmed,
+        });
     }
 
     fn record_gap(&mut self) -> StepEnd {
@@ -492,6 +526,120 @@ mod tests {
                 "corvette-detect unit=\"objects-cam\" event=object-ended \
                  detail=\"id=1 label=person seconds=0\"",
             ]
+        );
+    }
+
+    fn person_runner(
+        person: &Rc<Cell<bool>>,
+    ) -> (SlotSender, CameraRunner<'_, PersonEngine>, CameraChannels) {
+        let (sender, receiver) = frame_slot();
+        let engine = PersonEngine {
+            person: Rc::clone(person),
+        };
+        let (runner, _handle) = CameraRunner::new(
+            receiver,
+            pipeline_with_engine(engine),
+            Duration::from_millis(250),
+        );
+        let channels = CameraChannels::new();
+        let runner = runner.publishing_to(&channels, 0);
+        (sender, runner, channels)
+    }
+
+    #[test]
+    fn a_frame_with_a_confirmed_object_lands_in_the_channels_ring_with_its_own_buffer() {
+        let person = Rc::new(Cell::new(true));
+        let (sender, mut runner, channels) = person_runner(&person);
+        let frame = flat_frame(0);
+        let original = frame.data.clone();
+        let original_ptr = frame.data.as_ptr();
+        sender.put(frame);
+        assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+        let kept = channels.frames().since(i64::MIN);
+        assert_eq!(kept.len(), 1, "the confirmed frame is kept");
+        let kept = &kept[0];
+        assert_eq!(kept.time_ms, 100);
+        assert_eq!(kept.width, 160);
+        assert_eq!(kept.height, 120);
+        assert_eq!(kept.data.as_slice(), &original[..]);
+        assert_eq!(
+            kept.data.as_slice().as_ptr(),
+            original_ptr,
+            "the frame buffer moved into the ring, not a copy of it"
+        );
+        assert_eq!(kept.objects.len(), 1);
+        assert_eq!(kept.objects[0].label, "person");
+        let published = match &*channels.objects.borrow() {
+            CameraObjects::Frame(observed) => observed.clone(),
+            CameraObjects::Cleared | CameraObjects::Stopped => {
+                panic!("the runner's last publish is a frame")
+            }
+        };
+        let seen: Vec<_> = published
+            .objects
+            .iter()
+            .filter(|object| {
+                object.confirmed && object.last_seen.to_bits() == published.frame_time.to_bits()
+            })
+            .collect();
+        assert_eq!(seen.len(), 1, "the frame has one confirmed seen object");
+        assert_eq!(kept.objects[0].edges, seen[0].edges);
+        assert!(
+            (kept.objects[0].score - seen[0].score).abs() < 1e-9,
+            "score was {}",
+            kept.objects[0].score
+        );
+    }
+
+    #[test]
+    fn frames_without_a_confirmed_seen_object_are_not_stored() {
+        let person = Rc::new(Cell::new(false));
+        let (sender, mut runner, channels) = person_runner(&person);
+        for index in 0..3 {
+            sender.put(flat_frame(index));
+            assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+        }
+        assert!(channels.frames().since(i64::MIN).is_empty());
+        person.set(true);
+        sender.put(flat_frame(3));
+        assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+        assert_eq!(channels.frames().since(i64::MIN).len(), 1);
+        person.set(false);
+        for index in 4..6 {
+            sender.put(flat_frame(index));
+            assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+        }
+        let kept = channels.frames().since(i64::MIN);
+        assert_eq!(kept.len(), 1, "the kept frame is the confirmed one");
+        assert_eq!(kept[0].time_ms, 400);
+    }
+
+    #[test]
+    fn mark_stopped_empties_the_ring() {
+        let person = Rc::new(Cell::new(true));
+        let (sender, mut runner, channels) = person_runner(&person);
+        sender.put(flat_frame(0));
+        assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+        assert_eq!(channels.frames().since(i64::MIN).len(), 1);
+        channels.mark_stopped();
+        assert!(channels.frames().since(i64::MIN).is_empty());
+    }
+
+    #[test]
+    fn an_idle_stretch_prunes_the_old_entry_from_the_ring() {
+        let person = Rc::new(Cell::new(true));
+        let (sender, mut runner, channels) = person_runner(&person);
+        sender.put(flat_frame(0));
+        assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+        assert_eq!(channels.frames().since(i64::MIN).len(), 1);
+        person.set(false);
+        for index in 1..170 {
+            sender.put(flat_frame(index));
+            assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+        }
+        assert!(
+            channels.frames().since(i64::MIN).is_empty(),
+            "the 15 s age bound prunes the confirmed frame while the camera keeps running without objects"
         );
     }
 }

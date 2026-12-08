@@ -81,6 +81,11 @@ impl RegionStage {
         })
     }
 
+    #[must_use]
+    pub const fn frame_shape(&self) -> Shape {
+        self.frame
+    }
+
     /// Steps one I420 picture (`width * height * 3 / 2` bytes, Y plane first) through motion, region building and the region tensors, returning one per region in the builder's order; a frame the detector answers with no decision contributes no motion boxes, which happens only for a plane of another shape.
     ///
     /// # Errors

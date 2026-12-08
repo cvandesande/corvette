@@ -61,6 +61,7 @@ fn loaded_config(dir: &Path) -> Config {
         access: None,
         media: None,
         mqtt: None,
+        web: None,
         cameras: vec![],
     }
 }

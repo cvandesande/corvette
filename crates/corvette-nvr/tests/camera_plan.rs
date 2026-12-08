@@ -35,6 +35,7 @@ fn config(labels: &Path) -> Config {
         access: None,
         media: None,
         mqtt: None,
+        web: None,
         cameras: vec![front_camera()],
     }
 }

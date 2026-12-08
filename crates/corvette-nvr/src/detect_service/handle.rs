@@ -1,4 +1,7 @@
-use crate::detect_service::{EnabledOutcome, EventFeed, EventStream, ToggleError, ToggleService};
+use crate::detect_service::{
+    EnabledOutcome, EventFeed, EventStream, FrameRing, ToggleError, ToggleService,
+};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -34,6 +37,11 @@ impl DetectionHandle {
     #[must_use]
     pub fn enabled_snapshot(&self) -> Vec<(String, bool)> {
         self.toggles.enabled_snapshot()
+    }
+
+    #[must_use]
+    pub fn frame_rings(&self) -> HashMap<String, Arc<FrameRing>> {
+        self.toggles.frame_rings()
     }
 
     #[must_use]

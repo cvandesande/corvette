@@ -25,7 +25,7 @@ use tokio::sync::{oneshot, watch};
 
 mod handle;
 
-pub use crate::detect::{EnabledOutcome, EventStream, ToggleError};
+pub use crate::detect::{EnabledOutcome, EventStream, FrameRing, ToggleError};
 pub use handle::DetectionHandle;
 
 const USAGE: &str = "\

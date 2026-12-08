@@ -217,6 +217,7 @@ mod tests {
             media,
             cameras,
             mqtt: None,
+            web: None,
         }
     }
 
