@@ -515,6 +515,11 @@ Frigate's own broader `/api/` location instead, since no more specific location 
 anymore. `/live/jsmpeg/` proxies to Frigate's own `jsmpeg` upstream, confirmed not go2rtc, and is
 unaffected by any of this.
 
+Both native routes serve a camera while the bridge's source for that camera runs.
+The contract for the build that follows: a camera in privacy mode has no live
+view — no live window is served for it while its switch is off — "The enabled
+switch is a privacy mode" states the switch.
+
 ## The HLS packager serves a sliding-window CMAF playlist
 
 The HLS packager (`crates/corvette-media-bridge`, `hls`) cuts each camera's fragmented-MP4
@@ -535,6 +540,9 @@ at a keyframe.
 Each playlist is a sliding window of the 6 most recent segments (12 seconds at the chosen
 target duration): a live playlist is not an ever-growing manifest, so the window bounds the
 packager's per-camera memory while covering the few-segment buffer a live player keeps.
+The contract for the build that follows: no live window is served for a camera in
+privacy mode while its switch is off, as "The enabled switch is a privacy mode"
+states.
 
 The packager's own listener serves these per-camera paths behind the `/live/hls/` prefix that
 the nginx proxy strips, so the packager itself never sees that prefix; the paths are listed
@@ -740,8 +748,8 @@ where `code` is a stable machine value to branch on and `message` describes the 
   inside its `recording` field instead.
 - `range_unsatisfiable` (`416`): the playlist route could not satisfy the request's
   `Range` header on a segment; the answer names the total length and nothing else.
-- `no_picture` (`404`): the still route found a camera the caller may see that is switched
-  off.
+- `no_picture` (`404`): the still route, the scrub chunk route or the range-still route
+  found a camera the caller may see that is switched off.
 - `no_preview` (`404`): the scrub chunk route found no stored picture in the requested
   span.
 - `picture_unavailable` (`503`): the still route could not get a usable picture from the
@@ -804,8 +812,10 @@ cameras that exist — off cameras kept — and a listed name that no camera has
 That rule reads the configuration file's `auth.roles`, which is what forwarded identity
 carries; a session-token caller's role and camera grants come from the store, as the
 auth section states.
-**Current backing**: `enabled` is the camera's runtime `enabled` flag in the backing's
-configuration copy, the flag the backing's enable/disable command sets.
+`enabled` is the camera's runtime privacy switch: the list carries the detection
+service's status answer, a camera the status does not name keeps the camera file's
+value, and an unreadable status shows every camera off — "The enabled switch is a
+privacy mode" states the switch and the fallback rule.
 
 `GET /corvette/api/v1/activity?after=&before=&cameras=&include=` answers the reviews and
 motion of a time range for the cameras the caller's role may see:
@@ -1178,6 +1188,12 @@ previous keyframe; a range for which every recording is skipped answers
 like a range with no recording. Whether the deployed recordings ever reach
 600 s is unverified.
 
+The contract for the build that follows: a camera in privacy mode records nothing
+while off, so the off period is a coverage gap — a range that overlaps only the off
+period holds no recording and answers the `404` above, while footage recorded
+before the switch plays unchanged — "The enabled switch is a privacy mode" states
+the switch.
+
 ## The playlist route answers four files under the range's directory
 
 The playlist address names a directory. Four playlist files resolve under it
@@ -1189,7 +1205,9 @@ that share one set of stream parameters, and `<n>` numbers a piece of the
 requested range; both count from 0 and are written as plain decimal
 integers. A `<run>` or `<n>` in any other spelling, and any range with no
 overlapping piece, answer `404` `not_found`; a file name that is not one of
-these five is no route at all.
+these five is no route at all. In the build that follows a camera in privacy mode
+contributes no pieces, so its off period is one such absence answered the same way
+— see "The enabled switch is a privacy mode".
 
 The playlists carry media type `application/vnd.apple.mpegurl`; init and
 segment files carry `video/mp4`. Every answer under the directory carries
@@ -1289,9 +1307,13 @@ route runs at most two decoders at once and keeps a bounded in-process cache of
 64 frames keyed by camera, millisecond and height; waiting requests queue
 inside the same five-second connection deadline as every other route.
 
-Malformed parameters answer `400 bad_request` before any configuration or
-index read. An inverted range, a range longer than 31 days, and a range whose
-midpoint no stored piece covers answer `404 not_found`; a camera that does not
+A camera whose privacy switch is off answers `404 no_picture` for every
+well-formed range — an inverted or over-long range answers `not_found` first:
+the range still is the camera's picture, and the camera supplies none while it is
+in privacy mode ("The enabled switch is a privacy mode", and it states the fallback
+on a failed status read). Malformed parameters answer `400 bad_request` before any
+configuration or index read. An inverted range, a range longer than 31 days, and a
+range whose midpoint no stored piece covers answer `404 not_found`; a camera that does not
 exist or that the caller's role may not see answers `404 not_found` "No such
 camera.". An unreadable index, a piece file missing or unreadable, and a stored
 path outside the layout answer `503 recording_unavailable` with the playlist
@@ -1333,7 +1355,9 @@ part at the same address with `start=<value>` and the original `end`; that
 answer holds the next run, starts its own time base, and carries the header
 again only when a further run follows. Every piece of the range arrives in
 exactly one of the parts. A range holding a single run answers without the
-header.
+header. In the build that follows a privacy off period inside a run is one such
+collapsed gap, and a range wholly inside the off period answers the `404`
+`not_found` above — "The enabled switch is a privacy mode" states the switch.
 
 The body streams as chunked bytes with no `Content-Length` and no `Accept-Ranges`;
 the server sends each piece as it reads it. A `Range` header on a download is
@@ -1505,7 +1529,11 @@ order. Corvette makes pictures for every recorded piece, including footage the
 recording gate did not keep, while the camera's `scrub.retention_days` window holds
 them and `scrub.enabled` is set; a failed run, a full queue or a pressure removal
 leaves a span with no pictures, so a span may hold pictures and no playable
-footage, or neither. The answer carries `Cache-Control: no-store`, because picture
+footage, or neither. A camera whose privacy switch is off answers `404 no_picture`
+for every well-formed span of that camera: scrub pictures are the camera's pictures, and the
+camera supplies none while it is in privacy mode ("The enabled switch is a privacy
+mode", and it states the fallback on a failed status read). The answer carries
+`Cache-Control: no-store`, because picture
 retention, pressure deletion, logout and grant changes must take effect
 immediately. A malformed segment or a span over 300 s answers `400`
 `bad_request`; a camera that does not exist or that the caller's role may not see
@@ -1669,6 +1697,10 @@ it closes:
   threshold" states.
 - The sweep that applies the closes runs every 15 s, so a close lands at most
   15 s after last activity plus the cutoff.
+- In the build that follows the accepted off of a camera's privacy switch runs
+  that camera's close then: the open review closes at last activity plus the
+  cutoff, the same rule executed at the off instead of waiting for the sweep —
+  "The enabled switch is a privacy mode" states the switch.
 
 Every `review.*` key is a row of the camera-file key table in "Gated recording
 holds undecided footage in memory", which carries the `review.alert_labels`,
@@ -1748,7 +1780,12 @@ width following the camera's aspect ratio.
 A camera that does not exist and a camera the caller's role may not see each answer `404`
 `not_found` with the same `code` and `message` ("No such camera."), so the route reveals
 nothing about cameras the caller cannot see. A camera that is switched off answers `404`
-`no_picture` ("The camera is off and has no picture.") and the server runs no capture.
+`no_picture` ("The camera is off and has no picture.") and the server runs no capture;
+the off here is the runtime privacy switch, applied when the detection status read
+reaches the route. When that read fails or no detection socket exists, "The enabled
+switch is a privacy mode" states the fallback that decides, the boot value: the
+camera file's value today, the state file's entry first once that file exists, and
+every camera off after a fail-closed start.
 No usable configuration copy answers `503` `config_unavailable` under the
 condition the cameras route states for it. A camera whose live window holds no finished
 segment yet, and a capture that fails or runs past its bound, each answer `503`
@@ -1791,8 +1828,9 @@ one of four values:
   run of the server's own failed picture fetches for it, with no delivered picture
   between them, began over 60 seconds ago and has its latest failure at most 60 seconds
   ago. A delivered picture ends `stale`.
-- `off_by_choice`: the camera is switched off in the configuration; a neutral state, not
-  a fault.
+- `off_by_choice`: the camera's privacy switch is off; a neutral state, not a fault.
+  The route classifies from the runtime switch — "The enabled switch is a privacy
+  mode" states the switch.
 - `no_picture`: the camera is switched on and no frames are arriving, which includes a
   camera the detection service does not list.
 
@@ -1814,15 +1852,16 @@ detection service made over its last complete one-second window; the server read
 from the service's local status socket. `null` means no measurement
 reached the route — no usable status answer, or a camera the service does not list or
 lists without a rate, a switched-off camera included — and is distinct from `0.0`, which
-is a measured stop. A switched-off camera's state reads from the configuration alone and
+is a measured stop. A camera in privacy mode is classified from the runtime switch and
 ignores the field.
 
 No usable configuration copy answers `503` `config_unavailable` under the condition the
 cameras route states for it, and the server makes no status read in that case. Otherwise
 the server reads the detection service's status once per request. The
 route answers `200` even when that read fails: every camera's `fps` is then `null`, an
-enabled camera reads `no_picture`, a switched-off camera is still classified from the
-configuration alone, and the reason is logged; the service's own status and body never
+enabled camera reads `no_picture`, a switched-off camera is classified from the
+camera file's value — "The enabled switch is a privacy mode" states the fallback rule,
+the boot value once the runtime state file exists — and the reason is logged; the service's own status and body never
 appear in any answer. A usable status read is a `200` on the detection service's local
 socket within the bounds and size limit the detection routes state, carrying a body that
 is a JSON object whose `cameras` member is an array of objects that each name a camera
@@ -1831,8 +1870,8 @@ and carry a numeric `fps_in` on every entry that lists a rate.
 **Measurement**: the rate is Corvette's own, the same `fps_in` the detection status route
 reports: the camera runner measures arriving frames over a one-second window and every
 status entry it publishes carries the whole tenths. A camera whose pipeline is off lists
-no rate and reads `null`; the route reads `enabled` from the configuration and
-classifies an off camera from that alone. The figure refreshes with each completed
+no rate and reads `null`; the route classifies an off camera from the runtime
+switch. The figure refreshes with each completed
 window, so a stop shows up about a second after frames cease. The evidence for `stale`
 is the outcome of the still route's own picture captures, recorded in process memory, so
 a camera nobody fetches a picture for is never `stale` and a restart forgets the
@@ -2113,7 +2152,9 @@ the processor's reported time and the index agree. While proof cannot come — a
 outage — the piece waits through a grace window, after which `record.when_detection_down`
 decides. The staging cap counts a camera's open capture file as well as finished pieces;
 crossing it moves the oldest finished pieces to disk early, so recording never stalls for
-staging space.
+staging space. The contract for the build that follows: the accepted off of a
+camera's privacy switch does not touch that camera's staged pieces; they follow the
+rules above — "The enabled switch is a privacy mode" states the switch.
 
 The platform provides the memory filesystem (`emptyDir` with `medium: Memory` on
 Kubernetes, a sized `tmpfs` on Compose and podman — see "Deployment targets" in
@@ -2201,7 +2242,9 @@ JSON Schema 2020-12 (`docs/design/detection-config.schema.json:2`) and gains a s
 `$id` equal to this serving URL, keeping `additionalProperties: false`, which is the
 right closure while the schema is one plain object.
 
-`POST /corvette/api/v1/cameras/<name>/enabled` switches one camera's runtime state.
+`POST /corvette/api/v1/cameras/<name>/enabled` is the camera's privacy switch: it sets
+the camera's runtime `enabled` state, and "The enabled switch is a privacy mode" below
+states what each state means for that camera.
 The body is one JSON object whose single member is the boolean `enabled`, and
 re-applying the state a camera already has answers the same `200`. The route carries
 the same admin gate as the configuration write: a caller whose role is not `admin`
@@ -2217,13 +2260,86 @@ on restarts it from the plan the process started with, so a switch never mixes w
 configuration change made while cameras run.
 
 The camera list `GET /corvette/api/v1/cameras` reports each camera's effective
-`enabled` state: the boot value the camera file holds, with this route's runtime
-switch on top. The API server reads the detection service's status answer, and a
+`enabled` state: the boot value with this route's runtime switch on top. The boot
+value is the camera file's value today, and "The enabled switch is a privacy mode"
+states the boot value once the runtime state file exists: that file's entry for a
+camera that has one, else the camera file's value, and every camera off after a
+fail-closed start. The API server reads the detection
+service's status answer, and a
 camera whose state is `off` there shows `enabled: false`.
 The status is the flag's only carrier to the list: a camera the status does not
-name keeps the value the configuration file holds; without a detection socket
-the list shows those configuration values, and an unreadable status shows
-`enabled: false` for every camera, because an on claim needs evidence.
+name keeps the boot value; without a detection socket the list shows the boot
+values; the contract for the build that follows changes an unreadable status to
+show the boot value, and "The enabled switch is a privacy mode" states the
+fallback both ways.
+
+### The enabled switch is a privacy mode
+
+What exists today: the camera list and the status route read the runtime switch
+from a fresh detection status read on every request; the camera-still, scrub and
+range-still routes read it through the two-second cached read and answer
+`no_picture` for a switched-off camera, while the status route answers
+`off_by_choice`; an off stops that camera's detection; MQTT publishes the
+camera's `enabled/state`, clears the retained snapshot at OFF and at first
+connect for a camera that starts off, and its still loop skips a switched-off
+camera; the health line shows "Off by choice". Everything else in this subsection
+is the contract for the build that follows.
+
+The runtime `enabled` switch is the camera's full privacy mode. An accepted off
+closes the camera entirely: detection stops, the camera records nothing, no scrub
+pictures are made, no live window is served, the still, scrub and range still
+routes answer `no_picture`, and the camera publishes no snapshot or still on
+MQTT. The camera stays a camera: it keeps its name, its configuration entry and
+its place in every list, and the status route answers the neutral `off_by_choice`
+for it — the health line shows "Off by choice", a healthy reading.
+
+Footage recorded before the switch stands exactly as it is: the playlist and
+download routes keep serving it, and coverage while the camera is off is a gap
+there like any other — uncovered instants answer the way this file already
+answers an uncovered instant. Scrub pictures and range stills are the camera's
+pictures: while the switch is off those two routes refuse the camera with
+`no_picture`, and recorded footage answers again once the switch is back on.
+
+An accepted off settles what is in flight for that camera, except staged pieces.
+Pieces staged before the off are not dropped at the off: with detection stopped no
+proof arrives for them, so each waits out its grace window and
+`record.when_detection_down` decides it, which can write the footage still staged at
+the off, about the lead-in plus the settle window before it, to disk. The camera's open review closes at its last activity
+plus its severity's cutoff — the same close rule, executed at the accepted off
+instead of waiting for the next sweep. The camera's retained MQTT picture topics
+are cleared with retained empty payloads at the off, so the broker holds no
+picture of a camera in privacy mode: the snapshot topic does this today, and the
+still topic lands with the build that follows.
+
+The switch persists across a restart. Each accepted toggle writes the runtime
+state file first and applies to the camera after: the write goes through a
+temporary file and a rename in the same directory, records every camera's current
+switch state, and a failed write answers `503` and changes nothing, the same
+answer as any switch that does not land. The
+file lives in the data directory that holds the recording index and carries the
+switched state per camera. At startup the file is read before cameras start, and
+its entry overrides that camera's `enabled` value from the camera file; a missing
+file or a missing entry leaves the camera file's value in place. A file that
+exists but cannot be read or parsed fails closed: every camera starts off until
+the operator toggles it on, and the failure is logged once; the first toggle's
+write records every camera's current state, so a camera that fail-closed left off
+is written off and stays off. The camera file stays
+the operator's intent throughout; a toggle writes the state file alone, so
+removing the state file returns every camera to the camera file's values. An
+entry whose camera no longer sits in the camera file is ignored at startup and
+dropped at the next write. The state file's entry holds the camera's latest
+toggle and outranks the camera file's `enabled` for as long as the entry exists;
+a toggle updates the entry.
+
+Every answer that reads a camera's on-or-off state — the status route, the camera
+list, the still, scrub and range still routes, the live transports and the MQTT
+still loop — reads this one runtime switch. When the detection status read fails
+or no detection socket exists, the routes that read the switch fall back to the
+boot value, the value the camera started with. Today that is the camera file's
+value, except the camera list, which shows every camera off on an unreadable
+status; the contract for the build that follows makes the boot value the state
+file's entry for the camera, else the camera file's value, and every camera off
+after a fail-closed start.
 
 ## The configuration routes answer with these codes and one error body
 
@@ -2628,13 +2744,13 @@ keeps the last value for late subscribers.
 | Topic | Direction | Payload |
 |---|---|---|
 | `<prefix>/available` | out | retained `online` at QoS 1 after each connect; the last will is retained `offline` at QoS 1, so a graceful stop publishes it and a crash leaves the broker to deliver it |
-| `<prefix>/<camera>/enabled/state` | out | retained `ON`/`OFF` at QoS 1, the runtime toggle |
+| `<prefix>/<camera>/enabled/state` | out | retained `ON`/`OFF` at QoS 1, the runtime privacy switch; "The enabled switch is a privacy mode" states what OFF means for the camera |
 | `<prefix>/<camera>/enabled/set` | in | `ON`/`OFF` at QoS 1, subscribed only when `commands` is on; a retained command PUBLISH is ignored and counted; any
 payload other than ON/OFF, and a command past a full queue, is dropped and counted |
 | `<prefix>/<camera>/occupancy` | out | retained `ON`/`OFF` at QoS 1, `ON` while the camera holds any tracked object |
 | `<prefix>/<camera>/event` | out | not retained, published at the QoS `event_qos` selects: the review event JSON built by the NVR and published as received, carrying `event_type`, `type`, `id`, `camera`, `start`, `end`, `labels` and `zones`; the contract for the build that follows adds `url`, the review's web link, omitted when `[web] public_url` is not configured |
-| `<prefix>/<camera>/snapshot` | out | retained raw JPEG at QoS 0 — a newer picture supersedes — the camera's latest accepted picture; the contract for the build that follows makes this picture the camera's latest review's stored picture, republished whenever a replace lands, downscaled when needed to fit the smaller of 1 MiB and `max_snapshot_bytes` with the whole packet — topic, header and payload — measured against that bound, and a picture that still exceeds the bound after downscaling is not published while the stored file stands; today a publish above `max_snapshot_bytes` is skipped and counted in `skipped_snapshots`, a payload that does not begin with the JPEG start-of-image bytes is skipped and counted in `invalid_snapshots`; the runtime toggle landing on OFF publishes a retained empty payload, which clears the broker's copy so a disabled camera leaves no picture behind, and a camera that starts disabled gets that same clear at first connect so no stale picture outlives a restart |
-| `<prefix>/<camera>/still` | out | retained raw JPEG (not base64) at QoS 0 — the camera's current picture exactly as captured, nothing drawn on it, produced by the still route's own in-process capture and published per camera every `still_interval_seconds` seconds. Captures are staggered across the interval and at most one runs per camera at a time; a camera switched off, a live window with no finished segment yet, and a failed or timed-out capture each publish nothing that cycle, leaving the retained picture standing — one line logs when a camera's failure streak starts and one when it ends. Cost: one short ffmpeg decode per camera per interval at height 540, served from the still route's five-second capture cache when a picture that young already exists |
+| `<prefix>/<camera>/snapshot` | out | retained raw JPEG at QoS 0 — a newer picture supersedes — the camera's latest accepted picture; the contract for the build that follows makes this picture the camera's latest review's stored picture, republished whenever a replace lands, downscaled when needed to fit the smaller of 1 MiB and `max_snapshot_bytes` with the whole packet — topic, header and payload — measured against that bound, and a picture that still exceeds the bound after downscaling is not published while the stored file stands; today a publish above `max_snapshot_bytes` is skipped and counted in `skipped_snapshots`, a payload that does not begin with the JPEG start-of-image bytes is skipped and counted in `invalid_snapshots`; the switch landing on OFF publishes a retained empty payload, which clears the broker's copy so a camera in privacy mode leaves no picture behind, and a camera that starts off gets that same clear at first connect so no stale picture outlives a restart |
+| `<prefix>/<camera>/still` | out | retained raw JPEG (not base64) at QoS 0 — the camera's current picture exactly as captured, nothing drawn on it, produced by the still route's own in-process capture and published per camera every `still_interval_seconds` seconds. Captures are staggered across the interval and at most one runs per camera at a time; a camera switched off, a live window with no finished segment yet, and a failed or timed-out capture each publish nothing that cycle, leaving the retained picture standing — one line logs when a camera's failure streak starts and one when it ends. The contract for the build that follows: the switch landing on OFF publishes a retained empty payload on this topic too, clearing the broker's copy as on the snapshot topic, so a camera in privacy mode leaves no picture behind ("The enabled switch is a privacy mode"). Cost: one short ffmpeg decode per camera per interval at height 540, served from the still route's five-second capture cache when a picture that young already exists |
 | `<prefix>/stats` | out | retained `{"published":N,"dropped":M,"skipped_snapshots":S,"invalid_snapshots":I,"dropped_events":E}` at QoS 0 every `stats_interval` seconds; `dropped_events` counts event publishes the client discarded because its publish queue was full |
 | `<discovery_prefix>/status` (default `homeassistant/status`) | in | `online`/`offline` from Home Assistant, subscribed at QoS 0 whenever MQTT is on |
 
