@@ -18,7 +18,6 @@ pub(crate) fn PageShell(active_path: &'static str, children: Children) -> impl I
                 <span class="wordmark-mark" aria-hidden="true">"C"</span>
                 <span>"Corvette"</span>
             </a>
-            <span class="connection-state">"Frigate API"</span>
             <div class="chrome-session"><crate::auth::ChromeControls/></div>
         </header>
         <div class="app-frame">

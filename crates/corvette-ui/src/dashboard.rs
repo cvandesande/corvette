@@ -38,7 +38,6 @@ pub(crate) fn Dashboard() -> impl IntoView {
                 <span class="wordmark-mark" aria-hidden="true">"C"</span>
                 <span>"Corvette"</span>
             </a>
-            <span class="connection-state">"Frigate API"</span>
             <div class="chrome-session"><crate::auth::ChromeControls/></div>
         </header>
 
@@ -66,9 +65,9 @@ pub(crate) fn Dashboard() -> impl IntoView {
                 <section id="live" class="page-section">
                     <p class="eyebrow">"Live view"</p>
                     {move || match cameras.get() {
-                        None => view! { <Status heading="Loading cameras" detail="Connecting to the Frigate API." glyph=StatusGlyph::Camera/> }.into_any(),
+                        None => view! { <Status heading="Loading cameras" detail="Connecting to the server." glyph=StatusGlyph::Camera/> }.into_any(),
                         Some(Err(error)) => view! { <Status heading="Cameras unavailable" detail=error glyph=StatusGlyph::Camera/> }.into_any(),
-                        Some(Ok(cameras)) if cameras.is_empty() => view! { <Status heading="No cameras configured" detail="Add or enable a camera in Frigate, then reload this page." glyph=StatusGlyph::Camera/> }.into_any(),
+                        Some(Ok(cameras)) if cameras.is_empty() => view! { <Status heading="No cameras configured" detail="Add a camera to the configuration file and restart Corvette, then reload this page." glyph=StatusGlyph::Camera/> }.into_any(),
                         Some(Ok(cameras)) => view! {
                             <>
                                 <HealthLine cameras=cameras.clone()/>
@@ -91,7 +90,7 @@ pub(crate) fn Dashboard() -> impl IntoView {
                         (Some(Err(error)), _) | (_, Some(Err(error))) => view! { <Status heading="Events unavailable" detail=error glyph=StatusGlyph::Event/> }.into_any(),
                         (Some(Ok(events)), Some(Ok(motion))) if events.is_empty() && motion.is_empty() => view! { <Status
                             heading=recent_activity_empty_heading()
-                            detail="Frigate reported no activity during this period."
+                            detail="No activity was recorded during this period."
                             glyph=StatusGlyph::Event
                         /> }.into_any(),
                         (Some(Ok(events)), Some(Ok(motion))) => view! { <ReviewEventList

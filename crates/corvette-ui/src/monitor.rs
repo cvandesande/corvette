@@ -81,9 +81,9 @@ pub(crate) fn Monitor() -> impl IntoView {
     view! {
         <main class="monitor-wall">
             {move || match cameras.get() {
-                None => view! { <Status heading="Loading cameras" detail="Connecting to the Frigate API." glyph=StatusGlyph::Camera/> }.into_any(),
+                None => view! { <Status heading="Loading cameras" detail="Connecting to the server." glyph=StatusGlyph::Camera/> }.into_any(),
                 Some(Err(error)) => view! { <Status heading="Cameras unavailable" detail=error glyph=StatusGlyph::Camera/> }.into_any(),
-                Some(Ok(cameras)) if cameras.is_empty() => view! { <Status heading="No cameras configured" detail="Add or enable a camera in Frigate, then reload this page." glyph=StatusGlyph::Camera/> }.into_any(),
+                Some(Ok(cameras)) if cameras.is_empty() => view! { <Status heading="No cameras configured" detail="Add a camera to the configuration file and restart Corvette, then reload this page." glyph=StatusGlyph::Camera/> }.into_any(),
                 Some(Ok(cameras)) => view! { <MonitorGrid cameras=cameras/> }.into_any(),
             }}
         </main>

@@ -442,7 +442,7 @@ fn RangePlayback(range: RecordingRange) -> impl IntoView {
             }
             (Some(Ok(media)), _, _) if media.clips.is_empty() => view! {
                 <p class="recording-error" role="alert">
-                    "Frigate has no retained recordings for this camera and time range."
+                    "There are no retained recordings for this camera and time range."
                 </p>
             }.into_any(),
             (Some(Ok(media)), Some(Ok(reviews)), Some(Ok(motion))) => view! {

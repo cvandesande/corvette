@@ -52,7 +52,6 @@ a {
   background: #69d1ba;
 }
 
-.connection-state,
 .eyebrow {
   color: #8fa4a1;
   font-size: 0.75rem;
@@ -1102,10 +1101,6 @@ main {
 @media (max-width: 44rem) {
   .site-header {
     padding: 0 1rem;
-  }
-
-  .connection-state {
-    display: none;
   }
 
   .app-frame {
