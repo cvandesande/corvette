@@ -13,7 +13,9 @@ snapshot, and playable-clip availability as independent current capabilities.
 An available clip includes its playback URL. A review's snapshot capability is
 a recorded piece covering the midpoint of the review — `(start + now) / 2`
 while it is open — and its availability is issued as `media.snapshot` by
-"Reviews list through `/corvette/api/v1/events`".
+"Reviews list through `/corvette/api/v1/events`". Under the review picture
+contract the snapshot capability is the review's stored picture, with its
+availability issued by the same field.
 
 Clients do not synthesize media URLs from review identifiers or timestamps,
 infer video availability from the presence of a review, or discover
@@ -698,13 +700,17 @@ upstream cannot hold a request open, and in size, so an oversized response is a 
 upstream and not a configuration worth parsing.
 
 Every response the service sends — success and error alike — is JSON with
-`Content-Type: application/json`, with three exceptions: the still route's `200` is the
-camera's picture, `Content-Type: image/jpeg`, while every error the still route sends is
-JSON like every other route's; the errors the configuration routes answer are
+`Content-Type: application/json`, with these exceptions: the still route's `200` is the
+camera's picture, `Content-Type: image/jpeg`; the range still route and the review
+picture route answer their `200` with `Content-Type: image/jpeg`; the playlist route's
+playlists carry `application/vnd.apple.mpegurl` and its init and segment files carry
+`video/mp4`; the errors the configuration routes answer are
 `application/problem+json`, the RFC 9457 problem details the configuration routes
 define; the scrub chunk route's `200` carries the stored pictures,
-`Content-Type: application/octet-stream`, while every error it sends is JSON like every
-other route's. Every response carries `Cache-Control: no-store` and
+`Content-Type: application/octet-stream`; the download route's `200` is the recorded
+footage with `Content-Type: application/mp4`. Every route named here except the
+configuration routes answers its errors as JSON like every other route's. Every
+response carries `Cache-Control: no-store` and
 closes the connection. Responses nginx generates itself — `401` from a failed identity check, `403`
 for a refused method, `502` when the service is unreachable — carry nginx's own HTML
 body instead. The other service errors share one shape, `{"code": ..., "message": ...}`,
@@ -838,16 +844,17 @@ The response is
   `severity`, `start`, `end` (`null` while the review is ongoing), the sorted list
   `labels`, and `media` carrying `clip` and `snapshot`. Its severities are `alert` and
   `detection`, the severities the index holds. It has no `thumbnail`, and no `objects`,
-  `zones`, `detections`, `sub_labels` or `audio` list: Corvette builds no review
-  thumbnail and keeps no per-review summary lists, so a consumer must treat `thumbnail`
-  as absent, not as a deletion event. Reviews are ordered by `start`, then `id`. Per-user
+  `zones`, `detections`, `sub_labels` or `audio` list: the review's picture is issued
+  as `media.snapshot`, Corvette keeps no per-review summary lists, and a consumer must
+  treat `thumbnail` as absent, not as a deletion event. Reviews are ordered by `start`,
+  then `id`. Per-user
   review status is not returned; the response carries no per-user state.
 - Each motion entry is `{"start", "level", "cameras"}`, one per 30 s bucket with motion,
   ordered by `start`, with `cameras` sorted; buckets without motion are omitted.
 
-Media links follow "Media availability is explicit". Snapshots belong to detections, not to
-reviews, so a review's `media` carries its `clip` and its `snapshot`, the links the events
-list route gives for the same review. Each link is
+Media links follow "Media availability is explicit", so a review's `media` carries its
+`clip` and its `snapshot`, the links the events list route gives for the same review.
+Each link is
 `{"url": ...}` when the media is available now and `null` otherwise:
 
 - `clip` is present when the review has ended and recorded footage of its camera overlaps
@@ -1246,7 +1253,9 @@ fixed-word log line, and an init prefix claiming more than one mebibyte of
 file answers the same way without being read whole. A piece file longer
 than 64 MiB is refused the same way before it is read.
 
-Because the recorder is the only writer under the storage root, the path
+Because the recorder is the only writer of the `recordings/` tree — the
+scrub writer and the review picture writer keep their own trees under the
+storage root — the path
 check treats the tree as the recorder writes it, and a symbolic link placed
 under the root is followed like any other piece file. Segment numbers are
 positions in the current plan: when retention deletes a piece between a
@@ -1263,7 +1272,9 @@ seconds, decimals allowed, not negative, equal allowed; `height` is a whole
 number of pixels from 1 to 720, default 270.
 
 The frame is the midpoint `(start + end) / 2` of the range: the middle of a
-motion or review range is a better representative than its first frame. The
+motion range is a better representative than its first frame; a review's own
+picture is the stored frame of "A review's picture is a boxed detection
+frame". The
 piece covering that instant comes from Corvette's recording index by the same
 overlap read `media.clip` makes, and its stored path must be exactly
 `recordings/<camera>/<date>/<hour>/<name>.mp4` under the storage root, the
@@ -1577,16 +1588,19 @@ from a stored flag, so footage deleted after the review was recorded shows no
 clip. The URL is the playlist address "A recorded range plays through one
 playlist route" defines, with the four-second padding that section states.
 
-`media.snapshot` follows "Media availability is explicit" the same way: it is
-present as `{"url": ...}` exactly when a recorded piece of the review's camera
-covers the midpoint of the review's own half-open `[start, end)` — an open
-review uses the moment of the request in place of its end, so its midpoint is
-`(start + now) / 2` — and `null` otherwise. Corvette stores no snapshot file;
-the URL names a frame of the recording itself, so this presence test is the
-honest one for the picture it addresses, and like `media.clip` it is computed
-from the recording index at query time, never from a stored flag. The URL is
-the address "A recorded range answers one still picture" defines, over the
-review's own unpadded range with `height=360`, the event-card frame size.
+`media.snapshot` follows "Media availability is explicit" the same way, and
+like `media.clip` its availability is answered at query time, never from a
+stored flag. Today it answers a range-still address at the review's
+midpoint — `(start + now) / 2` while the review is open — and is `null`
+unless a recorded piece covers that instant. Under the review picture
+contract `media.snapshot` is present as `{"url": ...}` exactly when the
+review's stored picture exists — written at the review's open, replaced by
+a better-scoring later frame while the review is open, not yet expired —
+and the URL is the address "A review's picture is a boxed detection frame"
+defines, the picture the web UI event cards show — every review has one, whichever
+severity it holds. A review whose picture
+file is missing or expired answers `media.snapshot` `null`, every other
+field of the review intact.
 
 The camera set follows the role rule "Corvette's own API lives under
 `/corvette/api/v1/`" states for the cameras route; a role that may see no
@@ -1627,6 +1641,84 @@ not see answers the same, so the route reveals nothing about cameras the caller
 cannot see. An unreadable index answers `503` `recording_unavailable` like the
 list route.
 
+## Reviews open, extend and close on camera activity
+
+The grouping rules decide when a review opens, what keeps it open, and when
+it closes:
+
+- One review per camera is open at a time. A track opens a review only after
+  its centre has travelled more than 0.04 of the frame away from the track's
+  first centre — the first-motion rule the events list route states — so a
+  track that never moved opens nothing.
+- A review is an `alert` when any member event's label sits in the camera's
+  `review.alert_labels`, and a `detection` otherwise; `review.detection_labels`,
+  when present, gates which labels create event rows at all.
+- A `detection` review that gains an alert-labelled event upgrades to `alert`
+  once; a review never downgrades.
+- A review closes at its last activity plus the severity's inactivity cutoff:
+  today 40 s for `alert` and 30 s for `detection`, and `review.alert_seconds`
+  and `review.detection_seconds` — integers 1-3600, defaults 40 and 30 — are
+  the contract for those cutoffs in the in-progress build.
+- An object that has not moved stops holding a review open, the contract
+  for the in-progress build: while an object's centre travels no more than
+  the first-motion threshold since its last counted position, and once
+  that has lasted `review.stationary_seconds` (integer 1-3600, default 60),
+  it stops counting as activity. This review measure of unmoved travel is
+  its own; the tracker's stationary state counts motionless frames, as "A
+  tracked object is stationary when its motionless count reaches the
+  threshold" states.
+- The sweep that applies the closes runs every 15 s, so a close lands at most
+  15 s after last activity plus the cutoff.
+
+Every `review.*` key is a row of the camera-file key table in "Gated recording
+holds undecided footage in memory", which carries the `review.alert_labels`,
+`review.detection_labels`, `review.alert_seconds`, `review.detection_seconds`
+and `review.stationary_seconds` rows.
+
+## A review's picture is a boxed detection frame
+
+One picture belongs to a review, whichever severity the review holds: the
+detector frame whose motion opened the review, with each tracked object's
+box and its label drawn on it, written when the review opens. While the
+review is open, a later frame replaces the stored picture when that frame's
+scored detection carries a strictly higher detector confidence than the
+stored picture's own scored detection. The scored detection is the
+highest-confidence object whose label sits in `review.alert_labels` once
+the review is an `alert`, and the highest-confidence object of any label
+before that; a review raised from `detection` to `alert` therefore replaces
+its picture with a frame showing an alert-labelled object. The NVR process's
+review publisher writes the file and makes the picture's MQTT publishes,
+one producer keeping that order, and every replace lands atomically, so
+each reader sees one whole file or the other. The picture lives on the
+storage root beside the recordings and scrub trees —
+`reviews/<camera>/<date>/<hour>/<review id>.jpg`, named by the review id —
+and expires as its camera's `record.event_retention_days` works: pruning
+runs only while `storage.retention_enforce` is `true`, only a closed
+review expires, and `0` means never. This section is the contract for the
+build that follows.
+
+`GET /corvette/api/v1/events/<id>/picture.jpg` answers the stored picture
+bytes for one review. It sits in the `events` route family beside
+`GET /corvette/api/v1/events` and `GET /corvette/api/v1/events/<id>`, under
+the same identity rule and the same role and camera-grant rule as those two,
+and belongs to that family.
+
+- `<id>` is the review id, a decimal integer, and the route takes no query
+  parameters; any parameter answers `400` `bad_request`, as on the review
+  detail route.
+- The answer is `200` with `Content-Type: image/jpeg`, `Cache-Control:
+  no-store` — a picture is replaced while its review is open and expires
+  with retention — and closes the connection; a `Range` header is ignored.
+- An unknown `<id>`, and a review on a camera the caller's role may not see,
+  answer `404` `not_found` "No such review." exactly as the review detail
+  route does, so the route reveals nothing about cameras the caller cannot
+  see. A review whose stored picture is missing or expired answers `404`
+  `not_found` "The review has no picture.".
+- A request with no accepted identity gets `401` `unauthorized` under the
+  identity rule "Corvette's own API lives under `/corvette/api/v1/`" states
+  for every route. An unreadable index answers `503`
+  `recording_unavailable`, the events routes' code.
+
 ## The server serves a camera's current picture
 
 A client shows a camera's picture — a tile, a preview — without building a backing
@@ -1661,7 +1753,8 @@ detail is never returned, and the reason is logged.
 A usable picture is the JPEG of the server's own capture: the body begins with the three
 JPEG marker bytes `FF D8 FF`, stays under the decoder's 16 MiB read bound, and is produced
 by a capture whose decoder is killed if it runs past its internal 10-second bound; an HTTP
-caller waits at most its own 5-second connection timeout.
+caller waits at most its own 5-second connection timeout. The server draws nothing on the
+captured picture.
 
 **Current backing**: none for the picture — the capture is Corvette's own. The picture is
 the newest finished segment of the media bridge's in-memory HLS window, which the bridge
@@ -1985,12 +2078,20 @@ writer's tick in `crates/corvette-media-bridge/src/gate_pass.rs`.
 | `record.keep_motion` | `false` | a camera's motion seconds also keep the piece |
 | `record.pre_roll_seconds` | `5` | the lead-in in seconds, 0-60 |
 | `record.when_detection_down` | `"keep"` | both values wait the same grace window; after it `"keep"` moves the unproved piece to disk and `"drop"` drops it |
-| `record.gate_enforce` | `false` | `false` is a dry run: every piece moves to disk and each would-drop decision is logged |
+| `record.gate_enforce` | `false` | `false` is a dry run: every piece moves to disk and nothing is dropped |
+| `record.retention_days` | `7` | days of recording pieces the camera keeps, integer 0-3650; `0` never expires, deleting needs `storage.retention_enforce`, and enforced pressure deletion can remove pieces inside their window when the disk runs low |
+| `record.event_retention_days` | `30` | days the index keeps review, event and motion rows, integer 0-3650; a review or event row ages out once closed, `0` never expires; footage under a review inside this window is held past `record.retention_days`; any deleting needs `storage.retention_enforce` |
+| `storage.retention_enforce` | `false` | while `true`, deletion runs: pieces age out on `record.retention_days`, index rows on `record.event_retention_days`, scrub pictures on `scrub.retention_days`, and low-disk pressure deletion can remove the oldest footage early; while `false`, all of these record intent only — the dry run logs what it would delete and touches nothing |
 | `storage.staging.path` | — | required when any camera uses events mode; startup refuses unless the path is a tmpfs mount |
 | `storage.staging.max_mb` | `640` | staging cap in MiB, 16-65536 |
 | `scrub.enabled` | `true` | the camera keeps low-quality scrub pictures of its recorded pieces |
-| `scrub.retention_days` | the camera's `record.retention_days` | how long scrub pictures are kept, 0-3650; `0` keeps pictures forever |
+| `scrub.retention_days` | the camera's `record.retention_days` | how long scrub pictures are kept, 0-3650; `0` keeps pictures forever, deleting needs `storage.retention_enforce` |
 | `scrub.pictures_per_second` | `5` | pictures kept per second of footage, 1-30 |
+| `review.alert_labels` | `["person","car"]` | the labels whose events make a review an `alert` |
+| `review.detection_labels` | every label | when present, only these labels' events create rows |
+| `review.alert_seconds` | `40` | the alert inactivity cutoff in seconds, integer 1-3600; the contract for the in-progress build |
+| `review.detection_seconds` | `30` | the detection inactivity cutoff in seconds, integer 1-3600; the contract for the in-progress build |
+| `review.stationary_seconds` | `60` | seconds after which an object unmoved past the travel threshold stops counting as review activity, integer 1-3600; the contract for the in-progress build |
 
 `record.keep_motion` is recommended on per camera where the investigation scenario
 applies, so a motion moment that never became an event is kept as playable video beside
@@ -2014,11 +2115,13 @@ Kubernetes, a sized `tmpfs` on Compose and podman — see "Deployment targets" i
 [Architecture](architecture.md)), and its size must exceed `storage.staging.max_mb`, which
 in turn must sit under the container's memory limit: memory-backed pages are charged to
 that limit. When a container restarts with pieces still staged, the startup sweep moves
-them to disk and logs each. Program logs name each decision with a fixed `gate` word:
-`gate` carries the per-camera tally (`dropped= moved= would_drop= waiting= failed=`),
-`gate-drop` an enforced drop, `gate-would-drop` its dry-run twin, `gate-cap-move` an
+them to disk and logs each. Program logs carry the gate's exceptional decisions, each
+with a fixed `gate` word. `gate-drop` is an enforced drop, `gate-cap-move` an
 early move under the cap, `gate-swap` a staging mount that lets the host page staged
-memory to swap, `gate-move-failed`, `gate-drop-failed` and `gate-query-failed` failed
+memory to swap, `gate-staging-unreadable` a camera's staging listing that cannot be
+read (at startup, and once when a failure streak starts) and `gate-staging-readable`
+one that can be read again, `gate-move-failed`, `gate-drop-failed` and
+`gate-query-failed` failed
 moves, drops and match queries, and the startup sweep words: `gate-leftover` a leftover
 moved to disk, `gate-leftover-present` a leftover whose row is already there,
 `gate-leftover-unreadable` and `gate-leftover-failed` leftovers the sweep could not read or
@@ -2362,7 +2465,10 @@ server are specified and not yet served.
 ## A tracked object is stationary when its motionless count reaches the threshold
 
 The tracker in `crates/corvette-nvr/src/track` follows five tracking rules; the first, second and
-fourth part from Frigate `v0.17.2`. Each is held by the named test:
+fourth part from Frigate `v0.17.2`. Each is held by the named test. The tracker's
+stationary state counts motionless frames and is its own measure; the review
+grouping rule counts unmoved centre travel instead, as "Reviews open, extend and
+close on camera activity" states:
 
 - **One stationary comparator.** Frigate compares in three places: the tracker decides
   with `motionless_count >= threshold` before counting the frame
@@ -2491,12 +2597,23 @@ number or a boolean, never text.
 | `discovery_prefix` | `homeassistant` | Home Assistant Discovery prefix |
 | `stats_interval` | `60` | seconds between stats publishes |
 | `event_qos` | `0` | QoS for event messages, 0 or 1; event messages follow `event_qos`; snapshots use QoS 0 |
-| `max_snapshot_bytes` | `1048576` | largest snapshot in bytes the service publishes, valid 1024-16777216 |
+| `max_snapshot_bytes` | `1048576` | largest snapshot in bytes the service publishes, valid 1024-16777216; today the bound counts the JPEG payload, and under the review picture contract it counts the whole packet inside the smaller of this and 1 MiB |
 | `still_interval_seconds` | `10` | seconds between per-camera still publishes; `0` switches the loop off, other values are valid 2-300 |
 | `[mqtt.tls]`: `ca_file`, `client_cert`, `client_key` | none | parsed by the file reader; the service start refuses any `[mqtt.tls]` table — the message names the table and no path — until the TLS client lands (`crates/corvette-nvr/src/mqtt_source.rs:27`) |
 
 `commands = true` without a username runs and logs a loud startup warning: anyone reaching
 the broker could switch cameras off.
+
+### Web link
+
+The camera file's `[web]` table, a top-level table beside `[mqtt]`, carries one key,
+`public_url`: the absolute http or https
+URL the deployment answers on, written as the site root — no path, no trailing slash —
+the contract for the build that follows. An event message's `url` is that value followed
+by `/recordings?event=<review id>`; when `[web] public_url` is absent, event messages
+carry no `url` key. A `public_url` that is not an absolute http or https URL with a host,
+that carries a path, query or fragment, or that ends with a slash, is refused at startup
+with a message naming the key.
 
 ### Topics
 
@@ -2510,9 +2627,9 @@ keeps the last value for late subscribers.
 | `<prefix>/<camera>/enabled/set` | in | `ON`/`OFF` at QoS 1, subscribed only when `commands` is on; a retained command PUBLISH is ignored and counted; any
 payload other than ON/OFF, and a command past a full queue, is dropped and counted |
 | `<prefix>/<camera>/occupancy` | out | retained `ON`/`OFF` at QoS 1, `ON` while the camera holds any tracked object |
-| `<prefix>/<camera>/event` | out | not retained, published at the QoS `event_qos` selects: the review event JSON built by the NVR and published as received, carrying `event_type`, `type`, `id`, `camera`, `start`, `end`, `labels` and `zones` |
-| `<prefix>/<camera>/snapshot` | out | retained raw JPEG at QoS 0 — a newer picture supersedes — the camera's latest accepted picture; a publish above `max_snapshot_bytes` is skipped and counted in `skipped_snapshots`, a payload that does not begin with the JPEG start-of-image bytes is skipped and counted in `invalid_snapshots`; the runtime toggle landing on OFF publishes a retained empty payload, which clears the broker's copy so a disabled camera leaves no picture behind, and a camera that starts disabled gets that same clear at first connect so no stale picture outlives a restart |
-| `<prefix>/<camera>/still` | out | retained raw JPEG (not base64) at QoS 0 — the camera's current picture, captured with the still route's own in-process capture and published per camera every `still_interval_seconds` seconds. Captures are staggered across the interval and at most one runs per camera at a time; a camera switched off, a live window with no finished segment yet, and a failed or timed-out capture each publish nothing that cycle, leaving the retained picture standing — one line logs when a camera's failure streak starts and one when it ends. Cost: one short ffmpeg decode per camera per interval at height 540, served from the still route's five-second capture cache when a picture that young already exists |
+| `<prefix>/<camera>/event` | out | not retained, published at the QoS `event_qos` selects: the review event JSON built by the NVR and published as received, carrying `event_type`, `type`, `id`, `camera`, `start`, `end`, `labels` and `zones`; the contract for the build that follows adds `url`, the review's web link, omitted when `[web] public_url` is not configured |
+| `<prefix>/<camera>/snapshot` | out | retained raw JPEG at QoS 0 — a newer picture supersedes — the camera's latest accepted picture; the contract for the build that follows makes this picture the camera's latest review's stored picture, republished whenever a replace lands, downscaled when needed to fit the smaller of 1 MiB and `max_snapshot_bytes` with the whole packet — topic, header and payload — measured against that bound, and a picture that still exceeds the bound after downscaling is not published while the stored file stands; today a publish above `max_snapshot_bytes` is skipped and counted in `skipped_snapshots`, a payload that does not begin with the JPEG start-of-image bytes is skipped and counted in `invalid_snapshots`; the runtime toggle landing on OFF publishes a retained empty payload, which clears the broker's copy so a disabled camera leaves no picture behind, and a camera that starts disabled gets that same clear at first connect so no stale picture outlives a restart |
+| `<prefix>/<camera>/still` | out | retained raw JPEG (not base64) at QoS 0 — the camera's current picture exactly as captured, nothing drawn on it, produced by the still route's own in-process capture and published per camera every `still_interval_seconds` seconds. Captures are staggered across the interval and at most one runs per camera at a time; a camera switched off, a live window with no finished segment yet, and a failed or timed-out capture each publish nothing that cycle, leaving the retained picture standing — one line logs when a camera's failure streak starts and one when it ends. Cost: one short ffmpeg decode per camera per interval at height 540, served from the still route's five-second capture cache when a picture that young already exists |
 | `<prefix>/stats` | out | retained `{"published":N,"dropped":M,"skipped_snapshots":S,"invalid_snapshots":I,"dropped_events":E}` at QoS 0 every `stats_interval` seconds; `dropped_events` counts event publishes the client discarded because its publish queue was full |
 | `<discovery_prefix>/status` (default `homeassistant/status`) | in | `online`/`offline` from Home Assistant, subscribed at QoS 0 whenever MQTT is on |
 
@@ -2542,6 +2659,7 @@ commits:
 | `end` | number or `null` | seconds since the epoch once the review closes; `null` while it is open |
 | `labels` | string array | the object labels overlapping the review window |
 | `zones` | string array | the zone names overlapping the review window |
+| `url` | string, omitted without `[web] public_url` | the absolute link to the review in the web UI: the `[web] public_url` value followed by `/recordings?event=<review id>`, an address that opens the review it names whatever the review's age or severity. Today the page matches the id against the reviews its recent list loaded — the last 24 hours, reviews with a clip, up to the shown cap; the contract for the in-progress build fetches a review by id when the list does not hold it |
 
 A snapshot publish precedes the event that triggered it — a new review, or an update that
 raises the severity to `alert` — so a consumer that reads the image when the event arrives
@@ -2550,6 +2668,27 @@ capture takes the bridge's live window at the still route's default height, boun
 overall, and a further trigger for the same camera while one is running skips its capture
 and counts the skip. A failed or timed-out capture still publishes the event and counts the
 failure; the failure log line appears at most once per 30 s.
+
+Under the review picture contract the published bytes are the review's stored
+picture: the file is written first, then the snapshot publish, then the event it
+belongs to, when there is one — a best-frame replace republishes the snapshot with no
+event message — and one producer keeps that order. On a split the old review's `end` and
+the new review's snapshot and `new` land back to back, so a consumer that reads the
+snapshot entity on an `end` can find the newer review's picture there.
+
+A review closes when last activity plus the cutoff passes, and the close lands on the
+sweep tick, which runs every 15 s: the `end` message can follow the close instant by
+up to 15 s, and its `end` field names that past instant.
+
+An automation reading the `end` message may rely on `type`, `id`, `camera`, `labels`,
+`zones`, `start` and `end`, and on `url` when `[web] public_url` is set. Home
+Assistant sends the notification itself from that message through whichever notifier
+it is configured with; Corvette publishes the MQTT topics above. A worked example:
+an automation triggered on `<prefix>/<camera>/event`, conditioned on the payload's
+`type` being `end`, that notifies with `{{ trigger.payload_json.url }}` beside
+`{{ trigger.payload_json.camera }}` and `{{ trigger.payload_json.labels }}`, with
+the picture on the camera's `image/<camera>/snapshot` entity — the camera's latest
+picture, which a split can already have advanced to the newer review's.
 
 ### Discovery entities
 

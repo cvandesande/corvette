@@ -281,10 +281,12 @@ bridge's HLS segments. The bridge's HLS packager carries a configured camera's H
 track today. Audio follows the same paths once `corvette-rtsp-client`
 resolves a camera's SDP audio section — see API contracts for the current state of that gap.
 
-Recent-events detection boxes are a separate, simpler mechanism: no video decode is involved at all.
-The server stores each detection's box coordinates as data and serves the plain snapshot; the
-browser draws the box on a canvas over the `<img>`, computed at render time from stored coordinates
-rather than baked into the image at capture time. See
+A review's picture reuses the detector's already decoded frame: the tracked objects'
+boxes and labels are drawn on it at capture, as the review picture contract in
+[API and media contracts](api-contracts.md) states; the live camera still and the
+recorded-range still are served exactly as
+captured. The review detail route keeps answering box coordinates as data, for consumers
+that prefer their own drawing. See
 `.agents/issue-5/RESEARCH-review-snapshot-api.md` for the annotation-gap research this answers.
 
 Frigate's nginx-vod integration remains in place until Corvette owns recording. The Rust service
