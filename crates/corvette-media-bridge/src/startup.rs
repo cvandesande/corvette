@@ -21,7 +21,9 @@ pub fn remaining_estimate_s(elapsed: Duration, done: u64, total: u64) -> Option<
         return None;
     }
     let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-    let remaining_ms = elapsed_ms.saturating_mul(total - done).div_ceil(done);
+    let remaining_ms = elapsed_ms
+        .saturating_mul(total.saturating_sub(done))
+        .div_ceil(done);
     Some(remaining_ms.div_ceil(1_000))
 }
 
@@ -87,6 +89,11 @@ impl PassProgress {
         }
     }
 
+    /// Restarts `done` at zero so the next phase reports against its own total; the interval clock keeps running.
+    pub(crate) const fn start_phase(&mut self) {
+        self.done = 0;
+    }
+
     /// Counts one more file seen and logs at most one line per interval; `total` is the file count when known.
     pub fn tick(&mut self, total: Option<u64>) {
         self.tick_at(Instant::now(), total);
@@ -138,6 +145,13 @@ mod tests {
         assert_eq!(remaining_estimate_s(ten, 50, 100), Some(10));
         assert_eq!(remaining_estimate_s(ten, 100, 100), Some(0));
         assert_eq!(remaining_estimate_s(ten, 0, 10), None);
+    }
+
+    #[test]
+    fn the_estimate_stops_at_zero_once_done_passes_total() {
+        let ten = Duration::from_secs(10);
+        assert_eq!(remaining_estimate_s(ten, 101, 100), Some(0));
+        assert_eq!(remaining_estimate_s(ten, 119_981, 60_142), Some(0));
     }
 
     #[test]

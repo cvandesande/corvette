@@ -147,8 +147,16 @@ pub(crate) fn scan_with_interval(
         .iter()
         .map(|row| (row.camera.clone(), row.seq))
         .collect();
-    scan_camera_tree(root, &indexed, index, &mut report, &mut progress)?;
-    drop_dangling_rows(root, index, &mut report, &mut progress)?;
+    let mut walked: HashSet<(String, u64)> = HashSet::new();
+    scan_camera_tree(
+        root,
+        &indexed,
+        index,
+        &mut report,
+        &mut progress,
+        &mut walked,
+    )?;
+    drop_dangling_rows(root, index, &mut report, &mut progress, &walked)?;
     step.end(format_args!(
         "inserted={} rows-dropped={} parts-removed={} trash-removed={} quarantined={} skipped-dirs={} rows-refused={}",
         report.inserted,
@@ -225,6 +233,7 @@ fn scan_camera_tree(
     index: &mut Index,
     report: &mut ScanReport,
     progress: &mut PassProgress,
+    walked: &mut HashSet<(String, u64)>,
 ) -> Result<(), RecoveryError> {
     for (camera, camera_dir) in sub_entries(&root.join("recordings"), true, "list cameras")? {
         if camera == ".part" {
@@ -240,7 +249,7 @@ fn scan_camera_tree(
             camera: &camera,
             camera_dir: &camera_dir,
         };
-        scan_camera(place_root, indexed, index, report, progress)?;
+        scan_camera(place_root, indexed, index, report, progress, walked)?;
     }
     Ok(())
 }
@@ -258,6 +267,7 @@ fn scan_camera(
     index: &mut Index,
     report: &mut ScanReport,
     progress: &mut PassProgress,
+    walked: &mut HashSet<(String, u64)>,
 ) -> Result<(), RecoveryError> {
     for (date, date_dir) in sub_entries(scope.camera_dir, true, "list dates")? {
         for (hour, hour_dir) in sub_entries(&date_dir, true, "list hours")? {
@@ -271,7 +281,7 @@ fn scan_camera(
                     name: &name,
                     path: &path,
                 };
-                scan_piece_file(place, indexed, index, report)?;
+                scan_piece_file(place, indexed, index, report, walked)?;
             }
         }
     }
@@ -283,6 +293,7 @@ fn scan_piece_file(
     indexed: &HashSet<(String, u64)>,
     index: &mut Index,
     report: &mut ScanReport,
+    walked: &mut HashSet<(String, u64)>,
 ) -> Result<(), RecoveryError> {
     let Some(stem) = place.name.strip_suffix(".mp4") else {
         return quarantine(&place, Quarantined::NameUnparseable, report);
@@ -296,7 +307,9 @@ fn scan_piece_file(
     let Ok(seq) = seq_text.parse::<u64>() else {
         return quarantine(&place, Quarantined::NameUnparseable, report);
     };
-    if indexed.contains(&(place.camera.to_owned(), seq)) {
+    let place_key = (place.camera.to_owned(), seq);
+    if indexed.contains(&place_key) {
+        walked.insert(place_key);
         return Ok(());
     }
     let meta = std::fs::symlink_metadata(place.path)
@@ -332,6 +345,7 @@ fn scan_piece_file(
         codec: facts.codec.to_owned(),
     };
     index.insert(&row).map_err(index_error)?;
+    walked.insert(place_key);
     report.inserted += 1;
     eprintln!(
         "corvette-media-bridge: recovery inserted camera={} seq={seq}",
@@ -377,14 +391,24 @@ fn quarantine(
     Ok(())
 }
 
+/// Whether the disk walk lists the row's own file: the row's camera names a
+/// walked directory and the stored name ends with the row's sequence.
+fn path_is_walked(row: &PieceRow) -> bool {
+    valid_camera_name(&row.camera)
+        && row.path.starts_with(&format!("recordings/{}/", row.camera))
+        && row.path.ends_with(&format!("-{}.mp4", row.seq))
+}
+
 fn drop_dangling_rows(
     root: &Path,
     index: &mut Index,
     report: &mut ScanReport,
     progress: &mut PassProgress,
+    walked: &HashSet<(String, u64)>,
 ) -> Result<(), RecoveryError> {
     let rows = index.all_pieces().map_err(index_error)?;
     let total = rows.len() as u64;
+    progress.start_phase();
     for row in rows {
         progress.tick(Some(total));
         if !stored_path_is_safe(&row.path) {
@@ -395,11 +419,14 @@ fn drop_dangling_rows(
             );
             continue;
         }
-        let path = root.join(&row.path);
-        if path
-            .try_exists()
-            .map_err(|source| io_error("stat", path.clone(), source))?
-        {
+        let file_present = if path_is_walked(&row) {
+            walked.contains(&(row.camera.clone(), row.seq))
+        } else {
+            let path = root.join(&row.path);
+            path.try_exists()
+                .map_err(|source| io_error("stat", path, source))?
+        };
+        if file_present {
             continue;
         }
         index.remove(&row.camera, row.seq).map_err(index_error)?;
@@ -445,6 +472,146 @@ mod tests {
         for i in first..first + count {
             std::fs::write(dir.join(format!("junk{i}.mp4")), b"x").expect("junk file written");
         }
+    }
+
+    fn indexed_pieces(root: &Path, index: &mut Index, count: u64) {
+        let hour_dir = root.join("recordings/cam/2026-12-07/12");
+        std::fs::create_dir_all(&hour_dir).expect("hour dir created");
+        for seq in 0..count {
+            let start_ms = 1_700_000_000_000 + seq.cast_signed() * 60_000;
+            let name = format!("{start_ms}-{seq}.mp4");
+            std::fs::write(hour_dir.join(&name), b"x").expect("piece written");
+            index
+                .insert(&PieceRow {
+                    camera: "cam".to_owned(),
+                    seq,
+                    start_ms,
+                    end_ms: start_ms + 60_000,
+                    duration_s: 60.0,
+                    path: format!("recordings/cam/2026-12-07/12/{name}"),
+                    size_bytes: 1,
+                    codec: "h264".to_owned(),
+                })
+                .expect("row inserted");
+        }
+    }
+
+    fn line_count(line: &str, key: &str) -> u64 {
+        let value = line
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(key))
+            .unwrap_or_else(|| panic!("no {key} in: {line}"));
+        value
+            .parse()
+            .unwrap_or_else(|_| panic!("bad {key} in: {line}"))
+    }
+
+    #[test]
+    fn every_progress_line_with_a_total_counts_within_its_own_total() {
+        let _guard = STARTUP_LOG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_store("recovery-own-total");
+        let mut index = open_index(&root);
+        indexed_pieces(&root, &mut index, 6);
+        let before = event_lines("recovery-progress").len();
+        let report = scan_with_interval(&root, &mut index, Duration::ZERO)
+            .expect("a store where every row has its file reconciles");
+        assert_eq!(
+            (report.inserted, report.rows_dropped, report.quarantined),
+            (0, 0, 0),
+            "a matched store changes nothing"
+        );
+        let lines = event_lines("recovery-progress");
+        let fresh = &lines[before..];
+        let with_total: Vec<&String> = fresh.iter().filter(|l| l.contains(" total=")).collect();
+        assert!(
+            !with_total.is_empty(),
+            "the index-row pass must log progress against its own total"
+        );
+        for line in with_total {
+            let done = line_count(line, "done=");
+            let total = line_count(line, "total=");
+            assert!(done <= total, "{done} exceeds {total} in: {line}");
+        }
+        std::fs::remove_dir_all(&root).expect("temp store removed");
+    }
+
+    #[test]
+    fn a_row_whose_file_is_missing_is_still_dropped() {
+        let _guard = STARTUP_LOG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_store("recovery-missing");
+        let mut index = open_index(&root);
+        indexed_pieces(&root, &mut index, 2);
+        std::fs::remove_file(root.join("recordings/cam/2026-12-07/12/1700000060000-1.mp4"))
+            .expect("file removed");
+        let report = scan(&root, &mut index).expect("scan over a missing piece");
+        assert_eq!(report.rows_dropped, 1, "the row without its file goes");
+        assert_eq!(report.inserted, 0);
+        let rows: Vec<(String, u64)> = index
+            .all_pieces()
+            .expect("rows read")
+            .into_iter()
+            .map(|row| (row.camera, row.seq))
+            .collect();
+        assert_eq!(rows, vec![("cam".to_owned(), 0)]);
+        std::fs::remove_dir_all(&root).expect("temp store removed");
+    }
+
+    #[test]
+    fn a_file_without_a_row_is_still_quarantined() {
+        let _guard = STARTUP_LOG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_store("recovery-orphans");
+        let hour = root.join("recordings/cam/2026-12-07/12");
+        std::fs::create_dir_all(&hour).expect("hour dir created");
+        std::fs::write(hour.join("1700000000000-9.mp4"), b"not an mp4").expect("file written");
+        let mut index = open_index(&root);
+        let report = scan(&root, &mut index).expect("scan over an orphan file");
+        assert_eq!(report.quarantined, 1, "the unreadable file moves out");
+        assert_eq!(report.inserted, 0);
+        assert_eq!(report.rows_dropped, 0);
+        assert!(!hour.join("1700000000000-9.mp4").exists());
+        assert!(root.join("lost+found/cam-1700000000000-9.mp4").exists());
+        std::fs::remove_dir_all(&root).expect("temp store removed");
+    }
+
+    #[test]
+    fn a_row_whose_stored_name_carries_another_sequence_keeps_the_stat_decision() {
+        let _guard = STARTUP_LOG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_store("recovery-seq-suffix");
+        let hour = root.join("recordings/cam/2026-12-07/12");
+        std::fs::create_dir_all(&hour).expect("hour dir created");
+        std::fs::write(hour.join("1700000000000-7.mp4"), b"x").expect("piece written");
+        let mut index = open_index(&root);
+        for seq in 0..2 {
+            index
+                .insert(&PieceRow {
+                    camera: "cam".to_owned(),
+                    seq: seq * 2 + 5,
+                    start_ms: 1_700_000_000_000,
+                    end_ms: 1_700_000_060_000,
+                    duration_s: 60.0,
+                    path: "recordings/cam/2026-12-07/12/1700000000000-7.mp4".to_owned(),
+                    size_bytes: 1,
+                    codec: "h264".to_owned(),
+                })
+                .expect("row inserted");
+        }
+        let report = scan(&root, &mut index).expect("scan over a name with another sequence");
+        assert_eq!(
+            report.rows_dropped, 0,
+            "the row keeps the stat answer while the named file is there"
+        );
+        assert_eq!(report.inserted, 0);
+        assert_eq!(report.quarantined, 0);
+        assert_eq!(index.all_pieces().expect("rows read").len(), 2);
+        std::fs::remove_dir_all(&root).expect("temp store removed");
     }
 
     #[test]
@@ -525,8 +692,9 @@ mod tests {
             12,
             "one line per file at the zero interval"
         );
-        assert!(after.last().is_some_and(|l| l.contains("done=12")));
-        assert!(after.iter().all(|l| !l.contains("total=")));
+        let fresh = &after[before..];
+        assert!(fresh.last().is_some_and(|l| l.contains("done=12")));
+        assert!(fresh.iter().all(|l| !l.contains("total=")));
         junk_files(&hour, 100, 5);
         let before = event_lines("recovery-progress").len();
         scan_with_interval(root, &mut index, Duration::from_secs(100_000)).expect("scan");

@@ -60,7 +60,7 @@ pub(crate) fn configs(
     let mut configs = Vec::with_capacity(cameras.len() * 5 + 1);
     for camera in cameras {
         let name = camera.name.as_str();
-        let device = device_object(name, &camera.display_name);
+        let device = device_object(name, &format!("Corvette {}", camera.display_name));
         let command = if commands {
             format!(
                 "\"command_topic\":{},",
@@ -73,7 +73,7 @@ pub(crate) fn configs(
             topic: format!("{discovery_prefix}/switch/{name}/enabled/config"),
             payload: format!(
                 "{{\"availability_topic\":{availability},{command}\"device\":{device},\
-                 \"payload_off\":\"OFF\",\"payload_on\":\"ON\",\"state_off\":\"OFF\",\
+                 \"name\":\"Enabled\",\"payload_off\":\"OFF\",\"payload_on\":\"ON\",\"state_off\":\"OFF\",\
                  \"state_on\":\"ON\",\"state_topic\":{state},\
                  \"unique_id\":\"corvette:{name}:enabled\"}}",
                 state = quoted(&format!("{prefix}/{name}/enabled/state"))
@@ -94,7 +94,7 @@ pub(crate) fn configs(
             topic: format!("{discovery_prefix}/event/{name}/event/config"),
             payload: format!(
                 "{{\"availability_topic\":{availability},\"device\":{device},\
-                 \"event_types\":[\"alert\",\"detection\"],\"state_topic\":{state},\
+                 \"event_types\":[\"alert\",\"detection\"],\"name\":\"Event\",\"state_topic\":{state},\
                  \"unique_id\":\"corvette:{name}:event\"}}",
                 state = quoted(&format!("{prefix}/{name}/event"))
             )
@@ -104,7 +104,7 @@ pub(crate) fn configs(
             topic: format!("{discovery_prefix}/image/{name}/snapshot/config"),
             payload: format!(
                 "{{\"availability_topic\":{availability},\"device\":{device},\
-                 \"image_topic\":{image},\"unique_id\":\"corvette:{name}:snapshot\"}}",
+                 \"image_topic\":{image},\"name\":\"Snapshot\",\"unique_id\":\"corvette:{name}:snapshot\"}}",
                 image = quoted(&format!("{prefix}/{name}/snapshot"))
             )
             .into_bytes(),
@@ -114,7 +114,7 @@ pub(crate) fn configs(
                 topic: format!("{discovery_prefix}/camera/{name}/still/config"),
                 payload: format!(
                     "{{\"availability_topic\":{availability},\"device\":{device},\
-                     \"topic\":{topic},\"unique_id\":\"corvette:{name}:still\"}}",
+                     \"name\":null,\"topic\":{topic},\"unique_id\":\"corvette:{name}:still\"}}",
                     topic = quoted(&format!("{prefix}/{name}/still"))
                 )
                 .into_bytes(),

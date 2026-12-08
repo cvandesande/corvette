@@ -164,35 +164,35 @@ async fn discovery_payloads_match_the_golden_strings_with_commands_on() {
     let golden: Vec<(&str, &str)> = vec![
         (
             "homeassistant/switch/front_door/enabled/config",
-            r#"{"availability_topic":"corvette/available","command_topic":"corvette/front_door/enabled/set","device":{"identifiers":["front_door"],"manufacturer":"Corvette","name":"Front \"Hall\" Door"},"payload_off":"OFF","payload_on":"ON","state_off":"OFF","state_on":"ON","state_topic":"corvette/front_door/enabled/state","unique_id":"corvette:front_door:enabled"}"#,
+            r#"{"availability_topic":"corvette/available","command_topic":"corvette/front_door/enabled/set","device":{"identifiers":["front_door"],"manufacturer":"Corvette","name":"Corvette Front \"Hall\" Door"},"name":"Enabled","payload_off":"OFF","payload_on":"ON","state_off":"OFF","state_on":"ON","state_topic":"corvette/front_door/enabled/state","unique_id":"corvette:front_door:enabled"}"#,
         ),
         (
             "homeassistant/binary_sensor/front_door/occupancy/config",
-            r#"{"availability_topic":"corvette/available","device":{"identifiers":["front_door"],"manufacturer":"Corvette","name":"Front \"Hall\" Door"},"device_class":"occupancy","state_topic":"corvette/front_door/occupancy","unique_id":"corvette:front_door:occupancy"}"#,
+            r#"{"availability_topic":"corvette/available","device":{"identifiers":["front_door"],"manufacturer":"Corvette","name":"Corvette Front \"Hall\" Door"},"device_class":"occupancy","state_topic":"corvette/front_door/occupancy","unique_id":"corvette:front_door:occupancy"}"#,
         ),
         (
             "homeassistant/event/front_door/event/config",
-            r#"{"availability_topic":"corvette/available","device":{"identifiers":["front_door"],"manufacturer":"Corvette","name":"Front \"Hall\" Door"},"event_types":["alert","detection"],"state_topic":"corvette/front_door/event","unique_id":"corvette:front_door:event"}"#,
+            r#"{"availability_topic":"corvette/available","device":{"identifiers":["front_door"],"manufacturer":"Corvette","name":"Corvette Front \"Hall\" Door"},"event_types":["alert","detection"],"name":"Event","state_topic":"corvette/front_door/event","unique_id":"corvette:front_door:event"}"#,
         ),
         (
             "homeassistant/image/front_door/snapshot/config",
-            r#"{"availability_topic":"corvette/available","device":{"identifiers":["front_door"],"manufacturer":"Corvette","name":"Front \"Hall\" Door"},"image_topic":"corvette/front_door/snapshot","unique_id":"corvette:front_door:snapshot"}"#,
+            r#"{"availability_topic":"corvette/available","device":{"identifiers":["front_door"],"manufacturer":"Corvette","name":"Corvette Front \"Hall\" Door"},"image_topic":"corvette/front_door/snapshot","name":"Snapshot","unique_id":"corvette:front_door:snapshot"}"#,
         ),
         (
             "homeassistant/switch/yard/enabled/config",
-            r#"{"availability_topic":"corvette/available","command_topic":"corvette/yard/enabled/set","device":{"identifiers":["yard"],"manufacturer":"Corvette","name":"Yard"},"payload_off":"OFF","payload_on":"ON","state_off":"OFF","state_on":"ON","state_topic":"corvette/yard/enabled/state","unique_id":"corvette:yard:enabled"}"#,
+            r#"{"availability_topic":"corvette/available","command_topic":"corvette/yard/enabled/set","device":{"identifiers":["yard"],"manufacturer":"Corvette","name":"Corvette Yard"},"name":"Enabled","payload_off":"OFF","payload_on":"ON","state_off":"OFF","state_on":"ON","state_topic":"corvette/yard/enabled/state","unique_id":"corvette:yard:enabled"}"#,
         ),
         (
             "homeassistant/binary_sensor/yard/occupancy/config",
-            r#"{"availability_topic":"corvette/available","device":{"identifiers":["yard"],"manufacturer":"Corvette","name":"Yard"},"device_class":"occupancy","state_topic":"corvette/yard/occupancy","unique_id":"corvette:yard:occupancy"}"#,
+            r#"{"availability_topic":"corvette/available","device":{"identifiers":["yard"],"manufacturer":"Corvette","name":"Corvette Yard"},"device_class":"occupancy","state_topic":"corvette/yard/occupancy","unique_id":"corvette:yard:occupancy"}"#,
         ),
         (
             "homeassistant/event/yard/event/config",
-            r#"{"availability_topic":"corvette/available","device":{"identifiers":["yard"],"manufacturer":"Corvette","name":"Yard"},"event_types":["alert","detection"],"state_topic":"corvette/yard/event","unique_id":"corvette:yard:event"}"#,
+            r#"{"availability_topic":"corvette/available","device":{"identifiers":["yard"],"manufacturer":"Corvette","name":"Corvette Yard"},"event_types":["alert","detection"],"name":"Event","state_topic":"corvette/yard/event","unique_id":"corvette:yard:event"}"#,
         ),
         (
             "homeassistant/image/yard/snapshot/config",
-            r#"{"availability_topic":"corvette/available","device":{"identifiers":["yard"],"manufacturer":"Corvette","name":"Yard"},"image_topic":"corvette/yard/snapshot","unique_id":"corvette:yard:snapshot"}"#,
+            r#"{"availability_topic":"corvette/available","device":{"identifiers":["yard"],"manufacturer":"Corvette","name":"Corvette Yard"},"image_topic":"corvette/yard/snapshot","name":"Snapshot","unique_id":"corvette:yard:snapshot"}"#,
         ),
         (
             "homeassistant/sensor/corvette/dropped/config",
@@ -225,7 +225,7 @@ async fn discovery_switch_omits_the_command_topic_when_commands_are_off() {
         .expect("switch config");
     assert_eq!(
         switch.1,
-        r#"{"availability_topic":"corvette/available","device":{"identifiers":["front"],"manufacturer":"Corvette","name":"front"},"payload_off":"OFF","payload_on":"ON","state_off":"OFF","state_on":"ON","state_topic":"corvette/front/enabled/state","unique_id":"corvette:front:enabled"}"#
+        r#"{"availability_topic":"corvette/available","device":{"identifiers":["front"],"manufacturer":"Corvette","name":"Corvette front"},"name":"Enabled","payload_off":"OFF","payload_on":"ON","state_off":"OFF","state_on":"ON","state_topic":"corvette/front/enabled/state","unique_id":"corvette:front:enabled"}"#
     );
     handle.stop().await;
 }
@@ -1070,4 +1070,56 @@ async fn stats_interval_zero_disables_stats_without_panicking() {
     assert!(publishes_on(&broker, "corvette/stats").is_empty());
     drop(tx);
     handle.stop().await;
+}
+
+fn built_config_payload(configs: &[discovery::Config], topic: &str) -> String {
+    let found = configs
+        .iter()
+        .find(|config| config.topic == topic)
+        .unwrap_or_else(|| panic!("no config built for {topic}"));
+    String::from_utf8(found.payload.clone()).expect("utf-8 payload")
+}
+
+#[test]
+fn a_quoted_display_name_escapes_into_the_camera_device_name() {
+    let front = CameraInfo {
+        name: "front_door".to_string(),
+        display_name: "Front \"Hall\" Door".to_string(),
+        enabled: true,
+    };
+    let built = discovery::configs(
+        "corvette",
+        "homeassistant",
+        "corvette",
+        false,
+        &[front],
+        true,
+    );
+    let payload = built_config_payload(&built, "homeassistant/switch/front_door/enabled/config");
+    assert!(
+        payload.contains(r#""name":"Corvette Front \"Hall\" Door""#),
+        "the device name must carry the escaped display name: {payload}"
+    );
+}
+
+#[test]
+fn the_still_camera_takes_the_device_name_and_the_switch_names_itself() {
+    let built = discovery::configs(
+        "corvette",
+        "homeassistant",
+        "corvette",
+        false,
+        &[camera("front", true)],
+        true,
+    );
+    let still = built_config_payload(&built, "homeassistant/camera/front/still/config");
+    assert!(
+        still.contains(r#""name":null"#),
+        "the camera entity must take the device name: {still}"
+    );
+    let switch = built_config_payload(&built, "homeassistant/switch/front/enabled/config");
+    assert!(
+        switch.contains(r#""name":"Enabled""#),
+        "the switch entity must name itself Enabled: {switch}"
+    );
 }

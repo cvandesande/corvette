@@ -368,7 +368,7 @@ async fn the_camera_discovery_config_carries_the_still_topic_and_unique_id() {
     assert!(config.retain, "discovery configs are retained");
     assert_eq!(
         String::from_utf8(config.payload.clone()).expect("utf-8 payload"),
-        "{\"availability_topic\":\"corvette/available\",\"device\":{\"identifiers\":[\"front\"],\"manufacturer\":\"Corvette\",\"name\":\"front\"},\"topic\":\"corvette/front/still\",\"unique_id\":\"corvette:front:still\"}"
+        "{\"availability_topic\":\"corvette/available\",\"device\":{\"identifiers\":[\"front\"],\"manufacturer\":\"Corvette\",\"name\":\"Corvette front\"},\"name\":null,\"topic\":\"corvette/front/still\",\"unique_id\":\"corvette:front:still\"}"
     );
     handle.stop().await;
     drop(tx);
