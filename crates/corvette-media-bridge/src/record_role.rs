@@ -387,15 +387,13 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
     )
     .map_err(|source| RecordSetupError::Expiry { source })?;
     note_startup_expiry(&expiry_report);
-    expiry_step.end(format_args!(
-        "deleted={} would-delete={} held={}",
-        expiry_report.deleted, expiry_report.would_delete, expiry_report.held
-    ));
+    expiry_step.end(expiry_report.startup_counts());
     let review: HashMap<String, Review> = record
         .cameras
         .iter()
         .map(|camera| (camera.name.clone(), camera.review.clone()))
         .collect();
+        &mut PieceRecorder::wall_clock_ms,
     let open_events = index
         .open_event_count()
         .map_err(|source| RecordSetupError::Index { source })?;

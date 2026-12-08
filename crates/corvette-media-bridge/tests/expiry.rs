@@ -142,6 +142,7 @@ fn enforce_deletes_exactly_the_expired_pieces_and_writes_one_log_line_each() {
         &retention(&[("front", 7)]),
         &HashMap::new(),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(
@@ -153,6 +154,8 @@ fn enforce_deletes_exactly_the_expired_pieces_and_writes_one_log_line_each() {
             deleted: 2,
             refused_cameras: 0,
             step_failures: [0; 4],
+            budget_hit: false,
+            remaining: 0,
         }
     );
     assert!(
@@ -205,6 +208,7 @@ fn zero_retention_deletes_nothing_in_enforce_mode() {
         &retention(&[("front", 0)]),
         &HashMap::new(),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(report.deleted, 0);
@@ -232,6 +236,7 @@ fn a_four_hundred_day_clock_jump_refuses_the_pass_and_deletes_nothing() {
             &retention(&[("front", 7)]),
             &HashMap::new(),
             true,
+            &mut || 0,
         )
         .expect("pass runs");
         assert_eq!(report.deleted, 0, "a tripped guard deletes nothing");
@@ -287,6 +292,7 @@ fn a_few_hour_clock_jump_expires_inside_the_window_without_a_refusal() {
         &retention(&[("front", 7)]),
         &HashMap::new(),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(report.refused_cameras, 0, "a partial set never trips");
@@ -339,6 +345,7 @@ fn a_dry_run_changes_no_file_and_no_row_and_logs_one_would_delete_line_per_expir
             &retention(&[("front", 7)]),
             &HashMap::new(),
             false,
+            &mut || 0,
         )
         .expect("dry pass runs");
         assert_eq!(report.would_delete, 3);
@@ -484,6 +491,7 @@ fn nine_of_ten_expire_and_delete_while_ten_of_ten_refuses() {
         &retention(&[("front", 7)]),
         &HashMap::new(),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(report.refused_cameras, 0, "exactly 90 percent is allowed");
@@ -510,6 +518,7 @@ fn a_piece_with_an_already_missing_file_still_leaves_the_index() {
         &retention(&[("front", 7)]),
         &HashMap::new(),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(report.deleted, 1);
@@ -539,6 +548,7 @@ fn the_enforce_deletion_log_line_parses_with_the_documented_fields() {
         &retention(&[("front", 7)]),
         &HashMap::new(),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     let lines = deletion_lines(&root);
@@ -676,6 +686,7 @@ fn a_row_path_naming_the_database_is_refused_and_the_database_survives() {
         &retention(&[("front", 7)]),
         &HashMap::new(),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(report.deleted, 1, "the expired piece is deleted");
@@ -705,6 +716,7 @@ fn a_row_path_naming_the_deletion_log_is_refused_and_the_log_keeps_its_earlier_l
         &retention(&[("front", 7)]),
         &HashMap::new(),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(report.deleted, 1, "the expired piece is deleted");
@@ -734,6 +746,7 @@ fn a_row_path_escaping_through_parent_directories_is_refused_and_the_database_su
         &retention(&[("front", 7)]),
         &HashMap::new(),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(report.deleted, 1, "the expired piece is deleted");
@@ -764,6 +777,7 @@ fn a_row_path_that_is_absolute_is_refused_and_its_target_file_survives() {
         &retention(&[("front", 7)]),
         &HashMap::new(),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(report.deleted, 1, "the expired piece is deleted");
@@ -792,6 +806,7 @@ fn a_row_path_that_is_just_a_dot_is_refused_and_the_recordings_tree_survives() {
         &retention(&[("front", 7)]),
         &HashMap::new(),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(report.deleted, 1, "the expired piece is deleted");
@@ -823,6 +838,7 @@ fn a_row_with_an_empty_stored_path_is_refused_and_the_pass_deletes_the_real_piec
         &retention(&[("front", 7)]),
         &HashMap::new(),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(report.deleted, 1, "the expired piece is deleted");
@@ -879,6 +895,7 @@ fn a_row_path_naming_an_existing_directory_is_refused_and_every_file_below_it_su
             &retention(&[("front", 7)]),
             &HashMap::new(),
             true,
+            &mut || 0,
         )
         .expect("pass runs");
         assert_eq!(report.deleted, 1, "the expired piece is deleted ({stored})");
@@ -932,6 +949,7 @@ fn each_deletion_log_line_ends_with_exactly_one_newline() {
         &retention(&[("front", 7)]),
         &HashMap::new(),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     let text = std::fs::read_to_string(root.join("deletions.log.jsonl")).expect("log readable");
@@ -974,6 +992,7 @@ fn review_pass(root: &Path, index: &mut Index, event_days: &HashMap<String, u32>
         &retention(&[("front", 7)]),
         event_days,
         enforce,
+        &mut || 0,
     )
     .expect("pass runs");
 }

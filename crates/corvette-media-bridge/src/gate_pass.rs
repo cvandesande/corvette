@@ -565,6 +565,16 @@ pub fn spawn_writer_with_gating(
     (sender, handle)
 }
 
+/// Cadence until the writer thread's next expiry pass: an enforcing pass that stopped on its budget retries at the pressure tick; a completed pass, a failed pass and a dry-run stop keep [`crate::index::EXPIRY_PASS_INTERVAL_MS`], because a dry run never drains and its retries would only repeat one hour of logging every minute.
+#[must_use]
+pub const fn next_expiry_pass_interval_ms(report: &crate::expiry::PassReport) -> i64 {
+    if report.budget_hit && report.enforce {
+        PRESSURE_TICK_MS
+    } else {
+        EXPIRY_PASS_INTERVAL_MS
+    }
+}
+
 fn writer_loop(
     mut index: Index,
     receiver: &Receiver<IndexWrite>,
@@ -584,15 +594,20 @@ fn writer_loop(
         }
         let now_ms = (wiring.clock)();
         if now_ms >= next_pass_ms {
-            next_pass_ms = now_ms.saturating_add(EXPIRY_PASS_INTERVAL_MS);
-            if let Err(error) = crate::expiry::run_pass(
+            let outcome = crate::expiry::run_pass(
                 &wiring.root,
                 &mut index,
                 now_ms,
                 &wiring.retention_days,
                 &wiring.event_retention_days,
                 wiring.enforce,
-            ) {
+                &mut || (wiring.clock)(),
+            );
+            let interval_ms = outcome
+                .as_ref()
+                .map_or(EXPIRY_PASS_INTERVAL_MS, next_expiry_pass_interval_ms);
+            next_pass_ms = now_ms.saturating_add(interval_ms);
+            if let Err(error) = outcome {
                 log_event("storage", "expiry-pass-failed", error);
             }
         }

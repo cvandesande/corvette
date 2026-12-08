@@ -1336,7 +1336,7 @@ impl std::fmt::Debug for ExpiryWiring {
     }
 }
 
-/// Runs [`spawn_writer`]'s loop on one thread and additionally runs [`crate::expiry::run_pass`] hourly and [`crate::pressure::run_pressure_pass`] at the pressure cadence there, so inserts and passes never overlap; `wiring.clock` is the passes' only clock read.
+/// Runs [`spawn_writer`]'s loop on one thread and additionally runs [`crate::expiry::run_pass`] hourly — or, while an enforcing pass stopped on its time budget, at [`gate_pass`](crate::gate_pass)'s pressure cadence — and [`crate::pressure::run_pressure_pass`] at the pressure cadence there, so inserts and passes never overlap; `wiring.clock` is the passes' only clock read.
 pub fn spawn_writer_with_expiry(
     index: Index,
     capacity: usize,

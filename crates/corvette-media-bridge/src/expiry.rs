@@ -1,6 +1,4 @@
 //! Removes stored footage past each camera's retention, and nothing else.
-//!
-//! Dry run logs would-deletes and touches nothing; enforce stages rename-row-unlink-log so every crash point between steps is repaired by `crate::recovery::scan`.
 
 use crate::index::{Index, IndexError, PieceRow};
 use crate::review_picture;
@@ -12,6 +10,9 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 const DAY_MS: i64 = 86_400_000;
+
+/// Five seconds per pass: three cameras closing four-second pieces at `PIECE_CHANNEL_CAPACITY` = 64 queued rows absorb about 85 s of inserts.
+pub const EXPIRY_PASS_BUDGET_MS: i64 = 5_000;
 
 #[derive(Debug, Clone)]
 pub struct CameraPlan {
@@ -117,6 +118,24 @@ pub struct PassReport {
     pub deleted: usize,
     pub refused_cameras: usize,
     pub step_failures: [usize; 4],
+    pub budget_hit: bool,
+    pub remaining: usize,
+}
+
+impl PassReport {
+    /// The startup log's one-line pass summary; the budget marker appears only when the pass stopped on [`EXPIRY_PASS_BUDGET_MS`].
+    #[must_use]
+    pub fn startup_counts(&self) -> String {
+        let marker = if self.budget_hit {
+            format!(" budget-hit remaining={}", self.remaining)
+        } else {
+            String::new()
+        };
+        format!(
+            "deleted={} would-delete={} held={}{marker}",
+            self.deleted, self.would_delete, self.held
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -140,7 +159,9 @@ impl std::error::Error for ExpiryError {
     }
 }
 
-/// Runs one expiry pass at `now_ms` over `index`'s rows rooted at `root`.
+/// Runs one expiry pass at `now_ms` over `index`'s rows rooted at `root`, reading the clock it stops on from `clock`.
+///
+/// The pass stops at [`EXPIRY_PASS_BUDGET_MS`] after `now_ms`, between pieces, with every piece it started already committed; it then sets [`PassReport::budget_hit`] and [`PassReport::remaining`] and leaves the event-row prune to the next pass.
 ///
 /// Dry run logs `expiry-would-delete` and touches nothing; enforce stages rename-row-unlink-log; a refused camera logs `expiry-refused` plus `expiry-alert` and deletes nothing.
 ///
@@ -153,6 +174,7 @@ pub fn run_pass<S: BuildHasher, T: BuildHasher>(
     retention_days: &HashMap<String, u32, S>,
     event_retention_days: &HashMap<String, u32, T>,
     enforce: bool,
+    clock: &mut dyn FnMut() -> i64,
 ) -> Result<PassReport, ExpiryError> {
     run_pass_at(
         root,
@@ -160,12 +182,16 @@ pub fn run_pass<S: BuildHasher, T: BuildHasher>(
         now_ms,
         retention_days,
         event_retention_days,
-        enforce,
-        0,
+        &mut PassControls {
+            enforce,
+            crash_after: 0,
+            deadline_ms: Some(now_ms.saturating_add(EXPIRY_PASS_BUDGET_MS)),
+            clock,
+        },
     )
 }
 
-/// [`run_pass`] but a piece's enforce sequence stops after its first `steps` staged steps, leaving that crash-window state for recovery tests; 0 runs whole pieces.
+/// [`run_pass`] unbudgeted, and a piece's enforce sequence stops after its first `steps` staged steps, leaving that crash-window state for recovery tests; 0 runs whole pieces.
 ///
 /// # Errors
 /// See [`run_pass`].
@@ -178,15 +204,34 @@ pub fn run_pass_crash_after<S: BuildHasher, T: BuildHasher>(
     enforce: bool,
     steps: u8,
 ) -> Result<PassReport, ExpiryError> {
+    let mut never = || 0;
     run_pass_at(
         root,
         index,
         now_ms,
         retention_days,
         event_retention_days,
-        enforce,
-        steps,
+        &mut PassControls {
+            enforce,
+            crash_after: steps,
+            deadline_ms: None,
+            clock: &mut never,
+        },
     )
+}
+
+pub(crate) struct PassControls<'c> {
+    enforce: bool,
+    crash_after: u8,
+    deadline_ms: Option<i64>,
+    clock: &'c mut dyn FnMut() -> i64,
+}
+
+impl PassControls<'_> {
+    fn out_of_time(&mut self) -> bool {
+        self.deadline_ms
+            .is_some_and(|deadline| (self.clock)() >= deadline)
+    }
 }
 
 fn run_pass_at<S: BuildHasher, T: BuildHasher>(
@@ -195,8 +240,7 @@ fn run_pass_at<S: BuildHasher, T: BuildHasher>(
     now_ms: i64,
     retention_days: &HashMap<String, u32, S>,
     event_retention_days: &HashMap<String, u32, T>,
-    enforce: bool,
-    crash_after: u8,
+    controls: &mut PassControls<'_>,
 ) -> Result<PassReport, ExpiryError> {
     let rows = index
         .all_pieces()
@@ -225,11 +269,18 @@ fn run_pass_at<S: BuildHasher, T: BuildHasher>(
     }
     let decided = plan(&free_rows, now_ms, retention_days);
     let mut report = PassReport {
-        enforce,
+        enforce: controls.enforce,
         held: held_by_camera.values().sum(),
+        would_delete: decided
+            .cameras
+            .iter()
+            .filter(|camera| !camera.guard_tripped)
+            .map(|camera| camera.to_delete.len())
+            .sum(),
         ..PassReport::default()
     };
-    for camera in decided.cameras {
+    let mut stopped_early = false;
+    'planned: for camera in &decided.cameras {
         if camera.guard_tripped {
             let numbers = format!(
                 "would_delete={} total={}",
@@ -240,9 +291,12 @@ fn run_pass_at<S: BuildHasher, T: BuildHasher>(
             report.refused_cameras += 1;
             continue;
         }
-        report.would_delete += camera.to_delete.len();
-        if !enforce {
+        if !controls.enforce {
             for row in &camera.to_delete {
+                if controls.out_of_time() {
+                    stopped_early = true;
+                    break 'planned;
+                }
                 log_event(
                     &camera.camera,
                     "expiry-would-delete",
@@ -252,6 +306,10 @@ fn run_pass_at<S: BuildHasher, T: BuildHasher>(
             continue;
         }
         for row in &camera.to_delete {
+            if controls.out_of_time() {
+                stopped_early = true;
+                break 'planned;
+            }
             match delete_piece_staged(
                 root,
                 index,
@@ -259,33 +317,50 @@ fn run_pass_at<S: BuildHasher, T: BuildHasher>(
                 now_ms,
                 EXPIRY_WORDS,
                 &mut report,
-                crash_after,
+                controls.crash_after,
             ) {
                 StepOutcome::Crashed => return Ok(report),
                 StepOutcome::Done | StepOutcome::Failed => {}
             }
         }
     }
-    if enforce {
-        for (camera, days) in event_retention_days {
-            let counts = index
-                .prune_rows(camera, age_floor_ms(now_ms, *days), |_tx, doomed| {
-                    unlink_review_pictures(root, camera, doomed)
-                })
-                .map_err(|source| ExpiryError::ReadRows { source })?;
-            if counts != [0, 0, 0, 0] {
-                log_event(
-                    camera,
-                    "expiry-pruned",
-                    format!(
-                        "events={} reviews={} motion={} pictures={}",
-                        counts[0], counts[1], counts[2], counts[3]
-                    ),
-                );
-            }
-        }
+    if stopped_early {
+        report.budget_hit = true;
+        report.remaining = report.would_delete.saturating_sub(report.deleted);
+    }
+    if report.budget_hit {
+        return Ok(report);
+    }
+    if controls.enforce {
+        prune_event_rows(root, index, now_ms, event_retention_days)?;
     }
     Ok(report)
+}
+
+fn prune_event_rows<T: BuildHasher>(
+    root: &Path,
+    index: &mut Index,
+    now_ms: i64,
+    event_retention_days: &HashMap<String, u32, T>,
+) -> Result<(), ExpiryError> {
+    for (camera, days) in event_retention_days {
+        let counts = index
+            .prune_rows(camera, age_floor_ms(now_ms, *days), |_tx, doomed| {
+                unlink_review_pictures(root, camera, doomed)
+            })
+            .map_err(|source| ExpiryError::ReadRows { source })?;
+        if counts != [0, 0, 0, 0] {
+            log_event(
+                camera,
+                "expiry-pruned",
+                format!(
+                    "events={} reviews={} motion={} pictures={}",
+                    counts[0], counts[1], counts[2], counts[3]
+                ),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn unlink_review_pictures(root: &Path, camera: &str, doomed: &[(i64, i64)]) -> usize {

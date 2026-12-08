@@ -195,6 +195,7 @@ fn a_piece_overlapping_a_young_review_survives_a_pass_that_would_otherwise_delet
         &maps(&[("front", 7)]),
         &maps(&[("front", 30)]),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(report.held, 1, "the held piece counts");
@@ -234,6 +235,7 @@ fn a_review_holds_at_exactly_the_age_limit_and_releases_one_millisecond_later() 
         &maps(&[("front", 7)]),
         &maps(&[("front", 30)]),
         true,
+        &mut || 0,
     )
     .expect("pass at the limit runs");
     assert_eq!(first.held, 1, "an age of exactly 30 days is still held");
@@ -247,6 +249,7 @@ fn a_review_holds_at_exactly_the_age_limit_and_releases_one_millisecond_later() 
         &maps(&[("front", 7)]),
         &maps(&[("front", 30)]),
         true,
+        &mut || 0,
     )
     .expect("pass past the limit runs");
     assert_eq!(second.held, 0, "30 days plus a millisecond has passed");
@@ -293,6 +296,7 @@ fn a_piece_overlapping_only_an_open_review_is_held_and_one_starting_at_its_last_
         &maps(&[("front", 7)]),
         &maps(&[("front", 30)]),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(
@@ -352,6 +356,7 @@ fn unheld_pieces_still_expire_and_a_piece_touching_the_review_start_is_not_held(
         &maps(&[("front", 7)]),
         &maps(&[("front", 30)]),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(report.held, 1);
@@ -402,6 +407,7 @@ fn one_cameras_young_review_never_holds_the_other_cameras_expired_piece() {
         &maps(&[("front", 7), ("back", 7)]),
         &maps(&[("front", 30), ("back", 30)]),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(report.held, 1);
@@ -441,6 +447,7 @@ fn a_review_holding_every_expired_piece_leaves_the_guard_quiet() {
         &maps(&[("front", 7)]),
         &maps(&[("front", 30)]),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(
@@ -508,6 +515,7 @@ fn a_dry_run_reports_held_without_touching_files_rows_or_rows_past_the_age_limit
             &maps(&[("front", 7)]),
             &maps(&[("front", 30)]),
             false,
+            &mut || 0,
         )
         .expect("dry pass runs");
         assert_eq!(report.held, 1, "the dry run reports the held count");
@@ -693,6 +701,7 @@ fn row_pruning_removes_only_closed_rows_older_than_the_limit_and_never_an_open_o
             &maps(&[("front", 7)]),
             &maps(&[("front", 30)]),
             true,
+            &mut || 0,
         )
         .expect("pass runs");
         assert_eq!(report.deleted, 0);
@@ -754,6 +763,7 @@ fn reopening_the_index_leaves_the_hold_behaviour_unchanged() {
             &maps(&[("front", 7)]),
             &maps(&[("front", 30)]),
             true,
+            &mut || 0,
         )
         .expect("first pass runs");
         assert_eq!(first.held, 1);
@@ -766,6 +776,7 @@ fn reopening_the_index_leaves_the_hold_behaviour_unchanged() {
         &maps(&[("front", 7)]),
         &maps(&[("front", 30)]),
         true,
+        &mut || 0,
     )
     .expect("pass after reopen runs");
     assert_eq!(second.held, 1);
@@ -811,6 +822,7 @@ fn a_zero_window_holds_without_ageing_out_and_prunes_nothing() {
         &maps(&[("front", 7)]),
         &maps(&[("front", 0)]),
         true,
+        &mut || 0,
     )
     .expect("pass runs");
     assert_eq!(report.held, 1, "zero never ages out");

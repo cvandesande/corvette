@@ -455,6 +455,8 @@ fn free_at_or_above_the_floor_plans_and_deletes_nothing() {
             deleted: 0,
             refused_cameras: 0,
             step_failures: [0; 4],
+            budget_hit: false,
+            remaining: 0,
         }
     );
     assert!(file_present(&root, "front", NOW - 10 * DAY - 1000, 1));
