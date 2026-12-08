@@ -10,6 +10,7 @@ where
     let supervisor = tokio::spawn(async move {
         loop {
             let worker = tokio::spawn(make_worker());
+            let _stop_worker = WorkerAbort(worker.abort_handle());
             match worker.await {
                 Err(join_error) if join_error.is_cancelled() => return,
                 Err(join_error) => log_event(&name, "panic", &join_error),
@@ -22,6 +23,14 @@ where
         }
     });
     Supervised { supervisor }
+}
+
+struct WorkerAbort(tokio::task::AbortHandle);
+
+impl Drop for WorkerAbort {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[cfg(test)]
@@ -57,6 +66,19 @@ impl Supervised {
     pub fn is_finished(&self) -> bool {
         self.supervisor.is_finished()
     }
+
+    /// Aborts the supervisor and waits until its task has ended; on return the supervisor's own values are dropped and its worker is abort-triggered, the worker future's values released one runtime poll later.
+    pub(crate) async fn stop_and_join(mut self) {
+        self.supervisor.abort();
+        let outcome =
+            std::future::poll_fn(|context| std::pin::Pin::new(&mut self.supervisor).poll(context))
+                .await;
+        if let Err(join_error) = outcome
+            && !join_error.is_cancelled()
+        {
+            log_event("supervise", "stop-join", &join_error);
+        }
+    }
 }
 
 impl Drop for Supervised {
@@ -69,7 +91,7 @@ impl Drop for Supervised {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::time::Duration;
 
     async fn instrumented_worker(ticks: Arc<AtomicU32>, panic_after: Arc<AtomicUsize>) {
@@ -116,6 +138,49 @@ mod tests {
         assert!(
             healthy_after > 20,
             "a sibling worker that never panicked must keep ticking throughout, got {healthy_after} ticks"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_the_supervised_guard_cancels_a_worker_parked_forever() {
+        struct Parked(Arc<AtomicBool>);
+        impl Drop for Parked {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let entered = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let (entered_worker, released_worker) = (Arc::clone(&entered), Arc::clone(&released));
+        let supervised = spawn_supervised_with("parking".to_string(), move || {
+            let entered = Arc::clone(&entered_worker);
+            let guard = Parked(Arc::clone(&released_worker));
+            async move {
+                entered.store(true, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+                drop(guard);
+            }
+        });
+        for _ in 0..250 {
+            if entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "the worker never reached its park"
+        );
+        drop(supervised);
+        for _ in 0..250 {
+            if released.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            released.load(Ordering::SeqCst),
+            "the parked worker's guard never dropped: the worker outlived its supervisor"
         );
     }
 }

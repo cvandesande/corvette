@@ -219,6 +219,7 @@ impl RecordingRuntime {
         camera: &str,
         client: &Arc<Client>,
         stop: &crate::shutdown::Shutdown,
+        camera_stop: crate::shutdown::Shutdown,
     ) -> Option<(Supervised, watch::Receiver<bool>)> {
         self.recorder_for(camera)?;
         let camera = camera.to_owned();
@@ -232,6 +233,7 @@ impl RecordingRuntime {
                 camera.clone(),
                 client.subscribe(),
                 worker_stop.clone(),
+                camera_stop.clone(),
                 settled_tx.clone(),
             )
         });
@@ -327,12 +329,23 @@ pub async fn record_task(
     name: String,
     frames: broadcast::Receiver<ClientFrame>,
     stop: crate::shutdown::Shutdown,
+    camera_stop: crate::shutdown::Shutdown,
     settled: watch::Sender<bool>,
 ) {
     let Some(recorder) = runtime.recorder_for(&name) else {
         return;
     };
-    run_record(name, frames, recorder, WATCHDOG_SILENCE, stop, settled).await;
+    drop(runtime);
+    run_record(
+        name,
+        frames,
+        recorder,
+        WATCHDOG_SILENCE,
+        stop,
+        camera_stop,
+        settled,
+    )
+    .await;
 }
 
 fn run_startup_recovery(root: &Path, index: &mut Index) -> Result<(), RecordSetupError> {
@@ -384,6 +397,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         &retention_days,
         &event_retention_days,
         enforce,
+        &mut PieceRecorder::wall_clock_ms,
     )
     .map_err(|source| RecordSetupError::Expiry { source })?;
     note_startup_expiry(&expiry_report);
@@ -393,7 +407,6 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         .iter()
         .map(|camera| (camera.name.clone(), camera.review.clone()))
         .collect();
-        &mut PieceRecorder::wall_clock_ms,
     let open_events = index
         .open_event_count()
         .map_err(|source| RecordSetupError::Index { source })?;
@@ -601,14 +614,16 @@ fn note_startup_expiry(report: &expiry::PassReport) {
 
 /// Streams one camera's frames into `recorder`, parking a worker for its blocking I/O.
 ///
-/// A stop signal finalizes the open piece, flips `settled` and parks the task
-/// until the stop drain drops it, so no respawn reopens a piece after the stop.
+/// The process stop or this camera's switch-off stop finalizes the open piece, flips
+/// `settled` and parks the task until the stop drain or the switch drops it, so no
+/// respawn reopens a piece after a stop.
 pub async fn run_record(
     name: String,
     mut frames: broadcast::Receiver<ClientFrame>,
     mut recorder: PieceRecorder,
     silence: Duration,
     stop: crate::shutdown::Shutdown,
+    camera_stop: crate::shutdown::Shutdown,
     settled: watch::Sender<bool>,
 ) {
     let mut silent = false;
@@ -644,6 +659,11 @@ pub async fn run_record(
                 }
             }
             () = stop.wait() => { // buffered frames go in first (biased): a stop racing a burst still records what the camera last sent
+                tokio::task::block_in_place(|| recorder.finish());
+                settled.send_replace(true);
+                break;
+            }
+            () = camera_stop.wait() => {
                 tokio::task::block_in_place(|| recorder.finish());
                 settled.send_replace(true);
                 break;

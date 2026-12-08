@@ -34,6 +34,8 @@ pub struct Components {
     pub bridge_config: config::Config,
     pub bridge_hls_store: Arc<corvette_media_bridge::hls::MultiCameraHlsStore>,
     pub bridge_recording: Option<Arc<record_role::RecordingRuntime>>,
+    pub bridge_boot_off: Vec<String>,
+    pub bridge_switch_names: HashMap<String, Vec<String>>,
     pub review_transitions: Option<corvette_media_bridge::review_transitions::ReviewReceiver>,
     pub window_stills: Arc<api_server::window_still::WindowStills>,
     pub detect_args: Vec<OsString>,
@@ -77,6 +79,7 @@ pub async fn run(
     let (api_stop, api_stop_rx) = watch::channel(false);
     let (bridge_trigger, bridge_stop) = shutdown::Shutdown::channel();
     let (detect_stop, detect_stop_rx) = watch::channel(false);
+    let (switch_sender, switch_receiver) = corvette_media_bridge::switch_channel();
     let window_stills = Arc::clone(&components.window_stills);
     let mut api_task = tokio::spawn(components.api.serve_until(wait_flag(api_stop_rx)));
     let media_step = startup::Step::begin("bridge", "bridge-start", startup::BRIDGE_DOING);
@@ -85,6 +88,10 @@ pub async fn run(
         components.bridge_recording,
         components.bridge_hls_store,
         bridge_stop,
+        corvette_media_bridge::CameraControl {
+            off_at_boot: components.bridge_boot_off,
+            switches: Some(switch_receiver),
+        },
     )
     .await?;
     media_step.end("");
@@ -98,6 +105,13 @@ pub async fn run(
     );
     let detect_handle = detect_ready_rx.await.ok();
     detection_step.end(format_args!("ready={}", detect_handle.is_some()));
+    if let Some(handle) = detect_handle.as_ref() {
+        tokio::spawn(forward_switches(
+            handle.toggles.clone(),
+            components.bridge_switch_names,
+            switch_sender,
+        ));
+    }
     let (mqtt, publisher) = start_publishing(
         components.mqtt,
         detect_handle.as_ref(),
@@ -150,19 +164,7 @@ pub async fn run(
         }
     }
     stop_publishing(publisher, mqtt).await;
-    let hold_ms = drain_hold_ms();
-    if hold_ms > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
-    }
-    let _ = detect_stop.send(true);
-    if let Some(code) = done_rx.recv().await {
-        if code != ExitCode::SUCCESS {
-            clean = false;
-        }
-    } else {
-        if ended_first != Some("detection service") {
-            eprintln!("corvette-nvr: detection service panicked");
-        }
+    if !drain_detection(done_rx, detect_stop, ended_first).await {
         clean = false;
     }
     Ok(Outcome {
@@ -173,6 +175,26 @@ pub async fn run(
             ExitCode::FAILURE
         },
     })
+}
+
+/// Holds the extra drain, asks the detection service to stop and reports whether it ended cleanly.
+async fn drain_detection(
+    mut done_rx: tokio::sync::mpsc::Receiver<ExitCode>,
+    detect_stop: watch::Sender<bool>,
+    ended_first: Option<&'static str>,
+) -> bool {
+    let hold_ms = drain_hold_ms();
+    if hold_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+    }
+    let _ = detect_stop.send(true);
+    if let Some(code) = done_rx.recv().await {
+        return code == ExitCode::SUCCESS;
+    }
+    if ended_first != Some("detection service") {
+        eprintln!("corvette-nvr: detection service panicked");
+    }
+    false
 }
 
 /// Optional extra drain hold from the environment, in milliseconds; zero when unset or unparsable.
@@ -192,15 +214,59 @@ async fn start_bridge(
     bridge_recording: Option<Arc<record_role::RecordingRuntime>>,
     bridge_hls_store: Arc<corvette_media_bridge::hls::MultiCameraHlsStore>,
     bridge_stop: shutdown::Shutdown,
+    control: corvette_media_bridge::CameraControl,
 ) -> Result<tokio::task::JoinHandle<BridgeExit>, std::io::Error> {
     let bridge = corvette_media_bridge::start_with_recording(
         bridge_config,
         bridge_recording,
         bridge_hls_store,
         bridge_stop,
+        control,
     )
     .await?;
     Ok(tokio::spawn(bridge))
+}
+
+/// Hands every accepted camera switch to the bridge, each one driving that camera's registrations. The task starts from the toggle snapshot, so a change accepted before it subscribed is delivered too, and a lagged receiver resynchronises from the same snapshot; the task ends when either side is gone.
+async fn forward_switches(
+    toggles: crate::detect::ToggleService,
+    names: HashMap<String, Vec<String>>,
+    sender: corvette_media_bridge::CameraSwitchSender,
+) {
+    let mut changes = toggles.subscribe_enabled();
+    for (camera, enabled) in toggles.enabled_snapshot() {
+        if !send_switches(&sender, &names, &camera, enabled) {
+            return;
+        }
+    }
+    loop {
+        match changes.recv().await {
+            Ok(change) => {
+                if !send_switches(&sender, &names, &change.camera, change.enabled) {
+                    return;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                for (camera, enabled) in toggles.enabled_snapshot() {
+                    if !send_switches(&sender, &names, &camera, enabled) {
+                        return;
+                    }
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+fn send_switches(
+    sender: &corvette_media_bridge::CameraSwitchSender,
+    names: &HashMap<String, Vec<String>>,
+    camera: &str,
+    enabled: bool,
+) -> bool {
+    names
+        .get(camera)
+        .is_none_or(|registrations| registrations.iter().all(|name| sender.set(name, enabled)))
 }
 
 /// Runs the detection service on its own thread; the thread ends when `run_until_with_ready` returns after the stop.
@@ -433,6 +499,8 @@ enabled = false
                 },
                 bridge_hls_store: hls_store,
                 bridge_recording: None,
+                bridge_boot_off: Vec::new(),
+                bridge_switch_names: HashMap::new(),
                 review_transitions: None,
                 window_stills,
                 detect_args: vec![std::ffi::OsString::from("--bogus-detect-arg")],
@@ -516,5 +584,226 @@ enabled = false
         let mut off = wired_settings(Duration::ZERO);
         attach_stills(&mut off, &stills);
         assert!(off.stills.is_none(), "a zero interval keeps the loop off");
+    }
+
+    use crate::detect::{
+        CameraChannels, CameraRecipe, CameraStartup, CameraThreadSettings, DEFAULT_POLICY,
+        DEFAULT_RENDER_NODE, Decode, EnabledOutcome, ServiceState, SharedLink, WorkerLink,
+        stream_address,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct ToggleCameras(Arc<ServiceState>);
+
+    impl Drop for ToggleCameras {
+        fn drop(&mut self) {
+            self.0.stop_started(Duration::from_secs(5));
+        }
+    }
+
+    fn toggle_cameras(tag: &str) -> (ToggleCameras, Arc<ServiceState>) {
+        let dir =
+            std::env::temp_dir().join(format!("corvette-nvr-forward-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir created");
+        std::fs::write(dir.join("labels.txt"), "0 person\n").expect("labels written");
+        let ffmpeg = dir.join("stub-ffmpeg");
+        std::fs::write(&ffmpeg, "#!/bin/sh\nexec sleep 30\n").expect("stub ffmpeg written");
+        std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755))
+            .expect("stub ffmpeg executable");
+        let startup = |name: &str| {
+            let camera = crate::detect::CameraConfig {
+                name: name.to_owned(),
+                display: name.to_owned(),
+                order: 0,
+                width: 160,
+                height: 120,
+                fps: 10,
+                decode: Decode::Cpu,
+                render_node: DEFAULT_RENDER_NODE.to_owned(),
+                enabled: true,
+                confirm_threshold: 0.7,
+                area: None,
+                source: None,
+            };
+            CameraStartup {
+                name: name.to_owned(),
+                channels: CameraChannels::new(),
+                recipe: CameraRecipe::new(
+                    crate::detect::Config {
+                        worker_socket: dir.join("worker.sock"),
+                        labels: dir.join("labels.txt"),
+                        deadline: Duration::from_secs(5),
+                        access: None,
+                        media: None,
+                        mqtt: None,
+                        web: None,
+                        cameras: Vec::new(),
+                    },
+                    camera.clone(),
+                    ffmpeg.clone(),
+                    stream_address(&camera, "restream.invalid", &|_| None)
+                        .expect("a sub-only camera has a stream address"),
+                    SharedLink::new(WorkerLink::new(
+                        dir.join("worker.sock"),
+                        Duration::from_secs(5),
+                        DEFAULT_POLICY,
+                    )),
+                    CameraThreadSettings {
+                        frame_timeout: Duration::from_millis(500),
+                        backoff: DEFAULT_POLICY,
+                    },
+                ),
+                enabled: true,
+            }
+        };
+        let state = Arc::new(
+            ServiceState::new(Vec::new())
+                .with_cameras(vec![startup("front"), startup("yard")])
+                .with_stop_timeout(Duration::from_secs(5)),
+        );
+        (ToggleCameras(Arc::clone(&state)), state)
+    }
+
+    fn bridge_names() -> HashMap<String, Vec<String>> {
+        HashMap::from([
+            (
+                "front".to_owned(),
+                vec!["front".to_owned(), "front_sub".to_owned()],
+            ),
+            ("yard".to_owned(), vec!["yard".to_owned()]),
+        ])
+    }
+
+    async fn next_switch(
+        receiver: &mut corvette_media_bridge::CameraSwitchReceiver,
+    ) -> corvette_media_bridge::CameraSwitch {
+        tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("the next switch arrives within five seconds")
+            .expect("the switch channel is open")
+    }
+
+    #[tokio::test]
+    async fn a_change_before_the_forwarder_subscribes_still_reaches_the_bridge() {
+        let (_cameras, state) = toggle_cameras("late-subscribe");
+        let toggles = state.toggles();
+        state.start_camera("front").expect("the stub camera starts");
+        toggles
+            .set_enabled("front", false, "test")
+            .await
+            .expect("front turns off");
+        let (sender, mut receiver) = corvette_media_bridge::switch_channel();
+        let forward = tokio::spawn(forward_switches(toggles, bridge_names(), sender));
+        let mut saw_front_off = false;
+        for _ in 0..3 {
+            let switch = next_switch(&mut receiver).await;
+            saw_front_off |= switch.camera == "front" && !switch.enabled;
+        }
+        assert!(
+            saw_front_off,
+            "a change made before the forwarder subscribed was never delivered"
+        );
+        forward.abort();
+    }
+
+    #[tokio::test]
+    async fn one_toggle_fans_out_to_every_registration_of_its_camera() {
+        let (_cameras, state) = toggle_cameras("fanout");
+        let toggles = state.toggles();
+        state.start_camera("front").expect("the stub camera starts");
+        let (sender, mut receiver) = corvette_media_bridge::switch_channel();
+        let forward = tokio::spawn(forward_switches(toggles.clone(), bridge_names(), sender));
+        for _ in 0..3 {
+            next_switch(&mut receiver).await; // the startup snapshot: front, front_sub, yard
+        }
+        toggles
+            .set_enabled("front", false, "test")
+            .await
+            .expect("front turns off");
+        let mut delivered = Vec::new();
+        for _ in 0..2 {
+            let switch = next_switch(&mut receiver).await;
+            delivered.push((switch.camera, switch.enabled));
+        }
+        assert!(
+            delivered.contains(&("front".to_owned(), false))
+                && delivered.contains(&("front_sub".to_owned(), false)),
+            "both registrations of the camera must be switched, got {delivered:?}"
+        );
+        forward.abort();
+    }
+
+    #[tokio::test]
+    async fn a_lagged_forwarder_resynchronises_from_the_toggle_snapshot() {
+        let (_cameras, state) = toggle_cameras("lagged");
+        let toggles = state.toggles();
+        state.start_camera("front").expect("the stub camera starts");
+        let (sender, mut receiver) = corvette_media_bridge::switch_channel();
+        let forward = tokio::spawn(forward_switches(toggles.clone(), bridge_names(), sender));
+        for _ in 0..3 {
+            next_switch(&mut receiver).await;
+        }
+        // Fill the broadcast ring past its capacity while the forwarder sits unread:
+        // a fresh probe receiver reports the overflow, whatever the queue size is.
+        let mut probe = state.enabled_tx.subscribe();
+        let mut sent = 0usize;
+        loop {
+            for _ in 0..65 {
+                state
+                    .enabled_tx
+                    .send(EnabledOutcome {
+                        camera: "front".to_owned(),
+                        enabled: true,
+                    })
+                    .expect("the forwarder's subscription keeps the channel open");
+                sent += 1;
+            }
+            assert!(
+                sent <= 4096,
+                "a fresh receiver never lagged after {sent} sends"
+            );
+            if matches!(
+                probe.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+            ) {
+                break;
+            }
+        }
+        toggles
+            .set_enabled("front", false, "test")
+            .await
+            .expect("front turns off");
+        let mut saw_yard_off = false;
+        for _ in 0..80 {
+            let switch = next_switch(&mut receiver).await;
+            if switch.camera == "yard" {
+                saw_yard_off = !switch.enabled;
+                break;
+            }
+        }
+        assert!(
+            saw_yard_off,
+            "the lagged forwarder never resent the snapshot naming the untouched camera"
+        );
+        forward.abort();
+    }
+
+    #[tokio::test]
+    async fn forwarding_ends_when_the_bridge_receiver_is_gone() {
+        let (_cameras, state) = toggle_cameras("closed");
+        let toggles = state.toggles();
+        state.start_camera("front").expect("the stub camera starts");
+        let (sender, receiver) = corvette_media_bridge::switch_channel();
+        let forward = tokio::spawn(forward_switches(toggles.clone(), bridge_names(), sender));
+        drop(receiver);
+        toggles
+            .set_enabled("front", false, "test")
+            .await
+            .expect("front turns off");
+        tokio::time::timeout(Duration::from_secs(5), forward)
+            .await
+            .expect("the forwarder ends once the bridge receiver is gone")
+            .expect("the forwarder does not panic");
     }
 }

@@ -113,6 +113,7 @@ async fn a_stop_after_frames_finalizes_the_open_piece_and_its_index_row() {
         receiver,
         recorder,
         record_role::WATCHDOG_SILENCE,
+        stop.clone(),
         stop,
         settled_tx,
     ));

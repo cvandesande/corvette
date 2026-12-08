@@ -88,6 +88,8 @@ fn components(dir: &Path) -> Components {
             corvette_media_bridge::hls::MultiCameraHlsStore::default(),
         ),
         bridge_recording: None,
+        bridge_boot_off: Vec::new(),
+        bridge_switch_names: std::collections::HashMap::new(),
         review_transitions: None,
         window_stills: std::sync::Arc::new(
             corvette_nvr::api_server::window_still::WindowStills::new(

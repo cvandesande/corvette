@@ -65,38 +65,42 @@ impl ShutdownTrigger {
     }
 }
 
-/// The clean-stop body: each camera's record role is awaited until it flips settled,
-/// then dropping the runtime releases the last index-row senders so the writer thread
-/// commits and joins. The caller bounds this with [`SHUTDOWN_DEADLINE`].
+/// Releases one camera: the feed roles first, then the record role once its open piece has settled, then the client whose drop closes the connection every role shared.
+pub(crate) async fn stop_running_camera(camera: RunningCamera) {
+    let RunningCamera {
+        client,
+        restream_feed,
+        fmp4_repackage,
+        hls_segment,
+        record,
+    } = camera;
+    drop((restream_feed, fmp4_repackage, hls_segment)); // these roles hold no files on disk
+    if let Some(RecordUnit {
+        supervised,
+        mut settled,
+    }) = record
+    {
+        if settled.wait_for(|done| *done).await.is_err() {
+            log_event(
+                "record",
+                "settle-lost",
+                "record role ended without finalizing",
+            );
+        }
+        supervised.stop_and_join().await; // on return the supervisor's own values are dropped; the worker future's land one runtime poll later, awaited by the writer-thread join
+    }
+    drop(client);
+}
+
+/// The clean-stop body: each camera settles through [`stop_running_camera`], then dropping
+/// the runtime releases the last index-row senders so the writer thread commits and joins.
 pub(crate) async fn drain_for_stop(
     cameras: Vec<RunningCamera>,
     recording: Option<Arc<RecordingRuntime>>,
     events: Option<tokio::task::JoinHandle<()>>,
 ) {
     for camera in cameras {
-        let RunningCamera {
-            client,
-            restream_feed,
-            fmp4_repackage,
-            hls_segment,
-            record,
-        } = camera;
-        drop((restream_feed, fmp4_repackage, hls_segment)); // these roles hold no files on disk
-        if let Some(RecordUnit {
-            supervised,
-            mut settled,
-        }) = record
-        {
-            if settled.wait_for(|done| *done).await.is_err() {
-                log_event(
-                    "record",
-                    "settle-lost",
-                    "record role ended without finalizing",
-                );
-            }
-            drop(supervised); // aborts the worker parked after finalizing (no-op if it returned)
-        }
-        drop(client);
+        stop_running_camera(camera).await;
     }
     if let Some(task) = events
         && let Err(join_error) = task.await

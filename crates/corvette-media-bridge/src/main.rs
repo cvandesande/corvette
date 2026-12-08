@@ -64,6 +64,7 @@ async fn main() -> std::process::ExitCode {
         runtime.map(std::sync::Arc::new),
         std::sync::Arc::new(hls_store),
         stop,
+        corvette_media_bridge::CameraControl::default(),
     )
     .await
     {

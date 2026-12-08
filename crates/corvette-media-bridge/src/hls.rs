@@ -102,6 +102,16 @@ impl CameraHls {
         drop(state);
     }
 
+    fn clear_window(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.init = None;
+        state.segments.clear();
+        state.next_sequence = 0;
+    }
+
     /// Decodable byte pair at the live edge: init plus the newest finished segment, which starts at a keyframe.
     fn newest_picture(&self) -> Option<(Bytes, Bytes)> {
         let state = self
@@ -216,6 +226,12 @@ impl MultiCameraHlsStore {
     #[must_use]
     pub fn newest_picture(&self, name: &str) -> Option<(Bytes, Bytes)> {
         self.camera(name)?.newest_picture()
+    }
+
+    pub(crate) fn clear_window(&self, name: &str) {
+        if let Some(camera) = self.camera(name) {
+            camera.clear_window();
+        }
     }
 }
 

@@ -32,9 +32,62 @@ use config::{CameraSpec, Config};
 use corvette_rtsp_client::client::Client;
 use hls::MultiCameraHlsStore;
 use restream_provider::MultiCameraProvider;
+use std::collections::HashMap;
 use std::sync::Arc;
 use supervise::{Supervised, log_event};
 use ws_repackager::{Fmp4Camera, MultiCameraFmp4Store};
+
+/// An accepted switch of one camera registration: start it when `enabled` is true, release it when false.
+#[derive(Clone, Debug)]
+pub struct CameraSwitch {
+    pub camera: String,
+    pub enabled: bool,
+}
+
+#[derive(Default)]
+pub struct CameraControl {
+    pub off_at_boot: Vec<String>,
+    pub switches: Option<CameraSwitchReceiver>,
+}
+
+impl std::fmt::Debug for CameraControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CameraControl")
+            .field("off_at_boot", &self.off_at_boot)
+            .field("switches_present", &self.switches.is_some())
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct CameraSwitchSender(tokio::sync::mpsc::UnboundedSender<CameraSwitch>);
+
+impl std::fmt::Debug for CameraSwitchSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CameraSwitchSender").finish_non_exhaustive()
+    }
+}
+
+impl CameraSwitchSender {
+    /// Delivers one switch to the bridge's camera loop; false once that loop is gone.
+    #[must_use]
+    pub fn set(&self, camera: &str, enabled: bool) -> bool {
+        self.0
+            .send(CameraSwitch {
+                camera: camera.to_owned(),
+                enabled,
+            })
+            .is_ok()
+    }
+}
+
+pub type CameraSwitchReceiver = tokio::sync::mpsc::UnboundedReceiver<CameraSwitch>;
+
+#[must_use]
+pub fn switch_channel() -> (CameraSwitchSender, CameraSwitchReceiver) {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    (CameraSwitchSender(sender), receiver)
+}
 
 #[derive(Debug)]
 pub struct RecordUnit {
@@ -63,6 +116,7 @@ fn spawn_camera_roles(
     client: &Arc<Client>,
     roles: &CameraRoles<'_>,
     fmp4_camera: &Fmp4Camera,
+    camera_stop: shutdown::Shutdown,
 ) -> RunningCamera {
     let name = camera.name.clone();
 
@@ -99,7 +153,7 @@ fn spawn_camera_roles(
 
     let record = roles.recording.and_then(|runtime| {
         runtime
-            .maybe_spawn_record(&camera.name, client, roles.stop)
+            .maybe_spawn_record(&camera.name, client, roles.stop, camera_stop)
             .map(|(supervised, settled)| RecordUnit {
                 supervised,
                 settled,
@@ -120,6 +174,74 @@ fn spawn_camera_roles(
     }
 }
 
+struct CameraHandle {
+    camera_stop: shutdown::ShutdownTrigger,
+    running: RunningCamera,
+}
+
+/// Dials one camera and spawns its roles from its stored spec: the same path at boot and on every accepted on; the returned handle owns the roles and the per-camera stop.
+fn dial_camera(
+    camera: &CameraSpec,
+    fmp4_camera: &Fmp4Camera,
+    roles: &CameraRoles<'_>,
+) -> CameraHandle {
+    let client = Arc::new(Client::new(camera.to_camera_config()));
+    let (camera_stop, watched) = shutdown::Shutdown::channel();
+    let running = spawn_camera_roles(camera, &client, roles, fmp4_camera, watched);
+    CameraHandle {
+        camera_stop,
+        running,
+    }
+}
+
+/// Applies one accepted switch to the handle table: off releases the roles through the stop drain's per-camera path after the open piece settles, on dials from the stored spec if not already running. Spawns and releases one camera's tasks; a name no spec holds is logged and ignored.
+async fn apply_switch(
+    handles: &mut HashMap<String, CameraHandle>,
+    specs: &HashMap<String, (CameraSpec, Fmp4Camera)>,
+    roles: &CameraRoles<'_>,
+    switch: CameraSwitch,
+) {
+    if switch.enabled {
+        if handles.contains_key(&switch.camera) {
+            return;
+        }
+        let Some((camera, fmp4_camera)) = specs.get(&switch.camera) else {
+            log_event(
+                &switch.camera,
+                "switch-unknown-camera",
+                "no registration of this name is configured",
+            );
+            return;
+        };
+        handles.insert(
+            switch.camera.clone(),
+            dial_camera(camera, fmp4_camera, roles),
+        );
+        return;
+    }
+    let Some(handle) = handles.remove(&switch.camera) else {
+        return;
+    };
+    handle.camera_stop.trigger();
+    if tokio::time::timeout(
+        shutdown::SHUTDOWN_DEADLINE,
+        shutdown::stop_running_camera(handle.running),
+    )
+    .await
+    .is_err()
+    {
+        log_event(
+            &switch.camera,
+            "switch-off-settle-timeout",
+            "the open piece did not settle; the roles and connection were released by the drop anyway",
+        );
+    }
+    roles.hls_store.clear_window(&switch.camera);
+    if let Some((_, fmp4_camera)) = specs.get(&switch.camera) {
+        fmp4_camera.forget_init();
+    }
+}
+
 /// # Errors
 pub async fn start(
     config: Config,
@@ -129,7 +251,36 @@ pub async fn start(
     for camera in &config.cameras {
         hls_store.register(&camera.name);
     }
-    start_with_recording(config, None, Arc::new(hls_store), stop).await
+    start_with_recording(
+        config,
+        None,
+        Arc::new(hls_store),
+        stop,
+        CameraControl::default(),
+    )
+    .await
+}
+
+/// Spawns the configured events consumer against the recording index, or `None` when no events socket is set or no recording runtime backs it.
+fn spawn_event_consumer_if_configured(
+    recording: Option<&Arc<record_role::RecordingRuntime>>,
+    stop: &shutdown::Shutdown,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let (socket, transport) = std::env::var_os(event_consumer::EVENTS_SOCKET_ENV_VAR)
+        .map(|socket| (socket, event_consumer::Transport::EventsHttp))
+        .or_else(|| {
+            std::env::var_os(event_consumer::TRACK_EVENTS_SOCKET_ENV_VAR)
+                .map(|socket| (socket, event_consumer::Transport::TrackEvents))
+        })?;
+    let Some(runtime) = recording else {
+        log_event(
+            "events",
+            "track-events-socket-unbacked",
+            "no recording index to write events to",
+        );
+        return None;
+    };
+    Some(runtime.spawn_event_consumer(std::path::PathBuf::from(socket), transport, stop))
 }
 
 /// Starts the camera units, the recording runtime and the three serving sockets, ending with the exit reason.
@@ -145,6 +296,7 @@ pub async fn start_with_recording(
     recording: Option<Arc<record_role::RecordingRuntime>>,
     hls_store: Arc<MultiCameraHlsStore>,
     stop: shutdown::Shutdown,
+    control: CameraControl,
 ) -> std::io::Result<impl std::future::Future<Output = shutdown::BridgeExit>> {
     if let Some(runtime) = &recording {
         runtime.warn_unknown_cameras(config.cameras.iter().map(|camera| camera.name.as_str()));
@@ -158,71 +310,91 @@ pub async fn start_with_recording(
         MultiCameraFmp4Store::new(config.cameras.iter().map(|camera| camera.name.clone()));
     let fmp4_store = Arc::new(fmp4_store);
 
-    let roles = CameraRoles {
-        provider: &provider,
-        hls_store: &hls_store,
-        recording: recording.as_ref(),
-        stop: &stop,
-    };
-    let mut running = Vec::with_capacity(config.cameras.len());
-    for (camera, fmp4_camera) in config.cameras.iter().zip(fmp4_handles) {
-        let client = Arc::new(Client::new(camera.to_camera_config()));
-        running.push(spawn_camera_roles(camera, &client, &roles, &fmp4_camera));
-    }
-
-    let mut events: Option<tokio::task::JoinHandle<()>> = None;
-    let events_source = std::env::var_os(event_consumer::EVENTS_SOCKET_ENV_VAR)
-        .map(|socket| (socket, event_consumer::Transport::EventsHttp))
-        .or_else(|| {
-            std::env::var_os(event_consumer::TRACK_EVENTS_SOCKET_ENV_VAR)
-                .map(|socket| (socket, event_consumer::Transport::TrackEvents))
-        });
-    if let Some((socket, transport)) = events_source {
-        match &recording {
-            Some(runtime) => {
-                events = Some(runtime.spawn_event_consumer(
-                    std::path::PathBuf::from(socket),
-                    transport,
-                    &stop,
-                ));
+    let mut specs = HashMap::with_capacity(config.cameras.len());
+    let mut handles = HashMap::with_capacity(config.cameras.len());
+    {
+        let roles = CameraRoles {
+            provider: &provider,
+            hls_store: &hls_store,
+            recording: recording.as_ref(),
+            stop: &stop,
+        };
+        for (camera, fmp4_camera) in config.cameras.iter().zip(fmp4_handles) {
+            specs.insert(camera.name.clone(), (camera.clone(), fmp4_camera.clone()));
+            if !control.off_at_boot.contains(&camera.name) {
+                let dialed = dial_camera(camera, &fmp4_camera, &roles);
+                handles.insert(camera.name.clone(), dialed);
             }
-            None => log_event(
-                "events",
-                "track-events-socket-unbacked",
-                "no recording index to write events to",
-            ),
         }
     }
+
+    let events = spawn_event_consumer_if_configured(recording.as_ref(), &stop);
 
     let rtsp_server = rtsp_restream::RtspServer::bind(config.rtsp_bind_addr).await?;
     let fmp4_ws_server = ws_repackager::Fmp4WsServer::bind(config.fmp4_ws_bind_addr).await?;
     let hls_server = hls::HlsServer::bind(config.hls_bind_addr).await?;
+    let mut switches = control.switches;
+    let specs = specs;
+    let role_provider = Arc::clone(&provider);
+    let role_hls_store = Arc::clone(&hls_store);
+    // Only a weak reference lives in the loop: the stop drain needs the last strong count to join the index writer.
+    let role_recording = recording.as_ref().map(std::sync::Arc::downgrade);
+    let role_stop = stop.clone();
     let listener = async move {
         let mut fmp4_ws_task = tokio::spawn(fmp4_ws_server.serve(fmp4_store));
         let mut hls_task = tokio::spawn(hls_server.serve(hls_store));
-        tokio::select! {
-            () = rtsp_server.serve(provider as Arc<dyn rtsp_restream::StreamProvider>) => {
-                shutdown::BridgeExit::Served
-            }
-            joined = &mut fmp4_ws_task => {
-                let join_error = joined.expect_err("the fMP4-WS listener task never returns Ok");
-                std::panic::resume_unwind(join_error.into_panic());
-            }
-            joined = &mut hls_task => {
-                let join_error = joined.expect_err("the HLS listener task never returns Ok");
-                std::panic::resume_unwind(join_error.into_panic());
-            }
-            () = stop.wait() => {
-                fmp4_ws_task.abort(); // serving sockets close first: no client lands on a winding-down process
-                hls_task.abort();
-                let drained = tokio::time::timeout(
-                    shutdown::SHUTDOWN_DEADLINE,
-                    shutdown::drain_for_stop(running, recording, events),
-                )
-                .await;
-                match drained {
-                    Ok(()) => shutdown::BridgeExit::Stopped,
-                    Err(_elapsed) => shutdown::BridgeExit::DeadlineExceeded,
+        let serve = rtsp_server.serve(provider as Arc<dyn rtsp_restream::StreamProvider>);
+        tokio::pin!(serve);
+        loop {
+            tokio::select! {
+                switch = async {
+                    match switches.as_mut() {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending::<Option<CameraSwitch>>().await,
+                    }
+                } => {
+                    match switch {
+                        Some(switch) => {
+                            let recording_runtime =
+                                role_recording.as_ref().and_then(std::sync::Weak::upgrade);
+                            let roles = CameraRoles {
+                                provider: &role_provider,
+                                hls_store: &role_hls_store,
+                                recording: recording_runtime.as_ref(),
+                                stop: &role_stop,
+                            };
+                            apply_switch(&mut handles, &specs, &roles, switch).await;
+                        }
+                        None => switches = None,
+                    }
+                }
+                () = &mut serve => {
+                    return shutdown::BridgeExit::Served;
+                }
+                joined = &mut fmp4_ws_task => {
+                    let join_error = joined.expect_err("the fMP4-WS listener task never returns Ok");
+                    std::panic::resume_unwind(join_error.into_panic());
+                }
+                joined = &mut hls_task => {
+                    let join_error = joined.expect_err("the HLS listener task never returns Ok");
+                    std::panic::resume_unwind(join_error.into_panic());
+                }
+                () = stop.wait() => {
+                    fmp4_ws_task.abort(); // best effort: an aborted listener closes its socket on the runtime's next poll, so a connecting client may briefly still land
+                    hls_task.abort();
+                    let running: Vec<RunningCamera> = handles
+                        .into_values()
+                        .map(|handle| handle.running)
+                        .collect();
+                    let drained = tokio::time::timeout(
+                        shutdown::SHUTDOWN_DEADLINE,
+                        shutdown::drain_for_stop(running, recording, events),
+                    )
+                    .await;
+                    return match drained {
+                        Ok(()) => shutdown::BridgeExit::Stopped,
+                        Err(_elapsed) => shutdown::BridgeExit::DeadlineExceeded,
+                    };
                 }
             }
         }

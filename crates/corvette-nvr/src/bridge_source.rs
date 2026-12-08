@@ -1,6 +1,6 @@
 //! The bridge's binds and camera registrations, built in-process from the loaded camera file.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
 use crate::detect::{
@@ -51,6 +51,48 @@ pub fn bridge_config(
 
 fn required_bind(key: &str, bind: Option<SocketAddr>) -> Result<SocketAddr, BridgeSourceError> {
     bind.ok_or_else(|| BridgeSourceError(format!("camera file [media] is missing {key}")))
+}
+
+/// The bridge registrations one camera's enabled switch drives: its main registration and its `<name>_sub`, exactly as [`bridge_config`] registers them.
+#[must_use]
+pub fn camera_registrations(file: &Config) -> HashMap<String, Vec<String>> {
+    let mut registrations = HashMap::new();
+    for camera in &file.cameras {
+        let Some(source) = &camera.source else {
+            continue;
+        };
+        let mut names = Vec::new();
+        if source.main.is_some() {
+            names.push(camera.name.clone());
+        }
+        if source.sub.is_some() {
+            names.push(format!("{}_sub", camera.name));
+        }
+        registrations.insert(camera.name.clone(), names);
+    }
+    registrations
+}
+
+/// The bridge registrations to hold quiet at startup: every camera's startup value off — the state file's entry where it has one, else the camera file's `enabled`. `states` is `None` when the state file exists but cannot be read, where every camera starts off, the same fail-closed reading the detection service makes.
+#[must_use]
+pub fn off_at_boot(file: &Config, states: Option<&BTreeMap<String, bool>>) -> Vec<String> {
+    let mut off = Vec::new();
+    for camera in &file.cameras {
+        let Some(source) = &camera.source else {
+            continue;
+        };
+        if states.is_some_and(|states| states.get(&camera.name).copied().unwrap_or(camera.enabled))
+        {
+            continue;
+        }
+        if source.main.is_some() {
+            off.push(camera.name.clone());
+        }
+        if source.sub.is_some() {
+            off.push(format!("{}_sub", camera.name));
+        }
+    }
+    off
 }
 
 fn registrations(

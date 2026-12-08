@@ -32,6 +32,12 @@ pub struct Fmp4Camera {
     state: Arc<CameraFmp4>,
 }
 
+impl Fmp4Camera {
+    pub(crate) fn forget_init(&self) {
+        self.state.init.send_replace(None);
+    }
+}
+
 pub struct MultiCameraFmp4Store {
     cameras: HashMap<String, Arc<CameraFmp4>>,
 }

@@ -58,15 +58,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if camera_file
-        .mqtt
-        .as_ref()
-        .is_some_and(|mqtt| mqtt.enabled && mqtt.commands_without_login())
-    {
-        eprintln!(
-            "corvette-nvr: [mqtt] commands are on without a username: anyone reaching the broker can switch cameras off"
-        );
-    }
+    warn_mqtt_commands_without_login(&camera_file);
     // The one signal handler goes up before any socket exists: a stop during startup still drains.
     let (first_stop_tx, first_stop_rx) = watch::channel(false);
     if let Err(err) = watch_stop_signals(first_stop_tx) {
@@ -93,6 +85,7 @@ async fn main() -> ExitCode {
     let Ok(recording) = record_setup() else {
         return ExitCode::FAILURE;
     };
+    let (bridge_boot_off, bridge_switch_names) = bridge_boot_switches(&camera_file, &args);
 
     let (review_transitions, review_store) = review_picture_wiring(recording.as_deref());
     let outcome = corvette_nvr::run(
@@ -101,6 +94,8 @@ async fn main() -> ExitCode {
             bridge_config,
             bridge_hls_store: Arc::clone(&hls_store),
             bridge_recording: recording,
+            bridge_boot_off,
+            bridge_switch_names,
             review_transitions,
             window_stills: Arc::clone(&window_stills),
             detect_args: enabled_state(args),
@@ -129,6 +124,18 @@ fn secret_lookup(name: &str) -> Option<String> {
     std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
 }
 
+fn warn_mqtt_commands_without_login(camera_file: &corvette_nvr::detect::Config) {
+    if camera_file
+        .mqtt
+        .as_ref()
+        .is_some_and(|mqtt| mqtt.enabled && mqtt.commands_without_login())
+    {
+        eprintln!(
+            "corvette-nvr: [mqtt] commands are on without a username: anyone reaching the broker can switch cameras off"
+        );
+    }
+}
+
 fn state_path_from(index_path: &str) -> PathBuf {
     corvette_nvr::detect::state_path_in(
         Path::new(index_path)
@@ -146,6 +153,39 @@ fn enabled_state(mut args: Vec<OsString>) -> Vec<OsString> {
         args.push(state_path_from(&index_path).into());
     }
     args
+}
+
+fn enabled_state_path(args: &[OsString]) -> PathBuf {
+    args.iter()
+        .position(|arg| arg == "--enabled-state")
+        .and_then(|position| args.get(position + 1))
+        .map_or_else(
+            || {
+                let index_path =
+                    std::env::var(INDEX_PATH_ENV).unwrap_or_else(|_| DEFAULT_INDEX_PATH.to_owned());
+                state_path_from(&index_path)
+            },
+            PathBuf::from,
+        )
+}
+
+/// What the bridge needs from the switch state before startup: the registrations to hold quiet, and which bridge registrations each camera's switch drives. An unreadable state file is fail-closed here too, matching the detection service.
+fn bridge_boot_switches(
+    camera_file: &corvette_nvr::detect::Config,
+    args: &[OsString],
+) -> (Vec<String>, std::collections::HashMap<String, Vec<String>>) {
+    let states = match corvette_nvr::detect::read_enabled_state(&enabled_state_path(args)) {
+        corvette_nvr::detect::EnabledState::States(states) => Some(states),
+        corvette_nvr::detect::EnabledState::Missing => Some(std::collections::BTreeMap::new()),
+        corvette_nvr::detect::EnabledState::Unreadable(reason) => {
+            eprintln!("corvette-nvr: switch state unreadable, every camera starts off: {reason}");
+            None
+        }
+    };
+    (
+        corvette_nvr::bridge_source::off_at_boot(camera_file, states.as_ref()),
+        corvette_nvr::bridge_source::camera_registrations(camera_file),
+    )
 }
 
 /// The review wiring the recording runtime owns: its transition receiver if one remains, and the storage root plus per-camera alert labels pictures are written under.

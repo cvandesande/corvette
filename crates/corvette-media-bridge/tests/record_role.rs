@@ -239,6 +239,7 @@ async fn a_whole_frame_feed_lands_as_pieces_the_index_and_disk_agree_on() {
         receiver,
         recorder,
         Duration::from_hours(1),
+        stop.clone(),
         stop,
         settled_tx,
     )
@@ -294,6 +295,7 @@ async fn a_lagged_receiver_survives_and_later_frames_still_produce_a_piece() {
         receiver,
         recorder,
         Duration::from_hours(1),
+        stop.clone(),
         stop,
         settled_tx,
     ));
@@ -463,6 +465,7 @@ async fn each_record_task_run_builds_a_fresh_recorder_above_the_abandoned_piece(
         "cam-t".to_owned(),
         sender.subscribe(),
         stop.clone(),
+        stop.clone(),
         settled_tx.clone(),
     ));
     sender.send(frame(SPS, 0)).expect("accepted");
@@ -492,6 +495,7 @@ async fn each_record_task_run_builds_a_fresh_recorder_above_the_abandoned_piece(
         std::sync::Arc::clone(&runtime),
         "cam-t".to_owned(),
         sender.subscribe(),
+        stop.clone(),
         stop,
         settled_tx,
     ));
@@ -540,6 +544,7 @@ async fn a_lagged_overflow_closes_the_open_piece_short_and_a_later_keyframe_star
         receiver,
         recorder,
         Duration::from_hours(1),
+        stop.clone(),
         stop,
         settled_tx,
     ));
@@ -642,6 +647,7 @@ fn a_silent_feed_closes_the_open_piece_once_and_recording_resumes_at_a_keyframe(
             receiver,
             recorder,
             Duration::from_millis(100),
+            stop.clone(),
             stop,
             settled_tx,
         ));
@@ -787,4 +793,54 @@ fn events_mode_starts_and_captures_into_a_tmpfs_staging_path() {
     join_writer(runtime);
     cleanup(&root);
     std::fs::remove_dir_all(&staging).expect("staging removed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_per_camera_stop_settles_an_open_piece_while_the_process_stop_stays_unfired() {
+    let root = fresh_root("camstop");
+    let record = config(vec![camera_record("cam-c", true, 60)], Some(root.clone()));
+    let runtime = record_role::prepare(&record)
+        .expect("prepare succeeds")
+        .expect("a recording camera prepares");
+    let recorder = runtime.recorder_for("cam-c").expect("cam-c records");
+    let (sender, receiver) = broadcast::channel::<ClientFrame>(600);
+    feed_video(&sender, 20, 5);
+    let (_stop_trigger, stop) = shutdown::Shutdown::channel();
+    let (camera_stop_trigger, camera_stop) = shutdown::Shutdown::channel();
+    let (settled_tx, mut settled_rx) = watch::channel(false);
+    let role = tokio::spawn(record_role::run_record(
+        "cam-c".to_string(),
+        receiver,
+        recorder,
+        Duration::from_hours(1),
+        stop.clone(),
+        camera_stop,
+        settled_tx,
+    ));
+    for _ in 0..400 {
+        if !part_files(&root).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !part_files(&root).is_empty(),
+        "the open piece started before the switch"
+    );
+
+    camera_stop_trigger.trigger();
+    tokio::time::timeout(Duration::from_secs(5), settled_rx.wait_for(|done| *done))
+        .await
+        .expect("the record role settles on the per-camera stop")
+        .expect("the settle watch is alive");
+    role.abort(); // the role stays parked by design until the stop drain drops it
+    assert!(!stop.is_triggered(), "the process stop never fired");
+
+    assert_eq!(visible_pieces(&root).len(), 1, "the open piece finalized");
+    assert!(part_files(&root).is_empty(), "no .part file was left");
+    let index = join_writer(runtime);
+    let rows = index.all_pieces().expect("pieces readable");
+    assert_eq!(rows.len(), 1, "the finalized piece committed its index row");
+    drop(index);
+    cleanup(&root);
 }
