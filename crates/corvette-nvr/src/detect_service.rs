@@ -35,6 +35,7 @@ usage: corvette-detect-service --config PATH --ffmpeg PROGRAM
            [--socket PATH] [--ipc-socket PATH] [--track-events-socket PATH]
            [--restream-address HOST:PORT] [--worker-device VALUE]
            [--frame-timeout-ms N] [--stop-timeout-ms N] [--dial-only]
+           [--enabled-state PATH]
        corvette-detect-service --probe [--socket PATH]
        --ipc-socket defaults to /run/corvette-detect/ipc/ipc.sock
        --dial-only dials the existing worker socket and never spawns a worker;
@@ -82,6 +83,7 @@ pub struct Options {
     pub frame_timeout: Duration,
     pub stop_timeout: Duration,
     pub dial_only: bool,
+    pub enabled_state: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +111,7 @@ struct FlagSlots {
     frame_timeout_ms: Option<u64>,
     stop_timeout_ms: Option<u64>,
     dial_only: bool,
+    enabled_state: Option<PathBuf>,
 }
 
 impl FlagSlots {
@@ -132,6 +135,7 @@ impl FlagSlots {
             self.worker_device.as_ref().map(|_| "worker-device"),
             self.frame_timeout_ms.as_ref().map(|_| "frame-timeout-ms"),
             self.stop_timeout_ms.as_ref().map(|_| "stop-timeout-ms"),
+            self.enabled_state.as_ref().map(|_| "enabled-state"),
         ]
         .into_iter()
         .flatten()
@@ -215,6 +219,7 @@ pub fn parse(
                     "--worker" => &mut slots.worker,
                     "--worker-param" => &mut slots.worker_param,
                     "--worker-bin" => &mut slots.worker_bin,
+                    "--enabled-state" => &mut slots.enabled_state,
                     other => return Err(format!("unknown argument {other}")),
                 };
                 set_path(slot, &name[2..], argument(args, index, &flag)?)?;
@@ -277,6 +282,7 @@ fn serve_options(
             slots.stop_timeout_ms.unwrap_or(DEFAULT_STOP_TIMEOUT_MS),
         ),
         dial_only: slots.dial_only,
+        enabled_state: slots.enabled_state,
     })
 }
 
@@ -554,8 +560,12 @@ fn serve_with_stop(
         Some(handle) => state.with_worker(handle.subscribe()),
         None => state,
     };
+    let state = match &options.enabled_state {
+        Some(path) => state.with_enabled_state_path(path.clone()),
+        None => state,
+    };
     let state = Arc::new(state);
-    if start_enabled(&state, config, options.stop_timeout).is_err() {
+    if !state.start_cameras_at_startup(config, options.stop_timeout) {
         return ExitCode::from(EXIT_STARTUP);
     }
     let toggles = state.toggles();
@@ -648,17 +658,6 @@ fn camera_startups(
             enabled: camera.enabled,
         })
         .collect()
-}
-
-fn start_enabled(state: &ServiceState, config: &Config, stop_timeout: Duration) -> Result<(), ()> {
-    for camera in config.cameras.iter().filter(|camera| camera.enabled) {
-        if let Err(reason) = state.start_camera(&camera.name) {
-            log_event("service", "camera-start-failed", reason);
-            state.stop_started(stop_timeout);
-            return Err(());
-        }
-    }
-    Ok(())
 }
 
 enum Ended {

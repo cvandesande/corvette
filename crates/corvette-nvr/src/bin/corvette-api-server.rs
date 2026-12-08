@@ -1,5 +1,4 @@
-//! Entrypoint: binds the Unix socket named by `CORVETTE_API_SOCKET` and serves until
-//! termination. The `reset-password` and `list-users` subcommands act before serving.
+//! Entrypoint: binds the Unix socket named by `CORVETTE_API_SOCKET` and serves until termination. The `reset-password` and `list-users` subcommands act before serving.
 
 use corvette_nvr::api_server::activity::{DEFAULT_MEDIA_ROOT, MEDIA_ROOT_ENV};
 use corvette_nvr::api_server::auth::wiring::{IdentitySetup, operator_subcommand};
@@ -10,6 +9,7 @@ use corvette_nvr::api_server::database::{DB_PATH_ENV, DEFAULT_DB_PATH};
 use corvette_nvr::api_server::detection::DETECTION_SOCKET_ENV;
 use corvette_nvr::api_server::recordings::{DEFAULT_INDEX_PATH, INDEX_PATH_ENV};
 use corvette_nvr::api_server::{ApiServer, CONNECTION_TIMEOUT, SOCKET_PATH_ENV};
+use corvette_nvr::detect::state_path_in;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -40,7 +40,14 @@ async fn main() -> std::process::ExitCode {
         }
     };
     setup.seed_store(Path::new(&db_path));
-    let config = Arc::new(ConfigSource::new(config_addr, DEFAULT_CACHE_TTL));
+    let state_path = state_path_in(
+        Path::new(&index_path)
+            .parent()
+            .unwrap_or_else(|| Path::new(".")),
+    );
+    let config = Arc::new(
+        ConfigSource::new(config_addr, DEFAULT_CACHE_TTL).with_enabled_state_path(state_path),
+    );
     let server = match ApiServer::bind(
         Path::new(&socket_path),
         CONNECTION_TIMEOUT,

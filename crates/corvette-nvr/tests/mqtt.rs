@@ -121,6 +121,10 @@ impl Harness {
                     .env_remove(corvette_media_bridge::record_config::CAMERA_TOML_PATH_ENV_VAR)
                     .env_remove("CORVETTE_DETECTION_SOCKET")
                     .env_remove("CORVETTE_IPC_SOCKET")
+                    .env(
+                        corvette_nvr::api_server::recordings::INDEX_PATH_ENV,
+                        dir.join("index.sqlite"),
+                    )
                     .args(base_args(&dir))
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())

@@ -103,7 +103,7 @@ async fn main() -> ExitCode {
             bridge_recording: recording,
             review_transitions,
             window_stills: Arc::clone(&window_stills),
-            detect_args: args,
+            detect_args: enabled_state(args),
             detect_env_socket: env_socket,
             detect_env_ipc_socket: env_ipc_socket,
             mqtt,
@@ -127,6 +127,25 @@ async fn main() -> ExitCode {
 
 fn secret_lookup(name: &str) -> Option<String> {
     std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+}
+
+fn state_path_from(index_path: &str) -> PathBuf {
+    corvette_nvr::detect::state_path_in(
+        Path::new(index_path)
+            .parent()
+            .unwrap_or_else(|| Path::new(".")),
+    )
+}
+
+/// The detection arguments with the switch state file added when absent, handed to the detection role as it starts.
+fn enabled_state(mut args: Vec<OsString>) -> Vec<OsString> {
+    if !args.iter().any(|arg| arg == "--enabled-state") {
+        let index_path =
+            std::env::var(INDEX_PATH_ENV).unwrap_or_else(|_| DEFAULT_INDEX_PATH.to_owned());
+        args.push("--enabled-state".into());
+        args.push(state_path_from(&index_path).into());
+    }
+    args
 }
 
 /// The review wiring the recording runtime owns: its transition receiver if one remains, and the storage root plus per-camera alert labels pictures are written under.
@@ -257,7 +276,10 @@ fn api_server(
     };
     setup.seed_store(Path::new(&db_path));
     let api_config = corvette_nvr::api_source::from_camera_file(camera_file);
-    let config = Arc::new(ConfigSource::with_config(api_config, config_addr));
+    let config = Arc::new(
+        ConfigSource::with_config(api_config, config_addr)
+            .with_enabled_state_path(state_path_from(&index_path)),
+    );
     let server = match ApiServer::bind(
         Path::new(&socket_path),
         CONNECTION_TIMEOUT,

@@ -13,6 +13,7 @@ mod config_file;
 mod config_routes;
 mod config_schema;
 mod enabled;
+mod enabled_state;
 mod engine;
 mod ffmpeg;
 mod frame_ring;
@@ -72,6 +73,7 @@ pub use enabled::{
     CameraRecipe, CameraSlot, CameraStartup, DEFAULT_TOGGLE_JOIN_TIMEOUT, EnabledOutcome,
     RestartFailure, SlotState, ToggleError, ToggleService, slot_state,
 };
+pub use enabled_state::{ENABLED_STATE_FILE, EnabledState, read_enabled_state, state_path_in};
 pub use engine::{EngineError, LabelError, Labels, WorkerClient};
 pub use ffmpeg::{
     DEFAULT_RENDER_NODE, Decode, FrameSpec, Input, MAX_FRAME_BYTES, SpecError, decode_command,

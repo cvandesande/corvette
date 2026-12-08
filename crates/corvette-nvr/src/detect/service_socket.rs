@@ -47,6 +47,7 @@ pub struct ServiceState {
     pub(crate) enabled_tx: tokio::sync::broadcast::Sender<EnabledOutcome>,
     worker: Option<watch::Receiver<Status>>,
     config_path: Option<PathBuf>,
+    pub(crate) enabled_state_path: Option<PathBuf>,
     apply_lock: Arc<Mutex<()>>,
 }
 
@@ -77,6 +78,7 @@ impl ServiceState {
             enabled_tx: tokio::sync::broadcast::channel(ENABLED_BROADCAST_QUEUE).0,
             worker: None,
             config_path: None,
+            enabled_state_path: None,
             apply_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -99,6 +101,15 @@ impl ServiceState {
     pub fn with_config_path(self, config_path: PathBuf) -> Self {
         Self {
             config_path: Some(config_path),
+            ..self
+        }
+    }
+
+    /// Sets the file each accepted toggle writes and startup reads for the camera switch states; unset means no persistence.
+    #[must_use]
+    pub fn with_enabled_state_path(self, enabled_state_path: PathBuf) -> Self {
+        Self {
+            enabled_state_path: Some(enabled_state_path),
             ..self
         }
     }

@@ -1,8 +1,9 @@
 //! The camera on and off state: persistent per-camera threads behind the status entries, one async toggle lock per camera, and the `POST /corvette/api/v1/cameras/<name>/enabled` answers.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use crate::detect::camera_thread::{
 };
 use crate::detect::config::{CameraConfig, Config};
 use crate::detect::config_routes::{header, remote_user_is_auditable, unauthorized};
+use crate::detect::enabled_state::{self, EnabledState};
 use crate::detect::frame_ring::FrameRing;
 use crate::detect::log_event;
 use crate::detect::object_stage::CameraObjects;
@@ -161,6 +163,7 @@ pub enum ToggleError {
     UnknownCamera,
     Stopping,
     StartFailed,
+    StateWriteFailed,
 }
 
 impl std::fmt::Display for ToggleError {
@@ -169,6 +172,7 @@ impl std::fmt::Display for ToggleError {
             Self::UnknownCamera => write!(f, "camera is not a configured camera"),
             Self::Stopping => write!(f, "the service is stopping"),
             Self::StartFailed => write!(f, "the camera could not be started"),
+            Self::StateWriteFailed => write!(f, "the switch state file could not be written"),
         }
     }
 }
@@ -180,6 +184,7 @@ pub struct ToggleService {
     closing: Arc<AtomicBool>,
     stop_timeout: Duration,
     enabled_tx: tokio::sync::broadcast::Sender<EnabledOutcome>,
+    enabled_state_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ToggleService {
@@ -236,6 +241,19 @@ impl ToggleService {
         let _toggle = slot.toggle.lock().await;
         if self.closing.load(Ordering::SeqCst) {
             return Err(ToggleError::Stopping);
+        }
+        if let Some(path) = &self.enabled_state_path {
+            // The write lands before the camera moves: a failed write must leave every camera on its previous state.
+            let mut states: BTreeMap<String, bool> = self.enabled_snapshot().into_iter().collect();
+            states.insert(camera.to_owned(), enabled);
+            if let Err(error) = write_enabled_state(path, &states) {
+                log_event(
+                    "service",
+                    "enabled-state-write-failed",
+                    format!("camera={camera} {error}"),
+                );
+                return Err(ToggleError::StateWriteFailed);
+            }
         }
         let live = matches!(slot_state(&slot).entry, CameraEntry::Live(_));
         if live == enabled {
@@ -432,6 +450,7 @@ impl ServiceState {
             closing: Arc::clone(&self.closing),
             stop_timeout: self.stop_timeout,
             enabled_tx: self.enabled_tx.clone(),
+            enabled_state_path: self.enabled_state_path.clone(),
         }
     }
 
@@ -460,6 +479,36 @@ impl ServiceState {
 
     pub(crate) fn camera_slots(&self) -> Vec<Arc<CameraSlot>> {
         cameras_locked(&self.cameras).clone()
+    }
+
+    /// Starts every camera at its startup value: the state file's entry where it has one, else the camera file's `enabled`. A file that cannot be read or parsed starts nothing and rewrites nothing: every camera stays off until an operator toggles it on, the fail-closed reading of a half-written file.
+    /// False when a camera's start refused: every started camera is stopped first, as at any startup failure.
+    #[must_use]
+    pub fn start_cameras_at_startup(&self, config: &Config, stop_timeout: Duration) -> bool {
+        let states = match self
+            .enabled_state_path
+            .as_deref()
+            .map(enabled_state::read_enabled_state)
+        {
+            Some(EnabledState::Unreadable(reason)) => {
+                log_event("service", "enabled-state-fail-closed", reason);
+                return true;
+            }
+            Some(EnabledState::States(states)) => states,
+            None | Some(EnabledState::Missing) => BTreeMap::new(),
+        };
+        for camera in config
+            .cameras
+            .iter()
+            .filter(|camera| states.get(&camera.name).copied().unwrap_or(camera.enabled))
+        {
+            if let Err(reason) = self.start_camera(&camera.name) {
+                log_event("service", "camera-start-failed", reason);
+                self.stop_started(stop_timeout);
+                return false;
+            }
+        }
+        true
     }
 
     /// Starts one camera from its recipe on the calling thread; startup only, before any listener can toggle.
@@ -522,6 +571,7 @@ impl ServiceState {
             Err(ToggleError::UnknownCamera) => not_found(),
             Err(ToggleError::Stopping) => reason_answer(503, "stopping"),
             Err(ToggleError::StartFailed) => reason_answer(503, "start_failed"),
+            Err(ToggleError::StateWriteFailed) => reason_answer(503, "state_write_failed"),
         }
     }
 
@@ -588,6 +638,39 @@ fn enabled_request(body: &[u8]) -> Option<bool> {
 
 fn bad_enabled_body() -> String {
     http_response(400, "Bad Request", "{\"reason\":\"bad_request\"}", None)
+}
+
+// Temp file in the same directory, one fsync, one rename: a failed write leaves the previous bytes standing.
+fn write_enabled_state(path: &Path, states: &BTreeMap<String, bool>) -> Result<(), std::io::Error> {
+    let bytes = serde_json::to_vec(states)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let temp = temp_path(path);
+    let landed = write_temp_then_rename(&temp, path, &bytes);
+    if landed.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    landed
+}
+
+fn write_temp_then_rename(temp: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(temp, path)
+}
+
+fn temp_path(path: &Path) -> PathBuf {
+    static TEMP_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+    let name = path.file_name().map_or_else(
+        || "enabled-state".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    path.with_file_name(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 fn reason_answer(status: u16, reason: &str) -> String {
@@ -704,6 +787,14 @@ mod tests {
     }
 
     fn scenario(tag: &str, live: bool) -> (PathBuf, Cameras, Arc<ServiceState>) {
+        scenario_in(tag, live, None)
+    }
+
+    fn scenario_in(
+        tag: &str,
+        live: bool,
+        state_path: Option<&Path>,
+    ) -> (PathBuf, Cameras, Arc<ServiceState>) {
         let dir = temp_dir(tag);
         let ffmpeg = stub_ffmpeg(&dir);
         let startup = CameraStartup {
@@ -726,11 +817,14 @@ mod tests {
             ),
             enabled: true,
         };
-        let state = Arc::new(
-            ServiceState::new(Vec::new())
-                .with_cameras(vec![startup])
-                .with_stop_timeout(Duration::from_secs(5)),
-        );
+        let state = ServiceState::new(Vec::new())
+            .with_cameras(vec![startup])
+            .with_stop_timeout(Duration::from_secs(5));
+        let state = match state_path {
+            Some(path) => state.with_enabled_state_path(path.to_path_buf()),
+            None => state,
+        };
+        let state = Arc::new(state);
         state.cameras_locked().push(Arc::new(CameraSlot {
             name: "plain".to_owned(),
             channels: None,
@@ -922,5 +1016,67 @@ mod tests {
                 .contains(&("front".to_owned(), true)),
             "the flag refuses new toggles and changes no camera state"
         );
+    }
+
+    fn refused_data_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "corvette-enabled-call-{tag}-data-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_refused_state_write_holds_the_camera_and_the_broadcast() {
+        let data = refused_data_dir("write-refused");
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o555)).unwrap();
+        let (_dir, _guard, state) = scenario_in(
+            "write-refused",
+            true,
+            Some(data.join("enabled-state.json").as_path()),
+        );
+        let toggles = state.toggles();
+        let mut received = toggles.subscribe_enabled();
+        let outcome = toggles.set_enabled("front", false, "refused-user").await;
+        assert!(
+            matches!(outcome, Err(ToggleError::StateWriteFailed)),
+            "got {outcome:?}"
+        );
+        assert!(
+            toggles
+                .enabled_snapshot()
+                .contains(&("front".to_owned(), true)),
+            "the camera keeps its previous state"
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "a refused toggle broadcasts nothing"
+        );
+        let lines: Vec<String> = crate::detect::TEST_LOG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|line| line.contains("event=enabled-state-write-failed"))
+            .cloned()
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_repeated_toggle_still_records_every_camera_state() {
+        let data = refused_data_dir("repeat");
+        let state_file = data.join("enabled-state.json");
+        let (_dir, _guard, state) = scenario_in("repeat", true, Some(state_file.as_path()));
+        let toggles = state.toggles();
+        let outcome = toggles.set_enabled("front", true, "same-user").await;
+        assert!(
+            matches!(outcome, Ok(EnabledOutcome { ref camera, enabled: true }) if camera == "front")
+        );
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert_eq!(written, serde_json::json!({"front": true, "plain": false}));
     }
 }

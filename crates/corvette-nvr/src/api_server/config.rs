@@ -7,7 +7,10 @@ use crate::api_server::{
 };
 use corvette_api::{CameraEntry, FrigateConfig};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use crate::detect::{EnabledState, read_enabled_state};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -57,6 +60,7 @@ enum Source {
 pub struct ConfigSource {
     addr: String,
     source: Source,
+    enabled_state_path: Option<PathBuf>,
 }
 
 impl ConfigSource {
@@ -68,6 +72,7 @@ impl ConfigSource {
                 ttl,
                 cache: tokio::sync::Mutex::new(None),
             },
+            enabled_state_path: None,
         }
     }
 
@@ -77,6 +82,16 @@ impl ConfigSource {
         Self {
             addr,
             source: Source::Static(config),
+            enabled_state_path: None,
+        }
+    }
+
+    /// Sets the file whose entry is each camera's boot value when the detection status cannot be read.
+    #[must_use]
+    pub fn with_enabled_state_path(self, enabled_state_path: PathBuf) -> Self {
+        Self {
+            enabled_state_path: Some(enabled_state_path),
+            ..self
         }
     }
 
@@ -138,16 +153,40 @@ impl ConfigSource {
         access: CameraAccess<'_>,
     ) -> Result<Vec<CameraEntry>, ConfigFetchError> {
         let config = self.config().await?;
-        Ok(match access.grants {
+        let mut entries = match access.grants {
             Some(table) => config.camera_entries_for_role_with_grants(access.role, table),
             None => config.camera_entries_for_role_including_off(access.role),
-        })
+        };
+        apply_boot_values(&mut entries, self.enabled_state_path.as_deref());
+        Ok(entries)
     }
 
     async fn config(&self) -> Result<FrigateConfig, ConfigFetchError> {
         match &self.source {
             Source::Static(config) => Ok(config.clone()),
             Source::Fetched { ttl, cache } => fetch_cached(&self.addr, *ttl, cache).await,
+        }
+    }
+}
+
+/// The boot value every switch-reading route falls back to: the state file's entry, else the camera file's value already in the entry; an unreadable state file is a fail-closed start, so every camera reads off.
+fn apply_boot_values(entries: &mut [CameraEntry], path: Option<&Path>) {
+    let Some(path) = path else {
+        return;
+    };
+    match read_enabled_state(path) {
+        EnabledState::Missing => {}
+        EnabledState::States(states) => {
+            for entry in entries {
+                if let Some(enabled) = states.get(&entry.name) {
+                    entry.enabled = *enabled;
+                }
+            }
+        }
+        EnabledState::Unreadable(_) => {
+            for entry in entries {
+                entry.enabled = false;
+            }
         }
     }
 }
