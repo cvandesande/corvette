@@ -2239,7 +2239,7 @@ the list shows those configuration values, and an unreadable status shows
   written and nothing was applied; the body carries the current configuration value in
   `config` and the current revision in `revision`.
 - `422` `invalid_config` — the value failed validation; the error body below.
-- `422` `{key}_not_allowed` — the body carries a file-only key: `access`, `media`,
+- `422` `{key}_not_allowed` — the body carries a file-only key: `access`, `media`, `mqtt`, `web`,
   `display`, `order`, or a camera's `source` table; the code names the key
   (`source_not_allowed` for `source`); answered before validation, nothing was written,
   and the body echoes no submitted value.

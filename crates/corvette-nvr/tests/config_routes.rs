@@ -946,7 +946,7 @@ async fn a_body_carrying_a_file_only_key_is_refused_on_both_routes_and_writes_no
     let path = saved_file("file_only", SAVED);
     let socket = start("file_only", Some(path.clone()));
     let current = revision(&std::fs::read(&path).expect("read"));
-    let cases: [(&str, String); 6] = [
+    let cases: [(&str, String); 7] = [
         (
             "access",
             body_with_root_key("access", json!({"roles": {"admin": []}})),
@@ -960,6 +960,13 @@ async fn a_body_carrying_a_file_only_key_is_refused_on_both_routes_and_writes_no
             body_with_root_key(
                 "mqtt",
                 json!({"enabled": true, "host": "broker.example", "password": "sekret9canary"}),
+            ),
+        ),
+        (
+            "web",
+            body_with_root_key(
+                "web",
+                json!({"public_url": "https://sekret9canary.example"}),
             ),
         ),
         (

@@ -496,13 +496,8 @@ fn republish_stored(
         review.id,
     );
     match stored {
-        Ok(Some(jpeg)) => {
-            let snapshot = StateUpdate::Snapshot {
-                camera: review.camera.clone(),
-                jpeg,
-            };
-            send_update(updates, snapshot, ctx.counters);
-        }
+        Ok(Some(jpeg)) => publish_snapshot(review, jpeg, ctx, updates),
+        // Expired or never written: the event below still names the review.
         Ok(None) => {}
         Err(_) => ctx.counters.note_picture_failed(),
     }

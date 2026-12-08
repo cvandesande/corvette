@@ -430,6 +430,85 @@ async fn a_picture_is_shrunk_until_its_packet_fits() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_raise_republishes_an_oversized_stored_picture_shrunk_to_fit() {
+    let mut pixels = vec![16_u8; FRAME_BYTES];
+    draw_marks(
+        &mut pixels,
+        WIDTH,
+        HEIGHT,
+        &[Mark {
+            label: "person",
+            score: 0.9,
+            edges: [4, 4, 52, 36],
+        }],
+    );
+    let full = encode_jpeg(&pixels, WIDTH, HEIGHT).await.expect("encode");
+    let max_snapshot_bytes = snapshot_packet_len(PREFIX, CAMERA, full.len()) - 1;
+    let dir = unique_dir("raise-shrink");
+    let (sink, receiver) = review_channel();
+    let (updates_tx, mut updates_rx) = mpsc::channel(16);
+    let publisher = review_publisher::spawn(
+        receiver,
+        Some(updates_tx),
+        settings(
+            dir.clone(),
+            rings_of(ring_with(&[1500])),
+            max_snapshot_bytes,
+        ),
+    );
+    sink.try_emit(transition(ReviewChange::New, 9, "detection", 1500, None));
+    assert!(
+        matches!(
+            next_update(&mut updates_rx).await,
+            StateUpdate::Snapshot { .. }
+        ),
+        "the open queues its snapshot"
+    );
+    assert!(
+        matches!(
+            next_update(&mut updates_rx).await,
+            StateUpdate::Event { .. }
+        ),
+        "the open queues its event"
+    );
+    let stored = std::fs::read(picture_path(&dir, CAMERA, 1500, 9)).expect("stored picture");
+    assert_eq!(stored, full, "the stored picture is the full encode");
+    assert!(
+        snapshot_packet_len(PREFIX, CAMERA, stored.len()) > max_snapshot_bytes,
+        "the premise needs a stored picture that does not fit"
+    );
+    sink.try_emit(transition(ReviewChange::Update, 9, "alert", 1500, None));
+    let republished = next_update(&mut updates_rx).await;
+    let StateUpdate::Snapshot { jpeg, .. } = republished else {
+        panic!("the raise republishes: {republished:?}");
+    };
+    assert!(
+        jpeg.len() < stored.len(),
+        "the raise publishes a downscaled copy, {} bytes against {}",
+        jpeg.len(),
+        stored.len()
+    );
+    assert!(
+        snapshot_packet_len(PREFIX, CAMERA, jpeg.len()) <= max_snapshot_bytes,
+        "the published packet fits the bound"
+    );
+    assert_eq!(publisher.counters().snapshot_too_large, 0);
+    assert_eq!(
+        std::fs::read(picture_path(&dir, CAMERA, 1500, 9)).expect("picture after"),
+        stored,
+        "the stored file is unchanged by the shrink"
+    );
+    assert!(
+        matches!(
+            next_update(&mut updates_rx).await,
+            StateUpdate::Event { .. }
+        ),
+        "the raise's event follows"
+    );
+    publisher.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_full_update_queue_counts_drops_without_blocking_the_publisher() {
     let dir = unique_dir("full-queue");
     let (sink, receiver) = review_channel();

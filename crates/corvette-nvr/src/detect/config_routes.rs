@@ -252,10 +252,10 @@ pub fn remote_user_is_auditable(user: &str) -> bool {
             .all(|byte| (0x20..0x7f).contains(&byte) && byte != b'"')
 }
 
-/// Refuses a body carrying a file-only key — `access`, `media`, `mqtt`, `display`,
-/// `order` or `source`: the route view has none, so they arrive only by editing the file.
+/// Refuses a body carrying a file-only key — `access`, `media`, `mqtt`, `web`,
+/// `display`, `order` or `source`: the route view has none, so they arrive only by editing the file.
 fn file_only_refusal_answer(target: &str, value: &Value) -> Option<String> {
-    let root_key = ["access", "media", "mqtt"]
+    let root_key = ["access", "media", "mqtt", "web"]
         .into_iter()
         .find(|key| value.get(*key).is_some());
     let camera_key = value
