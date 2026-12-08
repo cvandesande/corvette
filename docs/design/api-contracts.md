@@ -2668,11 +2668,11 @@ commits:
 
 A snapshot publish precedes the event that triggered it — a new review, or an update that
 raises the severity to `alert` — so a consumer that reads the image when the event arrives
-finds it in the retained slot already. One still per camera is in flight at a time: the
-capture takes the bridge's live window at the still route's default height, bounded to 2 s
-overall, and a further trigger for the same camera while one is running skips its capture
-and counts the skip. A failed or timed-out capture still publishes the event and counts the
-failure; the failure log line appears at most once per 30 s.
+finds it in the retained slot already. Events belong to three transitions: a new review, a
+raise to `alert`, and the end; an update that changes only labels or zones sends no event,
+and a consumer reads the current labels and zones from the next event or the review route.
+A picture that cannot be drawn or written still publishes the event and counts the failure;
+the failure log line appears at most once per 30 s.
 
 Under the review picture contract the published bytes are the review's stored
 picture: the file is written first, then the snapshot publish, then the event it

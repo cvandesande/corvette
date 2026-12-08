@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::detect::RingFrame;
 use crate::detect_service::FrameRing;
 use crate::mqtt::discovery::escape;
 use crate::mqtt::service::{StateUpdate, snapshot_fits};
@@ -30,14 +31,20 @@ pub struct PublisherSettings {
     pub max_snapshot_bytes: usize,
 }
 
-/// What the best-frame step will need about the picture an open review already has.
 #[derive(Debug)]
 pub struct StoredPicture {
     pub camera: String,
     pub start_ms: i64,
     pub id: i64,
     pub frame_time_ms: i64,
+    /// The stored frame's objects, so a raise can recompute the score under the alert rule.
     pub marks: Vec<(String, f64)>,
+    /// The stored frame's scored detection; `NEG_INFINITY` when no object qualifies.
+    pub score: f64,
+    /// The newest frame time the replace scan has looked at, so later scans see only newer frames.
+    pub considered_ms: i64,
+    pub severity: String,
+    pub alert_labels: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -194,36 +201,221 @@ fn handle_review(review: &ReviewTransition, ctx: &mut Context<'_>) {
     }
     match review.kind {
         ReviewChange::New => {
-            if let Some(jpeg) = open_picture(review, ctx)
-                && let Some(updates) = ctx.updates
-            {
+            let opened = open_picture(review, ctx);
+            let replaced = replace_picture(review, ctx);
+            if let (Some(updates), Some(jpeg)) = (ctx.updates, replaced.or(opened)) {
+                publish_snapshot(review, jpeg, ctx, updates);
+            }
+            send_event(review, ctx);
+        }
+        ReviewChange::Update if raised_to_alert => {
+            recompute_for_alert(review, ctx);
+            let replaced = replace_picture(review, ctx);
+            if let Some(updates) = ctx.updates {
+                match replaced {
+                    Some(jpeg) => publish_snapshot(review, jpeg, ctx, updates),
+                    None => republish_stored(review, ctx, updates),
+                }
+            }
+            send_event(review, ctx);
+        }
+        ReviewChange::Update => {
+            if let (Some(updates), Some(jpeg)) = (ctx.updates, replace_picture(review, ctx)) {
                 publish_snapshot(review, jpeg, ctx, updates);
             }
         }
-        ReviewChange::Update if raised_to_alert => {
-            if let Some(updates) = ctx.updates {
-                republish_stored(review, ctx, updates);
-            }
-        }
-        ReviewChange::Update | ReviewChange::End => {}
-    }
-    if let Some(updates) = ctx.updates {
-        let payload = event_json(review, ctx.settings.public_url.as_deref());
-        let event = StateUpdate::Event {
-            camera: review.camera.clone(),
-            payload,
-        };
-        send_update(updates, event, ctx.counters);
+        ReviewChange::End => send_event(review, ctx),
     }
 }
 
-/// Writes the review's picture from the ring frame nearest the opening instant; the bytes come back only when the file landed.
+fn send_event(review: &ReviewTransition, ctx: &Context<'_>) {
+    let Some(updates) = ctx.updates else {
+        return;
+    };
+    let payload = event_json(review, ctx.settings.public_url.as_deref());
+    let event = StateUpdate::Event {
+        camera: review.camera.clone(),
+        payload,
+    };
+    send_update(updates, event, ctx.counters);
+}
+
+/// Recomputes the stored score and severity under the alert rule, so a raise scores a stored non-alert frame as nothing.
+fn recompute_for_alert(review: &ReviewTransition, ctx: &mut Context<'_>) {
+    if let Some(stored) = ctx.stored.get_mut(&review.id) {
+        let score = scored(
+            stored
+                .marks
+                .iter()
+                .map(|(label, score)| (label.as_str(), *score)),
+            "alert",
+            &stored.alert_labels,
+        );
+        stored.score = score.unwrap_or(f64::NEG_INFINITY);
+        "alert".clone_into(&mut stored.severity);
+    }
+}
+
+/// Writes the strictly-best candidate newer than the last look, advancing the last look to the newest frame examined even on no replace.
+/// The bytes come back only when a frame replaced; after `End` the entry is gone, so a later frame changes nothing.
+fn replace_picture(review: &ReviewTransition, ctx: &mut Context<'_>) -> Option<Vec<u8>> {
+    let ring = ctx.settings.rings.get(&review.camera)?;
+    let (camera, start_ms, id, stored_score, severity, alert_labels, considered_ms) = {
+        let stored = ctx.stored.get(&review.id)?;
+        (
+            stored.camera.clone(),
+            stored.start_ms,
+            stored.id,
+            stored.score,
+            stored.severity.clone(),
+            stored.alert_labels.clone(),
+            stored.considered_ms,
+        )
+    };
+    let candidates = ring.since(considered_ms);
+    if let Some(newest) = candidates.iter().map(|frame| frame.time_ms).max() {
+        ctx.stored.get_mut(&review.id)?.considered_ms = newest;
+    }
+    let (frame, score) = pick_better(
+        &candidates,
+        stored_score,
+        &severity,
+        &alert_labels,
+        considered_ms,
+    )?;
+    let jpeg = render_picture(ctx, &camera, start_ms, id, frame)?;
+    let stored = ctx.stored.get_mut(&review.id)?;
+    stored.score = score;
+    stored.marks = frame
+        .objects
+        .iter()
+        .map(|object| (object.label.clone(), object.score))
+        .collect();
+    stored.frame_time_ms = frame.time_ms;
+    Some(jpeg)
+}
+
+/// The highest object confidence the rule scores: alert labels only once the review is an alert; `None` when no object qualifies.
+fn scored<'a>(
+    objects: impl Iterator<Item = (&'a str, f64)>,
+    severity: &str,
+    alert_labels: &[String],
+) -> Option<f64> {
+    let alert_only = severity == "alert";
+    let mut best: Option<f64> = None;
+    for (label, score) in objects {
+        if alert_only && !alert_labels.iter().any(|alert| alert == label) {
+            continue;
+        }
+        best = Some(best.map_or(score, |held| held.max(score)));
+    }
+    best
+}
+
+/// The strictly-best candidate newer than `after_ms` that beats `stored_score`; an equal score never qualifies and the earliest frame wins ties.
+fn pick_better<'a>(
+    candidates: &'a [RingFrame],
+    stored_score: f64,
+    severity: &str,
+    alert_labels: &[String],
+    after_ms: i64,
+) -> Option<(&'a RingFrame, f64)> {
+    let mut best: Option<(&RingFrame, f64)> = None;
+    for frame in candidates.iter().filter(|frame| frame.time_ms > after_ms) {
+        let Some(score) = scored(
+            frame
+                .objects
+                .iter()
+                .map(|object| (object.label.as_str(), object.score)),
+            severity,
+            alert_labels,
+        ) else {
+            continue;
+        };
+        if score <= stored_score {
+            continue;
+        }
+        let wins = match best {
+            None => true,
+            Some((current, current_score)) => match score.total_cmp(&current_score) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => frame.time_ms < current.time_ms,
+                std::cmp::Ordering::Less => false,
+            },
+        };
+        if wins {
+            best = Some((frame, score));
+        }
+    }
+    best
+}
+
+/// Writes the nearest frame's picture at open and remembers it; an empty ring still records the review at negative infinity so a later frame can write the first picture.
 fn open_picture(review: &ReviewTransition, ctx: &mut Context<'_>) -> Option<Vec<u8>> {
-    let frame = ctx
+    let ring = ctx.settings.rings.get(&review.camera)?;
+    let alert_labels = ctx
         .settings
-        .rings
-        .get(&review.camera)?
-        .nearest(review.start_ms, FRAME_TOLERANCE_MS)?;
+        .alert_labels
+        .get(&review.camera)
+        .cloned()
+        .unwrap_or_default();
+    let Some(frame) = ring.nearest(review.start_ms, FRAME_TOLERANCE_MS) else {
+        ctx.stored.insert(
+            review.id,
+            StoredPicture {
+                camera: review.camera.clone(),
+                start_ms: review.start_ms,
+                id: review.id,
+                frame_time_ms: review.start_ms,
+                marks: Vec::new(),
+                score: f64::NEG_INFINITY,
+                considered_ms: review.start_ms,
+                severity: review.severity.clone(),
+                alert_labels,
+            },
+        );
+        return None;
+    };
+    let jpeg = render_picture(ctx, &review.camera, review.start_ms, review.id, &frame)?;
+    let marks: Vec<(String, f64)> = frame
+        .objects
+        .iter()
+        .map(|object| (object.label.clone(), object.score))
+        .collect();
+    let score = scored(
+        frame
+            .objects
+            .iter()
+            .map(|object| (object.label.as_str(), object.score)),
+        &review.severity,
+        &alert_labels,
+    )
+    .unwrap_or(f64::NEG_INFINITY);
+    ctx.stored.insert(
+        review.id,
+        StoredPicture {
+            camera: review.camera.clone(),
+            start_ms: review.start_ms,
+            id: review.id,
+            frame_time_ms: frame.time_ms,
+            marks,
+            score,
+            considered_ms: frame.time_ms,
+            severity: review.severity.clone(),
+            alert_labels,
+        },
+    );
+    Some(jpeg)
+}
+
+/// Draws, encodes and stores atomically; a render or write failure is counted and yields no bytes.
+fn render_picture(
+    ctx: &Context<'_>,
+    camera: &str,
+    start_ms: i64,
+    id: i64,
+    frame: &RingFrame,
+) -> Option<Vec<u8>> {
     let marks: Vec<Mark<'_>> = frame
         .objects
         .iter()
@@ -242,31 +434,12 @@ fn open_picture(review: &ReviewTransition, ctx: &mut Context<'_>) -> Option<Vec<
         ctx.counters.note_picture_failed();
         return None;
     };
-    let written = corvette_media_bridge::review_picture::write(
-        &ctx.settings.root,
-        &review.camera,
-        review.start_ms,
-        review.id,
-        &jpeg,
-    );
-    if written.is_err() {
+    if corvette_media_bridge::review_picture::write(&ctx.settings.root, camera, start_ms, id, &jpeg)
+        .is_err()
+    {
         ctx.counters.note_picture_failed();
         return None;
     }
-    let remembered = marks
-        .iter()
-        .map(|mark| (mark.label.to_owned(), mark.score))
-        .collect();
-    ctx.stored.insert(
-        review.id,
-        StoredPicture {
-            camera: review.camera.clone(),
-            start_ms: review.start_ms,
-            id: review.id,
-            frame_time_ms: frame.time_ms,
-            marks: remembered,
-        },
-    );
     Some(jpeg)
 }
 
@@ -330,7 +503,6 @@ fn republish_stored(
             };
             send_update(updates, snapshot, ctx.counters);
         }
-        // Expired or never written: the event below still names the review.
         Ok(None) => {}
         Err(_) => ctx.counters.note_picture_failed(),
     }
@@ -390,7 +562,110 @@ fn seconds_number(millis: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::event_json;
+    use super::{pick_better, scored};
+    use crate::detect::{RingFrame, RingObject};
     use corvette_media_bridge::review_transitions::{ReviewChange, ReviewTransition};
+    use std::sync::Arc;
+
+    fn frame(time_ms: i64, objects: &[(&str, f64)]) -> RingFrame {
+        RingFrame {
+            time_ms,
+            width: 16,
+            height: 16,
+            data: Arc::new(Vec::new()),
+            objects: objects
+                .iter()
+                .map(|(label, score)| RingObject {
+                    label: (*label).to_owned(),
+                    score: *score,
+                    edges: [0, 0, 1, 1],
+                })
+                .collect(),
+        }
+    }
+
+    fn scored_of(items: &[(&str, f64)], severity: &str, alert_labels: &[&str]) -> Option<f64> {
+        let alerts: Vec<String> = alert_labels
+            .iter()
+            .map(|label| (*label).to_owned())
+            .collect();
+        scored(
+            items.iter().map(|(label, score)| (*label, *score)),
+            severity,
+            &alerts,
+        )
+    }
+
+    #[test]
+    fn a_detection_review_scores_the_highest_object_of_any_label() {
+        assert_eq!(
+            scored_of(&[("car", 0.5), ("person", 0.7)], "detection", &[]),
+            Some(0.7)
+        );
+    }
+
+    #[test]
+    fn an_alert_review_ignores_a_higher_scoring_object_outside_its_labels() {
+        assert_eq!(
+            scored_of(&[("car", 0.9), ("person", 0.4)], "alert", &["person"]),
+            Some(0.4)
+        );
+    }
+
+    #[test]
+    fn an_alert_review_without_an_alert_labelled_object_scores_nothing() {
+        assert_eq!(scored_of(&[("car", 0.9)], "alert", &["person"]), None);
+    }
+
+    #[test]
+    fn no_object_scores_nothing_under_either_rule() {
+        assert_eq!(scored_of(&[], "detection", &[]), None);
+        assert_eq!(scored_of(&[], "alert", &["person"]), None);
+    }
+
+    #[test]
+    fn a_candidate_equal_to_the_stored_score_does_not_replace() {
+        let candidates = vec![frame(100, &[("person", 0.5)])];
+        assert!(
+            pick_better(&candidates, 0.5, "detection", &[], 50).is_none(),
+            "an equal score is not strictly higher"
+        );
+    }
+
+    #[test]
+    fn a_candidate_strictly_above_the_stored_score_replaces() {
+        let candidates = vec![frame(100, &[("person", 0.6)])];
+        let best = pick_better(&candidates, 0.5, "detection", &[], 50).expect("higher wins");
+        assert_eq!((best.0.time_ms, best.1), (100, 0.6));
+    }
+
+    #[test]
+    fn a_candidate_below_the_stored_score_does_not_replace() {
+        let candidates = vec![frame(100, &[("person", 0.4)])];
+        assert!(pick_better(&candidates, 0.5, "detection", &[], 50).is_none());
+    }
+
+    #[test]
+    fn a_candidate_at_or_before_the_considered_time_is_ignored() {
+        let candidates = vec![frame(100, &[("person", 0.9)])];
+        assert!(pick_better(&candidates, 0.0, "detection", &[], 100).is_none());
+        assert!(pick_better(&candidates, 0.0, "detection", &[], 50).is_some());
+    }
+
+    #[test]
+    fn the_best_alert_candidate_beats_a_higher_non_alert_candidate() {
+        let candidates = vec![frame(10, &[("car", 0.9)]), frame(20, &[("person", 0.4)])];
+        let best = pick_better(&candidates, 0.0, "alert", &["person".to_owned()], 0)
+            .expect("the alert-labelled frame wins");
+        assert_eq!((best.0.time_ms, best.1), (20, 0.4));
+    }
+
+    #[test]
+    fn the_earliest_frame_wins_a_tie_between_equal_scores() {
+        let candidates = vec![frame(20, &[("person", 0.6)]), frame(10, &[("person", 0.6)])];
+        let best = pick_better(&candidates, 0.5, "detection", &[], 0).expect("one wins");
+        assert_eq!(best.0.time_ms, 10, "the earlier frame wins an equal score");
+    }
 
     fn review(kind: ReviewChange, severity: &str, end_ms: Option<i64>) -> ReviewTransition {
         ReviewTransition {

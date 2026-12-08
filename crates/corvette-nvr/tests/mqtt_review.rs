@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -94,6 +94,58 @@ fn transition(
         end_ms,
         labels: vec!["person".to_owned()],
         zones: vec!["yard".to_owned()],
+    }
+}
+
+/// One ring frame with a single drawn object whose box shifts with time, so every frame renders a
+/// visually distinct picture and a replace is observable as a file change.
+fn frame_at(time_ms: i64, label: &str, score: f64) -> RingFrame {
+    let off = i32::try_from(time_ms % 8).unwrap_or(0).abs();
+    RingFrame {
+        time_ms,
+        width: WIDTH,
+        height: HEIGHT,
+        data: Arc::new(vec![16_u8; FRAME_BYTES]),
+        objects: vec![RingObject {
+            label: label.to_owned(),
+            score,
+            edges: [2 + off, 2, 50 + off, 34],
+        }],
+    }
+}
+
+fn ring_of(frames: Vec<RingFrame>) -> Arc<FrameRing> {
+    let ring = Arc::new(FrameRing::new());
+    for frame in frames {
+        ring.push(frame);
+    }
+    ring
+}
+
+/// Settings whose camera carries the given alert labels, so the alert scoring rule can be exercised.
+fn settings_with_alerts(
+    root: PathBuf,
+    rings: HashMap<String, Arc<FrameRing>>,
+    max_snapshot_bytes: usize,
+    alert_labels: &[&str],
+) -> review_publisher::PublisherSettings {
+    let mut labels = HashMap::new();
+    if !alert_labels.is_empty() {
+        labels.insert(
+            CAMERA.to_owned(),
+            alert_labels
+                .iter()
+                .map(|label| (*label).to_owned())
+                .collect(),
+        );
+    }
+    review_publisher::PublisherSettings {
+        root,
+        alert_labels: labels,
+        rings,
+        public_url: None,
+        prefix: PREFIX.to_owned(),
+        max_snapshot_bytes,
     }
 }
 
@@ -216,7 +268,7 @@ async fn the_picture_is_written_without_any_update_sender() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_plain_update_sends_only_the_event_and_a_raise_republishes_the_stored_picture() {
+async fn a_plain_update_enqueues_nothing_and_a_raise_republishes_the_stored_picture() {
     let dir = unique_dir("raise");
     let (sink, receiver) = review_channel();
     let (updates_tx, mut updates_rx) = mpsc::channel(16);
@@ -226,36 +278,40 @@ async fn a_plain_update_sends_only_the_event_and_a_raise_republishes_the_stored_
         settings(dir.clone(), rings_of(ring_with(&[1500])), 1 << 20),
     );
     sink.try_emit(transition(ReviewChange::New, 9, "detection", 1500, None));
-    let open = next_update(&mut updates_rx).await;
     assert!(
-        matches!(open, StateUpdate::Snapshot { .. }),
-        "the open queues its snapshot: {open:?}"
+        matches!(
+            next_update(&mut updates_rx).await,
+            StateUpdate::Snapshot { .. }
+        ),
+        "the open queues its snapshot"
     );
-    let open_event = next_update(&mut updates_rx).await;
     assert!(
-        matches!(open_event, StateUpdate::Event { .. }),
-        "the open queues its event: {open_event:?}"
+        matches!(
+            next_update(&mut updates_rx).await,
+            StateUpdate::Event { .. }
+        ),
+        "the open queues its event"
     );
+    // A plain update with no better frame owns no event; the raise that follows is the marker that
+    // the plain update was processed without queueing anything first.
     sink.try_emit(transition(ReviewChange::Update, 9, "detection", 1500, None));
-    let plain = next_update(&mut updates_rx).await;
-    let StateUpdate::Event { .. } = plain else {
-        panic!("a plain update sends the event only: {plain:?}");
-    };
-    assert!(updates_rx.is_empty(), "a plain update queues nothing else");
     sink.try_emit(transition(ReviewChange::Update, 9, "alert", 1500, None));
     let republished = next_update(&mut updates_rx).await;
     let StateUpdate::Snapshot { jpeg, .. } = republished else {
-        panic!("the raise republishes the stored picture: {republished:?}");
+        panic!("a plain update queues nothing, so the raise's snapshot is next: {republished:?}");
     };
     let stored = std::fs::read(picture_path(&dir, CAMERA, 1500, 9)).expect("stored picture");
-    assert_eq!(
-        jpeg, stored,
-        "the republished snapshot carries the stored bytes"
-    );
-    let raise_event = next_update(&mut updates_rx).await;
+    assert_eq!(jpeg, stored, "the raise republishes the stored bytes");
     assert!(
-        matches!(raise_event, StateUpdate::Event { .. }),
-        "the raise's event follows: {raise_event:?}"
+        matches!(
+            next_update(&mut updates_rx).await,
+            StateUpdate::Event { .. }
+        ),
+        "the raise's event follows"
+    );
+    assert!(
+        updates_rx.is_empty(),
+        "a plain update and a raise queue exactly one snapshot and one event"
     );
     publisher.stop().await;
 }
@@ -442,4 +498,353 @@ async fn stop_joins_the_publisher_within_one_tick_while_transitions_keep_arrivin
         "the join must land within one drain window"
     );
     emitter.join().expect("the emitter ends");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_higher_frame_replaces_the_picture_and_republishes_without_an_event() {
+    let dir = unique_dir("higher-replace");
+    let (sink, receiver) = review_channel();
+    let (updates_tx, mut updates_rx) = mpsc::channel(8);
+    let ring = ring_of(vec![frame_at(1500, "person", 0.4)]);
+    let publisher = review_publisher::spawn(
+        receiver,
+        Some(updates_tx),
+        settings(dir.clone(), rings_of(ring.clone()), 1 << 20),
+    );
+    sink.try_emit(transition(ReviewChange::New, 7, "detection", 1500, None));
+    assert!(matches!(
+        next_update(&mut updates_rx).await,
+        StateUpdate::Snapshot { .. }
+    ));
+    assert!(matches!(
+        next_update(&mut updates_rx).await,
+        StateUpdate::Event { .. }
+    ));
+    let picture = picture_path(&dir, CAMERA, 1500, 7);
+    let opened = std::fs::read(&picture).expect("the open picture");
+    // A newer, strictly higher frame replaces the picture and republishes the snapshot with no event.
+    ring.push(frame_at(1600, "person", 0.6));
+    sink.try_emit(transition(ReviewChange::Update, 7, "detection", 1500, None));
+    let replaced = next_update(&mut updates_rx).await;
+    let StateUpdate::Snapshot { jpeg, .. } = replaced else {
+        panic!("a replace republishes the snapshot: {replaced:?}");
+    };
+    let written = std::fs::read(&picture).expect("the replaced picture");
+    assert_eq!(
+        jpeg, written,
+        "the republished snapshot carries exactly the new bytes"
+    );
+    assert_ne!(written, opened, "the picture changed from the open frame");
+    assert!(updates_rx.is_empty(), "a replace-only pick queues no event");
+    publisher.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_raise_replaces_with_an_alert_frame_below_the_stored_score() {
+    let dir = unique_dir("raise-lower");
+    let (sink, receiver) = review_channel();
+    let (updates_tx, mut updates_rx) = mpsc::channel(8);
+    let ring = ring_of(vec![frame_at(1500, "car", 0.9)]);
+    let publisher = review_publisher::spawn(
+        receiver,
+        Some(updates_tx),
+        settings_with_alerts(dir.clone(), rings_of(ring.clone()), 1 << 20, &["person"]),
+    );
+    sink.try_emit(transition(ReviewChange::New, 7, "detection", 1500, None));
+    assert!(matches!(
+        next_update(&mut updates_rx).await,
+        StateUpdate::Snapshot { .. }
+    ));
+    assert!(matches!(
+        next_update(&mut updates_rx).await,
+        StateUpdate::Event { .. }
+    ));
+    // An alert frame scoring below the stored car frame replaces it once raised, because the stored
+    // score is recomputed by the alert rule first.
+    ring.push(frame_at(1600, "person", 0.5));
+    sink.try_emit(transition(ReviewChange::Update, 7, "alert", 1500, None));
+    let replaced = next_update(&mut updates_rx).await;
+    let StateUpdate::Snapshot { jpeg, .. } = replaced else {
+        panic!("the raise replaces with the alert frame: {replaced:?}");
+    };
+    assert_eq!(
+        jpeg,
+        std::fs::read(picture_path(&dir, CAMERA, 1500, 7)).expect("picture"),
+        "the raise stores and publishes the alert frame"
+    );
+    assert!(matches!(
+        next_update(&mut updates_rx).await,
+        StateUpdate::Event { .. }
+    ));
+    publisher.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_raise_ignores_a_higher_newer_frame_without_an_alert_label() {
+    let dir = unique_dir("raise-nonalert");
+    let (sink, receiver) = review_channel();
+    let (updates_tx, mut updates_rx) = mpsc::channel(8);
+    let ring = ring_of(vec![frame_at(1500, "car", 0.3)]);
+    let publisher = review_publisher::spawn(
+        receiver,
+        Some(updates_tx),
+        settings_with_alerts(dir.clone(), rings_of(ring.clone()), 1 << 20, &["person"]),
+    );
+    sink.try_emit(transition(ReviewChange::New, 7, "detection", 1500, None));
+    assert!(matches!(
+        next_update(&mut updates_rx).await,
+        StateUpdate::Snapshot { .. }
+    ));
+    assert!(matches!(
+        next_update(&mut updates_rx).await,
+        StateUpdate::Event { .. }
+    ));
+    let stored = std::fs::read(picture_path(&dir, CAMERA, 1500, 7)).expect("open picture");
+    // A newer car frame scores far above the stored one, but after the raise only alert-labelled
+    // frames qualify, so the raise republishes the stored bytes and leaves the file alone.
+    ring.push(frame_at(1600, "car", 0.9));
+    sink.try_emit(transition(ReviewChange::Update, 7, "alert", 1500, None));
+    let raise = next_update(&mut updates_rx).await;
+    let StateUpdate::Snapshot { jpeg, .. } = raise else {
+        panic!("the raise republishes: {raise:?}");
+    };
+    assert_eq!(
+        jpeg, stored,
+        "an unscorable frame never replaces after a raise"
+    );
+    assert_eq!(
+        std::fs::read(picture_path(&dir, CAMERA, 1500, 7)).expect("picture"),
+        stored,
+        "the picture is unchanged"
+    );
+    assert!(matches!(
+        next_update(&mut updates_rx).await,
+        StateUpdate::Event { .. }
+    ));
+    publisher.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_an_end_a_later_frame_changes_nothing() {
+    let dir = unique_dir("after-end");
+    let (sink, receiver) = review_channel();
+    let (updates_tx, mut updates_rx) = mpsc::channel(8);
+    let ring = ring_of(vec![frame_at(1500, "person", 0.4)]);
+    let publisher = review_publisher::spawn(
+        receiver,
+        Some(updates_tx),
+        settings(dir.clone(), rings_of(ring.clone()), 1 << 20),
+    );
+    sink.try_emit(transition(ReviewChange::New, 7, "detection", 1500, None));
+    assert!(matches!(
+        next_update(&mut updates_rx).await,
+        StateUpdate::Snapshot { .. }
+    ));
+    assert!(matches!(
+        next_update(&mut updates_rx).await,
+        StateUpdate::Event { .. }
+    ));
+    let closed_before = std::fs::read(picture_path(&dir, CAMERA, 1500, 7)).expect("open picture");
+    sink.try_emit(transition(
+        ReviewChange::End,
+        7,
+        "detection",
+        1500,
+        Some(2500),
+    ));
+    assert!(
+        matches!(
+            next_update(&mut updates_rx).await,
+            StateUpdate::Event { .. }
+        ),
+        "the end queues its event"
+    );
+    // After the end the entry is gone, so a newer higher frame changes nothing. The sentinel new
+    // review is the marker that the ended review queued nothing.
+    ring.push(frame_at(3000, "person", 0.9));
+    sink.try_emit(transition(ReviewChange::Update, 7, "detection", 1500, None));
+    sink.try_emit(transition(ReviewChange::New, 8, "detection", 3000, None));
+    assert!(
+        matches!(
+            next_update(&mut updates_rx).await,
+            StateUpdate::Snapshot { .. }
+        ),
+        "the sentinel new is next, so the ended review queued nothing"
+    );
+    assert_eq!(
+        std::fs::read(picture_path(&dir, CAMERA, 1500, 7)).expect("picture"),
+        closed_before,
+        "the ended review's picture is untouched"
+    );
+    publisher.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replaces_still_write_files_with_no_update_sender() {
+    let dir = unique_dir("no-sender-replace");
+    let (sink, receiver) = review_channel();
+    let ring = ring_of(vec![frame_at(1500, "person", 0.4)]);
+    let publisher = review_publisher::spawn(
+        receiver,
+        None,
+        settings(dir.clone(), rings_of(ring.clone()), 1 << 20),
+    );
+    let picture = picture_path(&dir, CAMERA, 1500, 7);
+    sink.try_emit(transition(ReviewChange::New, 7, "detection", 1500, None));
+    poll_until("the open picture is written", || picture.is_file()).await;
+    let opened = std::fs::read(&picture).expect("open picture");
+    ring.push(frame_at(1600, "person", 0.6));
+    sink.try_emit(transition(ReviewChange::Update, 7, "detection", 1500, None));
+    poll_until("the replace rewrites the picture", || {
+        std::fs::read(&picture).is_ok_and(|bytes| bytes != opened)
+    })
+    .await;
+    decodes_at_frame_size(&picture);
+    publisher.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_frame_writes_the_first_picture_after_an_empty_ring() {
+    let dir = unique_dir("late-first");
+    let (sink, receiver) = review_channel();
+    let (updates_tx, mut updates_rx) = mpsc::channel(8);
+    let ring = ring_of(vec![]);
+    let publisher = review_publisher::spawn(
+        receiver,
+        Some(updates_tx),
+        settings(dir.clone(), rings_of(ring.clone()), 1 << 20),
+    );
+    let picture = picture_path(&dir, CAMERA, 1500, 7);
+    sink.try_emit(transition(ReviewChange::New, 7, "detection", 1500, None));
+    assert!(
+        matches!(
+            next_update(&mut updates_rx).await,
+            StateUpdate::Event { .. }
+        ),
+        "the empty ring still sends the new event"
+    );
+    assert!(!picture.exists(), "nothing written at open");
+    // The first qualifying frame scores above negative infinity and writes the picture from then on.
+    ring.push(frame_at(2000, "person", 0.5));
+    sink.try_emit(transition(ReviewChange::Update, 7, "detection", 1500, None));
+    let first = next_update(&mut updates_rx).await;
+    let StateUpdate::Snapshot { jpeg, .. } = first else {
+        panic!("the late frame writes the first picture: {first:?}");
+    };
+    assert_eq!(
+        jpeg,
+        std::fs::read(&picture).expect("the picture now exists")
+    );
+    decodes_at_frame_size(&picture);
+    publisher.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_raise_reuses_no_frame_already_considered() {
+    let dir = unique_dir("considered");
+    let (sink, receiver) = review_channel();
+    let (updates_tx, mut updates_rx) = mpsc::channel(8);
+    let ring = ring_of(vec![frame_at(1000, "car", 0.5)]);
+    let publisher = review_publisher::spawn(
+        receiver,
+        Some(updates_tx),
+        settings_with_alerts(dir.clone(), rings_of(ring.clone()), 1 << 20, &["person"]),
+    );
+    sink.try_emit(transition(ReviewChange::New, 7, "detection", 1000, None));
+    assert!(matches!(
+        next_update(&mut updates_rx).await,
+        StateUpdate::Snapshot { .. }
+    ));
+    assert!(matches!(
+        next_update(&mut updates_rx).await,
+        StateUpdate::Event { .. }
+    ));
+    // The detection scan considers a lower alert frame (person 0.3) and a higher car frame, stores
+    // the car frame, and so considers the person frame already looked at.
+    ring.push(frame_at(1500, "person", 0.3));
+    ring.push(frame_at(2000, "car", 0.8));
+    sink.try_emit(transition(ReviewChange::Update, 7, "detection", 1000, None));
+    assert!(
+        matches!(
+            next_update(&mut updates_rx).await,
+            StateUpdate::Snapshot { .. }
+        ),
+        "the higher car frame replaces"
+    );
+    let stored = std::fs::read(picture_path(&dir, CAMERA, 1000, 7)).expect("car picture");
+    // Raising scores the stored car frame as nothing, but the already-considered person frame is
+    // older than the last look, so nothing newer replaces the car frame.
+    sink.try_emit(transition(ReviewChange::Update, 7, "alert", 1000, None));
+    let raise = next_update(&mut updates_rx).await;
+    let StateUpdate::Snapshot { jpeg, .. } = raise else {
+        panic!("the raise republishes: {raise:?}");
+    };
+    assert_eq!(
+        jpeg, stored,
+        "the already-considered person frame is not reused"
+    );
+    assert_eq!(
+        std::fs::read(picture_path(&dir, CAMERA, 1000, 7)).expect("picture"),
+        stored,
+        "the picture stays the car frame"
+    );
+    assert!(matches!(
+        next_update(&mut updates_rx).await,
+        StateUpdate::Event { .. }
+    ));
+    publisher.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_never_sees_a_partial_picture_during_many_replaces() {
+    let dir = unique_dir("atomic-replace");
+    let (sink, receiver) = review_channel();
+    let (updates_tx, mut updates_rx) = mpsc::channel(8);
+    let ring = ring_of(vec![frame_at(0, "person", 0.0)]);
+    let publisher = review_publisher::spawn(
+        receiver,
+        Some(updates_tx),
+        settings(dir.clone(), rings_of(ring.clone()), 1 << 20),
+    );
+    sink.try_emit(transition(ReviewChange::New, 7, "detection", 0, None));
+    assert!(matches!(
+        next_update(&mut updates_rx).await,
+        StateUpdate::Snapshot { .. }
+    ));
+    assert!(matches!(
+        next_update(&mut updates_rx).await,
+        StateUpdate::Event { .. }
+    ));
+    let picture = picture_path(&dir, CAMERA, 0, 7);
+    let done = Arc::new(AtomicBool::new(false));
+    let reader_done = Arc::clone(&done);
+    let reader_picture = picture.clone();
+    let reader = std::thread::spawn(move || {
+        let mut whole = 0usize;
+        while !reader_done.load(Ordering::Relaxed) {
+            if let Ok(bytes) = std::fs::read(&reader_picture) {
+                assert!(
+                    bytes.starts_with(&[0xFF, 0xD8]) && bytes.ends_with(&[0xFF, 0xD9]),
+                    "the reader caught a picture that is not one whole JPEG"
+                );
+                whole += 1;
+            }
+        }
+        whole
+    });
+    // One strictly-higher frame per update drives a hundred atomic replaces, each republished as a
+    // snapshot with no event, while the reader polls the file.
+    for step in 1_u32..=100 {
+        ring.push(frame_at(i64::from(step), "person", f64::from(step) / 100.0));
+        sink.try_emit(transition(ReviewChange::Update, 7, "detection", 0, None));
+        let replaced = next_update(&mut updates_rx).await;
+        assert!(
+            matches!(replaced, StateUpdate::Snapshot { .. }),
+            "each replace republishes a snapshot: {replaced:?}"
+        );
+    }
+    done.store(true, Ordering::Relaxed);
+    let whole = reader.join().expect("the reader ends");
+    assert!(whole > 0, "the reader observed whole pictures");
+    publisher.stop().await;
 }
