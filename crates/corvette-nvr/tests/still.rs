@@ -654,6 +654,23 @@ async fn still_answers_picture_unavailable_when_the_decoder_fails() {
 }
 
 #[tokio::test]
+async fn a_decoder_that_exits_after_one_frame_still_answers_its_jpeg() {
+    // Bigger than the 64 KiB stdin pipe, so bytes remain unwritten when the stub exits.
+    let big_window = vec![0_u8; 128 * 1024];
+    let stub = write_stub("exits-early", PRINT_STUB_JPEG);
+    let env = TestEnv::with_window("exits-early", Some(big_window), Some(&stub)).await;
+
+    let raw = env
+        .still("admin", "/corvette/api/v1/cameras/front/still.jpg")
+        .await;
+    let (status, headers, body) = http_parts(&raw);
+    assert_eq!(status_code(&status), "200", "status line {status:?}");
+    assert_framing(&headers, "image/jpeg", &body);
+    assert_eq!(body, STUB_JPEG, "the early exit's frame must arrive whole");
+    env.finish();
+}
+
+#[tokio::test]
 async fn still_answers_picture_unavailable_when_the_decoder_is_absent() {
     let env = TestEnv::with_window(
         "decoder-absent",

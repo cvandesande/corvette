@@ -276,12 +276,19 @@ async fn decode_picture(
     let stderr = child.stderr.take();
     let (fed, frame, detail) =
         tokio::join!(feed(stdin, bytes), read_capped(stdout), stderr_tail(stderr));
-    fed.map_err(|err| format!("feeding the decoder failed: {err}"))?;
-    let frame = frame?;
     let status = child
         .wait()
         .await
         .map_err(|err| format!("waiting for the decoder failed: {err}"))?;
+    if let Err(err) = fed {
+        let pipe_closed_after_one_frame = err.kind() == std::io::ErrorKind::BrokenPipe
+            && status.success()
+            && frame.as_ref().is_ok_and(|body| !body.is_empty());
+        if !pipe_closed_after_one_frame {
+            return Err(format!("feeding the decoder failed: {err}"));
+        }
+    }
+    let frame = frame?;
     if !status.success() {
         return Err(format!("decoder exit {status}: {detail}"));
     }
@@ -332,4 +339,38 @@ async fn stderr_tail(stderr: Option<tokio::process::ChildStderr>) -> String {
         tail.extend_from_slice(&chunk[..read]);
     }
     String::from_utf8_lossy(&tail).trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn a_broken_pipe_without_a_frame_keeps_the_feed_failure() {
+        let dir = std::env::temp_dir().join(format!("corvette-still-pipe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test directory");
+        let stub = dir.join("exits-silent.sh");
+        std::fs::write(&stub, "#!/bin/sh\nexit 0\n").expect("write stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub");
+        let window = vec![0_u8; 128 * 1024];
+        let picture_bytes: PictureBytes = Arc::new(move |_camera| Some(window.clone()));
+        let stills = WindowStills::new(
+            &stub,
+            Duration::ZERO,
+            DECODE_DEADLINE,
+            HashMap::new(),
+            picture_bytes,
+        );
+        let outcome = stills.picture("front", 270).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let Err(message) = outcome else {
+            panic!("a silent early exit must fail the capture");
+        };
+        assert!(
+            message.starts_with("feeding the decoder failed: "),
+            "unexpected failure: {message}"
+        );
+    }
 }
