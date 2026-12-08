@@ -14,8 +14,10 @@ pub mod review_publisher;
 pub mod startup;
 pub mod track;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::future::Future;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -23,6 +25,9 @@ use crate::api_server::ApiServer;
 use corvette_media_bridge::shutdown::BridgeExit;
 use corvette_media_bridge::{config, record_role, shutdown};
 use tokio::sync::watch;
+
+/// What the review picture store takes from the recording runtime: the storage root plus each camera's alert labels.
+pub type ReviewStore = (PathBuf, HashMap<String, Vec<String>>);
 
 pub struct Components {
     pub api: ApiServer,
@@ -35,6 +40,8 @@ pub struct Components {
     pub detect_env_socket: Option<OsString>,
     pub detect_env_ipc_socket: Option<OsString>,
     pub mqtt: Option<crate::mqtt::service::ServiceSettings>,
+    pub review_store: Option<ReviewStore>,
+    pub public_url: Option<String>,
 }
 
 impl std::fmt::Debug for Components {
@@ -91,15 +98,16 @@ pub async fn run(
     );
     let detect_handle = detect_ready_rx.await.ok();
     detection_step.end(format_args!("ready={}", detect_handle.is_some()));
-    let mqtt = start_mqtt(
+    let (mqtt, publisher) = start_publishing(
         components.mqtt,
         detect_handle.as_ref(),
         components.review_transitions,
+        components.review_store,
+        components.public_url,
         &window_stills,
     );
     let mqtt_state = if mqtt.is_some() { "on" } else { "off" };
-    let serving = format!("{} mqtt={mqtt_state}", startup::READY_SERVING);
-    startup::announce_ready(&serving);
+    startup::announce_ready(format!("{} mqtt={mqtt_state}", startup::READY_SERVING));
 
     let mut ended_first: Option<&'static str> = None;
     tokio::select! {
@@ -141,9 +149,7 @@ pub async fn run(
             clean = false;
         }
     }
-    if let Some(mqtt) = mqtt {
-        mqtt.stop().await;
-    }
+    stop_publishing(publisher, mqtt).await;
     let hold_ms = drain_hold_ms();
     if hold_ms > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
@@ -225,19 +231,60 @@ fn spawn_detection(
     (done_rx, detect_ready_rx)
 }
 
+/// Ends the publishing pair on the drain's order: the review publisher is joined first, then the MQTT service publishes offline and ends its feeds.
+async fn stop_publishing(
+    publisher: Option<review_publisher::ReviewPublisher>,
+    mqtt: Option<MqttRun>,
+) {
+    if let Some(publisher) = publisher {
+        publisher.stop().await;
+    }
+    if let Some(mqtt) = mqtt {
+        mqtt.stop().await;
+    }
+}
+
+/// Starts the MQTT service and the review publisher on one update queue after detection is ready: the publisher writes every review's picture whether MQTT is configured or not, and its sender exists only while the service consumes it.
+fn start_publishing(
+    mqtt_settings: Option<crate::mqtt::service::ServiceSettings>,
+    handle: Option<&crate::detect_service::DetectionHandle>,
+    reviews: Option<corvette_media_bridge::review_transitions::ReviewReceiver>,
+    review_store: Option<ReviewStore>,
+    public_url: Option<String>,
+    window_stills: &Arc<api_server::window_still::WindowStills>,
+) -> (Option<MqttRun>, Option<review_publisher::ReviewPublisher>) {
+    let (updates_tx, updates_rx) =
+        tokio::sync::mpsc::channel::<crate::mqtt::service::StateUpdate>(STATE_UPDATES_QUEUE);
+    let snapshot_bounds = mqtt_settings
+        .as_ref()
+        .map(|settings| (settings.prefix.clone(), settings.max_snapshot_bytes));
+    let mqtt = start_mqtt(
+        mqtt_settings,
+        handle,
+        window_stills,
+        updates_tx.clone(),
+        updates_rx,
+    );
+    let publisher = start_publisher(
+        reviews,
+        review_store,
+        public_url,
+        handle,
+        snapshot_bounds,
+        mqtt.is_some().then_some(updates_tx),
+    );
+    (mqtt, publisher)
+}
+
 struct MqttRun {
     service: crate::mqtt::service::ServiceHandle,
     feed: Option<tokio::task::JoinHandle<()>>,
     enabled: tokio::task::JoinHandle<()>,
-    review: Option<review_publisher::ReviewPublisher>,
 }
 
 impl MqttRun {
-    /// Joins the review publisher, publishes offline within 2 s and ends the feed tasks; the drain calls this before the detection handle is dropped.
+    /// Publishes offline within 2 s and ends the feed tasks; the drain calls this after joining the review publisher and before the detection handle is dropped.
     async fn stop(self) {
-        if let Some(review) = self.review {
-            review.stop().await;
-        }
         self.service.stop().await;
         if let Some(feed) = self.feed {
             feed.abort();
@@ -246,15 +293,45 @@ impl MqttRun {
     }
 }
 
+/// Starts the review publisher when detection came up, a transition receiver exists and a storage root exists: every review's picture is owed a file whether or not MQTT is configured.
+fn start_publisher(
+    reviews: Option<corvette_media_bridge::review_transitions::ReviewReceiver>,
+    review_store: Option<ReviewStore>,
+    public_url: Option<String>,
+    handle: Option<&crate::detect_service::DetectionHandle>,
+    snapshot_bounds: Option<(String, usize)>,
+    updates: Option<tokio::sync::mpsc::Sender<crate::mqtt::service::StateUpdate>>,
+) -> Option<review_publisher::ReviewPublisher> {
+    let (Some(receiver), Some((root, alert_labels)), Some(handle)) =
+        (reviews, review_store, handle)
+    else {
+        return None;
+    };
+    let (prefix, max_snapshot_bytes) = snapshot_bounds.unwrap_or_default();
+    Some(review_publisher::spawn(
+        receiver,
+        updates,
+        review_publisher::PublisherSettings {
+            root,
+            alert_labels,
+            rings: handle.frame_rings(),
+            public_url,
+            prefix,
+            max_snapshot_bytes,
+        },
+    ))
+}
+
 fn start_mqtt(
     settings: Option<crate::mqtt::service::ServiceSettings>,
     handle: Option<&crate::detect_service::DetectionHandle>,
-    reviews: Option<corvette_media_bridge::review_transitions::ReviewReceiver>,
     window_stills: &Arc<api_server::window_still::WindowStills>,
+    updates_tx: tokio::sync::mpsc::Sender<crate::mqtt::service::StateUpdate>,
+    updates_rx: tokio::sync::mpsc::Receiver<crate::mqtt::service::StateUpdate>,
 ) -> Option<MqttRun> {
     let settings = settings?;
     let step = startup::Step::begin("mqtt", "mqtt-start", startup::MQTT_DOING);
-    let run = build_mqtt(settings, handle, reviews, window_stills);
+    let run = build_mqtt(settings, handle, window_stills, updates_tx, updates_rx);
     step.end("");
     run
 }
@@ -271,8 +348,9 @@ fn attach_stills(
 fn build_mqtt(
     mut settings: crate::mqtt::service::ServiceSettings,
     handle: Option<&crate::detect_service::DetectionHandle>,
-    reviews: Option<corvette_media_bridge::review_transitions::ReviewReceiver>,
     window_stills: &Arc<api_server::window_still::WindowStills>,
+    updates_tx: tokio::sync::mpsc::Sender<crate::mqtt::service::StateUpdate>,
+    updates_rx: tokio::sync::mpsc::Receiver<crate::mqtt::service::StateUpdate>,
 ) -> Option<MqttRun> {
     let Some(handle) = handle else {
         eprintln!("corvette-nvr: detection did not come up, so the mqtt service did not start");
@@ -287,17 +365,12 @@ fn build_mqtt(
         handle.clone(),
         tokio::runtime::Handle::current(),
     ));
-    let (updates_tx, updates_rx) = tokio::sync::mpsc::channel(STATE_UPDATES_QUEUE);
     let feed = mqtt_source::spawn_track_feed(handle, updates_tx.clone());
-    let review = reviews.map(|receiver| {
-        review_publisher::spawn(receiver, updates_tx.clone(), Arc::clone(window_stills))
-    });
     let enabled = mqtt_source::spawn_enabled_feed(handle, updates_tx);
     Some(MqttRun {
         service: crate::mqtt::service::Service::start(settings, control, updates_rx),
         feed,
         enabled,
-        review,
     })
 }
 
@@ -366,6 +439,8 @@ enabled = false
                 detect_env_socket: None,
                 detect_env_ipc_socket: None,
                 mqtt: None,
+                review_store: None,
+                public_url: None,
             },
             async {},
         )

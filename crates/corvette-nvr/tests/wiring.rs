@@ -102,6 +102,8 @@ fn components(dir: &Path) -> Components {
         detect_env_socket: None,
         detect_env_ipc_socket: None,
         mqtt: None,
+        review_store: None,
+        public_url: None,
     }
 }
 

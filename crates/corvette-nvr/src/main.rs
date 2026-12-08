@@ -94,9 +94,7 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    let review_transitions = recording
-        .as_ref()
-        .and_then(|runtime| runtime.take_review_transition_receiver());
+    let (review_transitions, review_store) = review_picture_wiring(recording.as_deref());
     let outcome = corvette_nvr::run(
         corvette_nvr::Components {
             api,
@@ -109,6 +107,8 @@ async fn main() -> ExitCode {
             detect_env_socket: env_socket,
             detect_env_ipc_socket: env_ipc_socket,
             mqtt,
+            review_store,
+            public_url: camera_file.web.as_ref().map(|web| web.public_url.clone()),
         },
         corvette_nvr::wait_flag(first_stop_rx),
     )
@@ -127,6 +127,28 @@ async fn main() -> ExitCode {
 
 fn secret_lookup(name: &str) -> Option<String> {
     std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+}
+
+/// The review wiring the recording runtime owns: its transition receiver if one remains, and the storage root plus per-camera alert labels pictures are written under.
+fn review_picture_wiring(
+    recording: Option<&RecordingRuntime>,
+) -> (
+    Option<corvette_media_bridge::review_transitions::ReviewReceiver>,
+    Option<corvette_nvr::ReviewStore>,
+) {
+    let Some(runtime) = recording else {
+        return (None, None);
+    };
+    let transitions = runtime.take_review_transition_receiver();
+    let alert_labels = runtime
+        .review_settings()
+        .iter()
+        .map(|(camera, review)| (camera.clone(), review.alert_labels.clone()))
+        .collect();
+    (
+        transitions,
+        Some((runtime.storage_root().to_path_buf(), alert_labels)),
+    )
 }
 
 /// Reads the camera file once with the loader's message; a parse failure becomes the
