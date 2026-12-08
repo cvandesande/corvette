@@ -827,18 +827,38 @@ impl Index {
             .map_err(|source| query("motion overlap", camera, source))
     }
 
-    /// Deletes closed rows older than `age_floor_ms` from `events`, `reviews` and `motion` in one transaction; the counts are `[events, reviews, motion]`.
+    /// Deletes closed rows older than `age_floor_ms` from `events`, `reviews` and `motion` in one transaction; the counts are `[events, reviews, motion, pictures]`.
+    ///
+    /// `unlink_pictures` receives `(id, start_ts)` of the reviews the same predicate deletes, with the open transaction, before those rows go; it returns the picture count.
     pub(crate) fn prune_rows(
         &mut self,
         camera: &str,
         age_floor_ms: i64,
-    ) -> Result<[usize; 3], IndexError> {
+        unlink_pictures: impl FnOnce(&rusqlite::Transaction, &[(i64, i64)]) -> usize,
+    ) -> Result<[usize; 4], IndexError> {
         let tx = self
             .conn
             .transaction()
             .map_err(|source| query("prune", camera, source))?;
-        let mut counts = [0usize; 3];
-        for (count, statement) in counts.iter_mut().zip([
+        let doomed = {
+            let mut statement = tx
+                .prepare(
+                    "SELECT id, start_ts FROM reviews
+                     WHERE camera = ?1 AND end_ts IS NOT NULL AND ?2 > end_ts",
+                )
+                .map_err(|source| query("prune picture list", camera, source))?;
+            let found = statement
+                .query_map(params![camera, age_floor_ms], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .map_err(|source| query("prune picture list", camera, source))?;
+            found
+                .collect::<Result<Vec<(i64, i64)>, _>>()
+                .map_err(|source| query("prune picture list", camera, source))?
+        };
+        let mut counts = [0usize; 4];
+        counts[3] = unlink_pictures(&tx, &doomed);
+        for (count, statement) in counts.iter_mut().take(3).zip([
             "DELETE FROM events WHERE camera = ?1 AND end_ts IS NOT NULL AND ?2 > end_ts",
             "DELETE FROM reviews WHERE camera = ?1 AND end_ts IS NOT NULL AND ?2 > end_ts",
             "DELETE FROM motion WHERE camera = ?1 AND ?2 > second * 1000",
@@ -1483,5 +1503,41 @@ mod tests {
             "reader.rs",
             "fn peek(index: &Index) -> u64 { index.piece_count() }"
         ));
+    }
+
+    #[test]
+    fn prune_rows_calls_the_closure_while_the_doomed_rows_are_still_present() {
+        let root =
+            std::env::temp_dir().join(format!("corvette-index-prune-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp root created");
+        let mut index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
+            .expect("index opens");
+        index
+            .conn
+            .execute(
+                "INSERT INTO reviews (camera, severity, start_ts, end_ts, last_activity_ts)
+                 VALUES ('front', 'detection', 1000, 2000, 2000)",
+                [],
+            )
+            .expect("closed review row");
+        let saw_rows_present = std::cell::Cell::new(None);
+        let counts = index
+            .prune_rows("front", 3000, |tx, doomed| {
+                let present = doomed.iter().all(|(id, _)| {
+                    tx.prepare("SELECT 1 FROM reviews WHERE id = ?1")
+                        .is_ok_and(|mut statement| statement.exists([*id]).unwrap_or(false))
+                });
+                saw_rows_present.set(Some(doomed.len() == 1 && present));
+                0
+            })
+            .expect("prune runs");
+        assert_eq!(counts, [0, 1, 0, 0], "the closed row past the floor left");
+        assert_eq!(
+            saw_rows_present.get(),
+            Some(true),
+            "the unlink point runs before the row delete"
+        );
+        std::fs::remove_dir_all(&root).expect("temp root removed");
     }
 }

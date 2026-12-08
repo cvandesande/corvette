@@ -3,6 +3,7 @@
 //! Dry run logs would-deletes and touches nothing; enforce stages rename-row-unlink-log so every crash point between steps is repaired by `crate::recovery::scan`.
 
 use crate::index::{Index, IndexError, PieceRow};
+use crate::review_picture;
 use crate::supervise::log_event;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -268,21 +269,35 @@ fn run_pass_at<S: BuildHasher, T: BuildHasher>(
     if enforce {
         for (camera, days) in event_retention_days {
             let counts = index
-                .prune_rows(camera, age_floor_ms(now_ms, *days))
+                .prune_rows(camera, age_floor_ms(now_ms, *days), |_tx, doomed| {
+                    unlink_review_pictures(root, camera, doomed)
+                })
                 .map_err(|source| ExpiryError::ReadRows { source })?;
-            if counts != [0, 0, 0] {
+            if counts != [0, 0, 0, 0] {
                 log_event(
                     camera,
                     "expiry-pruned",
                     format!(
-                        "events={} reviews={} motion={}",
-                        counts[0], counts[1], counts[2]
+                        "events={} reviews={} motion={} pictures={}",
+                        counts[0], counts[1], counts[2], counts[3]
                     ),
                 );
             }
         }
     }
     Ok(report)
+}
+
+fn unlink_review_pictures(root: &Path, camera: &str, doomed: &[(i64, i64)]) -> usize {
+    let mut removed = 0;
+    for (id, start_ms) in doomed {
+        match review_picture::remove(root, camera, *start_ms, *id) {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(_) => log_event(camera, "expiry-picture-failed", format!("id={id}")),
+        }
+    }
+    removed
 }
 
 pub(crate) enum StepOutcome {

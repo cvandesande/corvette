@@ -1714,6 +1714,11 @@ and belongs to that family.
   route does, so the route reveals nothing about cameras the caller cannot
   see. A review whose stored picture is missing or expired answers `404`
   `not_found` "The review has no picture.".
+- Expiry removes a review's picture in the same pass that removes its row,
+  only when `storage.retention_enforce` is true and `record.event_retention_days`
+  is above 0. When the unlink fails the row is still removed, the failure is
+  logged once with the review id, and the file stays on disk: no later pass
+  names it again.
 - A request with no accepted identity gets `401` `unauthorized` under the
   identity rule "Corvette's own API lives under `/corvette/api/v1/`" states
   for every route. An unreadable index, or a stored picture that exists but cannot be read, answers `503`

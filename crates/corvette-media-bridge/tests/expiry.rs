@@ -1,8 +1,11 @@
 use corvette_media_bridge::expiry::{self, PassReport};
 use corvette_media_bridge::index::{Index, PieceRow};
 use corvette_media_bridge::recovery::{self, ScanReport};
+use corvette_media_bridge::review_picture;
 use corvette_media_bridge::utc::utc_parts;
+use rusqlite::{Connection, params};
 use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -937,4 +940,190 @@ fn each_deletion_log_line_ends_with_exactly_one_newline() {
     assert!(!text.contains("\n\n"), "no blank line between entries");
     assert_eq!(text.lines().count(), 2, "one line per deleted piece");
     std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+fn seed_review(root: &Path, camera: &str, start_ms: i64, end_ms: Option<i64>) -> i64 {
+    let conn = Connection::open(root.join("index.sqlite")).expect("raw connection opens");
+    conn.execute(
+        "INSERT INTO reviews (camera, severity, start_ts, end_ts, last_activity_ts)
+         VALUES (?1, 'alert', ?2, ?3, ?4)",
+        params![camera, start_ms, end_ms, end_ms.unwrap_or(start_ms)],
+    )
+    .expect("review row inserted");
+    conn.query_row("SELECT last_insert_rowid()", [], |row| row.get(0))
+        .expect("review id read")
+}
+
+fn review_ids(root: &Path, camera: &str) -> Vec<i64> {
+    let conn = Connection::open(root.join("index.sqlite")).expect("raw connection opens");
+    let mut statement = conn
+        .prepare("SELECT id FROM reviews WHERE camera = ?1 ORDER BY id")
+        .expect("select prepares");
+    statement
+        .query_map(params![camera], |row| row.get(0))
+        .expect("query runs")
+        .collect::<Result<Vec<i64>, _>>()
+        .expect("ids read")
+}
+
+fn review_pass(root: &Path, index: &mut Index, event_days: &HashMap<String, u32>, enforce: bool) {
+    expiry::run_pass(
+        root,
+        index,
+        NOW,
+        &retention(&[("front", 7)]),
+        event_days,
+        enforce,
+    )
+    .expect("pass runs");
+}
+
+fn root_snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files = Vec::new();
+    tree_snapshot(root, root, &mut files);
+    files.retain(|(relative, _)| !relative.starts_with("index.sqlite"));
+    files.sort();
+    files
+}
+
+#[test]
+fn a_closed_review_past_the_floor_loses_its_row_and_its_picture() {
+    let root = fresh_root("picture-past");
+    let mut index = open_index(&root);
+    let start = NOW - 8 * DAY;
+    let id = seed_review(&root, "front", start, Some(start + 60_000));
+    seed_review(&root, "front", start, Some(start + 90_000));
+    review_picture::write(&root, "front", start, id, b"jpeg").expect("picture written");
+    let doomed = review_picture::picture_path(&root, "front", start, id);
+    review_pass(&root, &mut index, &retention(&[("front", 7)]), true);
+    let left = review_ids(&root, "front");
+    assert!(left.is_empty(), "both rows left, the fileless one too");
+    assert!(!doomed.exists(), "the picture left with the row");
+    std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+#[test]
+fn a_young_or_open_review_keeps_its_row_and_picture() {
+    let root = fresh_root("picture-keep");
+    let mut index = open_index(&root);
+    let young_start = NOW - 6 * DAY;
+    let young_id = seed_review(&root, "front", young_start, Some(young_start + 60_000));
+    let open_start = NOW - 8 * DAY;
+    let open_id = seed_review(&root, "front", open_start, None);
+    review_picture::write(&root, "front", young_start, young_id, b"jpeg").expect("young written");
+    review_picture::write(&root, "front", open_start, open_id, b"jpeg").expect("open written");
+    review_pass(&root, &mut index, &retention(&[("front", 7)]), true);
+    let kept = review_ids(&root, "front");
+    assert_eq!(kept, vec![young_id, open_id], "both rows stay");
+    let young_path = review_picture::picture_path(&root, "front", young_start, young_id);
+    let open_path = review_picture::picture_path(&root, "front", open_start, open_id);
+    assert!(young_path.is_file(), "a young review keeps its picture");
+    assert!(open_path.is_file(), "open never expires");
+    std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+#[test]
+fn zero_event_retention_days_prunes_no_rows_and_removes_no_picture() {
+    let root = fresh_root("picture-zero-days");
+    let mut index = open_index(&root);
+    let start = NOW - 400 * DAY;
+    let id = seed_review(&root, "front", start, Some(start + 60_000));
+    review_picture::write(&root, "front", start, id, b"jpeg").expect("picture written");
+    let path = review_picture::picture_path(&root, "front", start, id);
+    review_pass(&root, &mut index, &retention(&[("front", 0)]), true);
+    assert_eq!(review_ids(&root, "front"), vec![id], "zero means never");
+    assert!(path.is_file());
+    std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+#[test]
+fn a_dry_run_prunes_no_rows_and_removes_no_picture() {
+    let root = fresh_root("picture-dry-run");
+    let mut index = open_index(&root);
+    let start = NOW - 400 * DAY;
+    let id = seed_review(&root, "front", start, Some(start + 60_000));
+    review_picture::write(&root, "front", start, id, b"jpeg").expect("picture written");
+    let before = root_snapshot(&root);
+    review_pass(&root, &mut index, &retention(&[("front", 7)]), false);
+    assert_eq!(review_ids(&root, "front"), vec![id], "the row stays");
+    assert_eq!(root_snapshot(&root), before, "dry run touches no file");
+    std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+#[test]
+fn pruning_a_front_review_leaves_the_back_cameras_picture_untouched() {
+    let root = fresh_root("picture-two-cameras");
+    let mut index = open_index(&root);
+    let aged_start = NOW - 8 * DAY;
+    let aged_id = seed_review(&root, "front", aged_start, Some(aged_start + 60_000));
+    let fresh_start = NOW - DAY;
+    let fresh_id = seed_review(&root, "back", fresh_start, Some(fresh_start + 60_000));
+    assert_ne!(aged_id, fresh_id, "review ids are global");
+    review_picture::write(&root, "front", aged_start, aged_id, b"aged").expect("aged written");
+    review_picture::write(&root, "back", fresh_start, fresh_id, b"fresh").expect("fresh written");
+    let days = retention(&[("front", 7), ("back", 7)]);
+    review_pass(&root, &mut index, &days, true);
+    let aged_path = review_picture::picture_path(&root, "front", aged_start, aged_id);
+    let fresh_path = review_picture::picture_path(&root, "back", fresh_start, fresh_id);
+    assert!(!aged_path.exists(), "the pruned review's picture is gone");
+    assert!(fresh_path.is_file(), "the other camera's picture is alone");
+    std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+#[test]
+fn pruning_a_picture_touches_nothing_else_in_the_tree() {
+    let root = fresh_root("picture-blast");
+    let mut index = open_index(&root);
+    let start = NOW - 8 * DAY;
+    let id = seed_review(&root, "front", start, Some(start + 60_000));
+    review_picture::write(&root, "front", start, id, b"aged").expect("picture written");
+    let doomed = review_picture::picture_path(&root, "front", start, id);
+    let hour_dir = doomed.parent().expect("the hour directory");
+    std::fs::write(hour_dir.join("unrelated.txt"), b"stay").expect("unrelated planted");
+    seed_piece(&root, &mut index, 1, NOW - DAY, NOW);
+    std::fs::create_dir_all(root.join("scrub")).expect("scrub directory made");
+    std::fs::write(root.join("scrub").join("front.jpg"), b"scrub").expect("scrub planted");
+    let doomed_relative = doomed.strip_prefix(&root).unwrap().to_owned();
+    let mut before = root_snapshot(&root);
+    before.retain(|(relative, _)| *relative != doomed_relative);
+    before.sort();
+    review_pass(&root, &mut index, &retention(&[("front", 7)]), true);
+    let after = root_snapshot(&root);
+    assert_eq!(after, before, "only the pruned picture changed");
+    std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+const PICTURE_FAIL_TOKEN: &str = "picture-unlink-fail";
+const PICTURE_FAIL_TEST: &str = "a_failed_picture_unlink_is_logged_and_the_prune_completes";
+
+#[test]
+fn a_failed_picture_unlink_is_logged_and_the_prune_completes() {
+    if std::env::var(CHILD_ENV).unwrap_or_default() == PICTURE_FAIL_TOKEN {
+        let root = fresh_root("picture-fail");
+        let mut index = open_index(&root);
+        let start = NOW - 8 * DAY;
+        let id = seed_review(&root, "front", start, Some(start + 60_000));
+        review_picture::write(&root, "front", start, id, b"jpeg").expect("picture written");
+        let doomed = review_picture::picture_path(&root, "front", start, id);
+        let hour_dir = doomed.parent().expect("the hour directory").to_path_buf();
+        std::fs::set_permissions(&hour_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("hour directory made read-only");
+        review_pass(&root, &mut index, &retention(&[("front", 7)]), true);
+        std::fs::set_permissions(&hour_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("hour directory restored");
+        let left = review_ids(&root, "front");
+        assert!(left.is_empty(), "the row prune completed");
+        assert!(doomed.is_file(), "the picture survived the refused unlink");
+        std::fs::remove_dir_all(&root).expect("temp root removed");
+        return;
+    }
+    let output = spawn_child(PICTURE_FAIL_TOKEN, PICTURE_FAIL_TEST);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the child run failed:\n{stderr}");
+    let failures = stderr.matches("event=expiry-picture-failed").count();
+    assert_eq!(failures, 1, "one failure line\n{stderr}");
+    assert!(stderr.contains("id=1"), "the line names the id\n{stderr}");
+    let counted = stderr.contains("reviews=1 motion=0 pictures=0");
+    assert!(counted, "pictures=0 was counted\n{stderr}");
+    assert!(!stderr.contains(".jpg"), "the line names no path\n{stderr}");
 }
