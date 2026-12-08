@@ -120,19 +120,6 @@ pub struct GateTickReport {
     pub failed: usize,
 }
 
-/// Minimum time between two summary lines for one camera, in milliseconds.
-pub const GATE_SUMMARY_INTERVAL_MS: i64 = 300_000;
-
-/// One camera's cumulative gate counters, the counters as of its last line, and its would-drop sample bookkeeping.
-#[derive(Debug, Default)]
-struct CameraSummary {
-    totals: (u64, u64, u64, u64, u64),
-    last_line: (u64, u64, u64, u64, u64),
-    last_line_ms: Option<i64>,
-    would_drop_since_line: u64,
-    sample_logged: bool,
-}
-
 /// The staged tree, the block root, one camera's gating and the staging byte cap: everything one writer-thread pass reads and moves.
 #[derive(Debug)]
 pub struct GatePass {
@@ -143,7 +130,6 @@ pub struct GatePass {
     captured: CapturedBytes,
     scrub_ledger: Option<ScrubLedger>,
     staging_unreadable: Mutex<HashSet<String>>,
-    summaries: Mutex<HashMap<String, CameraSummary>>,
 }
 
 impl GatePass {
@@ -163,7 +149,6 @@ impl GatePass {
             captured,
             scrub_ledger: None,
             staging_unreadable: Mutex::new(HashSet::new()),
-            summaries: Mutex::new(HashMap::new()),
         }
     }
 
@@ -191,7 +176,7 @@ impl GatePass {
             .fold(0u64, u64::saturating_add)
     }
 
-    /// One gating tick over every events camera, oldest staged piece first; returns the counts for the caller's logs and tests.
+    /// One gating tick over every events camera, oldest staged piece first; returns the per-decision counts for tests and callers.
     pub fn run(&self, index: &mut Index, coverage: &Coverage, now_ms: i64) -> GateTickReport {
         let mut report = GateTickReport::default();
         let mut remaining: Vec<StagedEntry> = Vec::new();
@@ -294,7 +279,6 @@ impl GatePass {
         gating: &Gating,
     ) -> (GateTickReport, Vec<StagedEntry>) {
         let mut report = GateTickReport::default();
-        let mut would_drop_first: Option<(u64, i64)> = None;
         let staged = self.staged_entries(camera);
         for entry in &staged {
             let inputs = GateInputs {
@@ -329,9 +313,6 @@ impl GatePass {
                 }
                 Decision::WouldDrop => {
                     report.would_drop += 1;
-                    if would_drop_first.is_none() {
-                        would_drop_first = Some((entry.piece.seq, entry.piece.start_ms));
-                    }
                     self.act_move(index, &mut report, entry, None);
                 }
                 Decision::Drop => match fs::remove_file(&entry.path) {
@@ -359,7 +340,6 @@ impl GatePass {
             .into_iter()
             .filter(|entry| entry.path.is_file())
             .collect();
-        self.log_gate_summary(camera, now_ms, &report, would_drop_first);
         (report, remaining)
     }
 
@@ -479,70 +459,6 @@ impl GatePass {
                 total = total.saturating_sub(entry.bytes);
             }
         }
-    }
-
-    /// Updates the camera's cumulative gate counters and logs the rate-limited summary and would-drop sample lines.
-    fn log_gate_summary(
-        &self,
-        camera: &str,
-        now_ms: i64,
-        report: &GateTickReport,
-        would_drop_first: Option<(u64, i64)>,
-    ) {
-        let mut summaries = self
-            .summaries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let state = summaries.entry(camera.to_owned()).or_default();
-        state.totals = (
-            state.totals.0 + report.dropped as u64,
-            state.totals.1 + report.moved as u64,
-            state.totals.2 + report.would_drop as u64,
-            state.totals.3 + report.waiting as u64,
-            state.totals.4 + report.failed as u64,
-        );
-        let changed = state.totals != state.last_line;
-        let failed_rose = state.totals.4 > state.last_line.4;
-        let due = state
-            .last_line_ms
-            .is_none_or(|t| now_ms >= t.saturating_add(GATE_SUMMARY_INTERVAL_MS));
-        if changed && (due || failed_rose) {
-            let interval_s = state.last_line_ms.map_or(0, |t| (now_ms - t).max(0) / 1000);
-            log_event(
-                camera,
-                "gate",
-                format!(
-                    "dropped={} moved={} would_drop={} waiting={} failed={} interval_s={}",
-                    state.totals.0,
-                    state.totals.1,
-                    state.totals.2,
-                    state.totals.3,
-                    state.totals.4,
-                    interval_s
-                ),
-            );
-            state.last_line_ms = Some(now_ms);
-            state.last_line = state.totals;
-            state.sample_logged = false;
-            state.would_drop_since_line = 0;
-        }
-        if report.would_drop > 0 {
-            state.would_drop_since_line += report.would_drop as u64;
-            if !state.sample_logged {
-                state.sample_logged = true;
-                if let Some((seq, start_ms)) = would_drop_first {
-                    log_event(
-                        camera,
-                        "gate-would-drop",
-                        format!(
-                            "seq={seq} start={start_ms} count={}",
-                            state.would_drop_since_line
-                        ),
-                    );
-                }
-            }
-        }
-        drop(summaries);
     }
 
     fn act_move(
@@ -954,180 +870,65 @@ mod tests {
         fs::remove_dir_all(&root).expect("temp root removed");
     }
 
-    fn summary_field(
-        camera: &str,
-    ) -> (
-        GatePass,
-        index::Index,
-        crate::coverage::Coverage,
-        std::path::PathBuf,
-    ) {
-        use crate::coverage::Coverage;
-        use crate::record_config::{Gating, RecordKeep, RecordMode, WhenDetectionDown};
+    #[test]
+    fn a_dry_run_logs_no_summary_no_would_drop_and_still_logs_a_move_failure() {
+        use crate::record_config::{RecordMode, WhenDetectionDown};
+        let camera = "gatenolog";
         let root = std::env::temp_dir().join(format!(
-            "corvette-gate-summary-{camera}-{}",
+            "corvette-gate-nolog-{camera}-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("temp root created");
-        let mut gating = Gating {
-            mode: RecordMode::Events,
-            keep: RecordKeep::Detections,
-            keep_motion: false,
-            pre_roll_seconds: 5,
-            when_detection_down: WhenDetectionDown::Keep,
-            gate_enforce: true,
-        };
-        if camera != "gatesumwait" {
-            gating.when_detection_down = WhenDetectionDown::Drop;
-            gating.gate_enforce = false;
+        let staging = root.join("staging");
+        let dir = staging.join(camera);
+        fs::create_dir_all(&dir).expect("staging dir created");
+        for (seq, start_ms) in [(3u64, 1_000_000_i64), (4, 1_010_000)] {
+            fs::write(
+                dir.join(format!("{}-{seq}-{}.mp4", start_ms, start_ms + 100_000)),
+                b"not-mp4",
+            )
+            .expect("junk piece written");
         }
         let mut gating_map = HashMap::new();
-        gating_map.insert(camera.to_owned(), gating);
+        gating_map.insert(
+            camera.to_owned(),
+            Gating {
+                mode: RecordMode::Events,
+                keep: RecordKeep::Detections,
+                keep_motion: false,
+                pre_roll_seconds: 5,
+                when_detection_down: WhenDetectionDown::Drop,
+                gate_enforce: false,
+            },
+        );
         let pass = GatePass::new(
-            root.join("staging"),
+            staging,
             root.join("block"),
             gating_map,
             1 << 30,
             CapturedBytes::default(),
         );
-        let index = index::Index::open(&root.join("index.sqlite"), &[(camera.to_owned(), 4)])
+        let mut index = index::Index::open(&root.join("index.sqlite"), &[(camera.to_owned(), 4)])
             .expect("index opens");
-        (pass, index, Coverage::new(), root)
-    }
-
-    fn stage_junk_piece(
-        root: &std::path::Path,
-        camera: &str,
-        seq: u64,
-        start_ms: i64,
-        end_ms: i64,
-    ) {
-        let dir = root.join("staging").join(camera);
-        fs::create_dir_all(&dir).expect("staging dir created");
-        fs::write(
-            dir.join(format!("{start_ms}-{seq}-{end_ms}.mp4")),
-            b"not-mp4",
-        )
-        .expect("junk piece written");
-    }
-
-    fn gate_lines(unit: &str) -> Vec<String> {
-        crate::supervise::captured_logs()
+        let report = pass.run(&mut index, &Coverage::new(), 1_266_000);
+        assert_eq!(
+            report.would_drop, 2,
+            "both pieces take the dry-run decision"
+        );
+        assert_eq!(report.failed, 2, "both junk pieces fail to move");
+        let ours: Vec<String> = crate::supervise::captured_logs()
             .into_iter()
-            .filter(|line| line.contains(&format!("unit=\"{unit}\" event=gate ")))
-            .collect()
-    }
-
-    #[test]
-    fn waiting_only_changes_log_once_per_interval_and_silently_between() {
-        let (pass, mut index, coverage, root) = summary_field("gatesumwait");
-        stage_junk_piece(&root, "gatesumwait", 1, 1_000_000, 1_600_000);
-        let _ = pass.run_camera(
-            &mut index,
-            &coverage,
-            1_100_000,
-            "gatesumwait",
-            pass.gating.get("gatesumwait").expect("gating present"),
-        );
-        assert_eq!(
-            gate_lines("gatesumwait").len(),
-            1,
-            "the first waiting tick logs"
-        );
-        let _ = pass.run_camera(
-            &mut index,
-            &coverage,
-            1_160_000,
-            "gatesumwait",
-            pass.gating.get("gatesumwait").expect("gating present"),
-        );
-        assert_eq!(
-            gate_lines("gatesumwait").len(),
-            1,
-            "a waiting change inside the interval is silent"
-        );
-        let _ = pass.run_camera(
-            &mut index,
-            &coverage,
-            1_410_000,
-            "gatesumwait",
-            pass.gating.get("gatesumwait").expect("gating present"),
-        );
-        let lines = gate_lines("gatesumwait");
-        assert_eq!(
-            lines.len(),
-            2,
-            "the pending waiting change surfaces after the interval"
-        );
-        assert!(
-            lines[1].contains("waiting=3") && lines[1].contains("interval_s=310"),
-            "{}",
-            lines[1]
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_failed_rise_logs_immediately_inside_the_interval() {
-        let (pass, mut index, coverage, root) = summary_field("gatesumfail");
-        stage_junk_piece(&root, "gatesumfail", 2, 1_000_000, 1_100_000);
-        let _ = pass.run_camera(
-            &mut index,
-            &coverage,
-            1_050_000,
-            "gatesumfail",
-            pass.gating.get("gatesumfail").expect("gating present"),
-        );
-        let _ = pass.run_camera(
-            &mut index,
-            &coverage,
-            1_256_000,
-            "gatesumfail",
-            pass.gating.get("gatesumfail").expect("gating present"),
-        );
-        let lines = gate_lines("gatesumfail");
-        assert_eq!(
-            lines.len(),
-            2,
-            "the failed rise logs its own line inside the interval"
-        );
-        assert!(
-            lines[1].contains("failed=1") && lines[1].contains("interval_s=206"),
-            "{}",
-            lines[1]
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn would_drop_pieces_log_one_sample_with_the_running_count() {
-        let (pass, mut index, coverage, root) = summary_field("gatesumwd");
-        stage_junk_piece(&root, "gatesumwd", 3, 1_000_000, 1_100_000);
-        stage_junk_piece(&root, "gatesumwd", 4, 1_010_000, 1_110_000);
-        let _ = pass.run_camera(
-            &mut index,
-            &coverage,
-            1_266_000,
-            "gatesumwd",
-            pass.gating.get("gatesumwd").expect("gating present"),
-        );
-        let samples: Vec<String> = crate::supervise::captured_logs()
-            .into_iter()
-            .filter(|l| l.contains("unit=\"gatesumwd\" event=gate-would-drop "))
+            .filter(|l| l.contains(&format!("unit=\"{camera}\"")))
             .collect();
-        assert_eq!(samples.len(), 1, "two pieces, one sample line");
         assert!(
-            samples[0].contains("seq=3")
-                && samples[0].contains("start=1000000")
-                && samples[0].contains("count=2"),
-            "{}",
-            samples[0]
+            ours.iter().all(|l| !l.contains("gate-would-drop")),
+            "{ours:?}"
         );
-        let lines = gate_lines("gatesumwd");
+        assert!(ours.iter().all(|l| !l.contains("event=gate ")), "{ours:?}");
         assert!(
-            lines.last().is_some_and(|l| l.contains("would_drop=2")),
-            "{lines:?}"
+            ours.iter().any(|l| l.contains("event=gate-move-failed ")),
+            "a failing move still logs: {ours:?}"
         );
         let _ = fs::remove_dir_all(&root);
     }

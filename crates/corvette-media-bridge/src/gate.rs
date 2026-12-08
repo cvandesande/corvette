@@ -78,7 +78,7 @@ pub enum Reason {
 pub enum Decision {
     Keep(Reason),
     Drop,
-    /// The drop case while `gate_enforce` is false: move to disk and log the would-drop reason.
+    /// The drop case while `gate_enforce` is false: move to disk and count as `would_drop`.
     WouldDrop,
     Wait,
 }
