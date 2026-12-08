@@ -8,6 +8,7 @@ use crate::index::{self, Index, IndexError, IndexWrite, PIECE_CHANNEL_CAPACITY, 
 use crate::record_config::{CameraRecord, Gating, RecordConfig, RecordMode, Review};
 use crate::recorder::{PieceRecorder, RecorderSettings};
 use crate::recovery::{self, RecoveryError};
+use crate::review_picture;
 use crate::review_transitions::{self, ReviewReceiver};
 use crate::scrub_pictures::{self, CameraPictures, ScrubSender, ScrubSettings, ScrubStore};
 use crate::startup;
@@ -127,6 +128,16 @@ impl RecordingRuntime {
     #[must_use]
     pub fn coverage(&self) -> Coverage {
         self.coverage.clone()
+    }
+
+    #[must_use]
+    pub fn storage_root(&self) -> &Path {
+        &self.root
+    }
+
+    #[must_use]
+    pub const fn review_settings(&self) -> &HashMap<String, Review> {
+        &self.review
     }
 
     /// Starts an events consumer on `transport` writing into this runtime's index writer; the contract comments live on [`event_consumer::run`] and [`event_consumer::run_http`].
@@ -421,6 +432,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         WriterDeath::exit_process(),
     );
     let scrub_senders = start_pictures(pictures);
+    sweep_review_pictures(&root);
     Ok(Some(RecordingRuntime {
         seqs,
         rows,
@@ -466,6 +478,18 @@ fn start_pictures(wiring: Option<PictureWiring>) -> HashMap<String, ScrubSender>
     } = wiring;
     std::thread::spawn(move || scrub_pictures::run(&receiver, &settings, &ledger));
     senders
+}
+
+/// Sweeps the leftover staging names of stored review pictures at startup and logs what it removed.
+fn sweep_review_pictures(root: &Path) {
+    let removed = review_picture::sweep_parts(root);
+    if removed > 0 {
+        log_event(
+            "reviews",
+            "picture-sweep",
+            format_args!("removed={removed}"),
+        );
+    }
 }
 
 struct PictureWiring {

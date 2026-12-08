@@ -9,6 +9,7 @@ pub mod detect_service;
 pub mod motion;
 pub mod mqtt;
 pub mod mqtt_source;
+pub mod review_picture;
 pub mod review_publisher;
 pub mod startup;
 pub mod track;
