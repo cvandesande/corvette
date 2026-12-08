@@ -4,11 +4,13 @@
 //! identical in-flight span is built once however many requests wait on it.
 
 use crate::api_server::activity::percent_decode;
+use crate::api_server::camera_enabled;
 use crate::api_server::config::ConfigSource;
+use crate::api_server::detection::Relay;
 use crate::api_server::download::camera_name_is_plain;
 use crate::api_server::{
     API_PREFIX, Request, Response, bad_request, camera_not_found, config_unavailable,
-    error_response, log_event,
+    error_response, log_event, no_picture,
 };
 use corvette_api::scrub::{self, PictureFile};
 use corvette_media_bridge::record_config::MAX_PIECE_SPAN_MS;
@@ -114,6 +116,7 @@ pub(crate) fn chunk_parts(path: &str) -> Option<ChunkAddress<'_>> {
 pub(crate) async fn handle(
     request: &Request,
     config: &ConfigSource,
+    detection: &Relay,
     media_root: &Path,
     address: ChunkAddress<'_>,
     chunks: &ScrubChunks,
@@ -143,8 +146,13 @@ pub(crate) async fn handle(
         Ok(found) => found,
         Err(err) => return config_unavailable(&err),
     };
-    if granted.is_none() {
+    let Some(mut entry) = granted else {
         return camera_not_found();
+    };
+    let flags = camera_enabled::cached_flags(detection).await;
+    camera_enabled::apply_flags(std::slice::from_mut(&mut entry), &flags);
+    if !entry.enabled {
+        return no_picture();
     }
     let (start_ms, end_ms) = (start * 1_000, end * 1_000);
     let waiter = chunks.join((camera.clone(), start, end));

@@ -1,7 +1,7 @@
 //! Only a plain `200` whose body matches its `Content-Length` is a
 //! trustworthy configuration; chunked, encoded or truncated responses are not.
 
-use crate::api_server::camera_enabled::StatusFlags;
+use crate::api_server::camera_enabled::{self, StatusFlags};
 use crate::api_server::{
     find_header_end, log_event, split_at_byte, split_header_lines, trim_spaces, utf8,
 };
@@ -87,21 +87,12 @@ impl ConfigSource {
         status: StatusFlags,
     ) -> Result<Vec<u8>, ConfigFetchError> {
         let mut cameras = self.role_entries(access).await?;
-        match status {
-            StatusFlags::NoSocket => {}
-            StatusFlags::Unreadable => {
-                for entry in &mut cameras {
-                    entry.enabled = false;
-                }
-            }
-            StatusFlags::Answered(flags) => {
-                for entry in &mut cameras {
-                    if let Some(flag) = flags.iter().find(|flag| flag.name == entry.name) {
-                        entry.enabled = flag.enabled;
-                    }
-                }
+        if matches!(status, StatusFlags::Unreadable) {
+            for entry in &mut cameras {
+                entry.enabled = false;
             }
         }
+        camera_enabled::apply_flags(&mut cameras, &status);
         let list = corvette_api::CameraList { cameras };
         // CameraList is only strings and integers; its derived serializer cannot fail.
         Ok(serde_json::to_vec(&list).expect("camera list serializes"))

@@ -392,6 +392,23 @@ mod tests {
     }
 
     #[test]
+    fn a_status_answer_with_one_off_camera_keeps_the_line_healthy_and_names_it_off() {
+        let mut tracker = HealthTracker::default();
+        tracker.record_success(
+            5_000.0,
+            &[
+                live("front"),
+                status("living", CameraState::OffByChoice, 4_000.0),
+            ],
+        );
+        assert_eq!(tracker.reading, HealthReading::Healthy { updated: 5_000.0 });
+        assert_eq!(
+            system_state_text(CameraState::OffByChoice, 4_000.0),
+            "Off by choice"
+        );
+    }
+
+    #[test]
     fn an_amber_line_clears_after_two_healthy_polls_and_a_fault_resets_the_count() {
         let mut tracker = HealthTracker::default();
         tracker.record_success(1_000.0, &[status("front", CameraState::Stale, 800.0)]);

@@ -1,6 +1,7 @@
 //! The relay of the detection routes to the detection service's Unix socket, so the
 //! API server stays the single public door and the service's own answer never appears.
 
+use crate::api_server::camera_enabled;
 use crate::api_server::config::{CameraAccess, ConfigSource};
 use crate::api_server::{
     API_PREFIX, Request, Response, activity, bad_request, camera_not_found, config_unavailable,
@@ -28,6 +29,8 @@ pub(crate) const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 pub(crate) struct Relay {
     pub(crate) socket: Option<PathBuf>,
     pub(crate) timeouts: Option<(Duration, Duration)>,
+    /// The last flags read, shared so the routes cost one status read per [`camera_enabled::FLAGS_TTL`].
+    pub(crate) flags: std::sync::Arc<std::sync::Mutex<Option<camera_enabled::FlagsCell>>>,
 }
 
 pub(crate) fn objects_segment(path: &str) -> Option<&str> {

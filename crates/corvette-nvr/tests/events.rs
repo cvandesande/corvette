@@ -1,6 +1,7 @@
 //! Tests the events list and detail routes against a fixture config and a review index.
 
 use corvette_api::ErrorBody;
+use corvette_media_bridge::review_picture;
 use corvette_nvr::api_server::config::{ConfigSource, DEFAULT_CACHE_TTL};
 use corvette_nvr::api_server::{ApiServer, CONNECTION_TIMEOUT};
 use rusqlite::{Connection, params};
@@ -61,6 +62,9 @@ CREATE TABLE IF NOT EXISTS motion (
 /// The request moment every clock-controlled server answers.
 const NOW: f64 = 2000.0;
 
+/// The bytes a stored picture carries in these tests; longer than any test's `Range`.
+const PICTURE_BYTES: &[u8] = b"\xff\xd8corvette review picture\xff\xd9";
+
 /// One seeded event: camera, track id, label, start, end, first motion, in seconds.
 type EventSeed<'a> = (&'a str, &'a str, &'a str, i64, Option<i64>, Option<i64>);
 
@@ -83,6 +87,7 @@ impl TestEnv {
         let server = ApiServer::bind(&socket, CONNECTION_TIMEOUT, config, &dir.join("absent.db"))
             .expect("bind")
             .with_index_path(&index_path)
+            .with_media_root(&dir)
             .with_clock(|| NOW);
         let socket = server.socket_path().to_path_buf();
         let handle = tokio::spawn(server.serve_until(std::future::pending::<()>()));
@@ -172,6 +177,14 @@ impl TestEnv {
                 )
                 .expect("insert event");
         }
+    }
+
+    /// Writes the stored picture of `(camera, start_seconds, id)` under the media root.
+    fn write_picture(&self, camera: &str, start_seconds: i64, id: i64) {
+        let path = review_picture::picture_path(&self.dir, camera, start_seconds * 1000, id);
+        let hour_dir = path.parent().expect("picture directory");
+        std::fs::create_dir_all(hour_dir).expect("create picture directory");
+        std::fs::write(&path, PICTURE_BYTES).expect("write picture");
     }
 
     async fn raw(&self, request: Vec<u8>) -> Vec<u8> {
@@ -506,15 +519,16 @@ async fn list_labels_are_the_detail_members_sorted_and_deduplicated() {
 }
 
 #[tokio::test]
-async fn media_snapshot_names_the_midpoint_still_when_a_piece_covers_it() {
-    let env = TestEnv::start("snapshot-mid").await;
+async fn media_snapshot_names_the_stored_picture_when_the_file_exists() {
+    let env = TestEnv::start("snapshot-file").await;
     env.seed_index(&[("front", 1040, 1060)]);
     env.seed_reviews(&[("front", "alert", 1000, Some(1100))]);
+    env.write_picture("front", 1000, 1);
 
     let reviews = env.list("admin", "after=0&before=2000").await;
     assert_eq!(
         reviews[0]["media"]["snapshot"],
-        json!({"url": "/corvette/api/v1/media/front/start/1000/end/1100/still.jpg?height=360"})
+        json!({"url": "/corvette/api/v1/events/1/picture.jpg"})
     );
     let detail = env.detail("admin", 1).await;
     assert_eq!(detail["media"]["snapshot"], reviews[0]["media"]["snapshot"]);
@@ -522,9 +536,9 @@ async fn media_snapshot_names_the_midpoint_still_when_a_piece_covers_it() {
 }
 
 #[tokio::test]
-async fn media_snapshot_is_null_when_no_piece_covers_the_midpoint_though_the_clip_exists() {
-    let env = TestEnv::start("snapshot-gap").await;
-    env.seed_index(&[("front", 1000, 1040), ("front", 1060, 1100)]);
+async fn media_snapshot_is_null_without_a_stored_picture_though_the_clip_exists() {
+    let env = TestEnv::start("snapshot-absent").await;
+    env.seed_index(&[("front", 1000, 1100)]);
     env.seed_reviews(&[("front", "alert", 1000, Some(1100))]);
 
     let reviews = env.list("admin", "after=0&before=2000").await;
@@ -533,35 +547,217 @@ async fn media_snapshot_is_null_when_no_piece_covers_the_midpoint_though_the_cli
         json!({"url": "/corvette/api/v1/media/front/start/996/end/1104/master.m3u8"})
     );
     assert_eq!(reviews[0]["media"]["snapshot"], Value::Null);
+    let detail = env.detail("admin", 1).await;
+    assert_eq!(detail["media"]["snapshot"], Value::Null);
     env.finish();
 }
 
 #[tokio::test]
-async fn media_snapshot_for_an_open_review_uses_the_request_moment_midpoint() {
+async fn media_snapshot_for_an_open_review_names_the_stored_picture() {
     let env = TestEnv::start("snapshot-open").await;
-    env.seed_index(&[("front", 1740, 1760)]);
+    env.seed_index(&[]);
     env.seed_reviews(&[("front", "detection", 1500, None)]);
+    env.write_picture("front", 1500, 1);
 
     let reviews = env.list("admin", "after=1450&before=1900").await;
     assert_eq!(
         reviews[0]["media"]["snapshot"],
-        json!({"url": "/corvette/api/v1/media/front/start/1500/end/2000/still.jpg?height=360"})
+        json!({"url": "/corvette/api/v1/events/1/picture.jpg"})
     );
     env.finish();
 }
 
 #[tokio::test]
-async fn media_snapshot_is_null_for_an_open_review_whose_midpoint_no_piece_covers() {
-    let env = TestEnv::start("snapshot-open-gap").await;
-    env.seed_index(&[("front", 1500, 1600)]);
+async fn a_stored_picture_changes_media_snapshot_and_no_other_review_field() {
+    let env = TestEnv::start("snapshot-only-field").await;
+    env.seed_index(&[("front", 1490, 1600)]);
     env.seed_reviews(&[("front", "detection", 1500, None)]);
 
-    let reviews = env.list("admin", "after=1450&before=1900").await;
+    let before = env.list("admin", "after=1450&before=1900").await;
+    assert_eq!(before[0]["media"]["snapshot"], Value::Null);
+    env.write_picture("front", 1500, 1);
+    let after = env.list("admin", "after=1450&before=1900").await;
     assert_eq!(
-        reviews[0]["media"]["clip"],
-        json!({"url": "/corvette/api/v1/media/front/start/1496/end/2000/master.m3u8"})
+        after[0]["media"]["snapshot"],
+        json!({"url": "/corvette/api/v1/events/1/picture.jpg"})
     );
-    assert_eq!(reviews[0]["media"]["snapshot"], Value::Null);
+    let without_snapshot = |review: &Value| {
+        let mut review = review.clone();
+        review["media"]
+            .as_object_mut()
+            .expect("media")
+            .remove("snapshot");
+        review
+    };
+    assert_eq!(without_snapshot(&before[0]), without_snapshot(&after[0]));
+    env.finish();
+}
+
+fn picture_request(role: &str, path: &str) -> Vec<u8> {
+    get(
+        path,
+        &["Remote-User: alice", &format!("Remote-Role: {role}")],
+    )
+}
+
+#[tokio::test]
+async fn the_picture_route_answers_the_stored_bytes_as_jpeg_no_store() {
+    let env = TestEnv::start("picture-bytes").await;
+    env.seed_index(&[]);
+    env.seed_reviews(&[("front", "alert", 1000, Some(1100))]);
+    env.write_picture("front", 1000, 1);
+
+    let raw = env
+        .raw(picture_request(
+            "admin",
+            "/corvette/api/v1/events/1/picture.jpg",
+        ))
+        .await;
+    let (status, headers, body) = http_parts(&raw);
+    assert_eq!(status_code(&status), "200", "status line {status:?}");
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("image/jpeg")
+    );
+    assert_eq!(
+        headers.get("cache-control").map(String::as_str),
+        Some("no-store")
+    );
+    assert_eq!(body, PICTURE_BYTES);
+    env.finish();
+}
+
+#[tokio::test]
+async fn the_picture_route_ignores_a_range_header() {
+    let env = TestEnv::start("picture-range").await;
+    env.seed_index(&[]);
+    env.seed_reviews(&[("front", "alert", 1000, Some(1100))]);
+    env.write_picture("front", 1000, 1);
+
+    let raw = env
+        .raw(get(
+            "/corvette/api/v1/events/1/picture.jpg",
+            &[
+                "Remote-User: alice",
+                "Remote-Role: admin",
+                "Range: bytes=0-3",
+            ],
+        ))
+        .await;
+    let (status, _headers, body) = http_parts(&raw);
+    assert_eq!(status_code(&status), "200", "status line {status:?}");
+    assert_eq!(
+        body, PICTURE_BYTES,
+        "the whole file arrives despite the range"
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn the_picture_route_answers_no_such_review_for_every_invisible_id() {
+    let env = TestEnv::start("picture-invisible").await;
+    env.seed_index(&[]);
+    env.seed_reviews(&[
+        ("front", "alert", 1000, Some(1100)),
+        ("back", "detection", 1010, Some(1020)),
+        ("ghost", "alert", 1030, Some(1040)),
+    ]);
+    env.write_picture("back", 1010, 2);
+    env.write_picture("ghost", 1030, 3);
+
+    let cases = [
+        ("/corvette/api/v1/events/999/picture.jpg", "admin"),
+        ("/corvette/api/v1/events/seven/picture.jpg", "admin"),
+        ("/corvette/api/v1/events/2/picture.jpg", "frontonly"),
+        ("/corvette/api/v1/events/3/picture.jpg", "admin"),
+    ];
+    let mut answers = Vec::new();
+    for (path, role) in cases {
+        let raw = env.raw(picture_request(role, path)).await;
+        let (status, _headers, body) = http_parts(&raw);
+        assert_eq!(status_code(&status), "404", "{path}: {status:?}");
+        let error: ErrorBody = serde_json::from_slice(&body).expect("error body parses");
+        assert_eq!(error.code, "not_found");
+        assert_eq!(error.message, "No such review.", "{path}");
+        answers.push((status, body));
+    }
+    for answer in &answers[1..] {
+        assert_eq!(answer, &answers[0], "every answer is byte-identical");
+    }
+    let served = env
+        .raw(picture_request(
+            "admin",
+            "/corvette/api/v1/events/2/picture.jpg",
+        ))
+        .await;
+    let (status, _headers, body) = http_parts(&served);
+    assert_eq!(status_code(&status), "200", "status line {status:?}");
+    assert_eq!(body, PICTURE_BYTES, "the back camera's own file is served");
+    env.finish();
+}
+
+#[tokio::test]
+async fn the_picture_route_answers_no_picture_for_a_review_without_a_file() {
+    let env = TestEnv::start("picture-missing-file").await;
+    env.seed_index(&[]);
+    env.seed_reviews(&[("front", "alert", 1000, Some(1100))]);
+
+    let raw = env
+        .raw(picture_request(
+            "admin",
+            "/corvette/api/v1/events/1/picture.jpg",
+        ))
+        .await;
+    let (status, _headers, body) = http_parts(&raw);
+    assert_eq!(status_code(&status), "404", "status line {status:?}");
+    let error: ErrorBody = serde_json::from_slice(&body).expect("error body parses");
+    assert_eq!(error.code, "not_found");
+    assert_eq!(error.message, "The review has no picture.");
+    env.finish();
+}
+
+#[tokio::test]
+async fn the_picture_route_refuses_query_parameters() {
+    let env = TestEnv::start("picture-query").await;
+    env.seed_index(&[]);
+    env.seed_reviews(&[("front", "alert", 1000, Some(1100))]);
+    env.write_picture("front", 1000, 1);
+
+    let raw = env
+        .raw(picture_request(
+            "admin",
+            "/corvette/api/v1/events/1/picture.jpg?x=1",
+        ))
+        .await;
+    assert_error_shape(&raw, "400", "bad_request");
+    env.finish();
+}
+
+#[tokio::test]
+async fn the_picture_route_refuses_a_request_without_identity() {
+    let env = TestEnv::start("picture-anonymous").await;
+    env.seed_index(&[]);
+    env.seed_reviews(&[("front", "alert", 1000, Some(1100))]);
+    env.write_picture("front", 1000, 1);
+
+    let raw = env
+        .raw(get("/corvette/api/v1/events/1/picture.jpg", &[]))
+        .await;
+    assert_error_shape(&raw, "401", "unauthorized");
+    env.finish();
+}
+
+#[tokio::test]
+async fn the_picture_route_answers_recording_unavailable_for_an_unreadable_index() {
+    let env = TestEnv::start("picture-no-index").await;
+
+    let raw = env
+        .raw(picture_request(
+            "admin",
+            "/corvette/api/v1/events/1/picture.jpg",
+        ))
+        .await;
+    assert_error_shape(&raw, "503", "recording_unavailable");
     env.finish();
 }
 

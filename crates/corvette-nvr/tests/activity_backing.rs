@@ -1,6 +1,7 @@
 //! Tests the activity route against the Corvette index, its only backing.
 
 use corvette_api::ErrorBody;
+use corvette_media_bridge::review_picture;
 use corvette_nvr::api_server::config::ConfigSource;
 use corvette_nvr::api_server::{ApiServer, CONNECTION_TIMEOUT};
 use rusqlite::{Connection, params};
@@ -15,6 +16,9 @@ use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::task::JoinHandle;
 
 const CACHE_TTL: Duration = Duration::from_mins(5);
+
+/// The bytes a stored picture carries in these tests.
+const PICTURE_BYTES: &[u8] = b"\xff\xd8corvette review picture\xff\xd9";
 
 /// Tables as `crates/corvette-media-bridge/src/index.rs` creates them.
 const INDEX_SCHEMA: &str = "
@@ -82,6 +86,7 @@ impl TestEnv {
         let server = ApiServer::bind(&socket, CONNECTION_TIMEOUT, config, &db_path)
             .expect("bind")
             .with_index_path(&index_path)
+            .with_media_root(&dir)
             .with_clock(move || now);
         let socket = server.socket_path().to_path_buf();
         let handle = tokio::spawn(server.serve_until(std::future::pending::<()>()));
@@ -154,6 +159,14 @@ impl TestEnv {
                 )
                 .expect("insert motion tick");
         }
+    }
+
+    /// Writes the stored picture of `(camera, start_ms, id)` under the media root.
+    fn write_picture(&self, camera: &str, start_ms: i64, id: i64) {
+        let path = review_picture::picture_path(&self.dir, camera, start_ms, id);
+        let hour_dir = path.parent().expect("picture directory");
+        std::fs::create_dir_all(hour_dir).expect("create picture directory");
+        std::fs::write(&path, PICTURE_BYTES).expect("write picture");
     }
 
     async fn request_raw(&self, role: &str, query: &str) -> Vec<u8> {
@@ -310,6 +323,7 @@ fn fixture_config() -> String {
 async fn corvette_backing_answers_the_activity_shape_from_the_index() {
     let env = TestEnv::start("corvette-shape", 200.0).await;
     env.seed_index();
+    env.write_picture("front", 50_000, 1);
 
     let body = env.activity_json("admin", "after=0&before=120").await;
     assert_eq!(
@@ -342,7 +356,7 @@ async fn corvette_backing_answers_the_activity_shape_from_the_index() {
         front["media"],
         json!({
             "clip": {"url": "/corvette/api/v1/media/front/start/46/end/74/master.m3u8"},
-            "snapshot": {"url": "/corvette/api/v1/media/front/start/50/end/70/still.jpg?height=360"},
+            "snapshot": {"url": "/corvette/api/v1/events/1/picture.jpg"},
         })
     );
     assert_eq!(back["camera"], json!("back"));
@@ -353,7 +367,7 @@ async fn corvette_backing_answers_the_activity_shape_from_the_index() {
         back["media"],
         json!({
             "clip": {"url": "/corvette/api/v1/media/back/start/86/end/200/master.m3u8"},
-            "snapshot": {"url": "/corvette/api/v1/media/back/start/90/end/200/still.jpg?height=360"},
+            "snapshot": null,
         })
     );
 
@@ -479,6 +493,7 @@ async fn a_malformed_query_is_a_bad_request_before_the_config_fetch() {
 async fn a_camera_that_is_off_still_returns_its_rows() {
     let env = TestEnv::start("corvette-off-camera", 200.0).await;
     env.seed_index();
+    env.write_picture("porch", 130_000, 4);
 
     let body = env.activity_json("admin", "after=120&before=150").await;
     let reviews = body["reviews"].as_array().expect("reviews array");
@@ -491,7 +506,7 @@ async fn a_camera_that_is_off_still_returns_its_rows() {
         porch[0]["media"],
         json!({
             "clip": {"url": "/corvette/api/v1/media/porch/start/126/end/144/master.m3u8"},
-            "snapshot": {"url": "/corvette/api/v1/media/porch/start/130/end/140/still.jpg?height=360"},
+            "snapshot": {"url": "/corvette/api/v1/events/4/picture.jpg"},
         })
     );
     assert!(

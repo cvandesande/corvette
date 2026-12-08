@@ -4,15 +4,18 @@ use crate::api_server::activity::{
     check_range, padded_clip_end, padded_clip_start, parse_parameters, parse_timestamp,
     playlist_link,
 };
-use crate::api_server::range_still::{piece_covers, still_address};
 use crate::api_server::recordings::{seconds_number, to_millis};
+use corvette_media_bridge::review_picture;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 const REVIEW_ROW_SQL: &str =
     "SELECT camera, severity, start_ts, end_ts, last_activity_ts FROM reviews WHERE id = ?";
+
+const PICTURE_ROW_SQL: &str = "SELECT camera, start_ts FROM reviews WHERE id = ?";
 
 // `start_ts + 1` keeps a one-frame event visible under half-open overlap.
 const REVIEW_EVENTS_SQL: &str = "SELECT label, box_json, zones_json, first_motion FROM events \
@@ -22,9 +25,6 @@ const REVIEW_EVENTS_SQL: &str = "SELECT label, box_json, zones_json, first_motio
 
 pub(crate) const CLIP_EXISTS_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM pieces WHERE camera = ?1 AND start_ts < ?2 AND end_ts > ?3)";
-
-/// The event-card frame height the UI requests, as fixed by the contract.
-const SNAPSHOT_HEIGHT: u32 = 360;
 
 // `REVIEW_EVENTS_SQL`'s membership rule as one query for a page of reviews.
 const PAGE_LABELS_SQL_PREFIX: &str = "SELECT r.id, e.label FROM reviews r JOIN events e ON e.camera = r.camera \
@@ -48,6 +48,31 @@ pub(crate) fn review_id_segment(path: &str) -> Option<&str> {
     let prefix = format!("{}events/", crate::api_server::API_PREFIX);
     let rest = path.strip_prefix(prefix.as_str())?;
     (!rest.is_empty() && !rest.contains('/')).then_some(rest)
+}
+
+pub(crate) fn picture_id_segment(path: &str) -> Option<&str> {
+    let prefix = format!("{}events/", crate::api_server::API_PREFIX);
+    let segment = path
+        .strip_prefix(prefix.as_str())?
+        .strip_suffix("/picture.jpg")?;
+    (!segment.is_empty() && !segment.contains('/')).then_some(segment)
+}
+
+pub(crate) fn picture_url(id: i64) -> String {
+    format!("{}events/{id}/picture.jpg", crate::api_server::API_PREFIX)
+}
+
+/// The review's camera and start, what the picture route's camera grant and file path
+/// need; `None` is no such review.
+pub(crate) fn picture_row(
+    connection: &Connection,
+    id: i64,
+) -> rusqlite::Result<Option<(String, i64)>> {
+    connection
+        .query_row(PICTURE_ROW_SQL, params![id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -158,32 +183,18 @@ fn clip_value(
     )))
 }
 
-/// `media.snapshot`: a range-still address at the review's midpoint, null unless a piece covers it.
-fn snapshot_value(
-    connection: &Connection,
-    camera: &str,
-    start_ms: i64,
-    end_ms: Option<i64>,
-    now_seconds: f64,
-) -> rusqlite::Result<Value> {
-    if !review_has_begun(start_ms, end_ms, to_millis(now_seconds)) {
-        return Ok(Value::Null);
+/// `media.snapshot`: the stored picture's URL exactly when that file is there, else null.
+fn snapshot_value(storage_root: &Path, camera: &str, start_ms: i64, id: i64) -> Value {
+    if review_picture::exists(storage_root, camera, start_ms, id) {
+        json!({"url": picture_url(id)})
+    } else {
+        Value::Null
     }
-    let end_seconds = end_ms.map_or(now_seconds, seconds);
-    let midpoint = f64::midpoint(seconds(start_ms), end_seconds);
-    if !piece_covers(connection, camera, to_millis(midpoint))? {
-        return Ok(Value::Null);
-    }
-    Ok(json!({"url": still_address(
-        camera,
-        seconds(start_ms),
-        end_seconds,
-        SNAPSHOT_HEIGHT
-    )}))
 }
 
 fn review_value(
     connection: &Connection,
+    storage_root: &Path,
     review: &Review,
     labels: &BTreeSet<String>,
     now_seconds: f64,
@@ -204,12 +215,11 @@ fn review_value(
                 now_seconds,
             )?,
             "snapshot": snapshot_value(
-                connection,
+                storage_root,
                 &review.camera,
                 review.start_ms,
-                review.end_ms,
-                now_seconds,
-            )?,
+                review.id,
+            ),
         },
     }))
 }
@@ -253,12 +263,14 @@ fn stored_json(column: usize, text: &str) -> rusqlite::Result<Value> {
 /// error is a read failure or a corrupt stored JSON column.
 pub(crate) fn list_body(
     connection: &Connection,
+    storage_root: &Path,
     query: &EventsQuery,
     cameras: &[String],
     now_seconds: f64,
 ) -> rusqlite::Result<Vec<u8>> {
     let reviews = reviews_values(
         connection,
+        storage_root,
         cameras,
         query.after,
         query.before,
@@ -270,6 +282,7 @@ pub(crate) fn list_body(
 
 fn reviews_values(
     connection: &Connection,
+    storage_root: &Path,
     cameras: &[String],
     after_seconds: f64,
     before_seconds: f64,
@@ -322,6 +335,7 @@ fn reviews_values(
         .map(|review| {
             review_value(
                 connection,
+                storage_root,
                 review,
                 labels.get(&review.id).unwrap_or(&EMPTY_LABELS),
                 now_seconds,
@@ -332,6 +346,7 @@ fn reviews_values(
 
 pub(crate) fn reviews_in_range(
     connection: &Connection,
+    storage_root: &Path,
     cameras: &[String],
     after_seconds: f64,
     before_seconds: f64,
@@ -339,6 +354,7 @@ pub(crate) fn reviews_in_range(
 ) -> rusqlite::Result<Vec<Value>> {
     reviews_values(
         connection,
+        storage_root,
         cameras,
         after_seconds,
         before_seconds,
@@ -359,6 +375,7 @@ fn body_with(key: &str, entries: &[Value]) -> Vec<u8> {
 /// times rather than a stored link; `None` is not-found, the error a read or corrupt-JSON failure.
 pub(crate) fn detail_body(
     connection: &Connection,
+    storage_root: &Path,
     id: i64,
     cameras: &[String],
     now_seconds: f64,
@@ -397,9 +414,43 @@ pub(crate) fn detail_body(
         }));
         labels.insert(label.clone());
     }
-    let mut review = review_value(connection, &review, &labels, now_seconds)?;
+    let mut review = review_value(connection, storage_root, &review, &labels, now_seconds)?;
     review["events"] = Value::Array(events);
     Ok(Some(
         serde_json::to_vec(&review).expect("review detail serializes"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_id_segment_reads_the_id_before_the_suffix() {
+        assert_eq!(
+            picture_id_segment("/corvette/api/v1/events/42/picture.jpg"),
+            Some("42")
+        );
+    }
+
+    #[test]
+    fn picture_id_segment_refuses_every_other_shape() {
+        for path in [
+            "/corvette/api/v1/events/picture.jpg",
+            "/corvette/api/v1/events//picture.jpg",
+            "/corvette/api/v1/events/42",
+            "/corvette/api/v1/events/42/picture",
+            "/corvette/api/v1/events/4/2/picture.jpg",
+            "/corvette/api/v1/events/42/picture.jpg/",
+            "/corvette/api/v1/cameras/42/picture.jpg",
+        ] {
+            assert_eq!(picture_id_segment(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_built_picture_url_parses_back_to_its_id() {
+        assert_eq!(picture_url(7), "/corvette/api/v1/events/7/picture.jpg");
+        assert_eq!(picture_id_segment(&picture_url(7)), Some("7"));
+    }
 }

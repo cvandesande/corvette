@@ -44,8 +44,8 @@ async fn main() -> ExitCode {
             );
         }
     };
-    let camera_file = match load_camera_file(&camera_path) {
-        Ok(file) => file,
+    let (camera_file, camera_text) = match load_camera_file(&camera_path) {
+        Ok(loaded) => loaded,
         Err(err) => {
             eprintln!("corvette-nvr: {err}");
             return ExitCode::FAILURE;
@@ -87,7 +87,7 @@ async fn main() -> ExitCode {
     }
     let hls_store = Arc::new(hls_store);
     let window_stills = window_stills(&camera_file, Arc::clone(&hls_store));
-    let Some(api) = api_server(&camera_file, Arc::clone(&window_stills)) else {
+    let Some(api) = api_server(&camera_file, &camera_text, Arc::clone(&window_stills)) else {
         return ExitCode::FAILURE;
     };
     let Ok(recording) = record_setup() else {
@@ -131,18 +131,44 @@ fn secret_lookup(name: &str) -> Option<String> {
 
 /// Reads the camera file once with the loader's message; a parse failure becomes the
 /// path plus a rule, so no startup refusal quotes a line of the file.
-fn load_camera_file(path: &Path) -> Result<corvette_nvr::detect::Config, String> {
+fn load_camera_file(path: &Path) -> Result<(corvette_nvr::detect::Config, String), String> {
     let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|error| format!("{} is not valid UTF-8: {error}", path.display()))?;
-    corvette_nvr::detect::Config::from_toml(text).map_err(|error| match error {
+    let config = corvette_nvr::detect::Config::from_toml(text).map_err(|error| match error {
         corvette_nvr::detect::ConfigError::Syntax { .. } => {
             format!("{}: invalid TOML", path.display())
         }
         corvette_nvr::detect::ConfigError::Field { .. } => {
             format!("{}: {error}", path.display())
         }
-    })
+    })?;
+    Ok((config, text.to_owned()))
+}
+
+/// The camera file's `storage.block.path`; a rejected record rule is logged and read as no block storage.
+fn camera_file_block_path(text: &str) -> Option<PathBuf> {
+    match corvette_media_bridge::record_config::parse(text) {
+        Ok(record) => record.storage.block_path,
+        Err(err) => {
+            eprintln!("corvette-nvr: {err}");
+            None
+        }
+    }
+}
+
+/// The directory the API reads media from: the environment value, else the camera file's block path, else the default; the second value names the supplying source.
+fn media_root_choice(
+    env_value: Option<String>,
+    block_path: Option<&Path>,
+) -> (PathBuf, &'static str) {
+    if let Some(root) = env_value {
+        return (PathBuf::from(root), MEDIA_ROOT_ENV);
+    }
+    if let Some(root) = block_path {
+        return (root.to_owned(), "storage.block.path");
+    }
+    (PathBuf::from(DEFAULT_MEDIA_ROOT), "default")
 }
 
 /// The still source for the live window: one decode arm per camera, the bridge store as
@@ -175,6 +201,7 @@ fn window_stills(
 
 fn api_server(
     camera_file: &corvette_nvr::detect::Config,
+    camera_text: &str,
     window_stills: Arc<corvette_nvr::api_server::window_still::WindowStills>,
 ) -> Option<ApiServer> {
     let Ok(socket_path) = std::env::var(SOCKET_PATH_ENV) else {
@@ -188,8 +215,17 @@ fn api_server(
     let db_path = std::env::var(DB_PATH_ENV).unwrap_or_else(|_| DEFAULT_DB_PATH.to_owned());
     let index_path =
         std::env::var(INDEX_PATH_ENV).unwrap_or_else(|_| DEFAULT_INDEX_PATH.to_owned());
-    let media_root =
-        std::env::var(MEDIA_ROOT_ENV).unwrap_or_else(|_| DEFAULT_MEDIA_ROOT.to_owned());
+    let env_media_root = std::env::var(MEDIA_ROOT_ENV).ok();
+    let block_path = if env_media_root.is_some() {
+        None
+    } else {
+        camera_file_block_path(camera_text)
+    };
+    let (media_root, media_root_source) = media_root_choice(env_media_root, block_path.as_deref());
+    eprintln!(
+        "corvette-nvr: media root {} supplied by {media_root_source}",
+        media_root.display()
+    );
     let setup = match IdentitySetup::from_env() {
         Ok(setup) => setup,
         Err(reason) => {
@@ -264,4 +300,40 @@ fn watch_stop_signals(stop: watch::Sender<bool>) -> std::io::Result<()> {
         std::process::exit(FORCED_EXIT_CODE);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_environment_media_root_wins_over_the_camera_file_block_path() {
+        let (root, source) = media_root_choice(
+            Some("/env/media".to_owned()),
+            Some(Path::new("/media/corvette")),
+        );
+        assert_eq!(root, PathBuf::from("/env/media"));
+        assert_eq!(source, MEDIA_ROOT_ENV);
+    }
+
+    #[test]
+    fn the_camera_file_block_path_is_used_when_the_environment_is_unset() {
+        let (root, source) = media_root_choice(None, Some(Path::new("/media/corvette")));
+        assert_eq!(root, PathBuf::from("/media/corvette"));
+        assert_eq!(source, "storage.block.path");
+    }
+
+    #[test]
+    fn the_default_media_root_is_used_when_neither_is_set() {
+        let (root, source) = media_root_choice(None, None);
+        assert_eq!(root, PathBuf::from(DEFAULT_MEDIA_ROOT));
+        assert_eq!(source, "default");
+    }
+
+    #[test]
+    fn a_block_path_with_a_trailing_slash_is_kept_as_written() {
+        let (root, source) = media_root_choice(None, Some(Path::new("/media/corvette/")));
+        assert_eq!(root.display().to_string(), "/media/corvette/");
+        assert_eq!(source, "storage.block.path");
+    }
 }

@@ -3,14 +3,16 @@
 use crate::api_server::activity::{
     MAX_RANGE_SECONDS, parse_parameters, parse_timestamp, percent_decode, percent_encode_segment,
 };
+use crate::api_server::camera_enabled;
 use crate::api_server::config::ConfigSource;
+use crate::api_server::detection::Relay;
 use crate::api_server::download::camera_name_is_plain;
 use crate::api_server::playlist::piece_relative_path;
 use crate::api_server::recordings::to_millis;
 use crate::api_server::still;
 use crate::api_server::{
     Request, Response, bad_request, camera_not_found, config_unavailable, error_response,
-    log_event, no_footage, recording_unavailable,
+    log_event, no_footage, no_picture, recording_unavailable,
 };
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, VecDeque};
@@ -236,6 +238,7 @@ fn frame_unavailable() -> Response {
 pub(crate) async fn handle(
     request: &Request,
     config: &ConfigSource,
+    detection: &Relay,
     index_path: &Path,
     media: RangeStillPath<'_>,
     stills: &RangeStills,
@@ -259,12 +262,23 @@ pub(crate) async fn handle(
     if to_millis(start) > to_millis(end) || end - start > MAX_RANGE_SECONDS {
         return no_footage();
     }
-    let allowed = match config.allowed_camera_names(request.camera_access()).await {
-        Ok(allowed) => allowed,
+    if !camera_name_is_plain(&camera) {
+        return camera_not_found();
+    }
+    let granted = match config
+        .camera_for_role(request.camera_access(), &camera)
+        .await
+    {
+        Ok(found) => found,
         Err(err) => return config_unavailable(&err),
     };
-    if !camera_name_is_plain(&camera) || !allowed.contains(&camera) {
+    let Some(mut entry) = granted else {
         return camera_not_found();
+    };
+    let flags = camera_enabled::cached_flags(detection).await;
+    camera_enabled::apply_flags(std::slice::from_mut(&mut entry), &flags);
+    if !entry.enabled {
+        return no_picture();
     }
     // The midpoint names a better frame than the range's first frame, and it exists for equal bounds.
     let key = CacheKey {

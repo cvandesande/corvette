@@ -5,6 +5,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, params_from_iter};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 pub const MAX_RANGE_SECONDS: f64 = 2_678_400.0;
 
@@ -246,6 +247,7 @@ fn sorted_cameras(mut bucket: MotionBucket) -> MotionBucket {
 /// review read and motion buckets from the `motion` table.
 pub(crate) fn corvette_body(
     connection: &Connection,
+    storage_root: &Path,
     query: &ActivityQuery,
     cameras: &[String],
     now: f64,
@@ -253,6 +255,7 @@ pub(crate) fn corvette_body(
     let reviews = if query.include_reviews {
         crate::api_server::events::reviews_in_range(
             connection,
+            storage_root,
             cameras,
             query.after,
             query.before,

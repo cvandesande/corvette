@@ -2,6 +2,7 @@
 //! so `Remote-User`/`Remote-Role` cannot be spoofed from outside it.
 
 use corvette_api::{ClipLinkAnswer, ErrorBody, Health};
+use corvette_media_bridge::review_picture;
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::future::Future;
@@ -896,13 +897,13 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
     let ConnectionContext {
         detection,
         config,
-        index_path,
+        index_path: index,
         media_root,
         clock,
-        status_state,
+        status_state: state,
         range_stills,
-        window_stills,
-        scrub_chunks,
+        window_stills: stills,
+        scrub_chunks: chunks,
         ..
     } = context;
     if context.identity.mode() != auth::identity::IdentityMode::Headers
@@ -922,22 +923,26 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
         return camera_enabled::forward(request, segment, user, detection).await;
     }
     if let Some(segment) = still::camera_segment(&request.path) {
-        return still_picture(request, config, segment, clock, status_state, window_stills).await;
+        return still_picture(request, config, segment, detection, clock, state, stills).await;
     }
     if let Some(segment) = detection::objects_segment(&request.path) {
         return detection::objects(request, config, segment, detection).await;
     }
     if let Some(still_range) = range_still::still_parts(&request.path) {
-        return range_still::handle(request, config, index_path, still_range, range_stills).await;
+        return range_still::handle(request, config, detection, index, still_range, range_stills)
+            .await;
     }
     if let Some(media) = playlist::media_parts(&request.path) {
-        return playlist::handle(request, config, index_path, media).await;
+        return playlist::handle(request, config, index, media).await;
     }
     if let Some(address) = scrub::chunk_parts(&request.path) {
-        return scrub::handle(request, config, media_root, address, scrub_chunks).await;
+        return scrub::handle(request, config, detection, media_root, address, chunks).await;
+    }
+    if let Some(segment) = events::picture_id_segment(&request.path) {
+        return event_picture(request, config, index, media_root, segment).await;
     }
     if let Some(segment) = events::review_id_segment(&request.path) {
-        return event_detail(request, config, index_path, segment, clock).await;
+        return event_detail(request, config, index, media_root, segment, clock).await;
     }
     let Some(route) = Route::ALL
         .into_iter()
@@ -946,12 +951,12 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
         return not_found();
     };
     match route {
-        Route::Activity => activity(request, config, index_path, clock).await,
+        Route::Activity => activity(request, config, index, media_root, clock).await,
         Route::CameraStatus => {
             camera_status(
                 config,
-                status_state,
-                index_path,
+                state,
+                index,
                 request.camera_access(),
                 detection,
                 clock,
@@ -959,13 +964,13 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
             .await
         }
         Route::Cameras => cameras(config, request.camera_access(), detection).await,
-        Route::ClipLink => clip_link(request, config, index_path, clock).await,
+        Route::ClipLink => clip_link(request, config, index, clock).await,
         Route::DetectionStatus => {
             detection::status(config, request.camera_access(), detection).await
         }
-        Route::Events => events_list(request, config, index_path, clock).await,
-        Route::Health => health(config, index_path).await,
-        Route::Recordings => recordings(request, config, index_path).await,
+        Route::Events => events_list(request, config, index, media_root, clock).await,
+        Route::Health => health(config, index).await,
+        Route::Recordings => recordings(request, config, index).await,
     }
 }
 
@@ -991,18 +996,19 @@ async fn camera_status(
     detection: &detection::Relay,
     clock: &Clock,
 ) -> Response {
-    let entries = match config.camera_entries_for_role(access).await {
+    let mut entries = match config.camera_entries_for_role(access).await {
         Ok(entries) => entries,
         Err(err) => return config_unavailable(&err),
     };
     // No usable measurement leaves every frame rate unknown; the route still serves.
-    let fps = match status::measured_fps(detection).await {
-        Ok(fps) => fps,
+    let (fps, flags) = match status::measured_fps(detection).await {
+        Ok(read) => read,
         Err(reason) => {
             log_event("status", "fetch-error", &reason);
-            None
+            (None, camera_enabled::StatusFlags::Unreadable)
         }
     };
+    camera_enabled::apply_flags(&mut entries, &flags);
     let now = clock();
     // rusqlite is synchronous: the recording-index read moves off the async worker.
     let camera_names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
@@ -1081,6 +1087,7 @@ async fn events_list(
     request: &Request,
     config: &ConfigSource,
     index_path: &Path,
+    storage_root: &Path,
     clock: &Clock,
 ) -> Response {
     let query = match events::EventsQuery::parse(&request.query) {
@@ -1099,9 +1106,10 @@ async fn events_list(
     }
     let now = clock();
     let index_path = index_path.to_path_buf();
+    let storage_root = storage_root.to_path_buf();
     let read = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<u8>> {
         let connection = database::open_read_only(&index_path)?;
-        events::list_body(&connection, &query, &cameras, now)
+        events::list_body(&connection, &storage_root, &query, &cameras, now)
     })
     .await;
     match read {
@@ -1114,6 +1122,7 @@ async fn event_detail(
     request: &Request,
     config: &ConfigSource,
     index_path: &Path,
+    storage_root: &Path,
     segment: &str,
     clock: &Clock,
 ) -> Response {
@@ -1129,9 +1138,10 @@ async fn event_detail(
     };
     let now = clock();
     let index_path = index_path.to_path_buf();
+    let storage_root = storage_root.to_path_buf();
     let read = tokio::task::spawn_blocking(move || -> rusqlite::Result<Option<Vec<u8>>> {
         let connection = database::open_read_only(&index_path)?;
-        events::detail_body(&connection, id, &cameras, now)
+        events::detail_body(&connection, &storage_root, id, &cameras, now)
     })
     .await;
     match read {
@@ -1141,10 +1151,64 @@ async fn event_detail(
     }
 }
 
+enum PictureAnswer {
+    Picture(Vec<u8>),
+    ReviewNotFound,
+    NoPicture,
+    Unreadable,
+}
+
+/// `GET /corvette/api/v1/events/<id>/picture.jpg`: the stored bytes for a review the
+/// caller may see; a missing file and an invisible review answer different 404 texts.
+async fn event_picture(
+    request: &Request,
+    config: &ConfigSource,
+    index_path: &Path,
+    storage_root: &Path,
+    segment: &str,
+) -> Response {
+    if let Err(reason) = activity::parse_parameters(&request.query, &[]) {
+        return bad_request(&reason);
+    }
+    let Ok(id) = segment.parse::<i64>() else {
+        return review_not_found();
+    };
+    let cameras = match config.allowed_camera_names(request.camera_access()).await {
+        Ok(cameras) => cameras,
+        Err(err) => return config_unavailable(&err),
+    };
+    let index_path = index_path.to_path_buf();
+    let storage_root = storage_root.to_path_buf();
+    let answer = tokio::task::spawn_blocking(move || -> PictureAnswer {
+        let Ok(connection) = database::open_read_only(&index_path) else {
+            return PictureAnswer::Unreadable;
+        };
+        let Ok(row) = events::picture_row(&connection, id) else {
+            return PictureAnswer::Unreadable;
+        };
+        let Some((camera, start_ms)) = row.filter(|(camera, _)| cameras.contains(camera)) else {
+            return PictureAnswer::ReviewNotFound;
+        };
+        match review_picture::read(&storage_root, &camera, start_ms, id) {
+            Ok(Some(bytes)) => PictureAnswer::Picture(bytes),
+            Ok(None) => PictureAnswer::NoPicture,
+            Err(_reason) => PictureAnswer::Unreadable,
+        }
+    })
+    .await;
+    match answer {
+        Ok(PictureAnswer::Picture(bytes)) => Response::jpeg(bytes),
+        Ok(PictureAnswer::ReviewNotFound) => review_not_found(),
+        Ok(PictureAnswer::NoPicture) => review_picture_missing(),
+        Ok(PictureAnswer::Unreadable) | Err(_) => recording_unavailable(),
+    }
+}
+
 async fn still_picture(
     request: &Request,
     config: &ConfigSource,
     segment: &str,
+    detection: &detection::Relay,
     clock: &Clock,
     status_state: &StatusState,
     window_stills: &window_still::WindowStills,
@@ -1157,7 +1221,7 @@ async fn still_picture(
         Ok(height) => height,
         Err(reason) => return bad_request(&reason),
     };
-    let entry = match config
+    let mut entry = match config
         .camera_for_role(request.camera_access(), &camera)
         .await
     {
@@ -1165,6 +1229,8 @@ async fn still_picture(
         Ok(None) => return camera_not_found(),
         Err(err) => return config_unavailable(&err),
     };
+    let flags = camera_enabled::cached_flags(detection).await;
+    camera_enabled::apply_flags(std::slice::from_mut(&mut entry), &flags);
     if !entry.enabled {
         return no_picture();
     }
@@ -1185,6 +1251,7 @@ async fn activity(
     request: &Request,
     config: &ConfigSource,
     index_path: &Path,
+    storage_root: &Path,
     clock: &Clock,
 ) -> Response {
     let now = clock();
@@ -1204,9 +1271,10 @@ async fn activity(
     } else {
         // rusqlite is synchronous: the index read moves off the async worker.
         let index_path = index_path.to_path_buf();
+        let storage_root = storage_root.to_path_buf();
         let read = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<u8>> {
             let connection = database::open_read_only(&index_path)?;
-            activity::corvette_body(&connection, &query, &cameras, now)
+            activity::corvette_body(&connection, &storage_root, &query, &cameras, now)
         })
         .await;
         match read {
@@ -1389,6 +1457,10 @@ fn camera_not_found() -> Response {
 
 fn review_not_found() -> Response {
     error_response("404 Not Found", "not_found", "No such review.")
+}
+
+fn review_picture_missing() -> Response {
+    error_response("404 Not Found", "not_found", "The review has no picture.")
 }
 
 fn no_picture() -> Response {

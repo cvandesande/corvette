@@ -10,10 +10,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as SystemCommand;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UnixStream};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 
 const INDEX_SCHEMA: &str = "
@@ -42,6 +43,8 @@ struct TestEnv {
     root: PathBuf,
     index_path: PathBuf,
     handle: JoinHandle<()>,
+    /// The exact bytes the detection fixture answers a status request with.
+    detection: Arc<Mutex<Vec<u8>>>,
 }
 
 impl TestEnv {
@@ -67,10 +70,15 @@ impl TestEnv {
         let socket = dir.join("api.sock");
         let index_path = root.join("index.sqlite");
         let config = Arc::new(ConfigSource::new(config_addr.to_owned(), DEFAULT_CACHE_TTL));
+        // The fixture lists no camera, so every camera keeps its file value unless a test says otherwise.
+        let detection = Arc::new(Mutex::new(detection_response(br#"{"cameras":[]}"#)));
+        let detection_socket = dir.join("detection.sock");
+        serve_detection_fixture(&detection_socket, Arc::clone(&detection));
         let mut server =
             ApiServer::bind(&socket, CONNECTION_TIMEOUT, config, &dir.join("absent.db"))
                 .expect("bind")
-                .with_index_path(&index_path);
+                .with_index_path(&index_path)
+                .with_detection_socket(detection_socket);
         if let Some(program) = program {
             server = server.with_ffmpeg_program(program);
         }
@@ -82,7 +90,14 @@ impl TestEnv {
             root,
             index_path,
             handle,
+            detection,
         }
+    }
+
+    /// Replaces what the detection fixture answers; before the first request of a test only,
+    /// because the server holds a flag read for a short window.
+    fn set_detection(&self, body: &[u8]) {
+        *self.detection.lock().expect("detection cell") = detection_response(body);
     }
 
     fn finish(&self) {
@@ -310,7 +325,9 @@ fn fixture_config() -> String {
             "front": { "enabled": true, "friendly_name": null, "ui": { "order": 0 },
                        "detect": { "width": 704, "height": 576 } },
             "back":  { "enabled": true, "friendly_name": null, "ui": { "order": 0 },
-                       "detect": { "width": 704, "height": 576 } }
+                       "detect": { "width": 704, "height": 576 } },
+            "living": { "enabled": false, "friendly_name": null, "ui": { "order": 1 },
+                        "detect": { "width": 640, "height": 480 } }
         }
     })
     .to_string()
@@ -680,4 +697,50 @@ async fn a_decoder_filling_its_stderr_pipe_still_answers_well_inside_the_deadlin
         "the stderr flood stalled the request: {elapsed:?}"
     );
     env.finish();
+}
+
+#[tokio::test]
+async fn a_range_still_for_a_camera_that_is_off_answers_no_picture() {
+    let env = TestEnv::start("off-camera").await;
+    let raw = env.still("admin", "living", "1000", "2000", "", &[]).await;
+    assert_error(&raw, "404", "no_picture");
+    env.finish();
+}
+
+#[tokio::test]
+async fn a_range_still_for_a_camera_the_service_reports_off_answers_no_picture() {
+    let env = TestEnv::start("off-by-service").await;
+    env.set_detection(br#"{"cameras":[{"camera":"front","state":"off"}]}"#);
+    let raw = env.still("admin", "front", "1000", "2000", "", &[]).await;
+    assert_error(&raw, "404", "no_picture");
+    env.finish();
+}
+
+fn detection_response(body: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    [head.into_bytes(), body.to_vec()].concat()
+}
+
+/// A detection service fixture answering every status request from its cell.
+fn serve_detection_fixture(path: &Path, answer: Arc<Mutex<Vec<u8>>>) {
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path).expect("bind detection fixture");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _peer)) = listener.accept().await else {
+                break;
+            };
+            let answer = Arc::clone(&answer);
+            tokio::spawn(async move {
+                let mut request = [0_u8; 512];
+                let _ = stream.read(&mut request).await;
+                let response = answer.lock().expect("detection cell").clone();
+                let _ = stream.write_all(&response).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
 }

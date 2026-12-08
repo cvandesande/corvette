@@ -1062,3 +1062,58 @@ async fn recording_index_streak_child() {
     let _ = status(&env, "admin").await;
     env.finish();
 }
+
+#[tokio::test]
+async fn status_marks_a_camera_the_service_reports_off_as_off_by_choice() {
+    let env = TestEnv::start("service-reports-off").await;
+    env.set_rates(&[
+        ("front", None),
+        ("back", Some(5.1)),
+        ("back yard", Some(4.0)),
+        ("living", None),
+    ]);
+
+    let answer = status(&env, "admin").await;
+    assert_eq!(entry(&answer, "front")["state"], "off_by_choice");
+    assert_eq!(entry(&answer, "back")["state"], "live");
+    assert_eq!(entry(&answer, "back yard")["state"], "live");
+    assert_eq!(entry(&answer, "living")["state"], "off_by_choice");
+    env.finish();
+}
+
+#[tokio::test]
+async fn still_refuses_a_camera_the_service_reports_off_and_serves_one_it_reports_on() {
+    let env = TestEnv::start("still-service-flag").await;
+    env.set_rates(&[("front", None), ("back", Some(5.1)), ("living", None)]);
+
+    let refused = exchange(&env.socket, &still_request("front")).await;
+    assert_error_shape(&refused, "404", "no_picture");
+    assert_eq!(still_code(&env, "back").await, "200");
+    env.finish();
+}
+
+#[tokio::test]
+async fn a_still_honours_a_service_flag_turn_off_once_the_flag_window_has_passed() {
+    let env = TestEnv::start("flag-window").await;
+    env.set_rates(&[("front", Some(5.1)), ("back", Some(5.1)), ("living", None)]);
+    assert_eq!(still_code(&env, "front").await, "200");
+
+    env.set_rates(&[("front", None), ("back", Some(5.1)), ("living", None)]);
+    // 2.2 s: the 2 s flag cache window plus margin for the fetch that filled it.
+    tokio::time::sleep(std::time::Duration::from_millis(2_200)).await;
+    let refused = exchange(&env.socket, &still_request("front")).await;
+    assert_error_shape(&refused, "404", "no_picture");
+    env.finish();
+}
+
+#[tokio::test]
+async fn still_keeps_the_file_value_for_every_camera_when_the_service_answer_is_unreadable() {
+    let env = TestEnv::start("still-unreadable-service").await;
+    env.set_detection_raw(b"not json at all");
+
+    // A file-on camera is served; the route answers as it does with no service to ask.
+    assert_eq!(still_code(&env, "front").await, "200");
+    let off = exchange(&env.socket, &still_request("living")).await;
+    assert_error_shape(&off, "404", "no_picture");
+    env.finish();
+}

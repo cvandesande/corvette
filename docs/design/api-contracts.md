@@ -1716,7 +1716,7 @@ and belongs to that family.
   `not_found` "The review has no picture.".
 - A request with no accepted identity gets `401` `unauthorized` under the
   identity rule "Corvette's own API lives under `/corvette/api/v1/`" states
-  for every route. An unreadable index answers `503`
+  for every route. An unreadable index, or a stored picture that exists but cannot be read, answers `503`
   `recording_unavailable`, the events routes' code.
 
 ## The server serves a camera's current picture

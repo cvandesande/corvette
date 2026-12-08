@@ -1,6 +1,7 @@
 //! Classification, measured-rate reading and since-tracking for `GET /corvette/api/v1/cameras/status`.
 
 use crate::api_server::API_PREFIX;
+use crate::api_server::camera_enabled;
 use crate::api_server::detection::{self, Relay};
 use crate::api_server::log_event;
 use corvette_api::CameraEntry;
@@ -119,17 +120,17 @@ pub(crate) fn classify(entry: &CameraEntry, fps: Option<&HashMap<String, f64>>) 
     }
 }
 
-/// Per-camera input rates measured by the detection service; `Ok(None)` without a configured socket, `Err` on a fetch failure or an untrustworthy answer.
+/// Rates and flags from the one status read; `Err` on a failed or untrustworthy read.
 pub(crate) async fn measured_fps(
     detection: &Relay,
-) -> Result<Option<HashMap<String, f64>>, String> {
+) -> Result<(Option<HashMap<String, f64>>, camera_enabled::StatusFlags), String> {
     let Some(socket) = detection.socket.as_deref() else {
         log_event(
             "status",
             "detection-socket-unset",
             "the detection socket is not configured",
         );
-        return Ok(None);
+        return Ok((None, camera_enabled::StatusFlags::NoSocket));
     };
     let target = format!("{API_PREFIX}detection/status");
     let (code, body) = detection::fetch(socket, &target).await?;
@@ -138,7 +139,8 @@ pub(crate) async fn measured_fps(
             "the detection service answered {code} for the status read"
         ));
     }
-    parse_fps_answer(&body).map(Some)
+    let fps = parse_fps_answer(&body)?;
+    Ok((Some(fps), camera_enabled::flags_from_body(&body)))
 }
 
 /// The rates of a usable detection status answer; an entry without `fps_in`, an off camera's entry, keeps no rate.
