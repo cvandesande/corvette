@@ -72,6 +72,7 @@ pub const CAMERA_KEYS: &[&str] = &[
     "confirm_threshold",
     "area",
     "source",
+    "review",
 ];
 const RECORD_KEYS: &[&str] = &[
     "enabled",
@@ -86,6 +87,13 @@ const RECORD_KEYS: &[&str] = &[
     "gate_enforce",
 ];
 const SCRUB_KEYS: &[&str] = &["enabled", "retention_days", "pictures_per_second"];
+const REVIEW_KEYS: &[&str] = &[
+    "alert_labels",
+    "detection_labels",
+    "alert_seconds",
+    "detection_seconds",
+    "stationary_seconds",
+];
 const STORAGE_KEYS: &[&str] = &["staging", "block", "retention_enforce"];
 const STAGING_KEYS: &[&str] = &["path", "max_mb"];
 pub const REQUIRED_CAMERA_KEYS: &[&str] = &["name", "width", "height", "fps"];
@@ -632,6 +640,9 @@ fn camera_at(
     }
     if let Some(scrub) = object.get("scrub") {
         named_table_at(scrub, &dotted(base, "scrub"), SCRUB_KEYS, out);
+    }
+    if let Some(review) = object.get("review") {
+        named_table_at(review, &dotted(base, "review"), REVIEW_KEYS, out);
     }
     if let Some(name) = &name
         && !names.insert(name.clone())

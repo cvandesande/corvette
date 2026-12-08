@@ -120,6 +120,7 @@ mod tests {
     use crate::coverage::Coverage;
     use crate::index::{Index, IndexWrite, ReviewActivity, ReviewOverlap, apply_write};
     use crate::record_config::{RecordKeep, RecordMode};
+    use crate::reviews::ReviewCutoffs;
     use std::collections::HashMap;
 
     const S: i64 = 1_000;
@@ -181,6 +182,7 @@ mod tests {
             camera: camera.to_owned(),
             activity_ts,
             is_alert,
+            cutoffs: ReviewCutoffs::DEFAULT,
         }
     }
 
@@ -190,7 +192,7 @@ mod tests {
             coverage,
             IndexWrite::Sweep {
                 now_ms,
-                alert_labels: HashMap::new(),
+                reviews: HashMap::new(),
             },
         );
     }

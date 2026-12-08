@@ -27,18 +27,37 @@ pub const fn severity_for(is_alert: bool) -> &'static str {
     }
 }
 
-#[must_use]
-pub fn cutoff_ms(severity: &str) -> i64 {
-    if severity == SEVERITY_ALERT {
-        ALERT_EVENT_CUTOFF_MS
-    } else {
-        DETECTION_EVENT_CUTOFF_MS
+/// The camera's review cutoffs in milliseconds, one per severity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewCutoffs {
+    pub alert_ms: i64,
+    pub detection_ms: i64,
+}
+
+impl ReviewCutoffs {
+    pub const DEFAULT: Self = Self {
+        alert_ms: ALERT_EVENT_CUTOFF_MS,
+        detection_ms: DETECTION_EVENT_CUTOFF_MS,
+    };
+
+    #[must_use]
+    pub fn for_severity(self, severity: &str) -> i64 {
+        if severity == SEVERITY_ALERT {
+            self.alert_ms
+        } else {
+            self.detection_ms
+        }
     }
 }
 
 #[must_use]
-pub fn on_open(open: &OpenReview, activity_ts: i64, is_alert: bool) -> AggregationAction {
-    let cutoff = cutoff_ms(&open.severity);
+pub fn on_open(
+    open: &OpenReview,
+    activity_ts: i64,
+    is_alert: bool,
+    cutoffs: ReviewCutoffs,
+) -> AggregationAction {
+    let cutoff = cutoffs.for_severity(&open.severity);
     if activity_ts - open.last_activity_ts > cutoff {
         AggregationAction::CloseThenOpen {
             closed_end_ts: open.last_activity_ts + cutoff,
@@ -51,7 +70,7 @@ pub fn on_open(open: &OpenReview, activity_ts: i64, is_alert: bool) -> Aggregati
 }
 
 #[must_use]
-pub fn sweep_close_ts(open: &OpenReview, now_ms: i64) -> Option<i64> {
-    let cutoff = cutoff_ms(&open.severity);
+pub fn sweep_close_ts(open: &OpenReview, now_ms: i64, cutoffs: ReviewCutoffs) -> Option<i64> {
+    let cutoff = cutoffs.for_severity(&open.severity);
     (now_ms - open.last_activity_ts > cutoff).then(|| open.last_activity_ts + cutoff)
 }

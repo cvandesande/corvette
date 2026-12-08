@@ -548,3 +548,91 @@ fn each_bad_scrub_setting_is_refused_naming_camera_and_key() {
         assert!(error.contains(key), "{error} must name {key}");
     }
 }
+
+#[test]
+fn review_cutoff_defaults_are_forty_thirty_and_sixty() {
+    let text = "[[cameras]]\nname = \"front\"\n\n[storage.block]\npath = \"/srv/corvette\"\n";
+    let config = record_config::parse(text).expect("defaults parse");
+    let review = &config.cameras[0].review;
+    assert_eq!(review.alert_seconds, 40);
+    assert_eq!(review.detection_seconds, 30);
+    assert_eq!(review.stationary_seconds, 60);
+}
+
+#[test]
+fn review_cutoff_keys_parse_per_camera_and_absent_keys_use_their_defaults() {
+    let text = r#"
+[[cameras]]
+name = "front"
+
+[cameras.review]
+alert_seconds = 10
+detection_seconds = 12
+stationary_seconds = 20
+
+[[cameras]]
+name = "back"
+
+[cameras.review]
+alert_seconds = 3600
+
+[storage.block]
+path = "/srv/corvette"
+"#;
+    let config = record_config::parse(text).expect("review cutoff keys parse");
+    let front = &config.cameras[0];
+    assert_eq!(front.review.alert_seconds, 10);
+    assert_eq!(front.review.detection_seconds, 12);
+    assert_eq!(front.review.stationary_seconds, 20);
+    let back = &config.cameras[1];
+    assert_eq!(back.review.alert_seconds, 3600);
+    assert_eq!(
+        back.review.detection_seconds, 30,
+        "an absent key uses its default, not the other camera's value"
+    );
+    assert_eq!(back.review.stationary_seconds, 60);
+}
+
+#[test]
+fn bad_review_cutoff_values_are_refused_naming_camera_and_key() {
+    let refusals: &[(&str, &str, &str)] = &[
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.review]\nalert_seconds = 0\n",
+            "front",
+            "review.alert_seconds",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.review]\ndetection_seconds = 0\n",
+            "front",
+            "review.detection_seconds",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.review]\nalert_seconds = 3601\n",
+            "front",
+            "review.alert_seconds",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.review]\nstationary_seconds = 3601\n",
+            "front",
+            "review.stationary_seconds",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.review]\nalert_seconds = 10.5\n",
+            "front",
+            "review.alert_seconds",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n[cameras.review]\nstationary_seconds = \"20\"\n",
+            "front",
+            "review.stationary_seconds",
+        ),
+    ];
+    for (text, camera, key) in refusals {
+        let error = record_config::parse(text)
+            .err()
+            .unwrap_or_else(|| panic!("expected a refusal, got Ok, for: {text}"))
+            .to_string();
+        assert!(error.contains(camera), "{error} must name {camera}");
+        assert!(error.contains(key), "{error} must name {key}");
+    }
+}

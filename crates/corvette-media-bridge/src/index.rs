@@ -1,9 +1,10 @@
 //! The recording index: the sole `SQLite` writer, the per-camera sequence counter, and the range queries playback asks.
 
 use crate::coverage::Coverage;
-use crate::record_config::MAX_PIECE_SPAN_MS;
+use crate::record_config::{MAX_PIECE_SPAN_MS, Review};
 use crate::review_transitions::{self, ReviewChange, ReviewSink, ReviewTransition};
 use crate::reviews;
+use crate::reviews::ReviewCutoffs;
 use crate::supervise::log_event;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::HashMap;
@@ -131,6 +132,7 @@ pub struct ReviewActivity {
     pub camera: String,
     pub activity_ts: i64,
     pub is_alert: bool,
+    pub cutoffs: ReviewCutoffs,
 }
 
 #[derive(Debug)]
@@ -144,7 +146,7 @@ pub enum IndexWrite {
     },
     Sweep {
         now_ms: i64,
-        alert_labels: HashMap<String, Vec<String>>,
+        reviews: HashMap<String, Review>,
     },
     /// What one `alive` line proved: detection covered this camera's frames through `through_ms` on the frame-time clock.
     CoverageAdvance {
@@ -933,13 +935,13 @@ impl Index {
         Ok(())
     }
 
-    /// Closes open events whose last motion is older than their cutoff — the label cutoff for camera alert labels, the other cutoff otherwise — and returns how many closed.
+    /// Closes open events whose last motion is older than the camera's configured cutoff for the row's severity, and returns how many closed.
     ///
     /// # Errors
     pub fn close_stale_events(
         &mut self,
         now_ms: i64,
-        alert_labels: &HashMap<String, Vec<String>>,
+        reviews: &HashMap<String, Review>,
     ) -> Result<usize, IndexError> {
         let mut statement = self
             .conn
@@ -970,14 +972,13 @@ impl Index {
             let last_motion_ts: i64 = row
                 .get(4)
                 .map_err(|source| query("sweep select", "", source))?;
-            let is_alert = alert_labels
+            let is_alert = reviews
                 .get(&camera)
-                .is_some_and(|labels| labels.contains(&label));
-            let cutoff = if is_alert {
-                ALERT_EVENT_CUTOFF_MS
-            } else {
-                DETECTION_EVENT_CUTOFF_MS
-            };
+                .is_some_and(|config| config.alert_labels.contains(&label));
+            let cutoff = reviews
+                .get(&camera)
+                .map_or(ReviewCutoffs::DEFAULT, Review::cutoffs_ms)
+                .for_severity(reviews::severity_for(is_alert));
             if now_ms - last_motion_ts > cutoff {
                 closing.push((camera, track_id, start_ts, last_motion_ts + cutoff));
             }
@@ -1022,7 +1023,12 @@ impl Index {
                     severity: item_severity,
                     last_activity_ts,
                 };
-                match reviews::on_open(&open_item, activity.activity_ts, activity.is_alert) {
+                match reviews::on_open(
+                    &open_item,
+                    activity.activity_ts,
+                    activity.is_alert,
+                    activity.cutoffs,
+                ) {
                     reviews::AggregationAction::Extend { upgrade_to_alert } => {
                         let statement = if upgrade_to_alert {
                             "UPDATE reviews SET severity = 'alert', last_activity_ts = MAX(last_activity_ts, ?2) WHERE id = ?1 AND end_ts IS NULL"
@@ -1076,10 +1082,14 @@ impl Index {
         }
     }
 
-    /// Closes open review items whose severity cutoff has strictly passed before `now_ms`, each at its own rule instant, and returns how many closed.
+    /// Closes open review items whose configured severity cutoff has strictly passed before `now_ms`, each at its own rule instant, and returns how many closed.
     ///
     /// # Errors
-    pub fn close_stale_reviews(&mut self, now_ms: i64) -> Result<usize, IndexError> {
+    pub fn close_stale_reviews(
+        &mut self,
+        now_ms: i64,
+        reviews: &HashMap<String, Review>,
+    ) -> Result<usize, IndexError> {
         let mut statement = self
             .conn
             .prepare(
@@ -1109,12 +1119,15 @@ impl Index {
             let start_ts: i64 = row
                 .get(4)
                 .map_err(|source| query("review sweep select", "", source))?;
+            let cutoffs = reviews
+                .get(&camera)
+                .map_or(ReviewCutoffs::DEFAULT, Review::cutoffs_ms);
             let open_item = reviews::OpenReview {
                 id,
                 severity,
                 last_activity_ts,
             };
-            if let Some(end_ts) = reviews::sweep_close_ts(&open_item, now_ms) {
+            if let Some(end_ts) = reviews::sweep_close_ts(&open_item, now_ms, cutoffs) {
                 closing.push((id, open_item.severity, camera, start_ts, end_ts));
             }
         }
@@ -1235,18 +1248,15 @@ pub(crate) fn apply_write(index: &mut Index, coverage: &Coverage, write: IndexWr
             }
         }
         IndexWrite::CoverageAdvance { camera, through_ms } => coverage.advance(&camera, through_ms),
-        IndexWrite::Sweep {
-            now_ms,
-            alert_labels,
-        } => {
-            match index.close_stale_events(now_ms, &alert_labels) {
+        IndexWrite::Sweep { now_ms, reviews } => {
+            match index.close_stale_events(now_ms, &reviews) {
                 Err(source) => {
                     eprintln!("corvette-media-bridge: event cutoff sweep failed: {source}");
                 }
                 Ok(0) => {}
                 Ok(closed) => log_event("events", "cutoff-close", format_args!("closed={closed}")),
             }
-            match index.close_stale_reviews(now_ms) {
+            match index.close_stale_reviews(now_ms, &reviews) {
                 Err(source) => {
                     eprintln!("corvette-media-bridge: review cutoff sweep failed: {source}");
                 }

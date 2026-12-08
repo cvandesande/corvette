@@ -7,6 +7,7 @@ use corvette_media_bridge::index::{
     self, EventWrite, Index, IndexWrite, PIECE_CHANNEL_CAPACITY, ReviewActivity,
 };
 use corvette_media_bridge::record_config::Review;
+use corvette_media_bridge::reviews::ReviewCutoffs;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
@@ -49,6 +50,7 @@ fn activity(camera: &str, activity_ts: i64, is_alert: bool) -> IndexWrite {
         camera: camera.to_owned(),
         activity_ts,
         is_alert,
+        cutoffs: ReviewCutoffs::DEFAULT,
     })
 }
 
@@ -171,15 +173,20 @@ fn the_sweep_leaves_an_alert_item_open_at_exactly_forty_seconds_and_closes_one_m
             camera: "front".to_owned(),
             activity_ts: 0,
             is_alert: true,
+            cutoffs: ReviewCutoffs::DEFAULT,
         })
         .expect("item opens");
     assert_eq!(
-        index.close_stale_reviews(40_000).expect("sweep runs"),
+        index
+            .close_stale_reviews(40_000, &HashMap::new())
+            .expect("sweep runs"),
         0,
         "exactly forty seconds of silence keeps the review open"
     );
     assert_eq!(
-        index.close_stale_reviews(40_001).expect("sweep runs"),
+        index
+            .close_stale_reviews(40_001, &HashMap::new())
+            .expect("sweep runs"),
         1,
         "one millisecond past forty seconds closes"
     );
@@ -199,15 +206,20 @@ fn the_sweep_leaves_a_detection_item_open_at_exactly_thirty_seconds_and_closes_o
             camera: "front".to_owned(),
             activity_ts: 0,
             is_alert: false,
+            cutoffs: ReviewCutoffs::DEFAULT,
         })
         .expect("item opens");
     assert_eq!(
-        index.close_stale_reviews(30_000).expect("sweep runs"),
+        index
+            .close_stale_reviews(30_000, &HashMap::new())
+            .expect("sweep runs"),
         0,
         "exactly thirty seconds of silence keeps the review open"
     );
     assert_eq!(
-        index.close_stale_reviews(30_001).expect("sweep runs"),
+        index
+            .close_stale_reviews(30_001, &HashMap::new())
+            .expect("sweep runs"),
         1,
         "one millisecond past thirty seconds closes"
     );
@@ -226,6 +238,7 @@ async fn the_consumer_leaves_a_preexisting_open_review_open_until_the_sweep_clos
             camera: "front".to_owned(),
             activity_ts: 0,
             is_alert: true,
+            cutoffs: ReviewCutoffs::DEFAULT,
         })
         .expect("item opens");
     let dir = temp_root("startup-open-sock");
@@ -272,7 +285,7 @@ async fn the_consumer_leaves_a_preexisting_open_review_open_until_the_sweep_clos
     sender
         .send(IndexWrite::Sweep {
             now_ms: 40_001,
-            alert_labels: HashMap::new(),
+            reviews: HashMap::new(),
         })
         .expect("sweep queued");
     let mut closed = None;
@@ -480,13 +493,15 @@ fn an_end_line_sets_review_activity_to_its_bridge_arrival_time() {
     assert_eq!(rows[0].3, None);
     let closed_at = BRIDGE_MS + 70_000;
     assert_eq!(
-        index.close_stale_reviews(closed_at).expect("sweep runs"),
+        index
+            .close_stale_reviews(closed_at, &HashMap::new())
+            .expect("sweep runs"),
         0,
         "at exactly the cutoff the review stays open"
     );
     assert_eq!(
         index
-            .close_stale_reviews(closed_at + 1)
+            .close_stale_reviews(closed_at + 1, &HashMap::new())
             .expect("sweep runs"),
         1,
         "one millisecond past the cutoff closes it"
@@ -548,7 +563,7 @@ fn a_line_dated_an_hour_ahead_is_used_at_the_bridge_clock_and_closes_by_its_cuto
     assert_eq!(rows[0].4, BRIDGE_MS);
     assert_eq!(
         index
-            .close_stale_reviews(BRIDGE_MS + 40_001)
+            .close_stale_reviews(BRIDGE_MS + 40_001, &HashMap::new())
             .expect("sweep runs"),
         1,
         "the review closes by the cutoff measured from the bridge clock"
@@ -646,4 +661,219 @@ fn a_line_at_or_behind_the_bridge_clock_is_stored_exactly_as_received() {
             .activity_ts,
         BRIDGE_MS - 5_000
     );
+}
+
+fn review_config_with(alert: u32, detection: u32, stationary: u32) -> HashMap<String, Review> {
+    let mut map = HashMap::new();
+    map.insert(
+        "front".to_owned(),
+        Review {
+            alert_seconds: alert,
+            detection_seconds: detection,
+            stationary_seconds: stationary,
+            ..Review::default()
+        },
+    );
+    map
+}
+
+#[test]
+fn a_configured_alert_cutoff_closes_the_review_at_ten_seconds_not_forty() {
+    let root = temp_root("alert-ten");
+    let reviews = review_config_with(10, 30, 60);
+    let cutoffs = reviews["front"].cutoffs_ms();
+    let mut index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
+        .expect("index opens");
+    index
+        .apply_review_activity(&ReviewActivity {
+            camera: "front".to_owned(),
+            activity_ts: 0,
+            is_alert: true,
+            cutoffs,
+        })
+        .expect("item opens");
+    assert_eq!(
+        index
+            .close_stale_reviews(10_000, &reviews)
+            .expect("sweep runs"),
+        0,
+        "exactly the configured ten seconds keeps the review open"
+    );
+    assert_eq!(
+        index
+            .close_stale_reviews(10_001, &reviews)
+            .expect("sweep runs"),
+        1,
+        "one millisecond past the configured ten seconds closes, not forty"
+    );
+    assert_eq!(review_rows(&root)[0].3, Some(10_000));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_configured_detection_cutoff_splits_only_strictly_beyond_its_own_seconds() {
+    let root = temp_root("detection-twelve");
+    let reviews = review_config_with(40, 12, 60);
+    let cutoffs = reviews["front"].cutoffs_ms();
+    let mut index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
+        .expect("index opens");
+    for activity_ts in [0, 12_000] {
+        index
+            .apply_review_activity(&ReviewActivity {
+                camera: "front".to_owned(),
+                activity_ts,
+                is_alert: false,
+                cutoffs,
+            })
+            .expect("activity applies");
+    }
+    let rows = review_rows(&root);
+    assert_eq!(
+        rows.len(),
+        1,
+        "a gap of exactly the configured cutoff extends the open item"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+
+    let root = temp_root("detection-twelve-split");
+    let mut index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
+        .expect("index opens");
+    for activity_ts in [0, 12_001] {
+        index
+            .apply_review_activity(&ReviewActivity {
+                camera: "front".to_owned(),
+                activity_ts,
+                is_alert: false,
+                cutoffs,
+            })
+            .expect("activity applies");
+    }
+    let rows = review_rows(&root);
+    assert_eq!(rows.len(), 2, "one millisecond past the cutoff splits");
+    assert_eq!(
+        rows[0].3,
+        Some(12_000),
+        "the closed row ends at the rule instant"
+    );
+    assert_eq!(rows[1].2, 12_001);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn drifting_track(x: f64, t_s: i32) -> TrackFrame {
+    TrackFrame::Update(TrackInfo {
+        camera: "front".to_owned(),
+        track_id: "7".to_owned(),
+        label: "person".to_owned(),
+        bounds: [x, 0.0, x + 0.1, 0.1],
+        zones: vec![],
+        first_motion: Some(0.0),
+        last_seen: f64::from(t_s),
+    })
+}
+
+fn feed(index: &mut Index, writer: &mut EventWriter, frame: &TrackFrame, now_ms: i64) {
+    let (event_writes, review_activity, _) = writer.apply(frame, now_ms);
+    for event in event_writes {
+        index
+            .apply_event_write(&event)
+            .expect("the event write applies");
+    }
+    if let Some(activity) = review_activity {
+        index
+            .apply_review_activity(&activity)
+            .expect("the review activity applies");
+    }
+}
+
+#[test]
+fn a_stationary_track_stops_extending_the_review_and_the_review_closes_one_cutoff_after_the_last_counted_activity()
+ {
+    let root = temp_root("stationary-stop");
+    let reviews = review_config_with(40, 30, 20);
+    let mut index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
+        .expect("index opens");
+    let mut writer = EventWriter::new(reviews.clone());
+    feed(&mut index, &mut writer, &drifting_track(0.0, 0), 0);
+    feed(&mut index, &mut writer, &drifting_track(0.1, 5), 5_000);
+    for seconds in [10_i32, 15, 20, 25] {
+        let at = i64::from(seconds) * 1_000;
+        feed(&mut index, &mut writer, &drifting_track(0.1, seconds), at);
+    }
+    feed(&mut index, &mut writer, &drifting_track(0.1, 31), 31_000);
+    let rows = review_rows(&root);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].4, 25_000,
+        "the line twenty-six seconds past the last counted move extends nothing"
+    );
+    assert_eq!(rows[0].3, None);
+    assert_eq!(
+        index.close_stale_reviews(65_000, &reviews).expect("sweep"),
+        0,
+        "the cutoff after the last counted activity has not passed"
+    );
+    assert_eq!(
+        index.close_stale_reviews(65_001, &reviews).expect("sweep"),
+        1,
+        "one millisecond past it the review closes"
+    );
+    assert_eq!(
+        review_rows(&root)[0].3,
+        Some(65_000),
+        "the close lands one alert cutoff after the last counted activity"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn the_same_track_moving_again_extends_the_review_and_keeps_it_open_past_the_stationary_window() {
+    let root = temp_root("stationary-move-again");
+    let reviews = review_config_with(40, 30, 20);
+    let mut index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
+        .expect("index opens");
+    let mut writer = EventWriter::new(reviews);
+    feed(&mut index, &mut writer, &drifting_track(0.0, 0), 0);
+    feed(&mut index, &mut writer, &drifting_track(0.1, 5), 5_000);
+    for seconds in [10_i32, 15, 20, 25] {
+        let at = i64::from(seconds) * 1_000;
+        feed(&mut index, &mut writer, &drifting_track(0.1, seconds), at);
+    }
+    feed(&mut index, &mut writer, &drifting_track(0.1, 31), 31_000);
+    assert_eq!(
+        review_rows(&root)[0].4,
+        25_000,
+        "the stationary window dropped the 31-second line"
+    );
+    feed(&mut index, &mut writer, &drifting_track(0.3, 37), 37_000);
+    assert_eq!(
+        review_rows(&root)[0].4,
+        37_000,
+        "movement beyond the threshold counts again and restarts the clock"
+    );
+    // Drift of 0.01 of the frame every five seconds: no single line passes the
+    // threshold from its neighbour, but the travel from the last counted
+    // position does, so the review keeps its activity.
+    for (seconds, x) in [
+        (42_i32, 0.31_f64),
+        (47, 0.32),
+        (52, 0.33),
+        (57, 0.34),
+        (62, 0.35),
+        (67, 0.36),
+        (72, 0.37),
+    ] {
+        let at = i64::from(seconds) * 1_000;
+        feed(&mut index, &mut writer, &drifting_track(x, seconds), at);
+    }
+    let rows = review_rows(&root);
+    assert_eq!(
+        rows.len(),
+        1,
+        "the drifting track never opened a second review"
+    );
+    assert_eq!(
+        rows[0].4, 72_000,
+        "a track that keeps moving, however slowly, keeps the review open past the stationary window"
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

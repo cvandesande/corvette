@@ -8,6 +8,7 @@ use corvette_media_bridge::index::{
 use corvette_media_bridge::review_transitions::{
     ReviewChange, ReviewReceiver, ReviewSink, ReviewTransition, review_channel,
 };
+use corvette_media_bridge::reviews::ReviewCutoffs;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, TryRecvError, TrySendError};
@@ -57,6 +58,7 @@ fn activity(camera: &str, activity_ts: i64, is_alert: bool) -> IndexWrite {
         camera: camera.to_owned(),
         activity_ts,
         is_alert,
+        cutoffs: ReviewCutoffs::DEFAULT,
     })
 }
 
@@ -230,7 +232,7 @@ fn a_sweep_close_sends_end_with_the_close_time() {
     sender
         .send(IndexWrite::Sweep {
             now_ms: T0 + DETECTION_EVENT_CUTOFF_MS + 1,
-            alert_labels: HashMap::new(),
+            reviews: HashMap::new(),
         })
         .expect("queued");
     flush(sender, handle);

@@ -45,6 +45,7 @@ fn review_person_car() -> HashMap<String, Review> {
         Review {
             alert_labels: vec!["person".to_owned(), "car".to_owned()],
             detection_labels: Some(vec!["person".to_owned(), "car".to_owned()]),
+            ..Review::default()
         },
     );
     map
@@ -75,9 +76,15 @@ fn open_write(track_id: &str, label: &str, last_motion_ts: i64) -> EventWrite {
     }
 }
 
-fn alert_map() -> HashMap<String, Vec<String>> {
+fn alert_map() -> HashMap<String, Review> {
     let mut map = HashMap::new();
-    map.insert("front".to_owned(), vec!["person".to_owned()]);
+    map.insert(
+        "front".to_owned(),
+        Review {
+            alert_labels: vec!["person".to_owned()],
+            ..Review::default()
+        },
+    );
     map
 }
 
@@ -744,7 +751,7 @@ async fn the_consumer_leaves_a_preexisting_open_row_open_until_the_sweep_passes_
     sender
         .send(IndexWrite::Sweep {
             now_ms: 40_001,
-            alert_labels: alert_map(),
+            reviews: alert_map(),
         })
         .expect("sweep queued");
     let mut closed = None;

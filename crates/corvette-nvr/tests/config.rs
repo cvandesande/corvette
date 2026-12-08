@@ -1922,3 +1922,22 @@ fn commands_without_login_is_true_only_for_commands_and_no_login() {
     let config = Config::from_toml(&mqtt_file("[mqtt]\nhost = \"b\"\n")).expect("loads");
     assert!(!config.mqtt.expect("stored").commands_without_login());
 }
+
+#[test]
+fn a_camera_review_table_with_the_known_keys_validates() {
+    let text = camera_with(
+        "width = 640\nheight = 480\nfps = 5\n\n[cameras.review]\nalert_labels = [\"person\"]\ndetection_labels = [\"cat\"]\nalert_seconds = 10\ndetection_seconds = 12\nstationary_seconds = 20\n",
+    );
+    Config::from_toml(&text).expect("the review table validates");
+}
+
+#[test]
+fn an_unknown_key_inside_a_camera_review_table_is_refused_by_name() {
+    let text =
+        camera_with("width = 640\nheight = 480\nfps = 5\n\n[cameras.review]\nalert_secondz = 10\n");
+    let refusal = Config::from_toml(&text).expect_err("refused");
+    assert_eq!(
+        refusal.to_string(),
+        "cameras[0].review.alert_secondz: unknown key"
+    );
+}

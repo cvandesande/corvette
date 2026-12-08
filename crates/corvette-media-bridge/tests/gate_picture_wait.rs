@@ -8,6 +8,7 @@ use corvette_media_bridge::index::{Index, PieceRow, ReviewActivity};
 use corvette_media_bridge::record_config::{
     Decode, Gating, RecordKeep, RecordMode, WhenDetectionDown,
 };
+use corvette_media_bridge::reviews::ReviewCutoffs;
 use corvette_media_bridge::scrub_pictures::{
     self, CameraPictures, RunState, ScrubJob, ScrubSettings,
 };
@@ -110,6 +111,7 @@ impl Field {
             camera: CAM.to_owned(),
             activity_ts,
             is_alert: false,
+            cutoffs: ReviewCutoffs::DEFAULT,
         };
         self.index
             .apply_review_activity(&activity)

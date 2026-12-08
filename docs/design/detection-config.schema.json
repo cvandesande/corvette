@@ -309,6 +309,44 @@
               "main": { "$ref": "#/$defs/stream" },
               "sub": { "$ref": "#/$defs/stream" }
             }
+          },
+          "review": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "How this camera's detections group into reviews; the cutoffs are in seconds.",
+            "properties": {
+              "alert_labels": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Labels whose events make the review an alert; default person and car."
+              },
+              "detection_labels": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Labels allowed to open events at all; absent means every label."
+              },
+              "alert_seconds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 3600,
+                "default": 40,
+                "description": "Seconds of quiet after which an alert review closes."
+              },
+              "detection_seconds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 3600,
+                "default": 30,
+                "description": "Seconds of quiet after which a detection review closes."
+              },
+              "stationary_seconds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 3600,
+                "default": 60,
+                "description": "Seconds a track may sit still and keep extending its review; movement again extends it again."
+              }
+            }
           }
         }
       }

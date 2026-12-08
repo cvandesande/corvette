@@ -7,6 +7,7 @@ use corvette_media_bridge::gate_pass::{self, CapturedBytes, GatePass};
 use corvette_media_bridge::index::{self, Index, IndexWrite, PieceRow, ReviewActivity};
 use corvette_media_bridge::pressure::PressureBudget;
 use corvette_media_bridge::record_config::{Gating, RecordKeep, RecordMode, WhenDetectionDown};
+use corvette_media_bridge::reviews::ReviewCutoffs;
 use corvette_rtsp_client::depacketize::{Codec, Frame};
 use std::collections::HashMap;
 use std::fs;
@@ -104,6 +105,7 @@ impl Field {
                 camera: CAM.to_owned(),
                 activity_ts,
                 is_alert,
+                cutoffs: ReviewCutoffs::DEFAULT,
             })
             .expect("the review row applies");
     }

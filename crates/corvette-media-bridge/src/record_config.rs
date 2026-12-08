@@ -23,6 +23,10 @@ const MIN_STAGING_MAX_MB: u32 = 16;
 const MAX_STAGING_MAX_MB: u32 = 65536;
 const DEFAULT_STAGING_MAX_MB: u32 = 640;
 pub const DEFAULT_ALERT_LABELS: [&str; 2] = ["person", "car"];
+const DEFAULT_ALERT_SECONDS: u32 = 40;
+const DEFAULT_DETECTION_SECONDS: u32 = 30;
+const DEFAULT_STATIONARY_SECONDS: u32 = 60;
+const MAX_REVIEW_SECONDS: u32 = 3600;
 
 fn default_alert_labels() -> Vec<String> {
     DEFAULT_ALERT_LABELS
@@ -103,11 +107,14 @@ pub enum WhenDetectionDown {
     Drop,
 }
 
-/// Which labels a camera turns into events and which of those count as alerts.
+/// One camera's review config: its event and alert labels and its review cutoffs.
 #[derive(Debug, Clone)]
 pub struct Review {
     pub alert_labels: Vec<String>,
     pub detection_labels: Option<Vec<String>>,
+    pub alert_seconds: u32,
+    pub detection_seconds: u32,
+    pub stationary_seconds: u32,
 }
 
 impl Default for Review {
@@ -115,6 +122,20 @@ impl Default for Review {
         Self {
             alert_labels: default_alert_labels(),
             detection_labels: None,
+            alert_seconds: DEFAULT_ALERT_SECONDS,
+            detection_seconds: DEFAULT_DETECTION_SECONDS,
+            stationary_seconds: DEFAULT_STATIONARY_SECONDS,
+        }
+    }
+}
+
+impl Review {
+    /// The camera's review cutoffs in milliseconds, the form the review state machine reads.
+    #[must_use]
+    pub const fn cutoffs_ms(&self) -> crate::reviews::ReviewCutoffs {
+        crate::reviews::ReviewCutoffs {
+            alert_ms: self.alert_seconds as i64 * 1_000,
+            detection_ms: self.detection_seconds as i64 * 1_000,
         }
     }
 }
@@ -401,9 +422,7 @@ fn camera_from(
     let gating = gating_at(table, &name)?;
     let scrub = scrub_at(table, &name, retention_days)?;
     let (decode, render_node) = decode_at(table, &name)?;
-    let alert_labels =
-        string_array_at(table, "review.alert_labels", &name)?.unwrap_or_else(default_alert_labels);
-    let detection_labels = string_array_at(table, "review.detection_labels", &name)?;
+    let review = review_at(table, &name)?;
     Ok(CameraRecord {
         name,
         enabled,
@@ -419,10 +438,48 @@ fn camera_from(
             main: has_stream(table, "main"),
             sub: has_stream(table, "sub"),
         },
-        review: Review {
-            alert_labels,
-            detection_labels,
-        },
+        review,
+    })
+}
+
+/// Parses one camera's `review` keys; an absent key takes its default.
+fn review_at(table: &Table, name: &str) -> Result<Review, RecordConfigError> {
+    Ok(Review {
+        alert_labels: string_array_at(table, "review.alert_labels", name)?
+            .unwrap_or_else(default_alert_labels),
+        detection_labels: string_array_at(table, "review.detection_labels", name)?,
+        alert_seconds: review_seconds_at(
+            table,
+            "review.alert_seconds",
+            DEFAULT_ALERT_SECONDS,
+            name,
+        )?,
+        detection_seconds: review_seconds_at(
+            table,
+            "review.detection_seconds",
+            DEFAULT_DETECTION_SECONDS,
+            name,
+        )?,
+        stationary_seconds: review_seconds_at(
+            table,
+            "review.stationary_seconds",
+            DEFAULT_STATIONARY_SECONDS,
+            name,
+        )?,
+    })
+}
+
+fn review_seconds_at(
+    table: &Table,
+    path: &str,
+    default: u32,
+    camera: &str,
+) -> Result<u32, RecordConfigError> {
+    int_at(table, path, camera)?.map_or(Ok(default), |value| {
+        u32::try_from(value)
+            .ok()
+            .filter(|seconds| (1..=MAX_REVIEW_SECONDS).contains(seconds))
+            .ok_or_else(|| field(camera, path, "expected an integer in 1 to 3600"))
     })
 }
 

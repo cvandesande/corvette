@@ -21,6 +21,8 @@ pub const EVENT_ROW_REFRESH_MS: i64 = 5_000;
 pub const EVENT_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 pub const EVENT_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 const EVENT_LINE_MAX_BYTES: usize = 16_384;
+/// Centre travel that counts as activity, the same bound as the tracker's first-motion rule in `track_events.rs`, measured from the position at the last counted activity.
+const REVIEW_COUNTED_TRAVEL: f64 = 0.04;
 const EVENT_READ_CHUNK: usize = 4_096;
 const EVENTS_REQUEST: &[u8] = b"GET /corvette/api/v1/events HTTP/1.1\r\n\r\n";
 const EVENT_HEAD_MAX_BYTES: usize = 8_192;
@@ -45,11 +47,82 @@ fn opens_event(review: &Review, label: &str) -> bool {
         .is_none_or(|labels| labels.iter().any(|candidate| *candidate == label))
 }
 
+/// Encodes a line's payload field, logging and answering `None` when the encode fails.
+fn json_or_log<T: serde::Serialize>(value: &T, key: &str, reason: &str) -> Option<String> {
+    serde_json::to_string(value).ok().or_else(|| {
+        log_event("events", key, reason);
+        None
+    })
+}
+
+/// The line's box and zones JSON, or `None` with the failing field already logged.
+fn line_payload(info: &TrackInfo) -> Option<(String, String)> {
+    let box_json = json_or_log(
+        &info.bounds,
+        "track-events-box",
+        "non-finite bounds; line skipped",
+    )?;
+    let zones_json = json_or_log(
+        &info.zones,
+        "track-events-zones",
+        "zones did not encode; line skipped",
+    )?;
+    Some((box_json, zones_json))
+}
+
+const fn centre(bounds: [f64; 4]) -> [f64; 2] {
+    [
+        f64::midpoint(bounds[0], bounds[2]),
+        f64::midpoint(bounds[1], bounds[3]),
+    ]
+}
+
+fn travel(from: [f64; 2], to: [f64; 2]) -> f64 {
+    (to[0] - from[0]).hypot(to[1] - from[1])
+}
+
+fn stationary_ms(review: &Review) -> i64 {
+    i64::from(review.stationary_seconds) * 1_000
+}
+
+/// The counted position and clock after a refresh line: `None` when the line counts as nothing
+/// (stationary past the window) or lands inside the refresh throttle. The counted state advances
+/// only with movement past the threshold, so steady drift keeps reading from the last counted spot.
+fn counted_state(
+    previous: OpenTrack,
+    centre: [f64; 2],
+    last_motion_ts: i64,
+    now_ms: i64,
+    review: &Review,
+) -> Option<([f64; 2], i64)> {
+    let moved = travel(previous.last_counted_centre, centre) > REVIEW_COUNTED_TRAVEL;
+    if !moved && last_motion_ts - previous.last_counted_ts > stationary_ms(review) {
+        return None;
+    }
+    if now_ms - previous.last_write_ms < EVENT_ROW_REFRESH_MS {
+        return None;
+    }
+    Some((
+        if moved {
+            centre
+        } else {
+            previous.last_counted_centre
+        },
+        if moved {
+            last_motion_ts
+        } else {
+            previous.last_counted_ts
+        },
+    ))
+}
+
 #[derive(Clone, Copy, Debug)]
 struct OpenTrack {
     start_ts: i64,
     last_write_ms: i64,
     is_alert: bool,
+    last_counted_centre: [f64; 2],
+    last_counted_ts: i64,
 }
 
 #[derive(Debug)]
@@ -76,38 +149,39 @@ impl EventWriter {
         match frame {
             TrackFrame::Start(info) | TrackFrame::Update(info) => self.info(info, now_ms),
             TrackFrame::Motion { .. } => (Vec::new(), None, false),
-            TrackFrame::End { camera, track_id } => self
-                .last_write
-                .remove(&(camera.clone(), track_id.clone()))
-                .map_or((Vec::new(), None, false), |open| {
-                    (
-                        vec![EventWrite::Close {
-                            camera: camera.clone(),
-                            track_id: track_id.clone(),
-                            start_ts: open.start_ts,
-                            end_ts: now_ms,
-                        }],
-                        Some(ReviewActivity {
-                            camera: camera.clone(),
-                            activity_ts: now_ms,
-                            is_alert: open.is_alert,
-                        }),
-                        false,
-                    )
-                }),
+            TrackFrame::End { camera, track_id } => {
+                let open = self.last_write.remove(&(camera.clone(), track_id.clone()));
+                let Some(open) = open else {
+                    return (Vec::new(), None, false);
+                };
+                let fallback = Review::default();
+                let review = self.review.get(camera).unwrap_or(&fallback);
+                let counts = now_ms - open.last_counted_ts <= stationary_ms(review);
+                let activity = counts.then(|| ReviewActivity {
+                    camera: camera.clone(),
+                    activity_ts: now_ms,
+                    is_alert: open.is_alert,
+                    cutoffs: review.cutoffs_ms(),
+                });
+                (
+                    vec![EventWrite::Close {
+                        camera: camera.clone(),
+                        track_id: track_id.clone(),
+                        start_ts: open.start_ts,
+                        end_ts: now_ms,
+                    }],
+                    activity,
+                    false,
+                )
+            }
         }
     }
 
     #[must_use]
     pub fn sweep(&self, now_ms: i64) -> IndexWrite {
-        let alert_labels = self
-            .review
-            .iter()
-            .map(|(camera, review)| (camera.clone(), review.alert_labels.clone()))
-            .collect();
         IndexWrite::Sweep {
             now_ms,
-            alert_labels,
+            reviews: self.review.clone(),
         }
     }
 
@@ -133,36 +207,31 @@ impl EventWriter {
             );
             return (Vec::new(), None, true);
         }
-        let Ok(box_json) = serde_json::to_string(&info.bounds) else {
-            log_event(
-                "events",
-                "track-events-box",
-                "non-finite bounds; line skipped",
-            );
-            return (Vec::new(), None, true);
-        };
-        let Ok(zones_json) = serde_json::to_string(&info.zones) else {
-            log_event(
-                "events",
-                "track-events-zones",
-                "zones did not encode; line skipped",
-            );
+        let Some((box_json, zones_json)) = line_payload(info) else {
             return (Vec::new(), None, true);
         };
         let key = (info.camera.clone(), info.track_id.clone());
         let start_ts = millis(first_motion);
         let last_motion_ts = millis(info.last_seen).min(now_ms);
-        let open = OpenTrack {
-            start_ts,
-            last_write_ms: now_ms,
-            is_alert,
-        };
+        let centre = centre(info.bounds);
+        let cutoffs = review.cutoffs_ms();
         match self.last_write.get(&key).copied() {
             Some(previous) if previous.start_ts == start_ts => {
-                if now_ms - previous.last_write_ms < EVENT_ROW_REFRESH_MS {
+                let Some((counted_centre, counted_ts)) =
+                    counted_state(previous, centre, last_motion_ts, now_ms, review)
+                else {
                     return (Vec::new(), None, false);
-                }
-                self.last_write.insert(key, open);
+                };
+                self.last_write.insert(
+                    key,
+                    OpenTrack {
+                        start_ts,
+                        last_write_ms: now_ms,
+                        is_alert,
+                        last_counted_centre: counted_centre,
+                        last_counted_ts: counted_ts,
+                    },
+                );
                 (
                     vec![EventWrite::Refresh {
                         camera: info.camera.clone(),
@@ -176,12 +245,22 @@ impl EventWriter {
                         camera: info.camera.clone(),
                         activity_ts: last_motion_ts,
                         is_alert,
+                        cutoffs,
                     }),
                     false,
                 )
             }
             Some(_) | None => {
-                self.last_write.insert(key, open);
+                self.last_write.insert(
+                    key,
+                    OpenTrack {
+                        start_ts,
+                        last_write_ms: now_ms,
+                        is_alert,
+                        last_counted_centre: centre,
+                        last_counted_ts: last_motion_ts,
+                    },
+                );
                 (
                     vec![EventWrite::Open {
                         camera: info.camera.clone(),
@@ -197,6 +276,7 @@ impl EventWriter {
                         camera: info.camera.clone(),
                         activity_ts: last_motion_ts,
                         is_alert,
+                        cutoffs,
                     }),
                     false,
                 )
