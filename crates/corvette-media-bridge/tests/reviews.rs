@@ -4,9 +4,11 @@ use corvette_detect_proto::{TrackFrame, TrackInfo};
 use corvette_media_bridge::coverage::Coverage;
 use corvette_media_bridge::event_consumer::EventWriter;
 use corvette_media_bridge::index::{
-    self, EventWrite, Index, IndexWrite, PIECE_CHANNEL_CAPACITY, ReviewActivity,
+    self, ALERT_EVENT_CUTOFF_MS, DETECTION_EVENT_CUTOFF_MS, EventWrite, Index, IndexWrite,
+    PIECE_CHANNEL_CAPACITY, ReviewActivity,
 };
 use corvette_media_bridge::record_config::Review;
+use corvette_media_bridge::review_transitions::{ReviewChange, ReviewReceiver, review_channel};
 use corvette_media_bridge::reviews::ReviewCutoffs;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -875,5 +877,121 @@ fn the_same_track_moving_again_extends_the_review_and_keeps_it_open_past_the_sta
         rows[0].4, 72_000,
         "a track that keeps moving, however slowly, keeps the review open past the stationary window"
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+fn rig_with_sink(
+    name: &str,
+) -> (
+    PathBuf,
+    SyncSender<IndexWrite>,
+    JoinHandle<Index>,
+    ReviewReceiver,
+) {
+    let root = temp_root(name);
+    let mut index = Index::open(
+        &root.join("index.sqlite"),
+        &[("front".to_owned(), 4u32), ("back".to_owned(), 4u32)],
+    )
+    .expect("index opens");
+    let (sink, receiver) = review_channel();
+    index.attach_review_sink(sink);
+    let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY, Coverage::new());
+    (root, sender, handle, receiver)
+}
+
+fn off(camera: &str) -> IndexWrite {
+    IndexWrite::CloseCameraReviews {
+        camera: camera.to_owned(),
+        cutoffs: ReviewCutoffs::DEFAULT,
+    }
+}
+
+#[test]
+fn an_off_closes_a_recent_alert_review_at_its_cutoff_instant_and_a_second_off_adds_nothing() {
+    let (root, sender, handle, receiver) = rig_with_sink("off-alert");
+    let now = epoch_ms();
+    sender
+        .send(activity("front", now, true))
+        .expect("activity queued");
+    sender.send(off("front")).expect("off queued");
+    sender.send(off("front")).expect("second off queued");
+    flush(sender, handle);
+    let rows = review_rows(&root);
+    assert_eq!(rows.len(), 1, "a second off adds nothing");
+    let closed = rows[0].3.expect("the off closed the alert review");
+    assert!(
+        closed == now + ALERT_EVENT_CUTOFF_MS && closed > epoch_ms(),
+        "closed at last activity plus its cutoff, an instant in the future of the accepted off"
+    );
+    let end_count = receiver
+        .queue()
+        .try_iter()
+        .filter(|t| t.kind == ReviewChange::End && t.end_ms == Some(closed))
+        .count();
+    assert_eq!(
+        end_count, 1,
+        "emit_review_end reached its subscriber with the cutoff end, once"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_off_closes_a_detection_review_at_its_own_severity_cutoff() {
+    let (root, sender, handle) = rig("off-detection");
+    sender
+        .send(activity("front", 1_000_000, false))
+        .expect("activity queued");
+    sender.send(off("front")).expect("off queued");
+    flush(sender, handle);
+    let rows = review_rows(&root);
+    assert_eq!(rows.len(), 1, "the off closed exactly one review");
+    assert_eq!(
+        (rows[0].1.as_str(), rows[0].3),
+        ("detection", Some(1_000_000 + DETECTION_EVENT_CUTOFF_MS)),
+        "the detection row closes at the detection cutoff, not the alert one"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_off_leaves_another_cameras_open_review_open() {
+    let (root, sender, handle) = rig("off-other");
+    sender
+        .send(activity("front", 1_000_000, true))
+        .expect("front activity queued");
+    sender
+        .send(activity("back", 1_000_000, true))
+        .expect("back activity queued");
+    sender.send(off("front")).expect("off queued");
+    flush(sender, handle);
+    let rows = review_rows(&root);
+    assert_eq!(rows.len(), 2);
+    let closed: Vec<(&str, Option<i64>)> = rows.iter().map(|r| (r.0.as_str(), r.3)).collect();
+    assert_eq!(
+        closed,
+        vec![
+            ("front", Some(1_000_000 + ALERT_EVENT_CUTOFF_MS)),
+            ("back", None)
+        ],
+        "the off closes its own camera at the cutoff instant; the other review stays open"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_off_for_a_camera_without_an_open_review_writes_nothing() {
+    let (root, sender, handle) = rig("off-empty");
+    sender.send(off("front")).expect("off queued");
+    flush(sender, handle);
+    assert!(review_rows(&root).is_empty(), "no open review, no write");
     let _ = std::fs::remove_dir_all(root);
 }

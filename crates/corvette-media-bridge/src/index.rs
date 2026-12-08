@@ -148,6 +148,11 @@ pub enum IndexWrite {
         now_ms: i64,
         reviews: HashMap<String, Review>,
     },
+    /// An accepted switch off: this camera's open reviews close at their rule instants now, whether or not the cutoff has passed.
+    CloseCameraReviews {
+        camera: String,
+        cutoffs: ReviewCutoffs,
+    },
     /// What one `alive` line proved: detection covered this camera's frames through `through_ms` on the frame-time clock.
     CoverageAdvance {
         camera: String,
@@ -1167,6 +1172,52 @@ impl Index {
         Ok(closed)
     }
 
+    /// Closes every open review of one camera at its last activity plus its severity's cutoff regardless of whether that instant has passed, and returns how many closed.
+    ///
+    /// # Errors
+    pub fn close_camera_reviews(
+        &mut self,
+        camera: &str,
+        cutoffs: ReviewCutoffs,
+    ) -> Result<usize, IndexError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT id, severity, last_activity_ts, start_ts FROM reviews WHERE camera = ?1 AND end_ts IS NULL",
+            )
+            .map_err(|source| query("review off select", camera, source))?;
+        let rows = statement
+            .query_map(params![camera], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|source| query("review off select", camera, source))?;
+        let mut closing = Vec::new();
+        for row in rows {
+            let (id, severity, last_activity_ts, start_ts) =
+                row.map_err(|source| query("review off select", camera, source))?;
+            let end_ts = last_activity_ts + cutoffs.for_severity(&severity);
+            closing.push((id, severity, end_ts, start_ts));
+        }
+        drop(statement);
+        let mut closed = 0;
+        for (id, severity, end_ts, start_ts) in closing {
+            closed += self
+                .conn
+                .execute(
+                    "UPDATE reviews SET end_ts = ?2 WHERE id = ?1 AND end_ts IS NULL",
+                    params![id, end_ts],
+                )
+                .map_err(|source| query("review off close", camera, source))?;
+            self.emit_review_end(id, camera, &severity, start_ts, end_ts);
+        }
+        Ok(closed)
+    }
+
     /// The count of events still open, the restart recovery number.
     ///
     /// # Errors
@@ -1282,6 +1333,15 @@ pub(crate) fn apply_write(index: &mut Index, coverage: &Coverage, write: IndexWr
                 }
                 Ok(0) => {}
                 Ok(closed) => log_event("reviews", "cutoff-close", format_args!("closed={closed}")),
+            }
+        }
+        IndexWrite::CloseCameraReviews { camera, cutoffs } => {
+            match index.close_camera_reviews(&camera, cutoffs) {
+                Err(source) => {
+                    eprintln!("corvette-media-bridge: review off close failed: {source}");
+                }
+                Ok(0) => {}
+                Ok(closed) => log_event(&camera, "cutoff-close", format_args!("closed={closed}")),
             }
         }
     }

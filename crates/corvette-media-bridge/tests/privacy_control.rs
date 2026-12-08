@@ -4,7 +4,9 @@
 //! bytes are counted at a relay in front of the RTSP stub, so the assertions observe
 //! the transport rather than internal tables.
 
+use corvette_detect_proto::{TrackFrame, TrackInfo, encode_track_line};
 use corvette_media_bridge::config::{CameraSpec, Config};
+use corvette_media_bridge::event_consumer::Transport;
 use corvette_media_bridge::hls::MultiCameraHlsStore;
 use corvette_media_bridge::record_config::{
     CameraRecord, Gating, RecordConfig, RecordKeep, RecordMode, Scrub, Storage, Streams,
@@ -20,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio_tungstenite::tungstenite::Message;
 
 const USERNAME: &str = "admin";
@@ -955,5 +957,108 @@ async fn a_record_worker_releases_the_runtime_once_its_recorder_is_built() {
         .expect("the record worker finalizes within its deadline")
         .expect("the settled sender is held by this test until then");
     drop(supervised);
+    std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+fn cam_reviews(root: &Path) -> Vec<(Option<i64>, i64)> {
+    let raw = rusqlite::Connection::open_with_flags(
+        root.join("index.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("read-only reopen");
+    let mut statement = raw
+        .prepare("SELECT end_ts, last_activity_ts FROM reviews WHERE camera = 'cam' ORDER BY id")
+        .expect("reviews readable");
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("reviews query");
+    rows.map(|row| row.expect("review row")).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_off_closes_the_open_review_and_the_on_does_not_reopen_it() {
+    let root = std::env::temp_dir().join(format!("corvette-privacy-review-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("temp root created");
+    let runtime = Arc::new(
+        record_role::prepare(&recording_config(&root))
+            .expect("prepare succeeds")
+            .expect("a recording camera prepares"),
+    );
+    let socket = root.join("events.sock");
+    let listener = UnixListener::bind(&socket).expect("the events socket binds");
+    let (consumer_stop, consumer_watch) = shutdown::Shutdown::channel();
+    let _consumer = runtime.spawn_event_consumer(socket, Transport::TrackEvents, &consumer_watch);
+    let camera = MockCamera::spawn(MockCameraConfig::new().credentials(USERNAME, PASSWORD))
+        .await
+        .expect("the stub camera starts");
+    let relay = CountingRelay::spawn(camera.addr()).await;
+    let running = run_bridge(relay.addr, Some(runtime), Vec::new()).await;
+    wait_until("the boot connection carries frames", || relay.active() == 1).await;
+    let (mut feed, _peer) = listener.accept().await.expect("the consumer connects");
+    let seen = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is past the epoch")
+        .as_secs_f64();
+    let activity_ms = i64::try_from(std::time::Duration::from_secs_f64(seen).as_millis())
+        .expect("the clock fits i64 milliseconds");
+    let start = TrackInfo {
+        camera: "cam".to_owned(),
+        track_id: "p".to_owned(),
+        label: "person".to_owned(),
+        bounds: [0.1, 0.2, 0.3, 0.4],
+        zones: Vec::new(),
+        first_motion: Some(seen),
+        last_seen: seen,
+    };
+    let line = encode_track_line(&TrackFrame::Start(start), 1);
+    feed.write_all(&line).await.expect("the line is written");
+    let opened = || {
+        cam_reviews(&root)
+            .first()
+            .is_some_and(|(end, activity)| end.is_none() && *activity == activity_ms)
+    };
+    wait_until(
+        "the event line opened an alert review at its own time",
+        opened,
+    )
+    .await;
+    let closed_at = activity_ms + corvette_media_bridge::index::ALERT_EVENT_CUTOFF_MS;
+    assert!(running.sender.set("cam", false));
+    wait_until("the switch off closed the connection", || {
+        relay.active() == 0
+    })
+    .await;
+    wait_until(
+        "the off closed the review at last activity plus the alert cutoff",
+        || {
+            cam_reviews(&root)
+                .first()
+                .is_some_and(|(end, _)| *end == Some(closed_at))
+        },
+    )
+    .await;
+    assert!(running.sender.set("cam", true));
+    wait_until("the on dialled again", || {
+        relay.accepts() == 2 && relay.active() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        cam_reviews(&root),
+        vec![(Some(closed_at), activity_ms)],
+        "the on leaves the review closed and opens none"
+    );
+
+    drop(feed);
+    drop(listener);
+    drop(running.sender);
+    consumer_stop.trigger();
+    running.stop.trigger();
+    let exit = tokio::time::timeout(Duration::from_secs(10), running.bridge)
+        .await
+        .expect("the bridge ends within its deadline")
+        .expect("the bridge loop does not panic");
+    assert_eq!(exit, shutdown::BridgeExit::Stopped);
     std::fs::remove_dir_all(&root).expect("temp root removed");
 }

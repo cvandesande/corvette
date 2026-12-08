@@ -10,6 +10,7 @@ use crate::recorder::{PieceRecorder, RecorderSettings};
 use crate::recovery::{self, RecoveryError};
 use crate::review_picture;
 use crate::review_transitions::{self, ReviewReceiver};
+use crate::reviews::ReviewCutoffs;
 use crate::scrub_pictures::{self, CameraPictures, ScrubSender, ScrubSettings, ScrubStore};
 use crate::startup;
 use crate::supervise::{self, Supervised, log_event};
@@ -138,6 +139,18 @@ impl RecordingRuntime {
     #[must_use]
     pub const fn review_settings(&self) -> &HashMap<String, Review> {
         &self.review
+    }
+
+    pub fn close_reviews_at_switch_off(&self, camera: &str) {
+        let review = self.review.get(camera);
+        let cutoffs = review.map_or(ReviewCutoffs::DEFAULT, Review::cutoffs_ms);
+        let write = IndexWrite::CloseCameraReviews {
+            camera: camera.to_owned(),
+            cutoffs,
+        };
+        if self.rows.try_send(write).is_err() {
+            log_event(camera, "reviews-off", "queue full; the sweep closes it");
+        }
     }
 
     /// Starts an events consumer on `transport` writing into this runtime's index writer; the contract comments live on [`event_consumer::run`] and [`event_consumer::run_http`].

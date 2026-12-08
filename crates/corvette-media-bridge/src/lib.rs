@@ -240,6 +240,9 @@ async fn apply_switch(
     if let Some((_, fmp4_camera)) = specs.get(&switch.camera) {
         fmp4_camera.forget_init();
     }
+    if let Some(runtime) = roles.recording {
+        runtime.close_reviews_at_switch_off(&switch.camera);
+    }
 }
 
 /// # Errors
