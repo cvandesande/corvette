@@ -794,6 +794,22 @@ mod tests {
     }
 
     #[test]
+    fn event_detail_keeps_the_issued_picture_url_as_its_poster() {
+        let detail: EventReview = serde_json::from_str(
+            r#"{"id":12,"camera":"front","severity":"alert","start":100.0,"end":110.0,
+                "labels":["person"],
+                "media":{"clip":{"url":"/corvette/api/v1/media/front/start/100/end/110/master.m3u8"},
+                         "snapshot":{"url":"/corvette/api/v1/events/12/picture.jpg"}}}"#,
+        )
+        .expect("detail with its stored picture decodes");
+        assert_eq!(
+            detail.media.snapshot.map(|picture| picture.url),
+            Some("/corvette/api/v1/events/12/picture.jpg".to_owned()),
+            "the poster is the issued url unchanged"
+        );
+    }
+
+    #[test]
     fn event_detail_decodes_despite_its_own_events_list() {
         let detail: EventReview = serde_json::from_str(
             r#"{"id":12,"camera":"front","severity":"alert","start":100.0,"end":110.0,

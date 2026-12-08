@@ -33,6 +33,46 @@ fn bar_camera(camera: String) -> String {
     }
 }
 
+/// The review id the query names under `event`; the first one decides, as the browser's parser.
+fn event_id_in_query(search: &str) -> Option<i64> {
+    let query = search.strip_prefix('?').unwrap_or(search);
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(name, _)| *name == "event")
+        .and_then(|(_, value)| value.parse::<i64>().ok())
+}
+
+enum RecentList {
+    Loading,
+    Complete(Vec<EventReview>),
+    Failed,
+}
+
+enum OpenPlan {
+    Select(EventReview),
+    FetchById(i64),
+    Nothing,
+}
+
+/// Picks how to open review `id`; when `opened` already names it, nothing opens.
+fn plan_review_open(id: Option<i64>, list: RecentList, opened: Option<i64>) -> OpenPlan {
+    let Some(id) = id else {
+        return OpenPlan::Nothing;
+    };
+    if opened == Some(id) {
+        return OpenPlan::Nothing;
+    }
+    match list {
+        RecentList::Loading => OpenPlan::Nothing,
+        RecentList::Failed => OpenPlan::FetchById(id),
+        RecentList::Complete(reviews) => reviews
+            .into_iter()
+            .find(|review| review.id == id)
+            .map_or(OpenPlan::FetchById(id), OpenPlan::Select),
+    }
+}
+
 /// Calendar availability for the day strip, one `/recordings` request for the
 /// whole window and camera set, re-fetched when the camera select changes.
 fn recording_days_resource(
@@ -76,7 +116,8 @@ fn motion_bars(
 pub(crate) fn RecordingBrowser() -> impl IntoView {
     let cameras = LocalResource::new(crate::api::fetch_cameras);
     let events = LocalResource::new(crate::api::fetch_events);
-    let selected_event = RwSignal::new(None);
+    let selected_event = RwSignal::new(None::<i64>);
+    let opened_link = RwSignal::new(None::<i64>);
     let recording_range = RwSignal::new(None::<RecordingRange>);
     let calendar_selection = RwSignal::new(None::<CalendarSelection>);
     let playback_failed = RwSignal::new(false);
@@ -116,16 +157,25 @@ pub(crate) fn RecordingBrowser() -> impl IntoView {
         }
     });
     Effect::new(move |_| {
-        let event_id = web_sys::window()
+        let search = web_sys::window()
             .and_then(|window| window.location().search().ok())
-            .and_then(|query| query.strip_prefix("?event=").map(str::to_owned));
-        let Ok(event_id) = event_id.as_deref().unwrap_or_default().parse::<i64>() else {
-            return;
+            .unwrap_or_default();
+        let list = match events.get() {
+            None => RecentList::Loading,
+            Some(Err(_)) => RecentList::Failed,
+            Some(Ok(reviews)) => RecentList::Complete(reviews),
         };
-        let Some(Ok(events)) = events.get() else {
-            return;
+        let review_id = match plan_review_open(
+            event_id_in_query(&search),
+            list,
+            opened_link.get_untracked(),
+        ) {
+            OpenPlan::Nothing => return,
+            OpenPlan::Select(review) => review.id,
+            OpenPlan::FetchById(review_id) => review_id,
         };
-        selected_event.set(events.into_iter().find(|review| review.id == event_id));
+        opened_link.set(Some(review_id));
+        selected_event.set(Some(review_id));
     });
 
     Effect::new(move |_| {
@@ -169,7 +219,7 @@ pub(crate) fn RecordingBrowser() -> impl IntoView {
 #[derive(Clone)]
 struct RecordingContext {
     cameras: LocalResource<Result<Vec<Camera>, String>>,
-    selected_event: RwSignal<Option<EventReview>>,
+    selected_event: RwSignal<Option<i64>>,
     recording_range: RwSignal<Option<RecordingRange>>,
     calendar_selection: RwSignal<Option<CalendarSelection>>,
     playback_failed: RwSignal<bool>,
@@ -339,8 +389,8 @@ fn RecordingCalendarStatus() -> impl IntoView {
 fn RecordingPlayback() -> impl IntoView {
     let context = expect_context::<RecordingContext>();
     move || {
-        if let Some(event) = context.selected_event.get() {
-            view! { <EventPlayback event/> }.into_any()
+        if let Some(event_id) = context.selected_event.get() {
+            view! { <EventPlayback event_id/> }.into_any()
         } else if let Some(range) = context.recording_range.get() {
             if context.recording_camera.get() == ALL_CAMERAS {
                 view! {
@@ -368,10 +418,8 @@ fn RecordingPlayback() -> impl IntoView {
 }
 
 #[component]
-fn EventPlayback(event: EventReview) -> impl IntoView {
+fn EventPlayback(event_id: i64) -> impl IntoView {
     let context = expect_context::<RecordingContext>();
-    let event_id = event.id;
-    let start_line = format_event_time(event.start);
     let detail = LocalResource::new(move || crate::api::fetch_event_detail(event_id));
     view! {
         <div class="recording-heading playback-heading">
@@ -381,7 +429,11 @@ fn EventPlayback(event: EventReview) -> impl IntoView {
                         format!("{} on {}", crate::api::review_title(&review.labels), review.camera)
                     })
                 }}</h2>
-                <p>{start_line}</p>
+                <p>{move || {
+                    detail.get()
+                        .and_then(Result::ok)
+                        .map(|review| format_event_time(review.start))
+                }}</p>
             </div>
             <button type="button" on:click=move |_| {
                 context.playback_failed.set(false);
@@ -462,5 +514,97 @@ fn RangePlayback(range: RecordingRange) -> impl IntoView {
             }.into_any(),
         }}
         <DownloadOffers selection=downloads/>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OpenPlan, RecentList, event_id_in_query, plan_review_open};
+    use crate::api::{ActivityReviewMedia, EventReview};
+    use corvette_api::{MediaLink, ReviewSeverity};
+
+    #[test]
+    fn the_query_reads_the_event_id_and_refuses_what_it_cannot_read() {
+        assert_eq!(event_id_in_query("?event=7"), Some(7));
+        assert_eq!(event_id_in_query("?camera=a&event=7"), Some(7));
+        assert_eq!(event_id_in_query("?event=7&x=1"), Some(7));
+        assert_eq!(event_id_in_query("event=7"), Some(7));
+        assert_eq!(event_id_in_query("?event=-12"), Some(-12));
+        assert_eq!(event_id_in_query("?event=7&event=9"), Some(7));
+        assert_eq!(event_id_in_query("?event=abc"), None);
+        assert_eq!(event_id_in_query("?event="), None);
+        assert_eq!(event_id_in_query("?event=abc&event=7"), None);
+        assert_eq!(event_id_in_query(""), None);
+        assert_eq!(event_id_in_query("?camera=a"), None);
+    }
+
+    fn list_review(id: i64) -> EventReview {
+        EventReview {
+            id,
+            camera: "front".to_owned(),
+            severity: ReviewSeverity::Detection,
+            start: 100.0,
+            end: None,
+            labels: Vec::new(),
+            media: ActivityReviewMedia {
+                clip: Some(MediaLink {
+                    url: format!("/m/{id}"),
+                }),
+                snapshot: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_review_the_list_holds_is_selected_without_a_second_request() {
+        let list = RecentList::Complete(vec![list_review(7), list_review(8)]);
+        assert!(
+            matches!(
+                plan_review_open(Some(7), list, None),
+                OpenPlan::Select(review) if review.id == 7
+            ),
+            "the list's own review must be the one opened"
+        );
+    }
+
+    #[test]
+    fn a_review_outside_the_finished_list_is_fetched_by_id() {
+        let list = RecentList::Complete(vec![list_review(8)]);
+        assert!(
+            matches!(
+                plan_review_open(Some(7), list, None),
+                OpenPlan::FetchById(7)
+            ),
+            "an older review must still open"
+        );
+    }
+
+    #[test]
+    fn a_failed_list_still_opens_the_linked_review_by_id() {
+        assert!(
+            matches!(
+                plan_review_open(Some(7), RecentList::Failed, None),
+                OpenPlan::FetchById(7)
+            ),
+            "a failed list must not leave the link unopened"
+        );
+    }
+
+    #[test]
+    fn a_link_opens_once_and_never_after_the_user_moved_on() {
+        let list = RecentList::Complete(vec![list_review(8)]);
+        assert!(matches!(
+            plan_review_open(Some(7), list, Some(7)),
+            OpenPlan::Nothing
+        ));
+    }
+
+    #[test]
+    fn no_event_id_in_the_query_opens_nothing() {
+        let list = RecentList::Complete(vec![list_review(8)]);
+        assert!(matches!(
+            plan_review_open(None, list, None),
+            OpenPlan::Nothing
+        ));
     }
 }
