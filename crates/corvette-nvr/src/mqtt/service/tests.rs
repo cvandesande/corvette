@@ -934,19 +934,19 @@ async fn three_onlines_in_one_second_republish_once_and_a_later_online_republish
     let handle = Service::start_with_seed(settings, control, rx, || 10, log_still_line);
     // A paused runtime only moves the clock on explicit advances or an armed
     // timer; token waits carry no timer so loopback bytes keep flowing.
-    await_fresh(&broker, &mut notes, 9).await;
+    await_fresh(&broker, &mut notes, 10).await;
     for _ in 0..3 {
         broker.inject_publish("homeassistant/status", b"online", QoS::AtMostOnce, false);
     }
     tokio::time::advance(Duration::from_millis(31)).await;
-    await_fresh(&broker, &mut notes, 18).await;
-    assert_eq!(fresh_republishes(&broker), 18);
+    await_fresh(&broker, &mut notes, 20).await;
+    assert_eq!(fresh_republishes(&broker), 20);
     broker.inject_publish("homeassistant/status", b"online", QoS::AtMostOnce, false);
     // The next online inside the 30 s window is deferred to its end, so its
     // republish only lands once the clock passes it.
     tokio::time::advance(Duration::from_secs(61)).await;
-    await_fresh(&broker, &mut notes, 27).await;
-    assert_eq!(fresh_republishes(&broker), 27);
+    await_fresh(&broker, &mut notes, 30).await;
+    assert_eq!(fresh_republishes(&broker), 30);
     handle.stop().await;
     drop(tx);
 }
@@ -979,7 +979,7 @@ async fn the_stats_payload_matches_the_golden_bytes() {
     settings.broker.keepalive_secs = 0;
     settings.stats_interval = Duration::from_hours(10);
     let handle = Service::start_with_seed(settings, control, rx, || 10, log_still_line);
-    await_fresh(&broker, &mut notes, 9).await;
+    await_fresh(&broker, &mut notes, 10).await;
     tokio::time::advance(Duration::from_hours(10)).await;
     wait_until("stats publish", || {
         !publishes_on(&broker, "corvette/stats").is_empty()
@@ -988,7 +988,7 @@ async fn the_stats_payload_matches_the_golden_bytes() {
     let stats = publishes_on(&broker, "corvette/stats");
     assert_eq!(
         String::from_utf8(stats[0].payload.clone()).expect("utf-8 stats"),
-        "{\"published\":9,\"dropped\":0,\"skipped_snapshots\":0,\"invalid_snapshots\":0,\"dropped_events\":0}"
+        "{\"published\":10,\"dropped\":0,\"skipped_snapshots\":0,\"invalid_snapshots\":0,\"dropped_events\":0}"
     );
     assert!(stats[0].retain);
     handle.stop().await;
@@ -1127,22 +1127,22 @@ async fn a_birth_inside_the_cooldown_window_waits_for_the_window_end() {
         || 0,
         log_still_line,
     );
-    await_fresh(&broker, &mut notes, 9).await;
+    await_fresh(&broker, &mut notes, 10).await;
     broker.inject_publish("homeassistant/status", b"online", QoS::AtMostOnce, false);
     tokio::time::advance(Duration::from_millis(5)).await;
-    await_fresh(&broker, &mut notes, 18).await;
+    await_fresh(&broker, &mut notes, 20).await;
     let birth_at = Instant::now();
     broker.inject_publish("homeassistant/status", b"online", QoS::AtMostOnce, false);
     // The deferred birth arms one timer at the window end; a parked paused clock
     // jumps to it and no earlier, so the next fresh burst carries that clock.
-    await_fresh(&broker, &mut notes, 19).await;
+    await_fresh(&broker, &mut notes, 21).await;
     assert!(
         birth_at.elapsed() >= Duration::from_secs(29),
         "an in-window birth must wait for the window end, landed after {:?}",
         birth_at.elapsed()
     );
-    await_fresh(&broker, &mut notes, 27).await;
-    assert_eq!(fresh_republishes(&broker), 27);
+    await_fresh(&broker, &mut notes, 30).await;
+    assert_eq!(fresh_republishes(&broker), 30);
     handle.stop().await;
     drop(tx);
 }

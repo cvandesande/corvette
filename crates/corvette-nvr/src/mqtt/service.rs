@@ -467,6 +467,8 @@ impl Context {
             } else if !camera.enabled {
                 // A starts-disabled camera owns no picture; the empty payload clears a stale one.
                 self.publish(&topic, &[], QoS::AtMostOnce, true);
+                let still = self.still_topic(&camera.name);
+                self.publish(&still, &[], QoS::AtMostOnce, true);
             }
         }
     }
@@ -613,8 +615,11 @@ impl Context {
                     ));
                     cycle.failures = 0;
                 }
-                let topic = self.still_topic(&camera);
-                self.publish(&topic, &jpeg, QoS::AtMostOnce, true);
+                let camera_enabled = self.states.get(&camera).is_some_and(|state| state.enabled);
+                if camera_enabled {
+                    let topic = self.still_topic(&camera);
+                    self.publish(&topic, &jpeg, QoS::AtMostOnce, true);
+                }
             }
             Err(detail) => {
                 cycle.failures += 1;
@@ -683,6 +688,8 @@ impl Context {
                     self.snapshots.remove(&camera);
                     let topic = self.snapshot_topic(&camera);
                     self.publish(&topic, &[], QoS::AtMostOnce, true);
+                    let still = self.still_topic(&camera);
+                    self.publish(&still, &[], QoS::AtMostOnce, true);
                 }
             }
             StateUpdate::Occupancy { camera, occupied } => {

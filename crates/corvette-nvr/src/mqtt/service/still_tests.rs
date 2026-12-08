@@ -118,6 +118,70 @@ fn still_count(broker: &FakeBroker, camera: &str) -> usize {
         .count()
 }
 
+fn still_publishes(broker: &FakeBroker, camera: &str) -> Vec<crate::mqtt::packet::Publish> {
+    let topic = format!("corvette/{camera}/still");
+    broker
+        .record()
+        .publishes
+        .into_iter()
+        .filter(|publish| publish.topic == topic)
+        .collect()
+}
+
+fn snapshot_publishes(broker: &FakeBroker, camera: &str) -> Vec<crate::mqtt::packet::Publish> {
+    let topic = format!("corvette/{camera}/snapshot");
+    broker
+        .record()
+        .publishes
+        .into_iter()
+        .filter(|publish| publish.topic == topic)
+        .collect()
+}
+
+/// The stub decoder that marks itself started and holds its picture open
+/// until a file the test removes disappears.
+fn held_stub_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "corvette-mqtt-held-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("held stub directory");
+    let lossy = dir.to_string_lossy().replace(' ', "\\ ");
+    let script = format!(
+        "#!/bin/sh\ncat >/dev/null\ntouch {lossy}/started\n\
+         while [ -e {lossy}/hold ]; do sleep 0.05; done\n\
+         printf '\\377\\330\\377\\340\\000\\020JFIF'\n"
+    );
+    let path = dir.join("stub.sh");
+    std::fs::write(&path, script).expect("write held stub");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
+    std::fs::write(dir.join("hold"), "").expect("hold flag");
+    dir
+}
+
+/// A zero fresh window: every call re-runs the held stub, never the cache.
+fn held_stills(program: &std::path::Path) -> Arc<WindowStills> {
+    let bytes: PictureBytes = Arc::new(|_| Some(SEGMENT.to_vec()));
+    Arc::new(WindowStills::new(
+        program,
+        Duration::ZERO,
+        DECODE_DEADLINE,
+        HashMap::new(),
+        bytes,
+    ))
+}
+
+async fn wait_for_file(path: &std::path::Path, what: &str) {
+    let began = Instant::now();
+    while !path.exists() {
+        assert!(began.elapsed() < WAIT, "condition {what} never became true");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn wait_for_lines(lines: &Mutex<Vec<String>>, target: usize) {
     while lines.lock().expect("lines").len() < target {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -271,10 +335,15 @@ async fn a_switched_off_camera_is_skipped_and_publishes_once_toggled_on() {
     let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
     await_publishes(&broker, &mut notes, "corvette/front/enabled/state", 1).await;
     tokio::time::advance(Duration::from_secs(15)).await;
+    let clears = still_publishes(&broker, "front");
     assert_eq!(
-        still_count(&broker, "front"),
-        0,
-        "an off camera captures nothing"
+        clears.len(),
+        1,
+        "the connect clear is the only still publish while the camera stays off"
+    );
+    assert!(
+        clears[0].payload.is_empty(),
+        "the loop captures nothing while off"
     );
     tx.send(StateUpdate::Enabled {
         camera: "front".to_owned(),
@@ -285,10 +354,16 @@ async fn a_switched_off_camera_is_skipped_and_publishes_once_toggled_on() {
     tokio::time::resume();
     tokio::time::timeout(
         WAIT,
-        await_publishes(&broker, &mut notes, "corvette/front/still", 1),
+        await_publishes(&broker, &mut notes, "corvette/front/still", 2),
     )
     .await
     .expect("the toggled-on camera publishes its still");
+    let publishes = still_publishes(&broker, "front");
+    assert_eq!(publishes.len(), 2, "the clear is not followed by a picture");
+    assert!(
+        publishes[1].payload.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "the toggled-on capture publishes the picture"
+    );
     handle.stop().await;
     drop(tx);
 }
@@ -370,6 +445,291 @@ async fn the_camera_discovery_config_carries_the_still_topic_and_unique_id() {
         String::from_utf8(config.payload.clone()).expect("utf-8 payload"),
         "{\"availability_topic\":\"corvette/available\",\"device\":{\"identifiers\":[\"front\"],\"manufacturer\":\"Corvette\",\"name\":\"Corvette front\"},\"name\":null,\"topic\":\"corvette/front/still\",\"unique_id\":\"corvette:front:still\"}"
     );
+    handle.stop().await;
+    drop(tx);
+}
+
+#[tokio::test]
+async fn switching_off_clears_the_still_topic_alongside_the_snapshot() {
+    let broker = FakeBroker::start().expect("broker");
+    let mut notes = broker.publish_notes();
+    let deliver = Arc::new(AtomicBool::new(true));
+    let settings = settings_for(
+        &broker,
+        vec![camera("front", true)],
+        Duration::from_secs(10),
+        Some(stills(deliver)),
+    );
+    let (tx, rx) = mpsc::channel(16);
+    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
+    tokio::time::timeout(
+        WAIT,
+        await_publishes(&broker, &mut notes, "corvette/front/still", 1),
+    )
+    .await
+    .expect("the first picture reaches the broker");
+    tx.send(StateUpdate::Snapshot {
+        camera: "front".to_owned(),
+        jpeg: vec![0xFF, 0xD8, 0xFF, 0xDB],
+    })
+    .await
+    .expect("snapshot accepted");
+    await_publishes(&broker, &mut notes, "corvette/front/snapshot", 1).await;
+    tx.send(StateUpdate::Enabled {
+        camera: "front".to_owned(),
+        enabled: false,
+    })
+    .await
+    .expect("enabled accepted");
+    let clears = async {
+        await_publishes(&broker, &mut notes, "corvette/front/snapshot", 2).await;
+        await_publishes(&broker, &mut notes, "corvette/front/still", 2).await;
+    };
+    tokio::time::timeout(WAIT, clears)
+        .await
+        .expect("the off clears both picture topics");
+    for publishes in [
+        snapshot_publishes(&broker, "front"),
+        still_publishes(&broker, "front"),
+    ] {
+        assert_eq!(publishes.len(), 2, "the picture stands before the clear");
+        assert!(
+            publishes[1].payload.is_empty(),
+            "the clear carries no bytes"
+        );
+        assert!(
+            publishes[1].retain,
+            "the clear replaces the retained picture"
+        );
+        assert_eq!(publishes[1].qos, QoS::AtMostOnce);
+    }
+    handle.stop().await;
+    drop(tx);
+}
+
+#[tokio::test]
+async fn a_camera_that_starts_off_clears_both_picture_topics_at_connect() {
+    let broker = FakeBroker::start().expect("broker");
+    let mut notes = broker.publish_notes();
+    let deliver = Arc::new(AtomicBool::new(true));
+    let settings = settings_for(
+        &broker,
+        vec![camera("front", false)],
+        Duration::from_secs(10),
+        Some(stills(deliver)),
+    );
+    let (tx, rx) = mpsc::channel(16);
+    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
+    let connect_clears = async {
+        await_publishes(&broker, &mut notes, "corvette/front/enabled/state", 1).await;
+        await_publishes(&broker, &mut notes, "corvette/front/snapshot", 1).await;
+        await_publishes(&broker, &mut notes, "corvette/front/still", 1).await;
+    };
+    tokio::time::timeout(WAIT, connect_clears)
+        .await
+        .expect("connect clears both topics for a starts-off camera");
+    for publishes in [
+        snapshot_publishes(&broker, "front"),
+        still_publishes(&broker, "front"),
+    ] {
+        assert_eq!(publishes.len(), 1, "one clear per topic at connect");
+        assert!(publishes[0].payload.is_empty());
+        assert!(publishes[0].retain);
+        assert_eq!(publishes[0].qos, QoS::AtMostOnce);
+    }
+    handle.stop().await;
+    drop(tx);
+}
+
+#[tokio::test]
+async fn a_capture_that_reports_after_the_off_publishes_nothing() {
+    static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn record(line: &str) {
+        LINES.lock().expect("lines").push(line.to_owned());
+    }
+    let broker = FakeBroker::start().expect("broker");
+    let mut notes = broker.publish_notes();
+    let dir = held_stub_dir();
+    let settings = settings_for(
+        &broker,
+        vec![camera("front", true)],
+        Duration::from_secs(1),
+        Some(held_stills(&dir.join("stub.sh"))),
+    );
+    let (tx, rx) = mpsc::channel(16);
+    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, record);
+    await_publishes(&broker, &mut notes, "corvette/front/enabled/state", 1).await;
+    wait_for_file(&dir.join("started"), "the held capture is in flight").await;
+    tx.send(StateUpdate::Enabled {
+        camera: "front".to_owned(),
+        enabled: false,
+    })
+    .await
+    .expect("enabled accepted");
+    await_publishes(&broker, &mut notes, "corvette/front/enabled/state", 2).await;
+    await_publishes(&broker, &mut notes, "corvette/front/still", 1).await;
+    std::fs::remove_file(dir.join("hold")).expect("release the capture");
+    let silence = tokio::time::timeout(
+        Duration::from_secs(3),
+        await_publishes(&broker, &mut notes, "corvette/front/still", 2),
+    )
+    .await;
+    assert!(
+        silence.is_err(),
+        "a capture that finished while off must leave the cleared topic empty"
+    );
+    assert!(
+        LINES.lock().expect("lines").is_empty(),
+        "a picture dropped for privacy is not a failure and logs nothing"
+    );
+    handle.stop().await;
+    drop(tx);
+}
+
+#[tokio::test]
+async fn toggling_on_lets_the_next_cycle_publish_the_picture_again() {
+    let broker = FakeBroker::start().expect("broker");
+    let mut notes = broker.publish_notes();
+    let deliver = Arc::new(AtomicBool::new(true));
+    let settings = settings_for(
+        &broker,
+        vec![camera("front", true)],
+        Duration::from_millis(500),
+        Some(stills(deliver)),
+    );
+    let (tx, rx) = mpsc::channel(16);
+    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
+    tokio::time::timeout(
+        WAIT,
+        await_publishes(&broker, &mut notes, "corvette/front/still", 1),
+    )
+    .await
+    .expect("the first picture reaches the broker");
+    tx.send(StateUpdate::Enabled {
+        camera: "front".to_owned(),
+        enabled: false,
+    })
+    .await
+    .expect("enabled accepted");
+    await_publishes(&broker, &mut notes, "corvette/front/still", 2).await;
+    tx.send(StateUpdate::Enabled {
+        camera: "front".to_owned(),
+        enabled: true,
+    })
+    .await
+    .expect("enabled accepted");
+    tokio::time::timeout(
+        WAIT,
+        await_publishes(&broker, &mut notes, "corvette/front/still", 3),
+    )
+    .await
+    .expect("the loop resumes after the on");
+    let publishes = still_publishes(&broker, "front");
+    assert!(publishes[0].payload.starts_with(&[0xFF, 0xD8, 0xFF]));
+    assert!(
+        publishes[1].payload.is_empty(),
+        "the off published the clear"
+    );
+    assert!(
+        publishes[2].payload.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "a later capture republishes the picture"
+    );
+    handle.stop().await;
+    drop(tx);
+}
+
+#[tokio::test]
+async fn a_second_off_clears_the_same_camera_only_and_repeats_harmlessly() {
+    let broker = FakeBroker::start().expect("broker");
+    let mut notes = broker.publish_notes();
+    let deliver = Arc::new(AtomicBool::new(true));
+    let settings = settings_for(
+        &broker,
+        vec![camera("front", true), camera("yard", true)],
+        Duration::from_secs(10),
+        Some(stills(deliver)),
+    );
+    let (tx, rx) = mpsc::channel(16);
+    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
+    tokio::time::timeout(
+        WAIT,
+        await_publishes(&broker, &mut notes, "corvette/yard/still", 1),
+    )
+    .await
+    .expect("both cameras publish their first still");
+    for _ in 0..2 {
+        tx.send(StateUpdate::Enabled {
+            camera: "front".to_owned(),
+            enabled: false,
+        })
+        .await
+        .expect("enabled accepted");
+    }
+    tokio::time::timeout(
+        WAIT,
+        await_publishes(&broker, &mut notes, "corvette/front/still", 3),
+    )
+    .await
+    .expect("the second off clears again");
+    let front = still_publishes(&broker, "front");
+    assert_eq!(front.len(), 3, "one picture and two empty payloads");
+    assert!(front[1].payload.is_empty() && front[2].payload.is_empty());
+    assert!(front[1].retain && front[2].retain);
+    assert_eq!(
+        still_count(&broker, "yard"),
+        1,
+        "front's off leaves yard's still topic alone"
+    );
+    handle.stop().await;
+    drop(tx);
+}
+
+#[tokio::test]
+async fn privacy_clears_the_still_topic_even_with_stills_unconfigured() {
+    let broker = FakeBroker::start().expect("broker");
+    let mut notes = broker.publish_notes();
+    let settings = settings_for(
+        &broker,
+        vec![camera("front", false), camera("yard", true)],
+        Duration::ZERO,
+        None,
+    );
+    let (tx, rx) = mpsc::channel(16);
+    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
+    let connect_clear = async {
+        await_publishes(&broker, &mut notes, "corvette/front/enabled/state", 1).await;
+        await_publishes(&broker, &mut notes, "corvette/front/still", 1).await;
+    };
+    tokio::time::timeout(WAIT, connect_clear)
+        .await
+        .expect("a camera that starts off clears its still topic at connect even with stills off");
+    tx.send(StateUpdate::Enabled {
+        camera: "yard".to_owned(),
+        enabled: false,
+    })
+    .await
+    .expect("enabled accepted");
+    tokio::time::timeout(
+        WAIT,
+        await_publishes(&broker, &mut notes, "corvette/yard/still", 1),
+    )
+    .await
+    .expect("an accepted off clears the still topic even with stills off");
+    for publishes in [
+        still_publishes(&broker, "front"),
+        still_publishes(&broker, "yard"),
+    ] {
+        assert_eq!(publishes.len(), 1, "the clear arrives once per camera");
+        assert!(
+            publishes[0].payload.is_empty(),
+            "the clear carries no bytes"
+        );
+        assert!(
+            publishes[0].retain,
+            "the clear replaces any retained picture from an earlier run"
+        );
+        assert_eq!(publishes[0].qos, QoS::AtMostOnce);
+    }
     handle.stop().await;
     drop(tx);
 }

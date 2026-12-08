@@ -2280,7 +2280,7 @@ from a fresh detection status read on every request; the camera-still, scrub and
 range-still routes read it through the two-second cached read and answer
 `no_picture` for a switched-off camera, while the status route answers
 `off_by_choice`; an off stops that camera's detection; MQTT publishes the
-camera's `enabled/state`, clears the retained snapshot at OFF and at first
+camera's `enabled/state`, clears the retained snapshot and still at OFF and at first
 connect for a camera that starts off, and its still loop skips a switched-off
 camera; the health line shows "Off by choice". Everything else in this subsection
 is the contract for the build that follows.
@@ -2308,8 +2308,9 @@ the off, about the lead-in plus the settle window before it, to disk. The camera
 plus its severity's cutoff — the same close rule, executed at the accepted off
 instead of waiting for the next sweep. The camera's retained MQTT picture topics
 are cleared with retained empty payloads at the off, so the broker holds no
-picture of a camera in privacy mode: the snapshot topic does this today, and the
-still topic lands with the build that follows.
+picture of a camera in privacy mode: the snapshot topic and the still topic are both
+cleared, whatever the stills settings, at the off and at connect for a camera that
+starts off. A still capture that finishes after the off publishes nothing.
 
 The switch persists across a restart. Each accepted toggle writes the runtime
 state file first and applies to the camera after: the write goes through a
