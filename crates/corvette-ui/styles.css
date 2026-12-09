@@ -261,7 +261,8 @@ main {
 }
 
 .still-tile-stale .still-tile-image {
-  opacity: 0.4;
+  filter: grayscale(1);
+  opacity: 0.55;
 }
 
 .still-tile-placeholder {
@@ -291,6 +292,50 @@ main {
 
 .still-tile-waiting .still-tile-age {
   display: none;
+}
+
+.still-tile-stale .still-tile-age {
+  display: none;
+}
+
+.still-tile-stale-overlay {
+  position: absolute;
+  inset: 0;
+  display: none;
+  place-content: center;
+  justify-items: center;
+}
+
+.still-tile-stale .still-tile-stale-overlay {
+  display: grid;
+}
+
+/* the scrim keeps both lines readable on a bright grey-scaled picture */
+.still-tile-stale-note-block {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.4rem 0.75rem;
+  border-radius: 0.6rem;
+  background: rgb(0 0 0 / 65%);
+  justify-items: center;
+  text-align: center;
+}
+
+.still-tile-stale-glyph {
+  width: 1.5rem;
+  height: 1.5rem;
+  fill: #fbb315;
+}
+
+.still-tile-stale-words {
+  color: #fbb315;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.still-tile-stale-note {
+  color: #8fa09e;
+  font-size: 0.75rem;
 }
 
 .expanded-view {
