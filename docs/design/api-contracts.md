@@ -2030,7 +2030,9 @@ The route accepts `GET` only, with the identity rules "Corvette's own API lives 
 
 The service writes one log line per camera state change, so `kubectl logs` shows when a
 camera connected, stopped delivering frames or recovered without polling the status route.
-Each line reads `unit="<camera>" event=<event> detail="<detail>"`, and a line holds the
+Each line is a `detect` component line as `logging.md` defines: the camera name opens the
+sentence and the event name follows it, so a source gap reads
+`17:06:10 WARN  detect    front: source-gap no_frames_for_ms=15000`. A line holds the
 camera name, fixed words and integers:
 
 - `connected`: the first frame arrived (`first_frame`), or frames returned after a gap
@@ -2326,8 +2328,9 @@ exists but cannot be read or parsed fails closed: every camera starts off until
 the operator toggles it on, and the failure is logged once; the first toggle's
 write records every camera's current state, so a camera that fail-closed left off
 is written off and stays off. Once the startup reading is settled the service logs one
-line naming the cameras that start on and the cameras that start off, `on=<names>
-off=<names>` in the startup line format with an empty side reading `none`; a camera off
+`cameras` component line as `logging.md` defines, reading `on: <names>` and `off: <names>`
+separated by three spaces, each side listing the cameras in camera file order and an empty
+side reading `none`; a camera off
 by the state file or by its camera file value appears there as off, never as a fault.
 The camera file stays
 the operator's intent throughout; a toggle writes the state file alone, so
