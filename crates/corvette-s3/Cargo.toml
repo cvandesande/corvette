@@ -11,6 +11,10 @@ description = "SigV4 request signing and request/response codecs for putting obj
 aws-lc-rs = { version = "1.18.0", default-features = false, features = ["aws-lc-sys"] }
 httparse = "1.10.1"
 percent-encoding = "2.3.2"
+# Minimal feature set: the defaults would add the `log` dependency and post-quantum suites.
+rustls = { version = "0.23.43", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7.0"
+tokio = { version = "1.53.1", features = ["net", "time", "io-util", "rt"] }
 
 [lints]
 workspace = true

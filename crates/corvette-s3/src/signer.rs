@@ -81,7 +81,8 @@ impl Timestamp {
         &self.date
     }
 
-    fn amz(&self) -> &str {
+    #[must_use]
+    pub fn amz(&self) -> &str {
         &self.amz
     }
 }
