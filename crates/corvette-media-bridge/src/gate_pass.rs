@@ -316,14 +316,7 @@ impl GatePass {
                     self.act_move(index, &mut report, entry, None);
                 }
                 Decision::Drop => match fs::remove_file(&entry.path) {
-                    Ok(()) => {
-                        report.dropped += 1;
-                        log_event(
-                            camera,
-                            "gate-drop",
-                            format!("seq={} start={}", entry.piece.seq, entry.piece.start_ms),
-                        );
-                    }
+                    Ok(()) => report.dropped += 1,
                     Err(error) => {
                         report.failed += 1;
                         log_event(

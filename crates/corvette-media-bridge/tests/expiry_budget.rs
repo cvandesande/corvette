@@ -507,7 +507,11 @@ fn a_budgeted_dry_run_still_deletes_nothing() {
         &mut clock,
     )
     .expect("dry run runs");
-    assert!(report.budget_hit, "the dry run also stops on the budget");
+    assert!(
+        !report.budget_hit,
+        "dry-run logging is one summary line per camera, so the budget cannot stop it"
+    );
+    assert_eq!(report.would_delete, 9);
     assert_eq!(report.deleted, 0);
     assert_eq!(deletion_lines(&root), 0, "dry run writes no deletion log");
     assert_rows_and_files_agree(&root, &index);

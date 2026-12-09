@@ -73,26 +73,45 @@ pub fn camera_registrations(file: &Config) -> HashMap<String, Vec<String>> {
     registrations
 }
 
+/// The cameras' startup switch values in camera file order: the state file's entry where it has one, else the camera file's `enabled`. `states` is `None` when the state file exists but cannot be read, where every camera starts off, the same fail-closed reading the detection service makes.
+#[must_use]
+pub fn boot_switches(
+    file: &Config,
+    states: Option<&BTreeMap<String, bool>>,
+) -> (Vec<String>, Vec<String>) {
+    let mut on = Vec::new();
+    let mut off = Vec::new();
+    for camera in &file.cameras {
+        if states.is_some_and(|states| states.get(&camera.name).copied().unwrap_or(camera.enabled))
+        {
+            on.push(camera.name.clone());
+        } else {
+            off.push(camera.name.clone());
+        }
+    }
+    (on, off)
+}
+
 /// The bridge registrations to hold quiet at startup: every camera's startup value off — the state file's entry where it has one, else the camera file's `enabled`. `states` is `None` when the state file exists but cannot be read, where every camera starts off, the same fail-closed reading the detection service makes.
 #[must_use]
 pub fn off_at_boot(file: &Config, states: Option<&BTreeMap<String, bool>>) -> Vec<String> {
-    let mut off = Vec::new();
+    let (_, off) = boot_switches(file, states);
+    let mut quiet = Vec::new();
     for camera in &file.cameras {
         let Some(source) = &camera.source else {
             continue;
         };
-        if states.is_some_and(|states| states.get(&camera.name).copied().unwrap_or(camera.enabled))
-        {
+        if !off.contains(&camera.name) {
             continue;
         }
         if source.main.is_some() {
-            off.push(camera.name.clone());
+            quiet.push(camera.name.clone());
         }
         if source.sub.is_some() {
-            off.push(format!("{}_sub", camera.name));
+            quiet.push(format!("{}_sub", camera.name));
         }
     }
-    off
+    quiet
 }
 
 fn registrations(
@@ -268,6 +287,63 @@ mod tests {
     }
 
     const CANARY: &str = "p@ss:wor/d 1";
+
+    fn owned(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn boot_switches_reads_the_state_entry_then_the_camera_file_value_and_all_off_when_unreadable()
+    {
+        let file = file(
+            Some(media()),
+            vec![
+                camera("front", None),
+                camera("living", None),
+                CameraConfig {
+                    enabled: false,
+                    ..camera("yard", None)
+                },
+            ],
+        );
+        let entries = BTreeMap::from([("living".to_owned(), false), ("yard".to_owned(), true)]);
+        assert_eq!(
+            boot_switches(&file, Some(&BTreeMap::new())),
+            (owned(&["front", "living"]), owned(&["yard"])),
+            "no entries leaves every camera file value in place"
+        );
+        assert_eq!(
+            boot_switches(&file, Some(&entries)),
+            (owned(&["front", "yard"]), owned(&["living"])),
+            "an entry outranks the camera file value in both directions"
+        );
+        assert_eq!(
+            boot_switches(&file, None),
+            (Vec::new(), owned(&["front", "living", "yard"])),
+            "the unreadable reading starts every camera off"
+        );
+    }
+
+    #[test]
+    fn off_at_boot_holds_quiet_both_registrations_of_a_camera_the_switch_leaves_off() {
+        let pair = |host: &str| CameraSource {
+            main: Some(stream(host)),
+            sub: Some(stream(host)),
+        };
+        let file = file(
+            Some(media()),
+            vec![
+                camera("front", Some(pair("192.0.2.10"))),
+                camera("living", Some(pair("192.0.2.12"))),
+            ],
+        );
+        let entries = BTreeMap::from([("living".to_owned(), false)]);
+        assert_eq!(
+            off_at_boot(&file, Some(&entries)),
+            owned(&["living", "living_sub"]),
+            "the off camera's main and sub registrations stay quiet"
+        );
+    }
 
     #[test]
     fn main_and_sub_register_under_their_names_with_the_media_binds() {

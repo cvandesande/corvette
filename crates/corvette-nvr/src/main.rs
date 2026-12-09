@@ -169,7 +169,7 @@ fn enabled_state_path(args: &[OsString]) -> PathBuf {
         )
 }
 
-/// What the bridge needs from the switch state before startup: the registrations to hold quiet, and which bridge registrations each camera's switch drives. An unreadable state file is fail-closed here too, matching the detection service.
+/// What the bridge needs from the switch state before startup: the registrations to hold quiet, and which bridge registrations each camera's switch drives. An unreadable state file is fail-closed here too, matching the detection service. This is where the startup switch value is settled for every camera, so the startup line naming the cameras that start on and off is logged here, once.
 fn bridge_boot_switches(
     camera_file: &corvette_nvr::detect::Config,
     args: &[OsString],
@@ -182,6 +182,8 @@ fn bridge_boot_switches(
             None
         }
     };
+    let (on, off) = corvette_nvr::bridge_source::boot_switches(camera_file, states.as_ref());
+    corvette_nvr::startup::announce_cameras(&on, &off);
     (
         corvette_nvr::bridge_source::off_at_boot(camera_file, states.as_ref()),
         corvette_nvr::bridge_source::camera_registrations(camera_file),

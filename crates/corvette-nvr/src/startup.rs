@@ -46,6 +46,23 @@ pub fn announce_start() {
     );
 }
 
+/// The startup line naming which cameras start on and which start off, each side in camera file order.
+pub fn announce_cameras(on: &[String], off: &[String]) {
+    log_line("startup", "cameras", cameras_detail(on, off));
+}
+
+/// The camera line's detail: `on=` and `off=` name lists; a side with no cameras reads `none`.
+fn cameras_detail(on: &[String], off: &[String]) -> String {
+    let names = |list: &[String]| {
+        if list.is_empty() {
+            "none".to_owned()
+        } else {
+            list.join(",")
+        }
+    };
+    format!("on={} off={}", names(on), names(off))
+}
+
 pub fn announce_ready(serving: impl std::fmt::Display) {
     log_line(
         "startup",
@@ -94,6 +111,39 @@ impl Step {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_camera_line_with_every_camera_on_lists_only_the_on_names() {
+        assert_eq!(
+            cameras_detail(&names(&["front", "back"]), &[]),
+            "on=front,back off=none"
+        );
+    }
+
+    #[test]
+    fn the_camera_line_with_some_cameras_off_lists_both_sides() {
+        assert_eq!(
+            cameras_detail(&names(&["front", "back"]), &names(&["living"])),
+            "on=front,back off=living"
+        );
+    }
+
+    #[test]
+    fn the_camera_line_with_every_camera_off_lists_only_the_off_names() {
+        assert_eq!(
+            cameras_detail(&[], &names(&["front", "back"])),
+            "on=none off=front,back"
+        );
+    }
+
+    #[test]
+    fn the_camera_line_with_no_cameras_reads_both_sides_none() {
+        assert_eq!(cameras_detail(&[], &[]), "on=none off=none");
+    }
 
     #[test]
     fn the_starting_line_names_the_process_version_and_build() {

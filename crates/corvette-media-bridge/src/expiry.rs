@@ -163,7 +163,7 @@ impl std::error::Error for ExpiryError {
 ///
 /// The pass stops at [`EXPIRY_PASS_BUDGET_MS`] after `now_ms`, between pieces, with every piece it started already committed; it then sets [`PassReport::budget_hit`] and [`PassReport::remaining`] and leaves the event-row prune to the next pass.
 ///
-/// Dry run logs `expiry-would-delete` and touches nothing; enforce stages rename-row-unlink-log; a refused camera logs `expiry-refused` plus `expiry-alert` and deletes nothing.
+/// Dry run logs one `expiry-would-delete` line per camera carrying `count` and `oldest_age_days`, and touches nothing; enforce stages rename-row-unlink-log; a refused camera logs `expiry-refused` plus `expiry-alert` and deletes nothing.
 ///
 /// # Errors
 /// [`ExpiryError::ReadRows`] when the rows cannot be read; per-piece failures are counted in the report.
@@ -292,16 +292,21 @@ fn run_pass_at<S: BuildHasher, T: BuildHasher>(
             continue;
         }
         if !controls.enforce {
-            for row in &camera.to_delete {
-                if controls.out_of_time() {
-                    stopped_early = true;
-                    break 'planned;
-                }
-                log_event(
-                    &camera.camera,
-                    "expiry-would-delete",
-                    format!("seq={} age_days={}", row.seq, age_days(now_ms, row.end_ms)),
+            if controls.out_of_time() {
+                stopped_early = true;
+                break 'planned;
+            }
+            let oldest = camera
+                .to_delete
+                .iter()
+                .map(|row| age_days(now_ms, row.end_ms))
+                .max();
+            if let Some(oldest_age_days) = oldest {
+                let detail = format!(
+                    "count={} oldest_age_days={oldest_age_days}",
+                    camera.to_delete.len()
                 );
+                log_event(&camera.camera, "expiry-would-delete", detail);
             }
             continue;
         }

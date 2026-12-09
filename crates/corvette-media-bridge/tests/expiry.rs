@@ -107,7 +107,7 @@ const GUARD_TOKEN: &str = "guard-child";
 const DRY_RUN_TOKEN: &str = "dry-run-child";
 const GUARD_TEST: &str = "a_four_hundred_day_clock_jump_refuses_the_pass_and_deletes_nothing";
 const DRY_RUN_TEST: &str =
-    "a_dry_run_changes_no_file_and_no_row_and_logs_one_would_delete_line_per_expiring_piece";
+    "a_dry_run_changes_no_file_and_no_row_and_logs_one_would_delete_summary_per_camera";
 
 fn spawn_child(token: &str, test_name: &str) -> std::process::Output {
     std::process::Command::new(std::env::current_exe().expect("test binary path"))
@@ -324,7 +324,7 @@ fn tree_snapshot(dir: &Path, root: &Path, out: &mut Vec<(String, Vec<u8>)>) {
 }
 
 #[test]
-fn a_dry_run_changes_no_file_and_no_row_and_logs_one_would_delete_line_per_expiring_piece() {
+fn a_dry_run_changes_no_file_and_no_row_and_logs_one_would_delete_summary_per_camera() {
     if std::env::var(CHILD_ENV).unwrap_or_default() == DRY_RUN_TOKEN {
         let root = fresh_root("dry-run-child");
         let mut index = open_index(&root);
@@ -371,8 +371,12 @@ fn a_dry_run_changes_no_file_and_no_row_and_logs_one_would_delete_line_per_expir
     assert!(output.status.success(), "the child run failed:\n{stderr}");
     assert_eq!(
         stderr.matches("event=expiry-would-delete").count(),
-        3,
-        "one would-delete line per expiring piece\n{stderr}"
+        1,
+        "one summary line for the camera\n{stderr}"
+    );
+    assert!(
+        stderr.contains("count=3 oldest_age_days=7"),
+        "the summary carries the count and the oldest age\n{stderr}"
     );
 }
 

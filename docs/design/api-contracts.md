@@ -2162,7 +2162,8 @@ Kubernetes, a sized `tmpfs` on Compose and podman — see "Deployment targets" i
 in turn must sit under the container's memory limit: memory-backed pages are charged to
 that limit. When a container restarts with pieces still staged, the startup sweep moves
 them to disk and logs each. Program logs carry the gate's exceptional decisions, each
-with a fixed `gate` word. `gate-drop` is an enforced drop, `gate-cap-move` an
+with a fixed `gate` word; a drop the gate enforces is counted in the pass report and
+not logged one by one. `gate-cap-move` is an
 early move under the cap, `gate-swap` a staging mount that lets the host page staged
 memory to swap, `gate-staging-unreadable` a camera's staging listing that cannot be
 read (at startup, and once when a failure streak starts) and `gate-staging-readable`
@@ -2324,7 +2325,11 @@ file or a missing entry leaves the camera file's value in place. A file that
 exists but cannot be read or parsed fails closed: every camera starts off until
 the operator toggles it on, and the failure is logged once; the first toggle's
 write records every camera's current state, so a camera that fail-closed left off
-is written off and stays off. The camera file stays
+is written off and stays off. Once the startup reading is settled the service logs one
+line naming the cameras that start on and the cameras that start off, `on=<names>
+off=<names>` in the startup line format with an empty side reading `none`; a camera off
+by the state file or by its camera file value appears there as off, never as a fault.
+The camera file stays
 the operator's intent throughout; a toggle writes the state file alone, so
 removing the state file returns every camera to the camera file's values. An
 entry whose camera no longer sits in the camera file is ignored at startup and
