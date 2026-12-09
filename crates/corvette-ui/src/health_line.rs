@@ -122,6 +122,16 @@ pub(crate) struct CameraStatusFeed {
 }
 
 impl CameraStatusFeed {
+    /// The named camera's state from the latest successful poll, before any poll
+    /// answered for it nothing.
+    pub(crate) fn state_of(&self, name: &str) -> Option<CameraState> {
+        self.statuses
+            .get()
+            .into_iter()
+            .find(|status| status.name == name)
+            .map(|status| status.state)
+    }
+
     /// The time the named camera's persisted fault began, while the current reading flags that camera.
     pub(crate) fn problem_since(&self, name: &str) -> Option<f64> {
         match self.reading.get() {

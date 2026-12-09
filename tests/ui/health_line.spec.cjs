@@ -390,7 +390,7 @@ test("a tile's line goes when its camera has been healthy for two polls", async 
   await expect(front.locator(".camera-card-state")).toHaveCount(0);
 });
 
-test("an off camera's tile keeps its plain off line and gets no state line", async ({ page }) => {
+test("an off camera's tile keeps its plain off tile and gets no state line", async ({ page }) => {
   await page.clock.install({ time: new Date(START) });
   const longOff = START_SECONDS - 86_400;
   const polls = trackStatusPolls(page);
@@ -407,7 +407,12 @@ test("an off camera's tile keeps its plain off line and gets no state line", asy
   await settledPolls(page, polls, 1);
 
   const living = offTileFor(page, "Living");
-  await expect(living.locator(".camera-card-off")).toHaveText("Living: off");
+  const offTile = living.locator(".camera-off-tile");
+  await expect(offTile).toHaveText("Off");
+  const offText = offTile.locator(".camera-off-tile-text");
+  await expect(offText).toHaveAccessibleName("Living is switched off");
+  await expect(offText).toHaveCSS("color", "rgb(143, 160, 158)");
+  await expect(offTile).toHaveCSS("background-color", "rgb(0, 0, 0)");
   await expect(living.locator(".camera-card-state")).toHaveCount(0);
   await expect(page.locator(".camera-card-state")).toHaveCount(0);
 });

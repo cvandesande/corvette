@@ -1,7 +1,7 @@
 const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
 
 // A camera the cameras route lists with `enabled: false` keeps its place in the
-// grid, shows a plain off line instead of a picture, asks for no still image,
+// grid, shows a black off tile instead of a picture, asks for no still image,
 // and opens nothing when tapped.
 
 // A real, decodable 1x1 JPEG, so the on cameras' tiles load a picture normally.
@@ -60,16 +60,19 @@ const recordStillRequests = (page, requests) => {
 const stillRequestsFor = (requests, camera) =>
   requests.filter((pathname) => pathname === `/corvette/api/v1/cameras/${camera}/still.jpg`).length;
 
-test("an off camera keeps its grid slot and shows an off line", async ({ page }) => {
+test("an off camera keeps its grid slot and shows an off tile", async ({ page }) => {
   await stubDashboardApis(page, [ZETA_CAMERA, LIVING_CAMERA, ALPHA_CAMERA]);
   await stubStills(page);
   await page.goto("/");
 
   await expect(page.locator(".camera-card h2")).toHaveText(["Zulu cam", "Living", "Alpha cam"]);
 
-  const offLine = page.locator(".camera-card-off");
-  await expect(offLine).toHaveText("Living: off");
-  await expect(offLine).toHaveCSS("color", "rgb(215, 226, 224)");
+  const offTile = page.locator(".camera-off-tile");
+  await expect(offTile).toHaveText("Off");
+  const offText = offTile.locator(".camera-off-tile-text");
+  await expect(offText).toHaveAccessibleName("Living is switched off");
+  await expect(offText).toHaveCSS("color", "rgb(143, 160, 158)");
+  await expect(offTile).toHaveCSS("background-color", "rgb(0, 0, 0)");
 });
 
 test("an off camera asks for no picture while the on cameras do", async ({ page }) => {

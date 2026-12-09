@@ -1,6 +1,6 @@
 //! The landing page: the live camera grid and the last few hours of activity.
 
-use corvette_api::CameraEntry;
+use corvette_api::{CameraEntry, CameraState};
 use leptos::prelude::*;
 
 use crate::activity::{
@@ -113,41 +113,105 @@ pub(crate) fn Dashboard() -> impl IntoView {
 }
 
 /// One camera tile: a link to the camera's own page carrying its live picture
-/// when the camera is on, or a plain off line when the camera is off, plus a
-/// state line while its camera has a persisted fault.
+/// when the camera is on, or a black off tile when the camera is off, plus a
+/// state line while its camera has a persisted fault. The off branch follows the
+/// shared poll, so switching a camera off or on shows without a reload.
 #[component]
 fn CameraCard(camera: CameraEntry) -> impl IntoView {
-    if camera.enabled {
-        let player_title = format!("{} live video", camera.display_name);
-        let page_camera_name = camera.name.clone();
-        let state_camera_name = camera.name.clone();
-        let feed = expect_context::<CameraStatusFeed>();
-        view! {
-            <article class="camera-card">
-                <a
-                    class="camera-card-link"
-                    href=format!("/camera/{}", js_sys::encode_uri_component(&page_camera_name))
-                    aria-label=format!("Open {} live view", camera.display_name)
-                >
-                    <StillTile camera_name=camera.name.clone() title=player_title/>
-                    <h2>{camera.display_name.clone()}</h2>
-                    <p>{camera.name}</p>
-                </a>
-                {move || {
-                    feed.problem_since(&state_camera_name).map(|since| view! {
-                        <p class="camera-card-state camera-card-state-amber">{tile_state_text(since)}</p>
-                    })
-                }}
-            </article>
-        }
-        .into_any()
-    } else {
-        view! {
-            <article class="camera-card">
-                <h2>{camera.display_name.clone()}</h2>
-                <p class="camera-card-off">{format!("{}: off", camera.display_name)}</p>
-            </article>
-        }
-        .into_any()
+    let feed = expect_context::<CameraStatusFeed>();
+    let enabled = camera.enabled;
+    let display_name = camera.display_name;
+    let name = camera.name;
+    let shows_live = Memo::new({
+        let watched = name.clone();
+        move |_| camera_shows_live(enabled, feed.state_of(&watched))
+    });
+    let page_href = format!("/camera/{}", js_sys::encode_uri_component(&name));
+
+    view! {
+        <article class="camera-card">
+            {move || if shows_live.get() {
+                let href = page_href.clone();
+                let live_display_name = display_name.clone();
+                let still_camera_name = name.clone();
+                let state_camera_name = name.clone();
+                let list_camera_name = name.clone();
+                view! {
+                    <>
+                        <a
+                            class="camera-card-link"
+                            href=href
+                            aria-label=format!("Open {} live view", live_display_name)
+                        >
+                            <StillTile
+                                camera_name=still_camera_name
+                                title=format!("{} live video", live_display_name)
+                            />
+                            <h2>{live_display_name.clone()}</h2>
+                            <p>{list_camera_name}</p>
+                        </a>
+                        {move || {
+                            feed.problem_since(&state_camera_name).map(|since| view! {
+                                <p class="camera-card-state camera-card-state-amber">{tile_state_text(since)}</p>
+                            })
+                        }}
+                    </>
+                }
+                .into_any()
+            } else {
+                view! {
+                    <>
+                        <h2>{display_name.clone()}</h2>
+                        <div class="camera-off-tile">
+                            <span
+                                class="camera-off-tile-text"
+                                aria-label=format!("{} is switched off", display_name)
+                            >
+                                "Off"
+                            </span>
+                        </div>
+                    </>
+                }
+                .into_any()
+            }}
+        </article>
+    }
+}
+
+/// Whether a tile shows its live picture, from the camera list and the latest poll.
+const fn camera_shows_live(enabled: bool, polled: Option<CameraState>) -> bool {
+    match polled {
+        Some(CameraState::OffByChoice) => false,
+        Some(CameraState::Live | CameraState::Stale | CameraState::NoPicture) => true,
+        None => enabled,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_camera_with_no_poll_yet_follows_the_list() {
+        assert!(camera_shows_live(true, None));
+        assert!(!camera_shows_live(false, None));
+    }
+
+    #[test]
+    fn a_polled_off_state_beats_a_list_that_says_on() {
+        assert!(!camera_shows_live(true, Some(CameraState::OffByChoice)));
+    }
+
+    #[test]
+    fn a_polled_live_state_beats_a_list_that_says_off() {
+        assert!(camera_shows_live(false, Some(CameraState::Live)));
+        assert!(camera_shows_live(false, Some(CameraState::Stale)));
+        assert!(camera_shows_live(false, Some(CameraState::NoPicture)));
+    }
+
+    #[test]
+    fn a_failed_poll_leaves_the_list_to_decide() {
+        assert!(camera_shows_live(true, None));
+        assert!(!camera_shows_live(false, None));
     }
 }

@@ -1081,8 +1081,17 @@ main {
   font-size: 0.85rem;
 }
 
-.camera-card .camera-card-off {
-  color: #d7e2e0;
+.camera-card .camera-off-tile {
+  display: grid;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  place-items: center;
+  background: #000;
+}
+
+.camera-off-tile-text {
+  color: #8fa09e;
+  font-size: 0.85rem;
 }
 
 .camera-card .camera-card-state {
