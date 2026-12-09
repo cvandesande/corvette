@@ -184,21 +184,25 @@ impl LoaderState {
     }
 }
 
-fn still_url(camera_path: &str) -> String {
-    // The contract answers a parameter it does not know with `400`, so cache
-    // busting lives on the request as `no-store`, never in the address.
-    format!("/corvette/api/v1/cameras/{camera_path}/still.jpg?height={STILL_HEIGHT_PX}")
+fn still_request(camera_path: &str) -> (String, Vec<(&'static str, String)>) {
+    // The request builder appends `&` to a url that already carries a query,
+    // so the pairs travel through `.query()` and cache busting stays `no-store`.
+    (
+        format!("/corvette/api/v1/cameras/{camera_path}/still.jpg"),
+        vec![("height", STILL_HEIGHT_PX.to_string())],
+    )
 }
 
 /// Starts one picture fetch on the WASM task queue; the answer or the
 /// deadline always ends it in `record_success` or `record_failure`, and
 /// `load_in_flight` keeps loads from overlapping.
 fn begin_load(state: &Rc<RefCell<LoaderState>>) {
-    let (url, generation) = {
+    let (path, params, generation) = {
         let mut borrowed = state.borrow_mut();
         borrowed.load_in_flight = true;
         borrowed.load_generation += 1;
-        (still_url(&borrowed.camera_path), borrowed.load_generation)
+        let (path, params) = still_request(&borrowed.camera_path);
+        (path, params, borrowed.load_generation)
     };
     let abort = AbortController::new().ok();
     arm_load_deadline(state, generation, abort.clone());
@@ -206,7 +210,8 @@ fn begin_load(state: &Rc<RefCell<LoaderState>>) {
     leptos::task::spawn_local(async move {
         let signal = abort.as_ref().map(AbortController::signal);
         let fetched = async {
-            let response = Request::get(&url)
+            let response = Request::get(&path)
+                .query(params)
                 .cache(RequestCache::NoStore)
                 .abort_signal(signal.as_ref())
                 .send()
@@ -549,5 +554,24 @@ mod tests {
     #[test]
     fn a_deadline_after_the_load_finished_does_nothing() {
         assert!(!load_event_applies(4, 4, false));
+    }
+
+    #[test]
+    fn the_still_request_is_a_bare_path_with_one_height_parameter() {
+        let (path, params) = still_request("front");
+        assert_eq!(path, "/corvette/api/v1/cameras/front/still.jpg");
+        assert!(!path.contains('?'), "query left in the path: {path}");
+        assert_eq!(params, [("height", "270".to_owned())]);
+    }
+
+    #[test]
+    fn the_issued_still_address_is_the_path_plus_one_query() {
+        // mirrors the builder's assembly: empty url search plus the serialized pairs
+        let (path, params) = still_request("front");
+        let query: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        assert_eq!(
+            format!("{path}?{}", query.join("&")),
+            "/corvette/api/v1/cameras/front/still.jpg?height=270"
+        );
     }
 }

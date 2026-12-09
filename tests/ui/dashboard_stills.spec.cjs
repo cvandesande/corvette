@@ -47,14 +47,20 @@ const stubDashboardApis = (page, cameras) =>
     page.route("**/corvette/api/v1/cameras", (route) => route.fulfill({ json: { cameras } })),
   ]);
 
+// The real route answers any query other than exactly `?height=270` with 400,
+// so a stray `&` or extra parameter fails here instead of hiding in a 200.
 const stubStills = (page) =>
-  page.route("**/corvette/api/v1/cameras/*/still.jpg*", (route) =>
-    route.fulfill({
-      contentType: "image/jpeg",
-      headers: { "cache-control": "no-store" },
-      body: JPEG,
-    }),
-  );
+  page.route("**/corvette/api/v1/cameras/*/still.jpg*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/still.jpg") && url.search === "?height=270") {
+      return route.fulfill({
+        contentType: "image/jpeg",
+        headers: { "cache-control": "no-store" },
+        body: JPEG,
+      });
+    }
+    return route.fulfill({ status: 400, contentType: "application/json", body: "{}" });
+  });
 
 const recordStillRequests = (page, requests) => {
   page.on("request", (request) => {
