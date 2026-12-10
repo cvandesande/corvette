@@ -427,18 +427,18 @@ mod tests {
         assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
     }
 
-    fn lines_for(unit: &str) -> Vec<String> {
-        let log = crate::detect::TEST_LOG
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        log.iter()
-            .filter(|l| l.contains(&format!("unit=\"{unit}\"")))
-            .cloned()
+    fn camera_sentences(
+        captured: &[corvette_log::Triple],
+        unit: &str,
+    ) -> Vec<(corvette_log::Level, String)> {
+        captured
+            .iter()
+            .filter(|(_level, component, sentence)| {
+                *component == corvette_log::Component::Detect
+                    && sentence.starts_with(&format!("{unit}: "))
+            })
+            .map(|(level, _, sentence)| (*level, sentence.clone()))
             .collect()
-    }
-
-    fn assert_line(lines: &[String], i: usize, needle: &str) {
-        assert!(lines[i].contains(needle), "{lines:?}");
     }
 
     #[test]
@@ -446,18 +446,36 @@ mod tests {
         let (sender, receiver) = frame_slot();
         let (runner, _handle) = CameraRunner::new(receiver, pipeline(), Duration::from_millis(250));
         let mut runner = runner.logged_as("wiring-cam");
-        drive(&mut runner, &sender);
-        let lines = lines_for("wiring-cam");
-        assert_eq!(lines.len(), 3, "one line per transition: {lines:?}");
-        assert_line(&lines, 0, "event=connected detail=\"first_frame\"");
-        assert_line(
-            &lines,
-            1,
-            "event=source-gap detail=\"no_frames_for_ms=250\"",
+        let ((), captured) = crate::startup::captured_during(|| drive(&mut runner, &sender));
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
         );
-        assert_line(&lines, 2, "event=connected detail=\"down_ms=");
-        let n = lines[2].rsplit('=').next().unwrap().trim_end_matches('"');
-        assert!(n.parse::<u64>().is_ok(), "{n} is not an integer");
+        let lines = camera_sentences(&captured, "wiring-cam");
+        assert_eq!(lines.len(), 3, "one line per transition: {lines:?}");
+        assert_eq!(
+            lines[0],
+            (
+                corvette_log::Level::Info,
+                "wiring-cam: connected first_frame".to_owned()
+            )
+        );
+        assert_eq!(
+            lines[1],
+            (
+                corvette_log::Level::Warn,
+                "wiring-cam: source-gap no_frames_for_ms=250".to_owned()
+            )
+        );
+        assert_eq!(lines[2].0, corvette_log::Level::Info);
+        let down_ms = lines[2]
+            .1
+            .strip_prefix("wiring-cam: connected down_ms=")
+            .unwrap_or_else(|| panic!("expected a reconnect line: {}", lines[2].1));
+        assert!(
+            down_ms.parse::<u64>().is_ok(),
+            "{down_ms} is not an integer"
+        );
     }
 
     const fn person_row() -> Row {
@@ -509,23 +527,73 @@ mod tests {
             Duration::from_millis(250),
         );
         let mut runner = runner.logged_as("objects-cam");
-        sender.put(flat_frame(0));
-        assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
-        person.set(false);
-        for index in 1..5 {
-            sender.put(flat_frame(index));
+        let ((), captured) = crate::startup::captured_during(|| {
+            corvette_log::set_level(corvette_log::Component::Detect, corvette_log::Level::Debug);
+            sender.put(flat_frame(0));
             assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
-        }
-        let lines = lines_for("objects-cam");
+            person.set(false);
+            for index in 1..5 {
+                sender.put(flat_frame(index));
+                assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+            }
+            corvette_log::set_level(corvette_log::Component::Detect, corvette_log::Level::Info);
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
+        );
         assert_eq!(
-            lines,
+            camera_sentences(&captured, "objects-cam"),
             [
-                "corvette-detect unit=\"objects-cam\" event=object-confirmed \
-                 detail=\"id=1 label=person score_pct=90 zones=0\"",
-                "corvette-detect unit=\"objects-cam\" event=connected detail=\"first_frame\"",
-                "corvette-detect unit=\"objects-cam\" event=object-ended \
-                 detail=\"id=1 label=person seconds=0\"",
+                (
+                    corvette_log::Level::Debug,
+                    "objects-cam: object-confirmed id=1 label=person score_pct=90 zones=0"
+                        .to_owned(),
+                ),
+                (
+                    corvette_log::Level::Info,
+                    "objects-cam: connected first_frame".to_owned(),
+                ),
+                (
+                    corvette_log::Level::Debug,
+                    "objects-cam: object-ended id=1 label=person seconds=0".to_owned(),
+                ),
             ]
+        );
+    }
+
+    #[test]
+    fn object_lines_stay_below_the_default_level() {
+        let (sender, receiver) = frame_slot();
+        let person = Rc::new(Cell::new(true));
+        let engine = PersonEngine {
+            person: Rc::clone(&person),
+        };
+        let (runner, _handle) = CameraRunner::new(
+            receiver,
+            pipeline_with_engine(engine),
+            Duration::from_millis(250),
+        );
+        let mut runner = runner.logged_as("quiet-cam");
+        let ((), captured) = crate::startup::captured_during(|| {
+            sender.put(flat_frame(0));
+            assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+            person.set(false);
+            for index in 1..5 {
+                sender.put(flat_frame(index));
+                assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+            }
+        });
+        assert!(
+            !captured.is_empty(),
+            "the connected line must show at the default level: {captured:?}"
+        );
+        let lines = camera_sentences(&captured, "quiet-cam");
+        assert!(
+            lines
+                .iter()
+                .all(|(_, sentence)| !sentence.contains("object-")),
+            "object lines are debug, not info: {lines:?}"
         );
     }
 

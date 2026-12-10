@@ -22,6 +22,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use crate::api_server::ApiServer;
+use corvette_log::Component;
 use corvette_media_bridge::shutdown::BridgeExit;
 use corvette_media_bridge::{config, record_role, shutdown};
 use tokio::sync::watch;
@@ -123,43 +124,24 @@ pub async fn run(
     let mqtt_state = if mqtt.is_some() { "on" } else { "off" };
     startup::announce_ready(format!("{} mqtt={mqtt_state}", startup::READY_SERVING));
 
-    let mut ended_first: Option<&'static str> = None;
-    tokio::select! {
-        biased;
-        () = first_stop => {}
-        joined = &mut api_task => {
-            ended_first = Some("api server");
-            eprintln!("corvette-nvr: api server ended first: {}", if joined.is_err() { "panicked" } else { "serving ended" });
-        }
-        joined = &mut bridge_task => {
-            ended_first = Some("media bridge");
-            let detail =
-                joined.map_or_else(|_| "panicked".to_owned(), |exit| format!("serving ended with {exit:?}"));
-            eprintln!("corvette-nvr: media bridge ended first: {detail}");
-        }
-        ended = done_rx.recv() => {
-            ended_first = Some("detection service");
-            let detail =
-                ended.map_or_else(|| "panicked".to_owned(), |code| format!("exit code {code:?}"));
-            eprintln!("corvette-nvr: detection service ended first: {detail}");
-        }
-    }
+    let ended_first =
+        serve_until_first_end(first_stop, &mut api_task, &mut bridge_task, &mut done_rx).await;
 
     let mut clean = ended_first.is_none();
     let _ = api_stop.send(true);
     if api_task.await.is_err() {
-        eprintln!("corvette-nvr: api server panicked during the drain");
+        announce_drain_panic("api server");
         clean = false;
     }
     bridge_trigger.trigger();
     match bridge_task.await {
         Ok(BridgeExit::Served | BridgeExit::Stopped) => {}
         Ok(BridgeExit::DeadlineExceeded) => {
-            eprintln!("corvette-nvr: media bridge drain exceeded its deadline");
+            announce_bridge_deadline();
             clean = false;
         }
         Err(_) => {
-            eprintln!("corvette-nvr: media bridge panicked during the drain");
+            announce_drain_panic("media bridge");
             clean = false;
         }
     }
@@ -192,9 +174,61 @@ async fn drain_detection(
         return code == ExitCode::SUCCESS;
     }
     if ended_first != Some("detection service") {
-        eprintln!("corvette-nvr: detection service panicked");
+        corvette_log::error(Component::Nvr, "detection service panicked");
     }
     false
+}
+
+/// Serves until `first_stop` resolves or one of the three components ends on its own, naming the one that left first.
+async fn serve_until_first_end<T>(
+    first_stop: impl Future<Output = ()>,
+    api_task: &mut tokio::task::JoinHandle<T>,
+    bridge_task: &mut tokio::task::JoinHandle<BridgeExit>,
+    done_rx: &mut tokio::sync::mpsc::Receiver<ExitCode>,
+) -> Option<&'static str> {
+    let mut ended_first: Option<&'static str> = None;
+    tokio::select! {
+        biased;
+        () = first_stop => {}
+        joined = &mut *api_task => {
+            ended_first = Some("api server");
+            announce_component_ended(
+                "api server",
+                if joined.is_err() { "panicked" } else { "serving ended" },
+            );
+        }
+        joined = &mut *bridge_task => {
+            ended_first = Some("media bridge");
+            let detail =
+                joined.map_or_else(|_| "panicked".to_owned(), |exit| format!("serving ended with {exit:?}"));
+            announce_component_ended("media bridge", &detail);
+        }
+        ended = done_rx.recv() => {
+            ended_first = Some("detection service");
+            let detail =
+                ended.map_or_else(|| "panicked".to_owned(), |code| format!("exit code {code:?}"));
+            announce_component_ended("detection service", &detail);
+        }
+    }
+    ended_first
+}
+
+/// The process-end summary: one component left before the drain was asked of it.
+fn announce_component_ended(name: &str, detail: &str) {
+    corvette_log::info(Component::Nvr, format_args!("{name} ended first: {detail}"));
+}
+
+/// The drain line for a task whose join failed: it panicked while the drain waited for it.
+fn announce_drain_panic(name: &str) {
+    corvette_log::error(
+        Component::Nvr,
+        format_args!("{name} panicked during the drain"),
+    );
+}
+
+/// The drain line for a bridge stop pass that ran past its deadline.
+fn announce_bridge_deadline() {
+    corvette_log::warn(Component::Nvr, "media bridge drain exceeded its deadline");
 }
 
 /// Optional extra drain hold from the environment, in milliseconds; zero when unset or unparsable.
@@ -419,7 +453,10 @@ fn build_mqtt(
     updates_rx: tokio::sync::mpsc::Receiver<crate::mqtt::service::StateUpdate>,
 ) -> Option<MqttRun> {
     let Some(handle) = handle else {
-        eprintln!("corvette-nvr: detection did not come up, so the mqtt service did not start");
+        corvette_log::warn(
+            Component::Nvr,
+            "detection did not come up, so the mqtt service did not start",
+        );
         return None;
     };
     attach_stills(&mut settings, window_stills);
@@ -804,5 +841,42 @@ enabled = false
             .await
             .expect("the forwarder ends once the bridge receiver is gone")
             .expect("the forwarder does not panic");
+    }
+
+    #[test]
+    fn the_process_end_summaries_and_panic_lines_land_under_the_process() {
+        let ((), captured) = startup::captured_during(|| {
+            announce_component_ended("api server", "panicked");
+            announce_component_ended("media bridge", "serving ended with Served");
+            announce_bridge_deadline();
+            announce_drain_panic("media bridge");
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
+        );
+        for (level, sentence) in [
+            (
+                corvette_log::Level::Info,
+                "api server ended first: panicked",
+            ),
+            (
+                corvette_log::Level::Info,
+                "media bridge ended first: serving ended with Served",
+            ),
+            (
+                corvette_log::Level::Warn,
+                "media bridge drain exceeded its deadline",
+            ),
+            (
+                corvette_log::Level::Error,
+                "media bridge panicked during the drain",
+            ),
+        ] {
+            assert!(
+                captured.contains(&(level, corvette_log::Component::Nvr, sentence.to_string())),
+                "no nvr {level:?} triple for: {sentence}: {captured:?}"
+            );
+        }
     }
 }

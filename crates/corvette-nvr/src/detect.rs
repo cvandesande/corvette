@@ -116,12 +116,199 @@ pub use worker_link::{LinkState, WorkerLink};
 #[cfg(test)]
 pub(crate) static TEST_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// How the family table of one event word says to write its line.
+enum Word {
+    OldLine,
+    Sentence(corvette_log::Level, corvette_log::Component, String),
+    /// A repeating fault: the first occurrence warns, the shared window closes counted.
+    CountedFault(String),
+}
+
+fn classify_word(unit: &str, event: &str, detail: &str) -> Word {
+    use corvette_log::Component::Detect;
+    match event {
+        "connected" | "inference-restored" => Word::Sentence(
+            corvette_log::Level::Info,
+            Detect,
+            format!("{unit}: {event} {detail}"),
+        ),
+        "source-gap"
+        | "inference-unavailable"
+        | "runner-failed"
+        | "runner-restart"
+        | "camera-start-failed" => Word::Sentence(
+            corvette_log::Level::Warn,
+            Detect,
+            format!("{unit}: {event} {detail}"),
+        ),
+        "exit" | "restart" => Word::Sentence(
+            corvette_log::Level::Warn,
+            if unit == "worker" {
+                corvette_log::Component::Worker
+            } else {
+                Detect
+            },
+            format!("{unit}: {event} {detail}"),
+        ),
+        "object-confirmed" | "object-ended" => Word::Sentence(
+            corvette_log::Level::Debug,
+            Detect,
+            format!("{unit}: {event} {detail}"),
+        ),
+        "head-read-error"
+        | "response-write-error"
+        | "request-timeout"
+        | "body-timeout"
+        | "body-read-error"
+        | "objects-serialisation"
+        | "event-stream-limit"
+        | "refusal-write-error"
+        | "event-stream-write"
+        | "queue-full"
+        | "queue-drop"
+        | "subscriber-limit"
+        | "accept-failed"
+        | "subscriber-write-failed" => Word::CountedFault(format!("{unit}: {event} {detail}")),
+        // A word no family tabled yet keeps its exact old line until its item assigns it.
+        _ => Word::OldLine,
+    }
+}
+
+/// The one shared fault window: no camera is in scope at these sites, so the key is the component alone.
+static SERVICE_FAULTS: std::sync::OnceLock<std::sync::Mutex<corvette_log::RateWindow>> =
+    std::sync::OnceLock::new();
+
+fn service_faults() -> &'static std::sync::Mutex<corvette_log::RateWindow> {
+    SERVICE_FAULTS.get_or_init(std::sync::Mutex::default)
+}
+
+/// Closes every open fault window as the clock would at `now`, so a burst's summary line arrives inside a test.
+#[cfg(test)]
+pub(crate) fn close_service_faults_at(now: u64) {
+    service_faults()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .close_expired(now);
+}
+
+fn entry_point(level: corvette_log::Level) -> fn(corvette_log::Component, String) {
+    match level {
+        corvette_log::Level::Error => corvette_log::error,
+        corvette_log::Level::Warn => corvette_log::warn,
+        corvette_log::Level::Info => corvette_log::info,
+        corvette_log::Level::Debug => corvette_log::debug,
+        corvette_log::Level::Trace => corvette_log::trace,
+    }
+}
+
 pub(crate) fn log_event(unit: &str, event: &str, detail: impl std::fmt::Display) {
-    let line = format!("corvette-detect unit=\"{unit}\" event={event} detail=\"{detail}\"");
-    eprintln!("{line}");
+    let detail = detail.to_string();
+    let old_line = format!("corvette-detect unit=\"{unit}\" event={event} detail=\"{detail}\"");
+    match classify_word(unit, event, &detail) {
+        Word::OldLine => eprintln!("{old_line}"),
+        Word::Sentence(level, component, sentence) => entry_point(level)(component, sentence),
+        Word::CountedFault(sentence) => {
+            let now = corvette_log::now_epoch_seconds();
+            let first = service_faults()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .observe(now, corvette_log::Component::Detect, None, event)
+                == corvette_log::Occurrence::First;
+            if first {
+                corvette_log::warn(corvette_log::Component::Detect, sentence);
+            }
+        }
+    }
     #[cfg(test)]
     TEST_LOG
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(line);
+        .push(old_line);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{close_service_faults_at, log_event};
+
+    #[test]
+    fn a_service_fault_burst_warns_once_then_closes_with_one_count() {
+        let ((), captured) = crate::startup::captured_during(|| {
+            close_service_faults_at(corvette_log::now_epoch_seconds() + 61);
+            for _ in 0..412 {
+                log_event("service", "head-read-error", "connection reset");
+            }
+            close_service_faults_at(corvette_log::now_epoch_seconds() + 61);
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
+        );
+        let immediate = captured
+            .iter()
+            .filter(|(level, component, sentence)| {
+                *level == corvette_log::Level::Warn
+                    && *component == corvette_log::Component::Detect
+                    && sentence.starts_with("service: head-read-error")
+                    && !sentence.contains("lines rejected")
+            })
+            .count();
+        assert_eq!(
+            immediate, 1,
+            "the first faulty request warns at once and the rest stay quiet: {captured:?}"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Warn,
+                corvette_log::Component::Detect,
+                "head-read-error 412 lines rejected in 60 s".to_string(),
+            )),
+            "the closed window counts the burst without naming a camera: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn supervision_words_follow_the_unit_worker_or_camera() {
+        let ((), captured) = crate::startup::captured_during(|| {
+            log_event("worker", "exit", "exit status: 1");
+            log_event("worker", "restart", "delay_ms=250");
+            log_event("front", "exit", "exit status: 1");
+            log_event("front", "restart", "delay_ms=250");
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Warn,
+                corvette_log::Component::Worker,
+                "worker: exit exit status: 1".to_string(),
+            )),
+            "the worker supervisor's exit line belongs to the worker: {captured:?}"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Warn,
+                corvette_log::Component::Worker,
+                "worker: restart delay_ms=250".to_string(),
+            )),
+            "the worker supervisor's restart line belongs to the worker: {captured:?}"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Warn,
+                corvette_log::Component::Detect,
+                "front: exit exit status: 1".to_string(),
+            )),
+            "a camera supervisor's exit line stays under detect: {captured:?}"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Warn,
+                corvette_log::Component::Detect,
+                "front: restart delay_ms=250".to_string(),
+            )),
+            "a camera supervisor's restart line stays under detect: {captured:?}"
+        );
+    }
 }

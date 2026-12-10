@@ -567,7 +567,6 @@ mod tests {
     use super::*;
     use crate::detect::object_stage::{FrameObjects, TrackedObject};
     use corvette_detect_proto::{decode_alive_line, track_line_sequence};
-    use std::sync::PoisonError;
 
     fn queued_lines(subscriber: &Subscriber) -> Vec<String> {
         subscriber
@@ -679,9 +678,6 @@ mod tests {
     fn a_queue_at_the_soft_bound_drops_the_incoming_tick_and_keeps_start_and_end_lines() {
         let subscriber = Arc::new(Subscriber::new(45));
         let subscribers: Subscribers = Arc::new(Mutex::new(vec![Arc::clone(&subscriber)]));
-        for index in 0..=TRACK_EVENTS_QUEUE_LINES {
-            subscriber.push(Arc::from(format!("boundary-{index}").into_bytes()), false);
-        }
         let start: Arc<[u8]> =
             Arc::from(encode_track_line(&TrackFrame::Start(start_info()), 1).into_boxed_slice());
         let motion: Arc<[u8]> = Arc::from(
@@ -704,104 +700,154 @@ mod tests {
             )
             .into_boxed_slice(),
         );
-        broadcast(&subscribers, &start, false);
-        broadcast(&subscribers, &motion, true);
-        broadcast(&subscribers, &end, false);
-        let (dropped, queued, texts) = {
-            let state = subscriber.lock_queue();
-            (
-                state.dropped,
-                state.lines.len(),
-                state
-                    .lines
-                    .iter()
-                    .map(|line| String::from_utf8_lossy(&line.bytes).into_owned())
-                    .collect::<Vec<String>>(),
-            )
-        };
-        assert_eq!(dropped, 1);
-        assert_eq!(queued, TRACK_EVENTS_QUEUE_LINES + 3);
+        let ((), captured) = crate::startup::captured_during(|| {
+            crate::detect::close_service_faults_at(corvette_log::now_epoch_seconds() + 61);
+            for index in 0..=TRACK_EVENTS_QUEUE_LINES {
+                subscriber.push(Arc::from(format!("boundary-{index}").into_bytes()), false);
+            }
+            broadcast(&subscribers, &start, false);
+            broadcast(&subscribers, &motion, true);
+            broadcast(&subscribers, &end, false);
+            let (dropped, queued, texts) = {
+                let state = subscriber.lock_queue();
+                (
+                    state.dropped,
+                    state.lines.len(),
+                    state
+                        .lines
+                        .iter()
+                        .map(|line| String::from_utf8_lossy(&line.bytes).into_owned())
+                        .collect::<Vec<String>>(),
+                )
+            };
+            assert_eq!(dropped, 1);
+            assert_eq!(queued, TRACK_EVENTS_QUEUE_LINES + 3);
+            assert!(
+                texts.iter().any(|text| text.starts_with("1\ts\t")),
+                "the start line survived: {texts:?}"
+            );
+            assert!(
+                texts.last().is_some_and(|text| text.starts_with("1\te\t")),
+                "the end line survived: {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|text| text.starts_with("1\tm\t")),
+                "the tick is droppable like an update line"
+            );
+            crate::detect::close_service_faults_at(corvette_log::now_epoch_seconds() + 61);
+        });
         assert!(
-            texts.iter().any(|text| text.starts_with("1\ts\t")),
-            "the start line survived: {texts:?}"
+            !captured.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
         );
         assert!(
-            texts.last().is_some_and(|text| text.starts_with("1\te\t")),
-            "the end line survived: {texts:?}"
-        );
-        assert!(
-            !texts.iter().any(|text| text.starts_with("1\tm\t")),
-            "the tick is droppable like an update line"
+            warned_drop(&captured, 45, 1),
+            "no warn triple for the dropped tick: {captured:?}"
         );
     }
 
-    fn logged_drops(subscriber: u64, dropped: u64) -> bool {
-        crate::detect::TEST_LOG
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .any(|line| {
-                line.contains("event=queue-drop")
-                    && line.contains(&format!("subscriber={subscriber}"))
-                    && line.contains(&format!("dropped={dropped}"))
-            })
+    fn warned_drop(captured: &[corvette_log::Triple], subscriber: u64, dropped: u64) -> bool {
+        captured.contains(&(
+            corvette_log::Level::Warn,
+            corvette_log::Component::Detect,
+            format!("track-events: queue-drop subscriber={subscriber} dropped={dropped}"),
+        ))
     }
 
     #[test]
     fn an_overflowing_queue_drops_oldest_updates_and_keeps_start_and_end_lines() {
         let subscriber = Subscriber::new(41);
-        subscriber.push(Arc::from(&b"start"[..]), false);
-        for index in 0..=TRACK_EVENTS_QUEUE_LINES {
-            subscriber.push(Arc::from(format!("update-{index}").into_bytes()), true);
-        }
-        subscriber.push(Arc::from(&b"end"[..]), false);
-        let state = subscriber.lock_queue();
-        assert_eq!(state.dropped, 2);
-        assert_eq!(state.lines.len(), TRACK_EVENTS_QUEUE_LINES + 1);
-        assert!(!state.lines.front().expect("queue has a front").droppable);
-        assert!(!state.lines.back().expect("queue has a back").droppable);
-        let oldest_update = state
-            .lines
-            .iter()
-            .find(|line| line.droppable)
-            .expect("queue has an update");
-        assert_eq!(&*oldest_update.bytes, b"update-2");
-        drop(state);
-        assert!(logged_drops(41, 2));
+        let ((), captured) = crate::startup::captured_during(|| {
+            crate::detect::close_service_faults_at(corvette_log::now_epoch_seconds() + 61);
+            subscriber.push(Arc::from(&b"start"[..]), false);
+            for index in 0..=TRACK_EVENTS_QUEUE_LINES {
+                subscriber.push(Arc::from(format!("update-{index}").into_bytes()), true);
+            }
+            subscriber.push(Arc::from(&b"end"[..]), false);
+            let state = subscriber.lock_queue();
+            assert_eq!(state.dropped, 2);
+            assert_eq!(state.lines.len(), TRACK_EVENTS_QUEUE_LINES + 1);
+            assert!(!state.lines.front().expect("queue has a front").droppable);
+            assert!(!state.lines.back().expect("queue has a back").droppable);
+            let oldest_update = state
+                .lines
+                .iter()
+                .find(|line| line.droppable)
+                .expect("queue has an update");
+            assert_eq!(&*oldest_update.bytes, b"update-2");
+            drop(state);
+            crate::detect::close_service_faults_at(corvette_log::now_epoch_seconds() + 61);
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
+        );
+        assert!(
+            warned_drop(&captured, 41, 1),
+            "no warn triple for the first counted drop: {captured:?}"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Warn,
+                corvette_log::Component::Detect,
+                "queue-drop 2 lines rejected in 60 s".to_owned(),
+            )),
+            "the closed window counts both drop lines: {captured:?}"
+        );
     }
 
     #[test]
     fn a_queue_of_boundaries_only_drops_the_incoming_update() {
         let subscriber = Subscriber::new(42);
-        for index in 0..=TRACK_EVENTS_QUEUE_LINES {
-            subscriber.push(Arc::from(format!("boundary-{index}").into_bytes()), false);
-        }
-        subscriber.push(Arc::from(&b"incoming"[..]), true);
-        let state = subscriber.lock_queue();
-        assert_eq!(state.lines.len(), TRACK_EVENTS_QUEUE_LINES + 1);
-        assert!(state.lines.iter().all(|line| !line.droppable));
-        assert_eq!(state.dropped, 1);
-        drop(state);
-        assert!(logged_drops(42, 1));
+        let ((), captured) = crate::startup::captured_during(|| {
+            crate::detect::close_service_faults_at(corvette_log::now_epoch_seconds() + 61);
+            for index in 0..=TRACK_EVENTS_QUEUE_LINES {
+                subscriber.push(Arc::from(format!("boundary-{index}").into_bytes()), false);
+            }
+            subscriber.push(Arc::from(&b"incoming"[..]), true);
+            let state = subscriber.lock_queue();
+            assert_eq!(state.lines.len(), TRACK_EVENTS_QUEUE_LINES + 1);
+            assert!(state.lines.iter().all(|line| !line.droppable));
+            assert_eq!(state.dropped, 1);
+            drop(state);
+            crate::detect::close_service_faults_at(corvette_log::now_epoch_seconds() + 61);
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
+        );
+        assert!(
+            warned_drop(&captured, 42, 1),
+            "no warn triple for the counted drop: {captured:?}"
+        );
     }
 
     #[test]
     fn a_stalled_queue_at_the_hard_bound_closes_the_subscriber() {
         let subscriber = Subscriber::new(43);
-        for index in 0..TRACK_EVENTS_MAX_QUEUED_LINES {
-            subscriber.push(Arc::from(format!("line-{index}").into_bytes()), false);
-        }
-        subscriber.push(Arc::from(&b"one-past"[..]), false);
-        let state = subscriber.lock_queue();
-        assert!(state.closed);
-        assert_eq!(state.lines.len(), TRACK_EVENTS_MAX_QUEUED_LINES);
-        drop(state);
+        let ((), captured) = crate::startup::captured_during(|| {
+            crate::detect::close_service_faults_at(corvette_log::now_epoch_seconds() + 61);
+            for index in 0..TRACK_EVENTS_MAX_QUEUED_LINES {
+                subscriber.push(Arc::from(format!("line-{index}").into_bytes()), false);
+            }
+            subscriber.push(Arc::from(&b"one-past"[..]), false);
+            let state = subscriber.lock_queue();
+            assert!(state.closed);
+            assert_eq!(state.lines.len(), TRACK_EVENTS_MAX_QUEUED_LINES);
+            drop(state);
+            crate::detect::close_service_faults_at(corvette_log::now_epoch_seconds() + 61);
+        });
         assert!(
-            crate::detect::TEST_LOG
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-                .any(|line| line.contains("event=queue-full") && line.contains("subscriber=43"))
+            !captured.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Warn,
+                corvette_log::Component::Detect,
+                "track-events: queue-full subscriber=43 closed".to_owned(),
+            )),
+            "no warn triple for the closed subscriber: {captured:?}"
         );
         subscriber.push(Arc::from(&b"after"[..]), false);
         assert_eq!(

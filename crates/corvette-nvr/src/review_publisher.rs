@@ -74,7 +74,10 @@ impl Counters {
                 .compare_exchange(last_log_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
-            eprintln!("corvette-nvr: review picture failed ({count} so far)");
+            corvette_log::warn(
+                corvette_log::Component::Recorder,
+                format_args!("review picture failed ({count} so far)"),
+            );
         }
     }
 }
@@ -111,7 +114,10 @@ impl ReviewPublisher {
         let joined = tokio::task::spawn_blocking(move || self.worker.join()).await;
         // Ok(Err) means the worker panicked; a failed spawn means the runtime is already leaving with the process.
         if matches!(joined, Ok(Err(_))) {
-            eprintln!("corvette-nvr: the review publisher thread panicked");
+            corvette_log::error(
+                corvette_log::Component::Nvr,
+                "the review publisher thread panicked",
+            );
         }
     }
 }
@@ -561,6 +567,35 @@ mod tests {
     use crate::detect::{RingFrame, RingObject};
     use corvette_media_bridge::review_transitions::{ReviewChange, ReviewTransition};
     use std::sync::Arc;
+
+    #[test]
+    fn a_failed_review_picture_warns_under_the_recorder_then_holds_its_interval() {
+        let counters = super::Counters::default();
+        let ((), captured) = crate::startup::captured_during(|| {
+            counters.note_picture_failed();
+            counters.note_picture_failed();
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Warn,
+                corvette_log::Component::Recorder,
+                "review picture failed (1 so far)".to_string(),
+            )),
+            "the first failure warns with its running count: {captured:?}"
+        );
+        let warned = captured
+            .iter()
+            .filter(|(_, component, _)| *component == corvette_log::Component::Recorder)
+            .count();
+        assert_eq!(
+            warned, 1,
+            "the existing interval guard keeps the second failure quiet"
+        );
+    }
 
     fn frame(time_ms: i64, objects: &[(&str, f64)]) -> RingFrame {
         RingFrame {
