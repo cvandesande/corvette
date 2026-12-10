@@ -22,6 +22,8 @@ impl CameraControl for Quiet {
     }
 }
 
+fn silent_still_log(_: &str) {}
+
 fn camera(name: &str, enabled: bool) -> CameraInfo {
     CameraInfo {
         name: name.to_owned(),
@@ -217,7 +219,7 @@ async fn a_still_publishes_retained_jpeg_on_every_interval() {
         Some(stills(deliver)),
     );
     let (tx, rx) = mpsc::channel(16);
-    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
+    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, silent_still_log);
     let publishes = async {
         await_publishes(&broker, &mut notes, "corvette/front/enabled/state", 1).await;
         await_publishes(&broker, &mut notes, "corvette/front/still", 2).await;
@@ -259,7 +261,7 @@ async fn interval_zero_publishes_no_still_and_no_camera_config() {
         Some(stills(deliver)),
     );
     let (tx, rx) = mpsc::channel(16);
-    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
+    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, silent_still_log);
     await_publishes(&broker, &mut notes, "corvette/front/enabled/state", 1).await;
     tokio::time::advance(Duration::from_mins(1)).await;
     assert!(
@@ -379,7 +381,7 @@ async fn a_switched_off_camera_is_skipped_and_publishes_once_toggled_on() {
         Some(stills(deliver)),
     );
     let (tx, rx) = mpsc::channel(16);
-    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
+    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, silent_still_log);
     await_publishes(&broker, &mut notes, "corvette/front/enabled/state", 1).await;
     tokio::time::advance(Duration::from_secs(15)).await;
     let clears = still_publishes(&broker, "front");
@@ -473,7 +475,7 @@ async fn the_camera_discovery_config_carries_the_still_topic_and_unique_id() {
         Some(stills(deliver)),
     );
     let (tx, rx) = mpsc::channel(16);
-    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
+    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, silent_still_log);
     await_publishes(
         &broker,
         &mut notes,
@@ -508,7 +510,7 @@ async fn switching_off_clears_the_still_topic_alongside_the_snapshot() {
         Some(stills(deliver)),
     );
     let (tx, rx) = mpsc::channel(16);
-    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
+    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, silent_still_log);
     tokio::time::timeout(
         WAIT,
         await_publishes(&broker, &mut notes, "corvette/front/still", 1),
@@ -566,7 +568,7 @@ async fn a_camera_that_starts_off_clears_both_picture_topics_at_connect() {
         Some(stills(deliver)),
     );
     let (tx, rx) = mpsc::channel(16);
-    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
+    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, silent_still_log);
     let connect_clears = async {
         await_publishes(&broker, &mut notes, "corvette/front/enabled/state", 1).await;
         await_publishes(&broker, &mut notes, "corvette/front/snapshot", 1).await;
@@ -645,7 +647,7 @@ async fn toggling_on_lets_the_next_cycle_publish_the_picture_again() {
         Some(stills(deliver)),
     );
     let (tx, rx) = mpsc::channel(16);
-    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
+    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, silent_still_log);
     tokio::time::timeout(
         WAIT,
         await_publishes(&broker, &mut notes, "corvette/front/still", 1),
@@ -697,7 +699,7 @@ async fn a_second_off_clears_the_same_camera_only_and_repeats_harmlessly() {
         Some(stills(deliver)),
     );
     let (tx, rx) = mpsc::channel(16);
-    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
+    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, silent_still_log);
     tokio::time::timeout(
         WAIT,
         await_publishes(&broker, &mut notes, "corvette/yard/still", 1),
@@ -742,7 +744,7 @@ async fn privacy_clears_the_still_topic_even_with_stills_unconfigured() {
         None,
     );
     let (tx, rx) = mpsc::channel(16);
-    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
+    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, silent_still_log);
     let connect_clear = async {
         await_publishes(&broker, &mut notes, "corvette/front/enabled/state", 1).await;
         await_publishes(&broker, &mut notes, "corvette/front/still", 1).await;

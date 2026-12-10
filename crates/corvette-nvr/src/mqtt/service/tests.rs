@@ -5,6 +5,8 @@ use crate::mqtt::packet::{self, Packet, Publish, QoS};
 use std::sync::Mutex;
 use tokio::time::{Duration, sleep, timeout};
 
+fn silent_still_log(_: &str) {}
+
 fn camera(name: &str, enabled: bool) -> CameraInfo {
     CameraInfo {
         name: name.to_string(),
@@ -931,7 +933,7 @@ async fn three_onlines_in_one_second_republish_once_and_a_later_online_republish
     let mut settings = settings_for(&broker, vec![camera("front", false)], false);
     settings.broker.keepalive_secs = 0;
     settings.stats_interval = Duration::from_hours(10);
-    let handle = Service::start_with_seed(settings, control, rx, || 10, log_still_line);
+    let handle = Service::start_with_seed(settings, control, rx, || 10, silent_still_log);
     // A paused runtime only moves the clock on explicit advances or an armed
     // timer; token waits carry no timer so loopback bytes keep flowing.
     await_fresh(&broker, &mut notes, 10).await;
@@ -978,7 +980,7 @@ async fn the_stats_payload_matches_the_golden_bytes() {
     let mut settings = settings_for(&broker, vec![camera("front", false)], false);
     settings.broker.keepalive_secs = 0;
     settings.stats_interval = Duration::from_hours(10);
-    let handle = Service::start_with_seed(settings, control, rx, || 10, log_still_line);
+    let handle = Service::start_with_seed(settings, control, rx, || 10, silent_still_log);
     await_fresh(&broker, &mut notes, 10).await;
     tokio::time::advance(Duration::from_hours(10)).await;
     wait_until("stats publish", || {
@@ -1125,7 +1127,7 @@ async fn a_birth_inside_the_cooldown_window_waits_for_the_window_end() {
         Arc::new(MockControl::new()),
         rx,
         || 0,
-        log_still_line,
+        silent_still_log,
     );
     await_fresh(&broker, &mut notes, 10).await;
     broker.inject_publish("homeassistant/status", b"online", QoS::AtMostOnce, false);
