@@ -452,6 +452,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "bytes",
+ "corvette-log",
  "corvette-rtsp-client",
  "md-5",
  "rtsp-types",
@@ -1671,6 +1672,7 @@ name = "rtsp-restream"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "corvette-log",
  "corvette-rtsp-client",
  "rtsp-types",
  "sdp-types",

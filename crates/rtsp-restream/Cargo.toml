@@ -11,6 +11,7 @@ license = "MIT OR Apache-2.0"
 description = "A from-scratch, embeddable RTSP restream server: OPTIONS/DESCRIBE/SETUP/PLAY/TEARDOWN over TCP-interleaved transport, against a caller-supplied frame source"
 
 [dependencies]
+corvette-log = { path = "../corvette-log" }
 rtsp-types = "0.1.3"
 sdp-types = "0.2.0"
 # Only for base64-encoding SDP `sprop-parameter-sets`/`sprop-vps`/`sprop-sps`/
@@ -27,6 +28,7 @@ base64 = "0.22.1"
 tokio = { version = "1.53.1", features = ["net", "rt", "sync", "io-util"] }
 
 [dev-dependencies]
+corvette-log = { path = "../corvette-log", features = ["capture"] }
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "time"] }
 # Test-only: issue #12 item X2's own round-trip fixtures feed this crate's
 # packetizer output back through issue #18's already-shipped, already-

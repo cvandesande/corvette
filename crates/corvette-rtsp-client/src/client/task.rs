@@ -1,14 +1,11 @@
-//! One camera's supervised background task: run the session handshake,
-//! depacketize demuxed RTP payloads, publish the resulting frames, and
-//! reconnect with backoff on any session-ending condition. A supervising
-//! task restarts this work if it ever panics, so one camera's failure never
-//! stops another camera's task or the process.
+//! Per-camera supervised task: connect, depacketize, publish, reconnect with backoff.
 
 use crate::client::CameraConfig;
 use crate::depacketize::{
     DepacketizeError, Frame, H264Depacketizer, H265Depacketizer, SpropParameterSets,
 };
 use crate::session::{self, SessionError, TrackDescription};
+use corvette_log::{Component, Occurrence, RateWindow, debug, error, info, trace, warn};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,23 +13,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tokio::task::{AbortHandle, JoinHandle};
 
-/// The interleaved channel a `SETUP` request always negotiates for a
-/// track's RTP data (see `crate::session`); channel 1 carries that same
-/// track's RTCP, which this crate does not depacketize.
+/// SETUP negotiates channel 0 for RTP and channel 1 for RTCP; RTCP is not depacketized.
 const VIDEO_RTP_CHANNEL: u8 = 0;
 
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-/// A session that stayed up at least this long is treated as having
-/// recovered, so a later failure starts backing off from the beginning
-/// again rather than staying at whatever multiple a much older, unrelated
-/// failure streak had reached.
+/// A session that lasted this long counts as recovered, so backoff restarts from the beginning.
 const STABLE_CONNECTION_THRESHOLD: Duration = Duration::from_secs(10);
 
-/// Spawns the supervising task for one camera and returns its handle
-/// alongside the currently-running worker's abort handle (kept up to date
-/// by the supervisor itself, so a caller can cancel the worker in progress
-/// without waiting for the supervisor to notice).
 pub(super) fn spawn_supervised(
     config: CameraConfig,
     sender: broadcast::Sender<Frame>,
@@ -41,18 +29,7 @@ pub(super) fn spawn_supervised(
     spawn_supervised_with(name, move || run_camera(config.clone(), sender.clone()))
 }
 
-/// The restart-on-panic loop [`spawn_supervised`] runs for a real camera
-/// connection, generalized over what "one camera's work" actually is so a
-/// test can substitute a deliberately panicking stand-in without depending
-/// on a live RTSP session -- the isolation and restart behavior this
-/// function provides has nothing to do with what the supervised work does.
-///
-/// Spawns `make_worker()`'s output as its own task -- so a panic inside it
-/// is caught by the runtime as a [`tokio::task::JoinError`] rather than by
-/// this function's own caller -- and respawns it whenever it ends, whether
-/// by panic or (unexpectedly, since the real worker otherwise runs forever)
-/// by returning. Exits only when the worker is cancelled, which happens
-/// when the owning `Client` is dropped.
+/// Respawn the worker on panic or return; ends only on cancellation (Client dropped).
 fn spawn_supervised_with<F, Fut>(
     name: String,
     make_worker: F,
@@ -75,7 +52,7 @@ where
                     Err(join_error) => log_event(&name, "panic", &join_error),
                     Ok(()) => log_event(
                         &name,
-                        "panic",
+                        "task_returned",
                         "camera task returned without panicking; restarting anyway",
                     ),
                 }
@@ -85,17 +62,19 @@ where
     (supervisor, active_worker)
 }
 
-/// Runs one camera's connection for as long as the process wants it,
-/// reconnecting with backoff after any session-ending condition. Never
-/// returns on its own -- the only ways this task ends are a panic (caught
-/// by [`spawn_supervised_with`]) or cancellation (the owning `Client` was
-/// dropped).
 async fn run_camera(config: CameraConfig, sender: broadcast::Sender<Frame>) {
     let mut backoff = Backoff::new();
+    let mut fault_window = RateWindow::default();
+    let mut warned_this_gap = false;
     loop {
         let started = Instant::now();
-        if let Err(err) = run_camera_once(&config, &sender).await {
-            log_event(&config.name, "disconnect", &err);
+        let attempt =
+            run_camera_once(&config, &sender, &mut fault_window, &mut warned_this_gap).await;
+        if let Err(err) = &attempt
+            && !warned_this_gap
+        {
+            log_event(&config.name, "disconnect", err);
+            warned_this_gap = true;
         }
         if started.elapsed() >= STABLE_CONNECTION_THRESHOLD {
             backoff.reset();
@@ -104,17 +83,17 @@ async fn run_camera(config: CameraConfig, sender: broadcast::Sender<Frame>) {
         log_event(
             &config.name,
             "reconnect",
-            format_args!("retrying in {delay:?}"),
+            format_args!("attempt in {delay:?}"),
         );
         tokio::time::sleep(delay).await;
     }
 }
 
-/// One connection attempt: handshake, then read/depacketize/publish until
-/// the session ends.
 async fn run_camera_once(
     config: &CameraConfig,
     sender: &broadcast::Sender<Frame>,
+    fault_window: &mut RateWindow,
+    warned_this_gap: &mut bool,
 ) -> Result<(), ClientError> {
     let addr = SocketAddr::new(config.host, config.port);
     let (track, mut playing) =
@@ -123,45 +102,56 @@ async fn run_camera_once(
     log_event(
         &config.name,
         "connect",
-        format_args!("codec={} clock_rate={}", track.codec_name, track.clock_rate),
+        format_args!(
+            "codec {}, clock rate {}",
+            track.codec_name, track.clock_rate
+        ),
     );
+    *warned_this_gap = false;
 
     loop {
         let packet = playing.next_packet().await?;
         if packet.channel != VIDEO_RTP_CHANNEL {
             continue;
         }
-        for frame in depacketize_packet(&mut depacketizer, &config.name, &packet.payload) {
-            // No current subscriber is not this task's failure to handle --
-            // the frame is simply not delivered to anyone, same as a topic
-            // with no listeners.
+        let now = corvette_log::now_epoch_seconds();
+        for frame in depacketize_packet(
+            &mut depacketizer,
+            &config.name,
+            &packet.payload,
+            fault_window,
+            now,
+        ) {
+            // No subscribers means the frame simply reaches no one; not this task's failure.
             let _ = sender.send(frame);
         }
     }
 }
 
-/// Depacketizes one RTP payload, logging and dropping it rather than ending
-/// the session on error. A single malformed or out-of-order fragment (e.g.
-/// [`DepacketizeError::FragmentWithoutStart`] from a dropped or reordered RTP
-/// packet) is not evidence the connection itself has failed -- `playing`
-/// already proved it healthy by delivering this packet at all -- so only a
-/// [`SessionError`] from `next_packet` still ends [`run_camera_once`]'s loop.
+/// Depacketize errors drop one packet rather than ending the session: delivering the
+/// packet already proves the connection healthy, so only a `SessionError` ends the loop.
 fn depacketize_packet(
     depacketizer: &mut Depacketizer,
     camera_name: &str,
     rtp_payload: &[u8],
+    fault_window: &mut RateWindow,
+    now: u64,
 ) -> Vec<Frame> {
     match depacketizer.depacketize(rtp_payload) {
         Ok(frames) => frames,
         Err(err) => {
-            log_event(camera_name, "depacketize_error", &err);
+            let sentence = format!("{camera_name}: depacketize rejected a packet: {err}");
+            trace(Component::Rtsp, &sentence);
+            let occurrence =
+                fault_window.observe(now, Component::Rtsp, Some(camera_name), "depacketize");
+            if occurrence == Occurrence::First {
+                warn(Component::Rtsp, &sentence);
+            }
             Vec::new()
         }
     }
 }
 
-/// Exponential backoff between reconnect attempts, doubling from
-/// [`INITIAL_BACKOFF`] up to a [`MAX_BACKOFF`] ceiling.
 #[derive(Debug)]
 struct Backoff {
     next: Duration,
@@ -185,9 +175,6 @@ impl Backoff {
     }
 }
 
-/// Errors from one camera connection attempt: the session layer failed, a
-/// received payload failed to depacketize, or the camera declared a video
-/// codec this crate does not implement.
 #[derive(Debug)]
 enum ClientError {
     Session(SessionError),
@@ -221,8 +208,6 @@ impl From<DepacketizeError> for ClientError {
     }
 }
 
-/// Either video depacketizer this crate implements, selected from the
-/// resolved track's own declared codec.
 enum Depacketizer {
     H264(H264Depacketizer),
     H265(H265Depacketizer),
@@ -237,14 +222,6 @@ impl Depacketizer {
     }
 }
 
-/// Builds the depacketizer the resolved video track needs, from its own
-/// `a=rtpmap` encoding name and `a=fmtp` parameter sets.
-///
-/// # Errors
-///
-/// Returns [`ClientError::UnsupportedCodec`] if the track's codec is
-/// neither H.264 nor H.265, or a depacketizer construction error if a
-/// declared parameter set does not decode as base64.
 fn build_depacketizer(track: &TrackDescription) -> Result<Depacketizer, ClientError> {
     match track.codec_name.as_str() {
         "H264" => {
@@ -263,9 +240,7 @@ fn build_depacketizer(track: &TrackDescription) -> Result<Depacketizer, ClientEr
     }
 }
 
-/// Looks up one `a=fmtp` parameter by name, defaulting to an empty string
-/// (an absent parameter is handed to the depacketizer the same way a
-/// declared-but-empty one would be) when the track's SDP never declared it.
+/// Look up one `a=fmtp` parameter; a parameter the SDP never declared is an empty string.
 fn fmtp_value<'a>(params: &'a [(String, Option<String>)], name: &str) -> &'a str {
     params
         .iter()
@@ -274,26 +249,38 @@ fn fmtp_value<'a>(params: &'a [(String, Option<String>)], name: &str) -> &'a str
         .unwrap_or("")
 }
 
-/// Writes one structured log line for `camera`. This crate has no metrics
-/// system; a plain, greppable line to standard error is this item's whole
-/// observability surface, per its own scope.
 fn log_event(camera: &str, event: &str, detail: impl std::fmt::Display) {
-    eprintln!("corvette-rtsp-client camera=\"{camera}\" event={event} detail=\"{detail}\"");
+    match event {
+        "connect" => info(
+            Component::Rtsp,
+            format_args!("{camera}: connected {detail}"),
+        ),
+        "task_returned" => info(Component::Rtsp, format_args!("{camera}: {detail}")),
+        "disconnect" => warn(
+            Component::Rtsp,
+            format_args!("{camera}: disconnect: {detail}"),
+        ),
+        "reconnect" => debug(
+            Component::Rtsp,
+            format_args!("{camera}: reconnect {detail}"),
+        ),
+        "panic" => error(
+            Component::Rtsp,
+            format_args!("{camera}: camera task panicked: {detail}"),
+        ),
+        other => warn(Component::Rtsp, format_args!("{camera}: {other}: {detail}")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Depacketizer, depacketize_packet, spawn_supervised_with};
     use crate::depacketize::H264Depacketizer;
+    use corvette_log::{Component, Level, RateWindow};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    /// Builds one RTP/H.264 packet: a minimal 12-byte RTP header (version 2,
-    /// no extensions, arbitrary sequence number/SSRC -- the depacketizer
-    /// under test reads only the timestamp) followed by `payload` as the
-    /// H.264-packetized RTP payload. Mirrors the identical helper in
-    /// `depacketize::h264`'s own tests.
     fn rtp_packet(timestamp: u32, payload: &[u8]) -> Vec<u8> {
         let mut packet = vec![0x80, 0xE0, 0, 1];
         packet.extend_from_slice(&timestamp.to_be_bytes());
@@ -302,29 +289,26 @@ mod tests {
         packet
     }
 
-    /// Exercises the exact recovery path `run_camera_once` uses when a
-    /// packet fails to depacketize: [`DepacketizeError::FragmentWithoutStart`]
-    /// (`crate::depacketize::DepacketizeError`) from an FU-A continuation
-    /// with no start fragment in progress -- the real, occasional
-    /// dropped/reordered RTP condition a real camera's own stream hit
-    /// repeatedly -- must be dropped and logged, not fatal, and processing
-    /// must continue producing frames from the packets that follow it.
     #[test]
     fn a_depacketize_error_is_dropped_and_processing_continues() {
         let mut depacketizer = Depacketizer::H264(H264Depacketizer::new("").expect("decodes"));
-        // Consume the initial (empty, since no sprop-parameter-sets was
-        // declared) parameter-set emission so it does not affect the frame
-        // counts asserted below.
+        let mut fault_window = RateWindow::default();
+        let now = 1_000_000;
+        // Consume the initial parameter-set emission so the frame counts below start clean.
         depacketize_packet(
             &mut depacketizer,
             "test-camera",
             &rtp_packet(1000, &[0x65, 0xAA]),
+            &mut fault_window,
+            now,
         );
 
         let first = depacketize_packet(
             &mut depacketizer,
             "test-camera",
             &rtp_packet(2000, &[0x65, 0xBB]),
+            &mut fault_window,
+            now,
         );
         assert_eq!(
             first.len(),
@@ -332,15 +316,15 @@ mod tests {
             "a valid single-NAL packet before the corruption still produces a frame"
         );
 
-        // An FU-A continuation (type 28) with neither the start nor end bit
-        // set, arriving with no fragment in progress: the depacketizer
-        // returns DepacketizeError::FragmentWithoutStart.
+        // FU-A continuation (type 28) with neither start nor end bit: FragmentWithoutStart.
         let fu_indicator = 0x60 | 0x1C;
         let no_start_or_end_fu_header = 0x05;
         let corrupted = depacketize_packet(
             &mut depacketizer,
             "test-camera",
             &rtp_packet(3000, &[fu_indicator, no_start_or_end_fu_header, 0xCC]),
+            &mut fault_window,
+            now,
         );
         assert!(
             corrupted.is_empty(),
@@ -351,6 +335,8 @@ mod tests {
             &mut depacketizer,
             "test-camera",
             &rtp_packet(4000, &[0x65, 0xDD]),
+            &mut fault_window,
+            now,
         );
         assert_eq!(
             second.len(),
@@ -359,9 +345,60 @@ mod tests {
         );
     }
 
-    /// A stand-in for one camera's connection: increments `ticks` on a
-    /// steady interval, panicking on its `panic_after`th tick if that count
-    /// is nonzero (used once, then never again).
+    /// Damaged packets warn at the first; the closed rate window states the count once.
+    #[test]
+    fn a_damaged_packet_stream_warns_at_once_then_counts_camera_first() {
+        corvette_log::install_capture();
+        let mut depacketizer = Depacketizer::H264(H264Depacketizer::new("").expect("decodes"));
+        let mut fault_window = RateWindow::default();
+        let opened_at = 1_000_000;
+        depacketize_packet(
+            &mut depacketizer,
+            "front",
+            &rtp_packet(1000, &[0x65, 0xAA]),
+            &mut fault_window,
+            opened_at,
+        );
+        let damaged = rtp_packet(2000, &[0x60 | 0x1C, 0x05, 0xCC]);
+        for _ in 0..412 {
+            let frames = depacketize_packet(
+                &mut depacketizer,
+                "front",
+                &damaged,
+                &mut fault_window,
+                opened_at,
+            );
+            assert!(frames.is_empty(), "a damaged packet yields no frames");
+        }
+        fault_window.close_expired(opened_at + 60);
+        let lines = corvette_log::captured();
+        assert!(
+            !lines.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
+        );
+        let immediate = lines
+            .iter()
+            .filter(|(level, component, sentence)| {
+                *level == Level::Warn
+                    && *component == Component::Rtsp
+                    && sentence.starts_with("front: depacketize rejected a packet")
+            })
+            .count();
+        assert_eq!(
+            immediate, 1,
+            "the first fault warns at once and the rest stay quiet"
+        );
+        let summary = (
+            Level::Warn,
+            Component::Rtsp,
+            "front: depacketize 412 lines rejected in 60 s".to_string(),
+        );
+        assert!(
+            lines.contains(&summary),
+            "the closed window counts once, camera first: {lines:?}"
+        );
+    }
+
     async fn instrumented_worker(ticks: Arc<AtomicU32>, panic_after: Arc<AtomicUsize>) {
         loop {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -376,12 +413,7 @@ mod tests {
         }
     }
 
-    /// Exercises the exact restart-on-panic loop [`spawn_supervised`] uses
-    /// for a real camera, without depending on a live RTSP session: one
-    /// supervised worker panics partway through, a second, independent
-    /// supervised worker never does. INV-2 requires the second worker's own
-    /// progress to be completely unaffected, and the panicking worker's own
-    /// progress to resume once its supervisor restarts it.
+    /// A panicking worker is restarted while a sibling worker keeps progressing (INV-2).
     #[tokio::test]
     async fn a_panicking_supervised_worker_recovers_without_affecting_a_sibling() {
         let panicking_ticks = Arc::new(AtomicU32::new(0));
@@ -399,8 +431,7 @@ mod tests {
             move || instrumented_worker(Arc::clone(&healthy_ticks), Arc::new(AtomicUsize::new(0)))
         });
 
-        // Let the panic happen (after ~100ms) and give the supervisor time
-        // to restart its worker and resume ticking.
+        // Covers the injected panic (~100 ms) and the supervisor's restart time.
         tokio::time::sleep(Duration::from_millis(400)).await;
 
         let panicking_after_recovery = panicking_ticks.load(Ordering::SeqCst);

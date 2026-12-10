@@ -8,12 +8,14 @@ use crate::packetize::{AacPacketizer, H264Packetizer, H265Packetizer, PacketizeE
 use crate::provider::{Frame, StreamProvider, TrackInfo};
 use crate::sdp::payload_type_for_track;
 use crate::session::RtspSession;
+use corvette_log::{Component, Occurrence, RateWindow, trace, warn};
 use message_stream::MessageStream;
 use rtsp_types::{Message, Method, Response, StatusCode};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
@@ -56,8 +58,20 @@ impl RtspServer {
     }
 }
 
+/// The one shared fault window: no camera is in scope here, so the key is the component alone.
+static FAULTS: OnceLock<Mutex<RateWindow>> = OnceLock::new();
+
+fn faults() -> &'static Mutex<RateWindow> {
+    FAULTS.get_or_init(Mutex::default)
+}
+
 fn log_event(context: &str, err: &dyn std::fmt::Display) {
-    eprintln!("rtsp-restream: {context}: {err}");
+    trace(Component::Rtsp, format_args!("{context}: {err}"));
+    let now = corvette_log::now_epoch_seconds();
+    let mut window = faults().lock().unwrap_or_else(PoisonError::into_inner);
+    if window.observe(now, Component::Rtsp, None, context) == Occurrence::First {
+        warn(Component::Rtsp, format_args!("{context}: {err}"));
+    }
 }
 
 async fn handle_connection(stream: TcpStream, provider: Arc<dyn StreamProvider>) {
@@ -200,7 +214,7 @@ fn spawn_play_task(
             let packets = match packetizer.packetize(&frame) {
                 Ok(packets) => packets,
                 Err(err) => {
-                    log_event("packetize_error", &err);
+                    log_event("packetize", &err);
                     continue;
                 }
             };
@@ -215,4 +229,56 @@ fn spawn_play_task(
         }
     });
     join_handle.abort_handle()
+}
+
+#[cfg(test)]
+mod tests {
+    use corvette_log::{Component, Level, captured, install_capture, now_epoch_seconds, set_level};
+
+    #[test]
+    fn a_packetize_fault_burst_warns_once_then_closes_without_a_camera() {
+        install_capture();
+        set_level(Component::Rtsp, Level::Trace);
+        let err = "frame exceeds one RTP packet";
+        for _ in 0..412 {
+            super::log_event("packetize", &err);
+        }
+        super::faults()
+            .lock()
+            .expect("the rate window is never poisoned")
+            .close_expired(now_epoch_seconds() + 61);
+        let lines = captured();
+        assert!(
+            !lines.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
+        );
+        let immediate = lines
+            .iter()
+            .filter(|(level, component, sentence)| {
+                *level == Level::Warn
+                    && *component == Component::Rtsp
+                    && sentence == "packetize: frame exceeds one RTP packet"
+            })
+            .count();
+        assert_eq!(
+            immediate, 1,
+            "the first fault warns at once and the rest stay quiet"
+        );
+        let summary = (
+            Level::Warn,
+            Component::Rtsp,
+            "packetize 412 lines rejected in 60 s".to_string(),
+        );
+        assert!(
+            lines.contains(&summary),
+            "the closed window counts once with no camera prefix: {lines:?}"
+        );
+        let traced = lines
+            .iter()
+            .filter(|(level, _, sentence)| {
+                *level == Level::Trace && sentence == "packetize: frame exceeds one RTP packet"
+            })
+            .count();
+        assert_eq!(traced, 412, "every fault is traced");
+    }
 }
