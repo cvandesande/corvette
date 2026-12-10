@@ -154,6 +154,19 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                 slots.set_device(argument(args, index, &flag)?)?;
                 index += 2;
             }
+            // Validated so a bad level fails the launch; the lines carrying it arrive with the worker's own writer.
+            "--log-level" => {
+                let value = text(argument(args, index, &flag)?);
+                if !matches!(
+                    value.as_str(),
+                    "error" | "warn" | "info" | "debug" | "trace"
+                ) {
+                    return Err(format!(
+                        "flag --log-level has value {value}, expected one of error, warn, info, debug, trace"
+                    ));
+                }
+                index += 2;
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -324,11 +337,44 @@ fn exit_from_i32(code: i32) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Device, claim_socket, format_device_line};
+    use super::{Device, claim_socket, format_device_line, parse};
+    use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn args_with(tail: &[&str]) -> Vec<OsString> {
+        [
+            "--param",
+            "p",
+            "--bin",
+            "b",
+            "--socket",
+            "s",
+            "--max-deadline-ms",
+            "1000",
+        ]
+        .into_iter()
+        .chain(tail.iter().copied())
+        .map(OsString::from)
+        .collect()
+    }
+
+    #[test]
+    fn parse_takes_the_log_level_flag_and_names_a_bad_level() {
+        assert!(parse(&args_with(&[])).is_ok(), "the level flag is optional");
+        for level in ["error", "warn", "info", "debug", "trace"] {
+            assert!(
+                parse(&args_with(&["--log-level", level])).is_ok(),
+                "{level} is a level name"
+            );
+        }
+        let Err(refusal) = parse(&args_with(&["--log-level", "loud"])) else {
+            panic!("loud is not a level name");
+        };
+        assert!(refusal.contains("--log-level"), "{refusal}");
+    }
 
     struct TempDir(PathBuf);
 

@@ -166,7 +166,7 @@ kill "$srv" 2>/dev/null
 log="$(cat /run/c/service.log 2>/dev/null)"
 argv="$(cat /run/c/ffmpeg-argv 2>/dev/null)"
 fails=""
-case "$log" in *event=config-loaded*) ;; *) fails="$fails no-config-loaded" ;; esac
+case "$log" in *"detect"*"service: config loaded"*) ;; *) fails="$fails no-config-loaded" ;; esac
 case "$log" in *"$raw"*) fails="$fails raw-canary-in-log" ;; esac
 case "$log" in *"$enc"*) fails="$fails encoded-canary-in-log" ;; esac
 case "$argv" in *"$enc"*) ;; *) fails="$fails address-not-dialed" ;; esac

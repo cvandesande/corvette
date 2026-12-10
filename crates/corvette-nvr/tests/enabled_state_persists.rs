@@ -281,7 +281,11 @@ fn an_unreadable_state_file_starts_every_camera_off_with_one_logged_line_and_wri
     stop(child);
     let log = fs::read_to_string(dir.join("stderr-first.log")).unwrap();
     assert_eq!(
-        log.matches("event=enabled-state-fail-closed").count(),
+        log.lines()
+            .filter(|line| {
+                line.contains("ERROR detect") && line.contains("service: enabled-state-fail-closed")
+            })
+            .count(),
         1,
         "{log}"
     );

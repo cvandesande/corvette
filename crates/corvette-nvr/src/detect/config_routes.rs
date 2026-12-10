@@ -566,22 +566,25 @@ mod apply_unit_tests {
         let previous = revision(&std::fs::read(&path).expect("read"));
         let body = r#"{"worker_socket":"/run/detect.sock","labels":"/run/labels.txt","deadline_ms":5000,"cameras":[{"name":"front","width":640,"height":480,"fps":7,"area":{"name":"rtsp://op:sekret9@host/live","polygon":[[0.0,0.0],[0.9,0.0],[0.9,0.9]]}}]}"#;
         let head = put_head("audit-user", &format!("\"{previous}\""));
-        let answer = state.apply_answer(TARGET, &head, body.as_bytes());
+        let (answer, captured) =
+            crate::startup::captured_during(|| state.apply_answer(TARGET, &head, body.as_bytes()));
         assert!(
             answer.starts_with("HTTP/1.1 200 "),
             "apply should succeed: {answer}"
         );
         let new = revision(&std::fs::read(&path).expect("read back"));
-        let lines: Vec<String> = crate::detect::TEST_LOG
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
+        );
+        let lines: Vec<String> = captured
             .iter()
-            .filter(|line| line.contains("user=\"audit-user\""))
-            .cloned()
+            .filter(|(_, _, sentence)| sentence.contains("user=\"audit-user\""))
+            .map(|(_, _, sentence)| sentence.clone())
             .collect();
         assert_eq!(lines.len(), 1, "exactly one audit line: {lines:?}");
         let line = &lines[0];
-        assert!(line.contains("event=config-applied"));
+        assert!(line.contains("service: config-applied"));
         assert!(line.contains(&previous), "previous revision: {line}");
         assert!(line.contains(&new), "new revision: {line}");
         assert!(

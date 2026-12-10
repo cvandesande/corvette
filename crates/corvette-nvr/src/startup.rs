@@ -189,17 +189,29 @@ fn emit_progress(step: &str, elapsed: Duration) {
     );
 }
 
+// Async capture tests hold this across an await, so the lock is the async-aware mutex; sync tests reach it with `blocking_lock` outside any runtime.
 #[cfg(test)]
-static CAPTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CAPTURE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Runs `work` with the crate capture installed and returns its outcome with the triples captured meanwhile.
 #[cfg(test)]
 pub(crate) fn captured_during<T>(work: impl FnOnce() -> T) -> (T, Vec<corvette_log::Triple>) {
-    let guard = CAPTURE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = CAPTURE_LOCK.blocking_lock();
     corvette_log::install_capture();
     let outcome = work();
+    let triples = corvette_log::captured();
+    drop(guard);
+    (outcome, triples)
+}
+
+/// Runs the future `work` with the crate capture installed and returns its outcome with the triples captured meanwhile.
+#[cfg(test)]
+pub(crate) async fn captured_while<T>(
+    work: impl std::future::Future<Output = T>,
+) -> (T, Vec<corvette_log::Triple>) {
+    let guard = CAPTURE_LOCK.lock().await;
+    corvette_log::install_capture();
+    let outcome = work.await;
     let triples = corvette_log::captured();
     drop(guard);
     (outcome, triples)
@@ -315,10 +327,11 @@ mod tests {
 
     #[tokio::test]
     async fn one_step_emits_only_its_end_line_with_the_elapsed_time() {
-        let ((), captured) = captured_during(|| {
+        let ((), captured) = captured_while(async {
             let step = Step::begin("probe", "probe-step", "doing something slow");
             step.end("ready=true");
-        });
+        })
+        .await;
         assert!(
             !captured.is_empty(),
             "capture caught nothing; the assertions below would be vacuous"

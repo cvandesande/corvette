@@ -112,10 +112,6 @@ pub use track_events::{
 };
 pub use worker_link::{LinkState, WorkerLink};
 
-/// Lines `log_event` printed this process; in-process stderr cannot be captured otherwise, and the apply audit test reads it here.
-#[cfg(test)]
-pub(crate) static TEST_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
 /// How the family table of one event word says to write its line.
 enum Word {
     OldLine,
@@ -127,7 +123,8 @@ enum Word {
 fn classify_word(unit: &str, event: &str, detail: &str) -> Word {
     use corvette_log::Component::Detect;
     match event {
-        "connected" | "inference-restored" => Word::Sentence(
+        "connected" | "inference-restored" | "config-applied" | "camera-toggled"
+        | "cameras-stopped" => Word::Sentence(
             corvette_log::Level::Info,
             Detect,
             format!("{unit}: {event} {detail}"),
@@ -136,7 +133,9 @@ fn classify_word(unit: &str, event: &str, detail: &str) -> Word {
         | "inference-unavailable"
         | "runner-failed"
         | "runner-restart"
-        | "camera-start-failed" => Word::Sentence(
+        | "camera-start-failed"
+        | "config-read-failed"
+        | "stop-timeout" => Word::Sentence(
             corvette_log::Level::Warn,
             Detect,
             format!("{unit}: {event} {detail}"),
@@ -169,6 +168,28 @@ fn classify_word(unit: &str, event: &str, detail: &str) -> Word {
         | "subscriber-limit"
         | "accept-failed"
         | "subscriber-write-failed" => Word::CountedFault(format!("{unit}: {event} {detail}")),
+        "config-apply-render-failed"
+        | "config-apply-write-failed"
+        | "enabled-state-write-failed"
+        | "enabled-state-fail-closed"
+        | "toggle-state-broken"
+        | "join-task-failed"
+        | "toggle-stop-task-failed"
+        | "toggle-start-task-failed"
+        | "camera-thread-panicked" => Word::Sentence(
+            corvette_log::Level::Error,
+            Detect,
+            format!("{unit}: {event} {detail}"),
+        ),
+        "spawn_failed" | "wait_failed" => Word::Sentence(
+            corvette_log::Level::Error,
+            if unit == "worker" {
+                corvette_log::Component::Worker
+            } else {
+                Detect
+            },
+            format!("{unit}: {event} {detail}"),
+        ),
         // A word no family tabled yet keeps its exact old line until its item assigns it.
         _ => Word::OldLine,
     }
@@ -203,9 +224,10 @@ fn entry_point(level: corvette_log::Level) -> fn(corvette_log::Component, String
 
 pub(crate) fn log_event(unit: &str, event: &str, detail: impl std::fmt::Display) {
     let detail = detail.to_string();
-    let old_line = format!("corvette-detect unit=\"{unit}\" event={event} detail=\"{detail}\"");
     match classify_word(unit, event, &detail) {
-        Word::OldLine => eprintln!("{old_line}"),
+        Word::OldLine => {
+            eprintln!("corvette-detect unit=\"{unit}\" event={event} detail=\"{detail}\"");
+        }
         Word::Sentence(level, component, sentence) => entry_point(level)(component, sentence),
         Word::CountedFault(sentence) => {
             let now = corvette_log::now_epoch_seconds();
@@ -219,11 +241,6 @@ pub(crate) fn log_event(unit: &str, event: &str, detail: impl std::fmt::Display)
             }
         }
     }
-    #[cfg(test)]
-    TEST_LOG
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(old_line);
 }
 
 #[cfg(test)]

@@ -542,7 +542,7 @@ fn serve_with_stop(
         Supervised::spawn(
             "worker".to_owned(),
             DEFAULT_POLICY,
-            worker_command(launch, &config.worker_socket),
+            worker_command(launch, &config.worker_socket, worker_log_level(&config.log)),
             |_child| {},
         )
     });
@@ -841,28 +841,51 @@ fn bind_all(
     Ok(listener)
 }
 
+fn worker_arguments(
+    launch: &WorkerLaunch,
+    worker_socket: &Path,
+    log_level: corvette_log::Level,
+) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("--param"),
+        launch.param.clone().into(),
+        OsString::from("--bin"),
+        launch.bin.clone().into(),
+        OsString::from("--socket"),
+        worker_socket.to_path_buf().into(),
+        OsString::from("--max-deadline-ms"),
+        OsString::from(launch.max_deadline_ms.to_string()),
+        // The design always passes the level; the child never guesses it.
+        OsString::from("--log-level"),
+        OsString::from(log_level.name()),
+    ];
+    if let Some(device) = &launch.device {
+        args.push(OsString::from("--device"));
+        args.push(device.clone().into());
+    }
+    args
+}
+
 fn worker_command(
     launch: &WorkerLaunch,
     worker_socket: &Path,
+    log_level: corvette_log::Level,
 ) -> impl FnMut() -> Command + Send + 'static {
     let launch = launch.clone();
     let worker_socket = worker_socket.to_path_buf();
     move || {
         let mut command = Command::new(&launch.program);
-        command
-            .arg("--param")
-            .arg(&launch.param)
-            .arg("--bin")
-            .arg(&launch.bin)
-            .arg("--socket")
-            .arg(&worker_socket)
-            .arg("--max-deadline-ms")
-            .arg(launch.max_deadline_ms.to_string());
-        if let Some(device) = &launch.device {
-            command.arg("--device").arg(device);
-        }
+        command.args(worker_arguments(&launch, &worker_socket, log_level));
         command
     }
+}
+
+/// The `worker` component's effective level, so the child writes its lines at what the config resolved.
+fn worker_log_level(log: &crate::detect::LogConfig) -> corvette_log::Level {
+    log.levels
+        .iter()
+        .find(|(component, _)| *component == corvette_log::Component::Worker)
+        .map_or(log.default_level, |(_, level)| *level)
 }
 
 // One path can reach one socket under several spellings; the parent's own resolution folds symlinks and `..` that text comparison would miss.
@@ -1037,8 +1060,62 @@ fn own_uid() -> Result<u32, String> {
         .map_err(|error| format!("this process's uid could not be read: {error}"))
 }
 
+/// How the family table of one event word says to write its line.
+enum Word {
+    OldLine,
+    Sentence(corvette_log::Level, corvette_log::Component, String),
+}
+
+fn classify_word(unit: &str, event: &str, detail: &str) -> Word {
+    use corvette_log::{Component::Detect, Level};
+    match event {
+        // The audit sentence reads as prose: the word is two plain words, as the gate script greps it.
+        "config-loaded" => Word::Sentence(
+            Level::Info,
+            Detect,
+            format!("{unit}: config loaded {detail}"),
+        ),
+        "socket-bound" | "shutdown-signal" | "shutdown-complete" => {
+            Word::Sentence(Level::Info, Detect, format!("{unit}: {event} {detail}"))
+        }
+        "config-readable" => {
+            Word::Sentence(Level::Warn, Detect, format!("{unit}: {event} {detail}"))
+        }
+        "config-failed"
+        | "camera-plan-failed"
+        | "runtime-failed"
+        | "signal-failed"
+        | "serve-ended"
+        | "ipc-socket-refused"
+        | "socket-refused"
+        | "socket-unlink-failed"
+        | "socket-mode-failed"
+        | "probe-failed" => {
+            Word::Sentence(Level::Error, Detect, format!("{unit}: {event} {detail}"))
+        }
+        // A word no family tabled yet keeps its exact old line until its item assigns it.
+        _ => Word::OldLine,
+    }
+}
+
+fn entry_point(level: corvette_log::Level) -> fn(corvette_log::Component, String) {
+    match level {
+        corvette_log::Level::Error => corvette_log::error,
+        corvette_log::Level::Warn => corvette_log::warn,
+        corvette_log::Level::Info => corvette_log::info,
+        corvette_log::Level::Debug => corvette_log::debug,
+        corvette_log::Level::Trace => corvette_log::trace,
+    }
+}
+
 fn log_event(unit: &str, event: &str, detail: impl std::fmt::Display) {
-    eprintln!("corvette-detect unit=\"{unit}\" event={event} detail=\"{detail}\"");
+    let detail = detail.to_string();
+    match classify_word(unit, event, &detail) {
+        Word::OldLine => {
+            eprintln!("corvette-detect unit=\"{unit}\" event={event} detail=\"{detail}\"");
+        }
+        Word::Sentence(level, component, sentence) => entry_point(level)(component, sentence),
+    }
 }
 
 fn usage_error(message: &str) -> ExitCode {
@@ -1049,10 +1126,39 @@ fn usage_error(message: &str) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::ServeShutdownGuard;
+    use super::{ServeShutdownGuard, WorkerLaunch, worker_arguments};
     use crate::detect::{EventFeed, ServiceState};
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn worker_arguments_always_append_the_worker_log_level_flag() {
+        let launch = WorkerLaunch {
+            program: PathBuf::from("corvette-detect-worker"),
+            param: PathBuf::from("model.param"),
+            bin: PathBuf::from("model.bin"),
+            max_deadline_ms: 5000,
+            device: None,
+        };
+        let args: Vec<String> = worker_arguments(
+            &launch,
+            Path::new("/run/corvette/worker.sock"),
+            corvette_log::Level::Info,
+        )
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+        let flag_at = args
+            .iter()
+            .position(|arg| arg == "--log-level")
+            .expect("the launch names the worker log level even at the default level");
+        assert_eq!(
+            args.get(flag_at + 1).map(String::as_str),
+            Some("info"),
+            "{args:?}"
+        );
+    }
 
     #[tokio::test]
     async fn the_serve_guard_on_drop_ends_handle_calls_and_open_streams() {

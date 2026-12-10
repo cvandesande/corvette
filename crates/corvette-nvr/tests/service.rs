@@ -827,7 +827,9 @@ fn the_camera_secret_never_reaches_service_output_or_status_across_restarts() {
         );
     }
     assert!(
-        stderr.contains("event=config-loaded"),
+        stderr
+            .lines()
+            .any(|line| line.contains("INFO  detect") && line.contains("service: config loaded")),
         "no startup line in the capture: {stderr}"
     );
     let dialed = fs::read_to_string(&argv_log).unwrap();
@@ -1004,13 +1006,15 @@ fn ipc_socket_naming_the_status_socket_through_a_second_spelling_exits_three() {
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(status.code(), Some(3));
-    assert_eq!(
-        refusal_lines(&err),
-        vec![format!(
-            "corvette-detect unit=\"service\" event=ipc-socket-refused detail=\"{} names both sockets\"",
-            spelling.display()
-        )],
-        "expected the equal-path refusal before any bind"
+    let refused = refusal_lines(&err);
+    assert_eq!(refused.len(), 1, "one refusal line expected: {refused:?}");
+    assert!(
+        refused[0].contains("ERROR detect")
+            && refused[0].contains(&format!(
+                "service: ipc-socket-refused {} names both sockets",
+                spelling.display()
+            )),
+        "expected the equal-path refusal before any bind: {refused:?}"
     );
     assert!(!socket.exists(), "one path was bound before the refusal");
 }
@@ -1048,13 +1052,15 @@ fn ipc_socket_spelled_through_a_not_yet_existing_parent_dir_exits_three() {
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(status.code(), Some(3));
-    assert_eq!(
-        refusal_lines(&err),
-        vec![format!(
-            "corvette-detect unit=\"service\" event=ipc-socket-refused detail=\"{} names both sockets\"",
-            spelling.display()
-        )],
-        "expected the equal-path refusal before any bind"
+    let refused = refusal_lines(&err);
+    assert_eq!(refused.len(), 1, "one refusal line expected: {refused:?}");
+    assert!(
+        refused[0].contains("ERROR detect")
+            && refused[0].contains(&format!(
+                "service: ipc-socket-refused {} names both sockets",
+                spelling.display()
+            )),
+        "expected the equal-path refusal before any bind: {refused:?}"
     );
     assert!(!socket.exists(), "one path was bound before the refusal");
 }

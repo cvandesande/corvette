@@ -844,14 +844,17 @@ mod tests {
         (dir, guard, state)
     }
 
-    fn audit_lines(user: &str) -> Vec<String> {
+    fn audit_lines(captured: &[corvette_log::Triple], user: &str) -> Vec<String> {
         let marker = format!("user=\"{user}\"");
-        crate::detect::TEST_LOG
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        captured
             .iter()
-            .filter(|line| line.contains("event=camera-toggled") && line.contains(&marker))
-            .cloned()
+            .filter(|(level, component, sentence)| {
+                *level == corvette_log::Level::Info
+                    && *component == corvette_log::Component::Detect
+                    && sentence.starts_with("service: camera-toggled")
+                    && sentence.contains(&marker)
+            })
+            .map(|(_, _, sentence)| sentence.clone())
             .collect()
     }
 
@@ -939,9 +942,12 @@ mod tests {
             let (_dir_call, _guard_call, state_call) =
                 scenario(&format!("{}-call", row.name), row.live);
             let toggles: ToggleService = state_call.toggles();
-            let call = toggles
-                .set_enabled(row.camera, row.enabled, &call_user)
-                .await;
+            let (call, call_captured) = crate::startup::captured_while(toggles.set_enabled(
+                row.camera,
+                row.enabled,
+                &call_user,
+            ))
+            .await;
             match (row.want, call) {
                 (Want::Ok(wanted), Ok(EnabledOutcome { camera, enabled })) => {
                     assert_eq!(
@@ -958,9 +964,10 @@ mod tests {
 
             let (_dir_route, _guard_route, state_route) =
                 scenario(&format!("{}-route", row.name), row.live);
-            let answer = state_route
-                .enabled_answer(&target, row.camera, &head, body.as_bytes())
-                .await;
+            let (answer, route_captured) = crate::startup::captured_while(
+                state_route.enabled_answer(&target, row.camera, &head, body.as_bytes()),
+            )
+            .await;
             let (head_part, answer_body) =
                 answer.split_once("\r\n\r\n").expect("a head and a body");
             assert!(
@@ -970,9 +977,13 @@ mod tests {
             );
             assert_eq!(answer_body, row.body, "row {}", row.name);
 
-            let call_lines = audit_lines(&call_user);
-            let route_lines = audit_lines(&route_user);
+            let call_lines = audit_lines(&call_captured, &call_user);
+            let route_lines = audit_lines(&route_captured, &route_user);
             if row.audits {
+                assert!(
+                    !call_captured.is_empty() && !route_captured.is_empty(),
+                    "capture caught nothing; the counts below would be vacuous"
+                );
                 for (user, lines) in [(&call_user, &call_lines), (&route_user, &route_lines)] {
                     assert_eq!(
                         lines.len(),
@@ -1040,7 +1051,9 @@ mod tests {
         );
         let toggles = state.toggles();
         let mut received = toggles.subscribe_enabled();
-        let outcome = toggles.set_enabled("front", false, "refused-user").await;
+        let (outcome, captured) =
+            crate::startup::captured_while(toggles.set_enabled("front", false, "refused-user"))
+                .await;
         assert!(
             matches!(outcome, Err(ToggleError::StateWriteFailed)),
             "got {outcome:?}"
@@ -1055,12 +1068,18 @@ mod tests {
             received.try_recv().is_err(),
             "a refused toggle broadcasts nothing"
         );
-        let lines: Vec<String> = crate::detect::TEST_LOG
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the count below would be vacuous"
+        );
+        let lines: Vec<String> = captured
             .iter()
-            .filter(|line| line.contains("event=enabled-state-write-failed"))
-            .cloned()
+            .filter(|(level, component, sentence)| {
+                *level == corvette_log::Level::Error
+                    && *component == corvette_log::Component::Detect
+                    && sentence.starts_with("service: enabled-state-write-failed camera=front")
+            })
+            .map(|(_, _, sentence)| sentence.clone())
             .collect();
         assert_eq!(lines.len(), 1, "{lines:?}");
         fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
