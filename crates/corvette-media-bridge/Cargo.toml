@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 corvette-api = { path = "../corvette-api" }
+corvette-log = { path = "../corvette-log" }
 corvette-rtsp-client = { path = "../corvette-rtsp-client" }
 corvette-detect-proto = { path = "../corvette-detect-proto" }
 rtsp-restream = { path = "../rtsp-restream" }
@@ -28,6 +29,7 @@ rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"
 libc = "0.2.189"
 
 [dev-dependencies]
+corvette-log = { path = "../corvette-log", features = ["capture"] }
 corvette-rtsp-client = { path = "../corvette-rtsp-client", features = ["mock-camera"] }
 rtsp-types = "0.1.3"
 sdp-types = "0.2.0"

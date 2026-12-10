@@ -1,3 +1,5 @@
+use corvette_log::{Component, error, info, warn};
+
 /// Exit status when a second stop signal forces the exit.
 const FORCED_EXIT_CODE: i32 = 1;
 
@@ -6,7 +8,7 @@ async fn main() -> std::process::ExitCode {
     let config = match corvette_media_bridge::config::load_from_env() {
         Ok(config) => config,
         Err(err) => {
-            eprintln!("corvette-media-bridge: {err}");
+            error(Component::Nvr, &err);
             return std::process::ExitCode::FAILURE;
         }
     };
@@ -14,7 +16,7 @@ async fn main() -> std::process::ExitCode {
     let record = match corvette_media_bridge::record_config::load_from_env() {
         Ok(record) => record,
         Err(err) => {
-            eprintln!("corvette-media-bridge: {err}");
+            error(Component::Nvr, &err);
             return std::process::ExitCode::FAILURE;
         }
     };
@@ -22,7 +24,7 @@ async fn main() -> std::process::ExitCode {
         None => None,
         Some(record) => {
             for warning in &record.warnings {
-                eprintln!("corvette-media-bridge: {warning}");
+                warn(Component::Nvr, warning);
             }
             let recording = record
                 .cameras
@@ -34,15 +36,18 @@ async fn main() -> std::process::ExitCode {
             } else {
                 "DRY-RUN"
             };
-            eprintln!(
-                "corvette-media-bridge: record config loaded cameras={} recording={} retention={retention}",
-                record.cameras.len(),
-                recording
+            info(
+                Component::Nvr,
+                format!(
+                    "record config loaded cameras={} recording={} retention={retention}",
+                    record.cameras.len(),
+                    recording
+                ),
             );
             match corvette_media_bridge::record_role::prepare(&record) {
                 Ok(runtime) => runtime,
                 Err(err) => {
-                    eprintln!("corvette-media-bridge: {err}");
+                    error(Component::Nvr, &err);
                     return std::process::ExitCode::FAILURE;
                 }
             }
@@ -51,7 +56,7 @@ async fn main() -> std::process::ExitCode {
 
     let (stop_trigger, stop) = corvette_media_bridge::shutdown::Shutdown::channel();
     if let Err(err) = watch_stop_signals(stop_trigger) {
-        eprintln!("corvette-media-bridge: cannot watch stop signals: {err}");
+        error(Component::Nvr, format!("cannot watch stop signals: {err}"));
         return std::process::ExitCode::FAILURE;
     }
 
@@ -70,7 +75,7 @@ async fn main() -> std::process::ExitCode {
     {
         Ok(listener) => listener.await,
         Err(err) => {
-            eprintln!("corvette-media-bridge: failed to start: {err}");
+            error(Component::Nvr, format!("failed to start: {err}"));
             return std::process::ExitCode::FAILURE;
         }
     };
@@ -79,9 +84,12 @@ async fn main() -> std::process::ExitCode {
         corvette_media_bridge::shutdown::BridgeExit::Served
         | corvette_media_bridge::shutdown::BridgeExit::Stopped => std::process::ExitCode::SUCCESS,
         corvette_media_bridge::shutdown::BridgeExit::DeadlineExceeded => {
-            eprintln!(
-                "corvette-media-bridge: shutdown did not finish within {} seconds; exiting nonzero",
-                corvette_media_bridge::shutdown::SHUTDOWN_DEADLINE.as_secs()
+            warn(
+                Component::Nvr,
+                format!(
+                    "shutdown did not finish within {} seconds; exiting nonzero",
+                    corvette_media_bridge::shutdown::SHUTDOWN_DEADLINE.as_secs()
+                ),
             );
             std::process::ExitCode::FAILURE
         }
@@ -105,7 +113,7 @@ fn watch_stop_signals(
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
         }
-        eprintln!("corvette-media-bridge: second stop signal; exiting immediately");
+        warn(Component::Nvr, "second stop signal; exiting immediately");
         std::process::exit(FORCED_EXIT_CODE);
     });
     Ok(())

@@ -394,7 +394,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
     let root = block_path.clone();
     std::fs::create_dir_all(root.join("recordings"))
         .map_err(|source| RecordSetupError::CreateRoot { source })?;
-    let index_step = startup::Step::begin("index", "index-open", startup::INDEX_OPEN_DOING);
+    let index_step = startup::Step::begin("index", "index-open");
     let mut index = Index::open(&root.join("index.sqlite"), &cameras)
         .map_err(|source| RecordSetupError::Index { source })?;
     index_step.end("");
@@ -402,7 +402,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
     let retention_days = per_recording_camera(record, |camera| camera.retention_days);
     let event_retention_days = per_recording_camera(record, |camera| camera.event_retention_days);
     let enforce = record.storage.retention_enforce;
-    let expiry_step = startup::Step::begin("storage", "expiry", startup::EXPIRY_DOING);
+    let expiry_step = startup::Step::begin("storage", "expiry");
     let expiry_report = expiry::run_pass(
         &root,
         &mut index,

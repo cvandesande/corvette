@@ -205,7 +205,7 @@ impl GatePass {
         seqs: &SeqAllocator,
         progress_interval: Duration,
     ) {
-        let step = startup::Step::begin("staging", "staging-sweep", startup::STAGING_SWEEP_DOING);
+        let step = startup::Step::begin("staging", "staging-sweep");
         let mut files_seen: u64 = 0;
         let mut cameras: Vec<&String> = self.gating.keys().collect();
         cameras.sort();
@@ -227,12 +227,8 @@ impl GatePass {
             paths.sort();
             let total = paths.len() as u64;
             files_seen += total;
-            let mut progress = startup::PassProgress::new(
-                "staging",
-                "staging-sweep-progress",
-                startup::STAGING_SWEEP_DOING,
-                progress_interval,
-            );
+            let mut progress =
+                startup::PassProgress::new("staging", "staging-sweep-progress", progress_interval);
             let mut highest_seq: Option<u64> = None;
             for path in paths {
                 progress.tick(Some(total));
@@ -806,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn the_staging_sweep_logs_begin_then_end_and_rate_limits_progress() {
+    fn the_staging_sweep_logs_one_end_line_per_sweep_and_rate_limits_progress() {
         let root =
             std::env::temp_dir().join(format!("corvette-startup-gate-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -839,32 +835,39 @@ mod tests {
             1 << 30,
             CapturedBytes::default(),
         );
-        let logs_before = crate::supervise::captured_logs();
-        pass.startup_sweep_with_interval(&mut index, &seqs, Duration::ZERO);
-        pass.startup_sweep_with_interval(&mut index, &seqs, Duration::from_secs(100_000));
+        let logs_before = crate::supervise::captured_logs().len();
+        let ((), lines) = crate::supervise::captured_during(|| {
+            pass.startup_sweep_with_interval(&mut index, &seqs, Duration::ZERO);
+            pass.startup_sweep_with_interval(&mut index, &seqs, Duration::from_secs(100_000));
+        });
+        assert!(
+            !lines.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
+        );
+        let ends: Vec<&String> = lines
+            .iter()
+            .filter(|(level, component, sentence)| {
+                *level == corvette_log::Level::Info
+                    && *component == corvette_log::Component::Staging
+                    && sentence.starts_with("staging-sweep-end elapsed_ms=")
+            })
+            .map(|(_, _, sentence)| sentence)
+            .collect();
+        assert_eq!(ends.len(), 2, "one collapsed end line per sweep");
+        assert!(
+            ends.iter().all(|s| s.contains("files=3")),
+            "both sweeps count the three files they found: {ends:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|(_, _, sentence)| !sentence.starts_with("staging-sweep-begin")),
+            "the begin half is folded into the end line"
+        );
         let logs: Vec<String> = crate::supervise::captured_logs()
             .into_iter()
-            .skip(logs_before.len())
+            .skip(logs_before)
             .collect();
-        let begin = logs
-            .iter()
-            .position(|l| l.contains("event=staging-sweep-begin "))
-            .expect("begin");
-        let end = logs
-            .iter()
-            .rposition(|l| l.contains("event=staging-sweep-end "))
-            .expect("end");
-        assert!(begin < end);
-        assert!(
-            logs[begin].contains("staged") && logs[begin].contains("recording volume"),
-            "{}",
-            logs[begin]
-        );
-        assert!(
-            logs[end].contains("elapsed_ms=") && logs[end].contains("files=3"),
-            "{}",
-            logs[end]
-        );
         assert_eq!(
             logs.iter()
                 .filter(|l| l.contains("event=staging-sweep-progress "))

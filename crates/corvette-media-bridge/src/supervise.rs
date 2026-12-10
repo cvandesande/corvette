@@ -33,18 +33,126 @@ impl Drop for WorkerAbort {
     }
 }
 
-#[cfg(test)]
-pub(crate) static TEST_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Relaxed, flips once: boot dials and accepted on-switches share `dial_camera`, only phase separates them.
+static CAMERA_JOINS_AFTER_STARTUP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-/// One structured log line on stderr; this workspace has no logging framework to add.
+pub(crate) fn note_startup_done() {
+    CAMERA_JOINS_AFTER_STARTUP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn camera_joined_after_startup() -> bool {
+    CAMERA_JOINS_AFTER_STARTUP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Which feed one event word takes while the crate's families migrate to the one-line grammar.
+enum Word {
+    OldLine,
+    StepBeginFoldedIntoEnd,
+    Sentence(corvette_log::Level, corvette_log::Component, String),
+}
+
+fn classify(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Word {
+    use corvette_log::Component;
+    match event {
+        "camera-started" => Word::Sentence(
+            if camera_joined_after_startup() {
+                corvette_log::Level::Info
+            } else {
+                corvette_log::Level::Debug
+            },
+            Component::Cameras,
+            format!("{unit}: {event} {detail}"),
+        ),
+        "recovery-begin"
+        | "index-open-begin"
+        | "expiry-begin"
+        | "staging-sweep-begin"
+        | "scrub-scan-begin" => Word::StepBeginFoldedIntoEnd,
+        "recovery-end" | "recovery-progress" => Word::Sentence(
+            corvette_log::Level::Info,
+            Component::Recorder,
+            format!("{event} {detail}"),
+        ),
+        "index-open-end" => Word::Sentence(
+            corvette_log::Level::Info,
+            Component::Index,
+            format!("{event} {detail}"),
+        ),
+        "expiry-end" => Word::Sentence(
+            corvette_log::Level::Info,
+            Component::Storage,
+            format!("{event} {detail}"),
+        ),
+        "staging-sweep-end" | "staging-sweep-progress" => Word::Sentence(
+            corvette_log::Level::Info,
+            Component::Staging,
+            format!("{event} {detail}"),
+        ),
+        "scrub-scan-end" | "scrub-scan-progress" => Word::Sentence(
+            corvette_log::Level::Info,
+            Component::Scrub,
+            format!("{event} {detail}"),
+        ),
+        _ => Word::OldLine,
+    }
+}
+
+fn entry_point(level: corvette_log::Level) -> fn(corvette_log::Component, String) {
+    match level {
+        corvette_log::Level::Error => corvette_log::error,
+        corvette_log::Level::Warn => corvette_log::warn,
+        corvette_log::Level::Info => corvette_log::info,
+        corvette_log::Level::Debug => corvette_log::debug,
+        corvette_log::Level::Trace => corvette_log::trace,
+    }
+}
+
+/// One structured log line: a word its family has assigned emits the one-line grammar, and every
+/// word that is not keeps its exact old line until its family assigns it.
 pub fn log_event(unit: &str, event: &str, detail: impl std::fmt::Display) {
-    let line = format!("corvette-media-bridge unit=\"{unit}\" event={event} detail=\"{detail}\"");
-    eprintln!("{line}");
-    #[cfg(test)]
+    let old_line =
+        format!("corvette-media-bridge unit=\"{unit}\" event={event} detail=\"{detail}\"");
+    match classify(unit, event, &detail) {
+        Word::StepBeginFoldedIntoEnd => {}
+        Word::Sentence(level, component, sentence) => {
+            entry_point(level)(component, sentence);
+            #[cfg(test)]
+            mirror_old_line(&old_line);
+        }
+        Word::OldLine => {
+            eprintln!("{old_line}");
+            #[cfg(test)]
+            mirror_old_line(&old_line);
+        }
+    }
+}
+
+#[cfg(test)]
+fn mirror_old_line(old_line: &str) {
     TEST_LOG
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(line);
+        .push(old_line.to_string());
+}
+
+#[cfg(test)]
+pub(crate) static TEST_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+static CAPTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Runs `work` with the crate capture installed and returns its outcome with the triples captured meanwhile.
+#[cfg(test)]
+pub(crate) fn captured_during<T>(work: impl FnOnce() -> T) -> (T, Vec<corvette_log::Triple>) {
+    let guard = CAPTURE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    corvette_log::install_capture();
+    let outcome = work();
+    let triples = corvette_log::captured();
+    drop(guard);
+    (outcome, triples)
 }
 
 #[cfg(test)]

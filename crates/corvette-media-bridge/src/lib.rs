@@ -330,6 +330,7 @@ pub async fn start_with_recording(
             }
         }
     }
+    supervise::note_startup_done();
 
     let events = spawn_event_consumer_if_configured(recording.as_ref(), &stop);
 
@@ -337,7 +338,6 @@ pub async fn start_with_recording(
     let fmp4_ws_server = ws_repackager::Fmp4WsServer::bind(config.fmp4_ws_bind_addr).await?;
     let hls_server = hls::HlsServer::bind(config.hls_bind_addr).await?;
     let mut switches = control.switches;
-    let specs = specs;
     let role_provider = Arc::clone(&provider);
     let role_hls_store = Arc::clone(&hls_store);
     // Only a weak reference lives in the loop: the stop drain needs the last strong count to join the index writer.

@@ -122,13 +122,8 @@ pub(crate) fn scan_with_interval(
     index: &mut Index,
     progress_interval: Duration,
 ) -> Result<ScanReport, RecoveryError> {
-    let step = startup::Step::begin("recorder", "recovery", startup::RECOVERY_DOING);
-    let mut progress = PassProgress::new(
-        "recorder",
-        "recovery-progress",
-        startup::RECOVERY_DOING,
-        progress_interval,
-    );
+    let step = startup::Step::begin("recorder", "recovery");
+    let mut progress = PassProgress::new("recorder", "recovery-progress", progress_interval);
     let mut report = ScanReport::default();
     sweep(
         root.join("recordings/.part"),
@@ -444,6 +439,7 @@ mod tests {
     use super::*;
     use crate::index::Index;
     use crate::supervise::captured_logs;
+    use corvette_log::{Component, Level};
     use std::sync::Mutex;
 
     static STARTUP_LOG_LOCK: Mutex<()> = Mutex::new(());
@@ -499,7 +495,7 @@ mod tests {
     fn line_count(line: &str, key: &str) -> u64 {
         let value = line
             .split_whitespace()
-            .find_map(|word| word.strip_prefix(key))
+            .find_map(|word| word.rsplit(key).next().filter(|rest| *rest != word))
             .unwrap_or_else(|| panic!("no {key} in: {line}"));
         value
             .parse()
@@ -615,54 +611,64 @@ mod tests {
     }
 
     #[test]
-    fn the_recovery_pass_logs_begin_with_an_explanation_then_end_with_counts() {
+    fn the_recovery_pass_logs_one_end_line_with_counts_and_elapsed() {
         let _guard = STARTUP_LOG_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = temp_store("recovery-order");
         let mut index = open_index(&dir);
-        scan(&dir, &mut index).expect("empty store scans clean");
-        let logs = captured_logs();
-        let begin = logs
-            .iter()
-            .rposition(|l| l.contains("event=recovery-begin "))
-            .expect("begin line");
-        let end = logs
-            .iter()
-            .rposition(|l| l.contains("event=recovery-end "))
-            .expect("end line");
-        assert!(begin < end, "the begin line must precede the end line");
+        let ((), lines) = crate::supervise::captured_during(|| {
+            scan(&dir, &mut index).expect("empty store scans clean");
+        });
         assert!(
-            logs[begin].contains("recorded file") && logs[begin].contains("index"),
-            "begin must name the step in words: {}",
-            logs[begin]
+            !lines.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
+        );
+        let ends: Vec<&String> = lines
+            .iter()
+            .filter(|(level, component, sentence)| {
+                *level == Level::Info
+                    && *component == Component::Recorder
+                    && sentence.starts_with("recovery-end elapsed_ms=")
+            })
+            .map(|(_, _, sentence)| sentence)
+            .collect();
+        assert_eq!(ends.len(), 1, "one collapsed end line names the step");
+        assert!(
+            ends[0].contains("elapsed_ms=") && ends[0].contains("inserted=0"),
+            "{}",
+            ends[0]
         );
         assert!(
-            logs[end].contains("elapsed_ms=") && logs[end].contains("inserted=0"),
-            "{}",
-            logs[end]
+            lines
+                .iter()
+                .all(|(_, _, sentence)| !sentence.starts_with("recovery-begin")),
+            "the begin half folds into the end line"
         );
         std::fs::remove_dir_all(&dir).expect("temp store removed");
     }
 
     #[test]
-    fn an_empty_store_logs_begin_and_end_only() {
+    fn an_empty_store_logs_its_end_line_only() {
         let _guard = STARTUP_LOG_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = event_lines("recovery-begin").len()
-            + event_lines("recovery-end").len()
-            + event_lines("recovery-progress").len();
         let dir = temp_store("recovery-empty");
         let mut index = open_index(&dir);
-        scan(&dir, &mut index).expect("empty store scans clean");
-        let after = event_lines("recovery-begin").len()
-            + event_lines("recovery-end").len()
-            + event_lines("recovery-progress").len();
+        let ((), lines) = crate::supervise::captured_during(|| {
+            scan(&dir, &mut index).expect("empty store scans clean");
+        });
+        assert!(
+            !lines.is_empty(),
+            "capture caught nothing; the count below would be vacuous"
+        );
         assert_eq!(
-            after - before,
-            2,
-            "an empty store logs the begin and end lines only"
+            lines
+                .iter()
+                .filter(|(_, _, sentence)| sentence.starts_with("recovery-"))
+                .count(),
+            1,
+            "an empty store logs the collapsed end line only"
         );
         std::fs::remove_dir_all(&dir).expect("temp store removed");
     }

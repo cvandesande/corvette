@@ -1,18 +1,10 @@
-//! Startup phase lines: what each slow step is doing, and one progress line at a time while it runs.
+//! Startup phase lines: one end line per slow step, and one progress line at a time while it runs.
 
 use crate::supervise::log_event;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
-pub const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
-
-pub const INDEX_OPEN_DOING: &str = "opening the recording index and applying its schema; a fresh index on a slow volume takes time";
-pub const RECOVERY_DOING: &str = "checking every recorded file against the index so nothing is lost or counted twice; a large store takes minutes";
-pub const EXPIRY_DOING: &str =
-    "removing recorded files past their retention; a long downtime leaves many to remove";
-pub const STAGING_SWEEP_DOING: &str = "moving staged pieces left by the last run onto the recording volume; a full staging area takes time";
-pub const SCRUB_SWEEP_DOING: &str =
-    "removing unfinished scrub pictures left by the last run; a large scrub tree takes time";
+pub const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Seconds left at the rate so far; `None` below five percent done or without a total.
 #[must_use]
@@ -27,7 +19,7 @@ pub fn remaining_estimate_s(elapsed: Duration, done: u64, total: u64) -> Option<
     Some(remaining_ms.div_ceil(1_000))
 }
 
-/// One startup step's begin and end lines around a step body.
+/// One startup step around a step body; its end line carries the counts and the elapsed time.
 #[derive(Debug)]
 pub struct Step {
     unit: &'static str,
@@ -37,8 +29,7 @@ pub struct Step {
 
 impl Step {
     #[must_use]
-    pub fn begin(unit: &'static str, step: &'static str, doing: &'static str) -> Self {
-        log_event(unit, &format!("{step}-begin"), doing);
+    pub fn begin(unit: &'static str, step: &'static str) -> Self {
         Self {
             unit,
             phase: step,
@@ -62,7 +53,6 @@ impl Step {
 pub struct PassProgress {
     unit: &'static str,
     event: &'static str,
-    doing: &'static str,
     interval: Duration,
     started: Instant,
     next_line: Instant,
@@ -71,17 +61,11 @@ pub struct PassProgress {
 
 impl PassProgress {
     #[must_use]
-    pub fn new(
-        unit: &'static str,
-        event: &'static str,
-        doing: &'static str,
-        interval: Duration,
-    ) -> Self {
+    pub fn new(unit: &'static str, event: &'static str, interval: Duration) -> Self {
         let now = Instant::now();
         Self {
             unit,
             event,
-            doing,
             interval,
             started: now,
             next_line: now + interval,
@@ -99,7 +83,6 @@ impl PassProgress {
         self.tick_at(Instant::now(), total);
     }
 
-    /// Counts one more file seen at the instant `now` and logs at most one line per interval; `total` is the file count when known.
     pub(crate) fn tick_at(&mut self, now: Instant, total: Option<u64>) {
         self.done += 1;
         if now < self.next_line {
@@ -107,12 +90,7 @@ impl PassProgress {
         }
         self.next_line = now + self.interval;
         let elapsed = now - self.started;
-        let mut detail = format!(
-            "{}; done={} elapsed_s={}",
-            self.doing,
-            self.done,
-            elapsed.as_secs()
-        );
+        let mut detail = format!("done={} elapsed_s={}", self.done, elapsed.as_secs());
         if let Some(total) = total {
             let _ = write!(detail, " total={total}");
             if let Some(estimate) = remaining_estimate_s(elapsed, self.done, total) {
@@ -163,7 +141,6 @@ mod tests {
         let mut capped = PassProgress::new(
             "probe",
             "startup-test-progress",
-            "probing",
             Duration::from_secs(100_000),
         );
         for _ in 0..50 {
@@ -174,8 +151,7 @@ mod tests {
             before,
             "a huge injected interval must emit no progress line at all"
         );
-        let mut every =
-            PassProgress::new("probe", "startup-test-progress", "probing", Duration::ZERO);
+        let mut every = PassProgress::new("probe", "startup-test-progress", Duration::ZERO);
         for _ in 0..6 {
             every.tick(Some(100));
         }
@@ -211,12 +187,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = progress_lines("startup-test-paced").len();
-        let mut paced = PassProgress::new(
-            "probe",
-            "startup-test-paced",
-            "probing",
-            Duration::from_secs(10),
-        );
+        let mut paced = PassProgress::new("probe", "startup-test-paced", Duration::from_secs(10));
         let base = paced.started;
         for secs in [0_u64, 3, 9, 10, 11, 19, 20, 21] {
             paced.tick_at(base + Duration::from_secs(secs), None);

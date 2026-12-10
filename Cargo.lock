@@ -406,6 +406,7 @@ dependencies = [
  "bytes",
  "corvette-api",
  "corvette-detect-proto",
+ "corvette-log",
  "corvette-rtsp-client",
  "futures-util",
  "httparse",

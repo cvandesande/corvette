@@ -841,13 +841,8 @@ pub fn sweep_parts(root: &Path) -> usize {
 
 /// [`sweep_parts`] with the progress line interval set; the production entry passes the constant.
 fn sweep_parts_with_interval(root: &Path, progress_interval: Duration) -> usize {
-    let step = startup::Step::begin("scrub", "scrub-scan", startup::SCRUB_SWEEP_DOING);
-    let mut progress = PassProgress::new(
-        "scrub",
-        "scrub-scan-progress",
-        startup::SCRUB_SWEEP_DOING,
-        progress_interval,
-    );
+    let step = startup::Step::begin("scrub", "scrub-scan");
+    let mut progress = PassProgress::new("scrub", "scrub-scan-progress", progress_interval);
     let part_dir = root.join(TREE_DIR).join(PART_DIR);
     let entries = match fs::read_dir(&part_dir) {
         Ok(entries) => entries,
@@ -1285,7 +1280,7 @@ mod tests {
     }
 
     #[test]
-    fn the_scrub_sweep_logs_begin_end_and_one_progress_line_per_interval() {
+    fn the_scrub_sweep_logs_one_end_line_and_one_progress_line_per_interval() {
         use std::fs;
         use std::time::Duration;
         let root =
@@ -1296,25 +1291,32 @@ mod tests {
         for i in 0..4 {
             fs::write(parts.join(format!("leftover{i}")), b"x").expect("part file written");
         }
-        let removed = super::sweep_parts_with_interval(&root, Duration::ZERO);
+        let (removed, lines) = crate::supervise::captured_during(|| {
+            super::sweep_parts_with_interval(&root, Duration::ZERO)
+        });
         assert_eq!(removed, 4);
-        let logs = crate::supervise::captured_logs();
-        let begin = logs
-            .iter()
-            .rposition(|l| l.contains("event=scrub-scan-begin "))
-            .expect("begin");
-        let end = logs
-            .iter()
-            .rposition(|l| l.contains("event=scrub-scan-end "))
-            .expect("end");
-        assert!(begin < end);
-        assert!(logs[begin].contains("scrub picture"), "{}", logs[begin]);
         assert!(
-            logs[end].contains("removed=4") && logs[end].contains("elapsed_ms="),
-            "{}",
-            logs[end]
+            !lines.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
         );
-        let progress = logs
+        let ends: Vec<&String> = lines
+            .iter()
+            .filter(|(level, component, sentence)| {
+                *level == corvette_log::Level::Info
+                    && *component == corvette_log::Component::Scrub
+                    && sentence.starts_with("scrub-scan-end elapsed_ms=")
+            })
+            .map(|(_, _, sentence)| sentence)
+            .collect();
+        assert_eq!(ends.len(), 1, "one collapsed end line for the sweep");
+        assert!(ends[0].contains("removed=4"), "{}", ends[0]);
+        assert!(
+            lines
+                .iter()
+                .all(|(_, _, sentence)| !sentence.starts_with("scrub-scan-begin")),
+            "the begin half folds into the end line"
+        );
+        let progress = crate::supervise::captured_logs()
             .iter()
             .filter(|l| l.contains("event=scrub-scan-progress "))
             .count();
@@ -1322,7 +1324,7 @@ mod tests {
         for i in 0..2 {
             fs::write(parts.join(format!("late{i}")), b"x").expect("part file written");
         }
-        let before = logs
+        let before = crate::supervise::captured_logs()
             .iter()
             .filter(|l| l.contains("event=scrub-scan-progress "))
             .count();
