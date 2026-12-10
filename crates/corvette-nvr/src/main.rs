@@ -1,6 +1,7 @@
 //! Entrypoint: reads the camera file once, owns the process's one signal handler, and hands every component's configuration to the library wiring.
 #![forbid(unsafe_code)]
 
+use corvette_log::Component;
 use corvette_media_bridge::record_role::RecordingRuntime;
 use corvette_nvr::api_server::activity::{DEFAULT_MEDIA_ROOT, MEDIA_ROOT_ENV};
 use corvette_nvr::api_server::auth::wiring::{IdentitySetup, operator_subcommand};
@@ -47,14 +48,15 @@ async fn main() -> ExitCode {
     let (camera_file, camera_text) = match load_camera_file(&camera_path) {
         Ok(loaded) => loaded,
         Err(err) => {
-            eprintln!("corvette-nvr: {err}");
+            corvette_log::error(Component::Nvr, format_args!("{err}"));
             return ExitCode::FAILURE;
         }
     };
+    corvette_nvr::startup::apply_levels(&camera_file.log);
     let mqtt = match corvette_nvr::mqtt_source::settings(&camera_file, &secret_lookup) {
         Ok(mqtt) => mqtt,
         Err(reason) => {
-            eprintln!("corvette-nvr: {reason}");
+            corvette_log::error(Component::Nvr, format_args!("{reason}"));
             return ExitCode::FAILURE;
         }
     };
@@ -62,14 +64,17 @@ async fn main() -> ExitCode {
     // The one signal handler goes up before any socket exists: a stop during startup still drains.
     let (first_stop_tx, first_stop_rx) = watch::channel(false);
     if let Err(err) = watch_stop_signals(first_stop_tx) {
-        eprintln!("corvette-nvr: cannot watch stop signals: {err}");
+        corvette_log::error(
+            Component::Nvr,
+            format_args!("cannot watch stop signals: {err}"),
+        );
         return ExitCode::FAILURE;
     }
     let bridge_config =
         match corvette_nvr::bridge_source::bridge_config(&camera_file, &secret_lookup) {
             Ok(config) => config,
             Err(err) => {
-                eprintln!("corvette-nvr: {err}");
+                corvette_log::error(Component::Nvr, format_args!("{err}"));
                 return ExitCode::FAILURE;
             }
         };
@@ -111,7 +116,7 @@ async fn main() -> ExitCode {
     match outcome {
         Ok(outcome) => outcome.exit,
         Err(err) => {
-            eprintln!("corvette-nvr: failed to start: {err}");
+            corvette_log::error(Component::Nvr, format_args!("failed to start: {err}"));
             if let Ok(socket_path) = std::env::var(SOCKET_PATH_ENV) {
                 let _ = std::fs::remove_file(socket_path);
             }
@@ -178,7 +183,10 @@ fn bridge_boot_switches(
         corvette_nvr::detect::EnabledState::States(states) => Some(states),
         corvette_nvr::detect::EnabledState::Missing => Some(std::collections::BTreeMap::new()),
         corvette_nvr::detect::EnabledState::Unreadable(reason) => {
-            eprintln!("corvette-nvr: switch state unreadable, every camera starts off: {reason}");
+            corvette_log::warn(
+                Component::Cameras,
+                format_args!("switch state unreadable, every camera starts off: {reason}"),
+            );
             None
         }
     };
@@ -234,7 +242,7 @@ fn camera_file_block_path(text: &str) -> Option<PathBuf> {
     match corvette_media_bridge::record_config::parse(text) {
         Ok(record) => record.storage.block_path,
         Err(err) => {
-            eprintln!("corvette-nvr: {err}");
+            corvette_log::warn(Component::Nvr, format_args!("{err}"));
             None
         }
     }
@@ -288,8 +296,9 @@ fn api_server(
     window_stills: Arc<corvette_nvr::api_server::window_still::WindowStills>,
 ) -> Option<ApiServer> {
     let Ok(socket_path) = std::env::var(SOCKET_PATH_ENV) else {
-        eprintln!(
-            "corvette-nvr: {SOCKET_PATH_ENV} is not set; it must name the Unix socket to listen on"
+        corvette_log::error(
+            Component::Nvr,
+            format_args!("{SOCKET_PATH_ENV} is not set; it must name the Unix socket to listen on"),
         );
         return None;
     };
@@ -305,14 +314,17 @@ fn api_server(
         camera_file_block_path(camera_text)
     };
     let (media_root, media_root_source) = media_root_choice(env_media_root, block_path.as_deref());
-    eprintln!(
-        "corvette-nvr: media root {} supplied by {media_root_source}",
-        media_root.display()
+    corvette_log::info(
+        Component::Nvr,
+        format_args!(
+            "media root {} supplied by {media_root_source}",
+            media_root.display()
+        ),
     );
     let setup = match IdentitySetup::from_env() {
         Ok(setup) => setup,
         Err(reason) => {
-            eprintln!("{BIN}: {reason}");
+            corvette_log::error(Component::Nvr, format_args!("{reason}"));
             return None;
         }
     };
@@ -335,7 +347,10 @@ fn api_server(
             .with_proxy_depth(setup.proxy_depth)
             .with_window_stills(window_stills),
         Err(err) => {
-            eprintln!("corvette-nvr: failed to bind {socket_path}: {err}");
+            corvette_log::error(
+                Component::Nvr,
+                format_args!("failed to bind {socket_path}: {err}"),
+            );
             return None;
         }
     };
@@ -349,7 +364,7 @@ fn record_setup() -> Result<Option<Arc<RecordingRuntime>>, ()> {
     let record = match corvette_media_bridge::record_config::load_from_env() {
         Ok(record) => record,
         Err(err) => {
-            eprintln!("corvette-nvr: {err}");
+            corvette_log::error(Component::Nvr, format_args!("{err}"));
             return Err(());
         }
     };
@@ -357,12 +372,12 @@ fn record_setup() -> Result<Option<Arc<RecordingRuntime>>, ()> {
         return Ok(None);
     };
     for warning in &record.warnings {
-        eprintln!("corvette-nvr: {warning}");
+        corvette_log::warn(Component::Nvr, format_args!("{warning}"));
     }
     match corvette_media_bridge::record_role::prepare(&record) {
         Ok(runtime) => Ok(runtime.map(Arc::new)),
         Err(err) => {
-            eprintln!("corvette-nvr: {err}");
+            corvette_log::error(Component::Nvr, format_args!("{err}"));
             Err(())
         }
     }
@@ -382,7 +397,7 @@ fn watch_stop_signals(stop: watch::Sender<bool>) -> std::io::Result<()> {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
         }
-        eprintln!("corvette-nvr: second stop signal; exiting immediately");
+        corvette_log::warn(Component::Nvr, "second stop signal; exiting immediately");
         std::process::exit(FORCED_EXIT_CODE);
     });
     Ok(())

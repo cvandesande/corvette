@@ -23,6 +23,7 @@ toml_edit = "0.25.13" # users.toml read-modify-write, same engine the cameras fi
 fake-broker = []
 
 [dev-dependencies]
+corvette-log = { path = "../corvette-log", features = ["capture"] }
 corvette-nvr = { path = ".", features = ["fake-broker"] }
 libc = "0.2.189" # sending SIGTERM to the process under test
 tokio = { version = "1.53.1", features = ["net", "rt-multi-thread", "sync", "time", "io-util", "macros", "test-util"] }

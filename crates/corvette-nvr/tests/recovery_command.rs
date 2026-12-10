@@ -163,10 +163,10 @@ fn stderr_after_starting_line(output: &Output) -> String {
     let text = stderr(output);
     let (first, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
     assert!(
-        first.starts_with(
-            "corvette-nvr unit=\"startup\" event=starting detail=\"name=corvette-nvr version="
-        ) && first.contains(" commit=")
-            && first.ends_with('\"'),
+        first.contains("INFO  nvr")
+            && first.contains("starting ")
+            && first.contains("corvette-nvr")
+            && first.contains(" commit "),
         "unexpected first line: {first:?}"
     );
     rest.to_owned()

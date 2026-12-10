@@ -530,21 +530,19 @@ enabled = false
                 .rposition(|l| l.contains(&format!("event={step}-end ")))
                 .unwrap_or_else(|| panic!("no {step}-end line in {logs:?}"));
             assert!(
+                logs[end].contains("elapsed_ms="),
+                "the collapsed end line carries the elapsed time: {}",
+                logs[end]
+            );
+            assert!(
                 end < ready,
                 "the {step}-end line must precede startup-ready"
             );
         }
-        for (step, words) in [("bridge-start", "camera"), ("detection-start", "model")] {
-            let begin = logs
-                .iter()
-                .rposition(|l| l.contains(&format!("event={step}-begin ")))
-                .expect("each step logs a begin line");
-            assert!(
-                logs[begin].contains(words),
-                "the begin line must say what the step does: {}",
-                logs[begin]
-            );
-        }
+        assert!(
+            !logs.iter().any(|l| l.contains("-begin ")),
+            "a startup step logs only its collapsed end line: {logs:?}"
+        );
         let _ = outcome.exit;
         std::fs::remove_dir_all(&dir).expect("temp dir removed");
     }
