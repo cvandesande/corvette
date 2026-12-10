@@ -177,8 +177,7 @@ fn one_budgeted_pass_deletes_only_a_bounded_part_and_reports_the_stop() {
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &class_uniform(&[("front", 7)]),
         true,
         &mut clock,
     )
@@ -218,22 +217,14 @@ fn repeated_budgeted_passes_drain_to_the_same_end_state_as_one_unbounded_pass() 
             seed_piece(root, &mut index, seq, NOW - 3_600_000, NOW - 1_000);
         }
     }
-    let days = retention(&[("front", 7)]);
+    let days = class_uniform(&[("front", 7)]);
     let mut index = open_index(&budgeted);
     let mut stopped_passes = 0;
     let mut budget_hit = true;
     while budget_hit {
         let mut clock = stepped_clock(NOW);
-        let report = expiry::run_pass(
-            &budgeted,
-            &mut index,
-            NOW,
-            &days,
-            &HashMap::new(),
-            true,
-            &mut clock,
-        )
-        .expect("pass runs");
+        let report = expiry::run_pass(&budgeted, &mut index, NOW, &days, true, &mut clock)
+            .expect("pass runs");
         assert!(
             report.deleted <= 3,
             "one pass may never delete more than its budget allows"
@@ -245,9 +236,8 @@ fn repeated_budgeted_passes_drain_to_the_same_end_state_as_one_unbounded_pass() 
     assert_eq!(stopped_passes, 2, "three passes, the last one finishing");
     assert_eq!(deletion_lines(&budgeted), 9);
     let mut other = open_index(&unbounded);
-    let one =
-        expiry::run_pass_crash_after(&unbounded, &mut other, NOW, &days, &HashMap::new(), true, 0)
-            .expect("unbounded pass runs");
+    let one = expiry::run_pass_crash_after(&unbounded, &mut other, NOW, &days, true, 0)
+        .expect("unbounded pass runs");
     assert_eq!(one.deleted, 9);
     assert_eq!(row_paths(&index), row_paths(&other));
     assert_eq!(disk_piece_paths(&budgeted), disk_piece_paths(&unbounded));
@@ -357,8 +347,7 @@ fn startup_returns_within_the_budget_while_the_backlog_stays_visible() {
         &root,
         &mut index,
         wall_clock(),
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &class_uniform(&[("front", 7)]),
         true,
         &mut wall_clock,
     )
@@ -425,7 +414,7 @@ fn the_writer_thread_lands_an_insert_within_the_budget_while_the_backlog_drains(
         root: root.clone(),
         retention_days: retention(&[("front", 7)]),
         event_retention_days: HashMap::new(),
-        class_days: HashMap::new(),
+        class_days: class_uniform(&[("front", 7)]),
         enforce: true,
         clock: Box::new(move || {
             let read = clock_cell.get();
@@ -521,8 +510,7 @@ fn a_budgeted_dry_run_still_deletes_nothing() {
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &class_uniform(&[("front", 7)]),
         false,
         &mut clock,
     )
@@ -556,8 +544,7 @@ fn a_guard_tripped_camera_deletes_nothing_under_the_budget() {
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &class_uniform(&[("front", 7)]),
         true,
         &mut || NOW,
     )
@@ -576,12 +563,12 @@ fn the_startup_summary_carries_the_budget_marker_only_after_a_budget_stop() {
         held: 2,
         ..PassReport::default()
     };
-    assert_eq!(report.startup_counts(), "deleted=12 would-delete=40 held=2");
+    assert_eq!(report.startup_counts(), "deleted=12 would-delete=40");
     report.budget_hit = true;
     report.remaining = 28;
     assert_eq!(
         report.startup_counts(),
-        "deleted=12 would-delete=40 held=2 budget-hit remaining=28"
+        "deleted=12 would-delete=40 budget-hit remaining=28"
     );
 }
 
@@ -630,10 +617,9 @@ fn a_budget_stop_defers_the_event_prune_until_a_pass_finishes_the_backlog() {
         seed_piece(&root, &mut index, seq, NOW - 3_600_000, NOW - 1_000);
     }
     seed_old_closed_rows(&root);
-    let days = retention(&[("front", 7)]);
     let class_days = class_uniform(&[("front", 30)]);
     let mut clock = stepped_clock(NOW);
-    let stopped = expiry::run_pass(&root, &mut index, NOW, &days, &class_days, true, &mut clock)
+    let stopped = expiry::run_pass(&root, &mut index, NOW, &class_days, true, &mut clock)
         .expect("budgeted pass runs");
     assert!(stopped.budget_hit);
     assert_eq!(
@@ -645,16 +631,8 @@ fn a_budget_stop_defers_the_event_prune_until_a_pass_finishes_the_backlog() {
         (1, 1),
         "a budget stop leaves the old closed event and review rows for a later pass"
     );
-    let finished = expiry::run_pass(
-        &root,
-        &mut index,
-        NOW,
-        &days,
-        &class_days,
-        true,
-        &mut || NOW,
-    )
-    .expect("finishing pass runs");
+    let finished = expiry::run_pass(&root, &mut index, NOW, &class_days, true, &mut || NOW)
+        .expect("finishing pass runs");
     assert!(!finished.budget_hit);
     assert_eq!(finished.deleted, 6, "the finishing pass clears the backlog");
     assert_eq!(
@@ -730,8 +708,7 @@ fn remaining_counts_every_piece_the_budget_stop_left_unremoved() {
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &class_uniform(&[("front", 7)]),
         true,
         &mut clock,
     )

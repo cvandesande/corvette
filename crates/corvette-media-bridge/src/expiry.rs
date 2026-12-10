@@ -28,12 +28,72 @@ pub struct ExpiryPlan {
     pub cameras: Vec<CameraPlan>,
 }
 
-/// Decides per camera which pieces expire at `now_ms`; more than 90 percent or all expired trips the guard, refusing with an empty `to_delete`.
+/// What one camera's classes still keep, read once per pass: each review set flags the pieces its class touches at its class floor (open rows always, closed rows at or after the floor), the motion set the pieces covering a motion second.
+#[derive(Debug, Default)]
+pub struct ClassSeqs {
+    pub detection: HashSet<u64>,
+    pub alert: HashSet<u64>,
+    pub motion: HashSet<u64>,
+}
+
+/// The shared keep-until decision: a review class keeps a flagged piece until its newest touching end plus the class window (open: never) and motion until the piece end plus the motion window; a piece no class flags ages at its end plus the smallest non-zero window, never when all three are `0`. A piece is expired only once every touching class has released it.
+pub(crate) fn is_expired(
+    seq: u64,
+    end_ms: i64,
+    now_ms: i64,
+    days: &ClassDays,
+    seqs: &ClassSeqs,
+) -> bool {
+    if seqs.detection.contains(&seq) || seqs.alert.contains(&seq) {
+        return false;
+    }
+    let window_days = if seqs.motion.contains(&seq) {
+        days.motion_days
+    } else {
+        days.interim_video_days()
+    };
+    cutoff_ms(now_ms, Some(window_days)).is_some_and(|cutoff| end_ms < cutoff)
+}
+
+/// Reads each camera's class sets for one pass, each review set sought at its class floor; a `0` window reads with no floor, so every closed row of that class flags its pieces.
+fn class_membership<T: BuildHasher>(
+    index: &Index,
+    now_ms: i64,
+    class_days: &HashMap<String, ClassDays, T>,
+) -> Result<HashMap<String, ClassSeqs>, ExpiryError> {
+    let mut seqs = HashMap::new();
+    for (camera, days) in class_days {
+        let review_set = |severity: &str, window_days: u32| {
+            index
+                .review_class_seqs(camera, severity, cutoff_ms(now_ms, Some(window_days)))
+                .map(|set| set.into_iter().collect())
+                .map_err(|source| ExpiryError::ReadRows { source })
+        };
+        let detection = review_set("detection", days.detection_days)?;
+        let alert = review_set("alert", days.alert_days)?;
+        let motion = index
+            .motion_class_seqs(camera)
+            .map(|set| set.into_iter().collect())
+            .map_err(|source| ExpiryError::ReadRows { source })?;
+        seqs.insert(
+            camera.clone(),
+            ClassSeqs {
+                detection,
+                alert,
+                motion,
+            },
+        );
+    }
+    Ok(seqs)
+}
+
+/// Decides per camera which pieces expire at `now_ms` — those every touching class has released (see [`is_expired`]); a camera absent from `class_days` never expires; more than 90 percent or all expired trips the guard, refusing with an empty `to_delete`.
 #[must_use]
-pub fn plan<S: BuildHasher>(
+pub fn plan<S: BuildHasher, T: BuildHasher>(
     rows: &[PieceRow],
     now_ms: i64,
-    retention_days: &HashMap<String, u32, S>,
+    class_days: &HashMap<String, ClassDays, S>,
+    class_seq: &HashMap<String, ClassSeqs, T>,
 ) -> ExpiryPlan {
     let mut by_camera: BTreeMap<&str, Vec<&PieceRow>> = BTreeMap::new();
     for row in rows {
@@ -42,14 +102,15 @@ pub fn plan<S: BuildHasher>(
     let mut cameras = Vec::new();
     for (camera, cam_rows) in by_camera {
         let total = cam_rows.len();
-        let expired: Vec<PieceRow> = cutoff_ms(now_ms, retention_days.get(camera).copied())
-            .map_or_else(Vec::new, |cutoff| {
-                cam_rows
-                    .iter()
-                    .filter(|row| row.end_ms < cutoff)
-                    .map(|row| (*row).clone())
-                    .collect()
-            });
+        let no_keeps = ClassSeqs::default();
+        let expired: Vec<PieceRow> = class_days.get(camera).map_or_else(Vec::new, |days| {
+            let seqs = class_seq.get(camera).unwrap_or(&no_keeps);
+            cam_rows
+                .iter()
+                .filter(|row| is_expired(row.seq, row.end_ms, now_ms, days, seqs))
+                .map(|row| (*row).clone())
+                .collect()
+        });
         let would_delete = expired.len();
         let guard_tripped = would_delete.saturating_mul(100) > total.saturating_mul(90);
         cameras.push(CameraPlan {
@@ -76,16 +137,6 @@ pub(crate) fn age_floor_ms(now_ms: i64, event_retention_days: u32) -> i64 {
         return i64::MIN;
     }
     now_ms.saturating_sub(i64::from(event_retention_days).saturating_mul(DAY_MS))
-}
-
-/// The interim row clock per camera, the hold floor's event-day map until the hold code retires.
-fn interim_row_clocks<T: BuildHasher>(
-    class_days: &HashMap<String, ClassDays, T>,
-) -> HashMap<String, u32> {
-    class_days
-        .iter()
-        .map(|(camera, days)| (camera.clone(), days.interim_event_days()))
-        .collect()
 }
 
 /// Per-camera age floors for cameras that own expiring footage; a camera that never expires needs no hold.
@@ -142,8 +193,8 @@ impl PassReport {
             String::new()
         };
         format!(
-            "deleted={} would-delete={} held={}{marker}",
-            self.deleted, self.would_delete, self.held
+            "deleted={} would-delete={}{}",
+            self.deleted, self.would_delete, marker
         )
     }
 }
@@ -177,11 +228,10 @@ impl std::error::Error for ExpiryError {
 ///
 /// # Errors
 /// [`ExpiryError::ReadRows`] when the rows cannot be read; per-piece failures are counted in the report.
-pub fn run_pass<S: BuildHasher, T: BuildHasher>(
+pub fn run_pass<T: BuildHasher>(
     root: &Path,
     index: &mut Index,
     now_ms: i64,
-    retention_days: &HashMap<String, u32, S>,
     class_days: &HashMap<String, ClassDays, T>,
     enforce: bool,
     clock: &mut dyn FnMut() -> i64,
@@ -190,7 +240,6 @@ pub fn run_pass<S: BuildHasher, T: BuildHasher>(
         root,
         index,
         now_ms,
-        retention_days,
         class_days,
         &mut PassControls {
             enforce,
@@ -205,11 +254,10 @@ pub fn run_pass<S: BuildHasher, T: BuildHasher>(
 ///
 /// # Errors
 /// See [`run_pass`].
-pub fn run_pass_crash_after<S: BuildHasher, T: BuildHasher>(
+pub fn run_pass_crash_after<T: BuildHasher>(
     root: &Path,
     index: &mut Index,
     now_ms: i64,
-    retention_days: &HashMap<String, u32, S>,
     class_days: &HashMap<String, ClassDays, T>,
     enforce: bool,
     steps: u8,
@@ -219,7 +267,6 @@ pub fn run_pass_crash_after<S: BuildHasher, T: BuildHasher>(
         root,
         index,
         now_ms,
-        retention_days,
         class_days,
         &mut PassControls {
             enforce,
@@ -244,44 +291,20 @@ impl PassControls<'_> {
     }
 }
 
-fn run_pass_at<S: BuildHasher, T: BuildHasher>(
+fn run_pass_at<T: BuildHasher>(
     root: &Path,
     index: &mut Index,
     now_ms: i64,
-    retention_days: &HashMap<String, u32, S>,
     class_days: &HashMap<String, ClassDays, T>,
     controls: &mut PassControls<'_>,
 ) -> Result<PassReport, ExpiryError> {
     let rows = index
         .all_pieces()
         .map_err(|source| ExpiryError::ReadRows { source })?;
-    let event_days = interim_row_clocks(class_days);
-    let floors = camera_floors(now_ms, retention_days, &event_days);
-    let held =
-        held_from_floors(index, &floors).map_err(|source| ExpiryError::ReadRows { source })?;
-    let mut held_by_camera: BTreeMap<&str, usize> = BTreeMap::new();
-    let free_rows: Vec<PieceRow> = rows
-        .iter()
-        .filter(|row| {
-            let key = (row.camera.clone(), row.seq);
-            let held_piece = held.contains(&key);
-            if held_piece
-                && cutoff_ms(now_ms, retention_days.get(&row.camera).copied())
-                    .is_some_and(|cutoff| row.end_ms < cutoff)
-            {
-                *held_by_camera.entry(row.camera.as_str()).or_default() += 1;
-            }
-            !held_piece
-        })
-        .cloned()
-        .collect();
-    for (camera, count) in &held_by_camera {
-        log_event(camera, "expiry-held", format!("pieces={count}"));
-    }
-    let decided = plan(&free_rows, now_ms, retention_days);
+    let class_seq = class_membership(index, now_ms, class_days)?;
+    let decided = plan(&rows, now_ms, class_days, &class_seq);
     let mut report = PassReport {
         enforce: controls.enforce,
-        held: held_by_camera.values().sum(),
         would_delete: decided
             .cameras
             .iter()
@@ -574,13 +597,6 @@ mod tests {
         }
     }
 
-    fn retention(entries: &[(&str, u32)]) -> HashMap<String, u32> {
-        entries
-            .iter()
-            .map(|(camera, days)| ((*camera).to_owned(), *days))
-            .collect()
-    }
-
     fn class_uniform(entries: &[(&str, u32)]) -> HashMap<String, ClassDays> {
         entries
             .iter()
@@ -605,10 +621,10 @@ mod tests {
 
     #[test]
     fn a_piece_ending_exactly_at_the_cutoff_survives_and_one_millisecond_older_expires() {
-        let days = retention(&[("front", 7)]);
+        let days = class_uniform(&[("front", 7)]);
         let cutoff = NOW - 7 * DAY_MS;
         let rows = vec![piece("front", 1, cutoff), piece("front", 2, cutoff - 1)];
-        let plan = plan(&rows, NOW, &days);
+        let plan = plan(&rows, NOW, &days, &HashMap::new());
         assert_eq!(plan.cameras.len(), 1);
         let camera = &plan.cameras[0];
         assert_eq!(
@@ -626,23 +642,28 @@ mod tests {
     #[test]
     fn zero_and_absent_retention_never_expire_and_a_camera_without_pieces_stays_out_of_the_plan() {
         let rows = aged(&[(1, 400), (2, 500)]);
-        let zeroed = plan(&rows, NOW, &retention(&[("front", 0)]));
+        let zeroed = plan(&rows, NOW, &class_uniform(&[("front", 0)]), &HashMap::new());
         assert_eq!(zeroed.cameras[0].to_delete.len(), 0);
         assert_eq!(zeroed.cameras[0].total_pieces, 2);
         assert!(!zeroed.cameras[0].guard_tripped);
 
-        let absent = plan(&rows, NOW, &retention(&[("back", 7)]));
+        let absent = plan(&rows, NOW, &class_uniform(&[("back", 7)]), &HashMap::new());
         assert_eq!(absent.cameras[0].to_delete.len(), 0);
         assert!(!absent.cameras[0].guard_tripped);
 
-        let no_pieces = plan(&[], NOW, &retention(&[("front", 7)]));
+        let no_pieces = plan(&[], NOW, &class_uniform(&[("front", 7)]), &HashMap::new());
         assert!(no_pieces.cameras.is_empty());
     }
 
     #[test]
     fn a_clock_jump_past_retention_with_a_full_expired_camera_trips_the_guard() {
         let rows = aged(&[(1, 1), (2, 2), (3, 3)]);
-        let plan = plan(&rows, NOW + 400 * DAY_MS, &retention(&[("front", 7)]));
+        let plan = plan(
+            &rows,
+            NOW + 400 * DAY_MS,
+            &class_uniform(&[("front", 7)]),
+            &HashMap::new(),
+        );
         let camera = &plan.cameras[0];
         assert!(camera.guard_tripped);
         assert!(camera.to_delete.is_empty());
@@ -653,7 +674,7 @@ mod tests {
     #[test]
     fn the_guard_allows_exactly_nine_of_ten_and_trips_at_ten_of_ten_and_nine_of_a_hundred_and_one()
     {
-        let days = retention(&[("front", 7)]);
+        let days = class_uniform(&[("front", 7)]);
         let expired_rows = |count: usize| -> Vec<(u64, i64)> {
             (1..=u64::try_from(count).expect("test count fits"))
                 .map(|seq| (seq, 400))
@@ -661,21 +682,21 @@ mod tests {
         };
         let mut rows = aged(&expired_rows(9));
         rows.push(piece("front", 10, NOW - DAY_MS));
-        let nine_of_ten = plan(&rows, NOW, &days);
+        let nine_of_ten = plan(&rows, NOW, &days, &HashMap::new());
         assert!(
             !nine_of_ten.cameras[0].guard_tripped,
             "exactly 90 percent is allowed"
         );
         assert_eq!(nine_of_ten.cameras[0].to_delete.len(), 9);
 
-        let ten_of_ten = plan(&aged(&expired_rows(10)), NOW, &days);
+        let ten_of_ten = plan(&aged(&expired_rows(10)), NOW, &days, &HashMap::new());
         assert!(ten_of_ten.cameras[0].guard_tripped, "every piece trips");
 
         let mut rows: Vec<PieceRow> = aged(&expired_rows(91));
         for seq in 92..=100 {
             rows.push(piece("front", seq, NOW - DAY_MS));
         }
-        let ninety_one_of_hundred = plan(&rows, NOW, &days);
+        let ninety_one_of_hundred = plan(&rows, NOW, &days, &HashMap::new());
         assert!(
             ninety_one_of_hundred.cameras[0].guard_tripped,
             "91 of 100 trips"
@@ -684,11 +705,11 @@ mod tests {
 
     #[test]
     fn a_tripped_camera_never_trips_the_other_cameras() {
-        let days = retention(&[("front", 7), ("back", 7)]);
+        let days = class_uniform(&[("front", 7), ("back", 7)]);
         let mut rows = aged(&[(1, 400), (2, 400)]);
         rows.push(piece("back", 1, 0));
         rows.push(piece("back", 2, NOW - DAY_MS));
-        let plan = plan(&rows, NOW, &days);
+        let plan = plan(&rows, NOW, &days, &HashMap::new());
         let front = plan
             .cameras
             .iter()
@@ -707,14 +728,25 @@ mod tests {
     #[test]
     fn huge_retention_windows_saturate_instead_of_wrapping() {
         let rows = aged(&[(1, 1)]);
-        let plan = plan(&rows, i64::MIN, &retention(&[("front", 3650)]));
+        let plan = plan(
+            &rows,
+            i64::MIN,
+            &class_uniform(&[("front", 3650)]),
+            &HashMap::new(),
+        );
         assert_eq!(plan.cameras[0].to_delete.len(), 0);
     }
 
     #[test]
     fn a_max_clock_expires_without_wrapping_under_a_one_day_window() {
         let rows = aged(&[(1, 1)]);
-        let camera = &plan(&rows, i64::MAX, &retention(&[("front", 1)])).cameras[0];
+        let camera = &plan(
+            &rows,
+            i64::MAX,
+            &class_uniform(&[("front", 1)]),
+            &HashMap::new(),
+        )
+        .cameras[0];
         assert_eq!(camera.would_delete, 1);
         assert!(
             camera.guard_tripped,
@@ -724,7 +756,7 @@ mod tests {
 
     #[test]
     fn the_guard_boundary_is_ninety_percent_plus_one_piece_across_several_totals() {
-        let days = retention(&[("front", 7)]);
+        let days = class_uniform(&[("front", 7)]);
         for (total, expired, trips) in [
             (10usize, 9usize, false),
             (10, 10, true),
@@ -744,7 +776,7 @@ mod tests {
             for seq in (expired64 + 1)..=total64 {
                 rows.push(piece("front", seq, NOW - DAY_MS));
             }
-            let camera = &plan(&rows, NOW, &days).cameras[0];
+            let camera = &plan(&rows, NOW, &days, &HashMap::new()).cameras[0];
             assert_eq!(camera.would_delete, expired, "expired {expired} of {total}");
             assert_eq!(
                 camera.guard_tripped, trips,
@@ -777,11 +809,17 @@ mod tests {
         )
         .expect("review row inserted");
         drop(raw);
-        let days = retention(&[("front", 7)]);
-        let class_days = class_uniform(&[("front", 30)]);
+        let mut class_days = HashMap::new();
+        class_days.insert(
+            "front".to_owned(),
+            ClassDays {
+                motion_days: 7,
+                detection_days: 7,
+                alert_days: 30,
+            },
+        );
         let ((), quiet) = crate::supervise::captured_during(|| {
-            run_pass(&root, &mut index, NOW, &days, &class_days, false, &mut || 0)
-                .expect("dry pass runs");
+            run_pass(&root, &mut index, NOW, &class_days, false, &mut || 0).expect("dry pass runs");
         });
         assert!(
             quiet
@@ -791,8 +829,7 @@ mod tests {
         );
         corvette_log::set_level(corvette_log::Component::Storage, corvette_log::Level::Debug);
         let ((), loud) = crate::supervise::captured_during(|| {
-            run_pass(&root, &mut index, NOW, &days, &class_days, false, &mut || 0)
-                .expect("dry pass runs");
+            run_pass(&root, &mut index, NOW, &class_days, false, &mut || 0).expect("dry pass runs");
         });
         corvette_log::set_level(corvette_log::Component::Storage, corvette_log::Level::Info);
         assert!(
@@ -812,10 +849,10 @@ mod tests {
         );
         assert_eq!(
             loud.iter()
-                .filter(|(_, _, sentence)| sentence.starts_with("front: expiry-held"))
+                .filter(|(_, _, sentence)| sentence.contains("expiry-held"))
                 .count(),
-            1,
-            "the held line appears at the debug level"
+            0,
+            "expiry logs no held line"
         );
         fs::remove_dir_all(&root).expect("temp root removed");
     }

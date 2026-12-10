@@ -1,5 +1,5 @@
 use corvette_media_bridge::expiry::{self, PassReport};
-use corvette_media_bridge::index::{Index, PieceRow};
+use corvette_media_bridge::index::{ClassDays, Index, PieceRow};
 use corvette_media_bridge::recovery::{self, ScanReport};
 use corvette_media_bridge::review_picture;
 use corvette_media_bridge::utc::utc_parts;
@@ -27,6 +27,22 @@ fn retention(entries: &[(&str, u32)]) -> HashMap<String, u32> {
     entries
         .iter()
         .map(|(camera, days)| ((*camera).to_owned(), *days))
+        .collect()
+}
+
+fn classes(entries: &[(&str, u32)]) -> HashMap<String, ClassDays> {
+    entries
+        .iter()
+        .map(|(camera, days)| {
+            (
+                (*camera).to_owned(),
+                ClassDays {
+                    motion_days: *days,
+                    detection_days: *days,
+                    alert_days: *days,
+                },
+            )
+        })
         .collect()
 }
 
@@ -160,8 +176,7 @@ fn enforce_deletes_exactly_the_expired_pieces_and_writes_one_log_line_each() {
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &classes(&[("front", 7)]),
         true,
         &mut || 0,
     )
@@ -226,8 +241,7 @@ fn zero_retention_deletes_nothing_in_enforce_mode() {
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 0)]),
-        &HashMap::new(),
+        &classes(&[("front", 0)]),
         true,
         &mut || 0,
     )
@@ -254,8 +268,7 @@ fn a_four_hundred_day_clock_jump_refuses_the_pass_and_deletes_nothing() {
             &root,
             &mut index,
             NOW + 400 * DAY,
-            &retention(&[("front", 7)]),
-            &HashMap::new(),
+            &classes(&[("front", 7)]),
             true,
             &mut || 0,
         )
@@ -331,8 +344,7 @@ fn a_few_hour_clock_jump_expires_inside_the_window_without_a_refusal() {
         &root,
         &mut index,
         NOW + 4 * 3_600_000,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &classes(&[("front", 7)]),
         true,
         &mut || 0,
     )
@@ -385,8 +397,7 @@ fn a_dry_run_changes_no_file_and_no_row_and_logs_one_would_delete_summary_per_ca
             &root,
             &mut index,
             NOW,
-            &retention(&[("front", 7)]),
-            &HashMap::new(),
+            &classes(&[("front", 7)]),
             false,
             &mut || 0,
         )
@@ -440,16 +451,8 @@ fn a_crash_after_the_stage_rename_is_repaired_by_startup_scan() {
     seed_piece(&root, &mut index, 7, start, start + 1000);
     seed_piece(&root, &mut index, 20, NOW - DAY, NOW);
 
-    expiry::run_pass_crash_after(
-        &root,
-        &mut index,
-        NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
-        true,
-        1,
-    )
-    .expect("the staged steps run up to the simulated stop");
+    expiry::run_pass_crash_after(&root, &mut index, NOW, &classes(&[("front", 7)]), true, 1)
+        .expect("the staged steps run up to the simulated stop");
     assert!(
         !file_present(&root, start, 7),
         "the file moved to the trash"
@@ -494,16 +497,8 @@ fn a_crash_after_the_row_delete_is_repaired_by_startup_scan() {
     seed_piece(&root, &mut index, 7, start, start + 1000);
     seed_piece(&root, &mut index, 20, NOW - DAY, NOW);
 
-    expiry::run_pass_crash_after(
-        &root,
-        &mut index,
-        NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
-        true,
-        2,
-    )
-    .expect("the staged steps run up to the simulated stop");
+    expiry::run_pass_crash_after(&root, &mut index, NOW, &classes(&[("front", 7)]), true, 2)
+        .expect("the staged steps run up to the simulated stop");
     assert_eq!(
         row_set(&index),
         vec![("front".to_owned(), 20)],
@@ -544,8 +539,7 @@ fn nine_of_ten_expire_and_delete_while_ten_of_ten_refuses() {
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &classes(&[("front", 7)]),
         true,
         &mut || 0,
     )
@@ -571,8 +565,7 @@ fn a_piece_with_an_already_missing_file_still_leaves_the_index() {
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &classes(&[("front", 7)]),
         true,
         &mut || 0,
     )
@@ -601,8 +594,7 @@ fn the_enforce_deletion_log_line_parses_with_the_documented_fields() {
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &classes(&[("front", 7)]),
         true,
         &mut || 0,
     )
@@ -636,7 +628,7 @@ fn the_writer_thread_runs_the_expiry_pass_when_the_clock_passes_the_hour() {
         root: root.clone(),
         retention_days: retention(&[("front", 7)]),
         event_retention_days: HashMap::new(),
-        class_days: HashMap::new(),
+        class_days: classes(&[("front", 7)]),
         enforce: true,
         clock: Box::new(move || clock_for_wiring.load(Ordering::SeqCst)),
         recording_cameras: 1,
@@ -740,8 +732,7 @@ fn a_row_path_naming_the_database_is_refused_and_the_database_survives() {
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &classes(&[("front", 7)]),
         true,
         &mut || 0,
     )
@@ -770,8 +761,7 @@ fn a_row_path_naming_the_deletion_log_is_refused_and_the_log_keeps_its_earlier_l
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &classes(&[("front", 7)]),
         true,
         &mut || 0,
     )
@@ -800,8 +790,7 @@ fn a_row_path_escaping_through_parent_directories_is_refused_and_the_database_su
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &classes(&[("front", 7)]),
         true,
         &mut || 0,
     )
@@ -831,8 +820,7 @@ fn a_row_path_that_is_absolute_is_refused_and_its_target_file_survives() {
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &classes(&[("front", 7)]),
         true,
         &mut || 0,
     )
@@ -860,8 +848,7 @@ fn a_row_path_that_is_just_a_dot_is_refused_and_the_recordings_tree_survives() {
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &classes(&[("front", 7)]),
         true,
         &mut || 0,
     )
@@ -892,8 +879,7 @@ fn a_row_with_an_empty_stored_path_is_refused_and_the_pass_deletes_the_real_piec
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &classes(&[("front", 7)]),
         true,
         &mut || 0,
     )
@@ -949,8 +935,7 @@ fn a_row_path_naming_an_existing_directory_is_refused_and_every_file_below_it_su
             &root,
             &mut index,
             NOW,
-            &retention(&[("front", 7)]),
-            &HashMap::new(),
+            &classes(&[("front", 7)]),
             true,
             &mut || 0,
         )
@@ -1003,8 +988,7 @@ fn each_deletion_log_line_ends_with_exactly_one_newline() {
         &root,
         &mut index,
         NOW,
-        &retention(&[("front", 7)]),
-        &HashMap::new(),
+        &classes(&[("front", 7)]),
         true,
         &mut || 0,
     )
@@ -1018,15 +1002,78 @@ fn each_deletion_log_line_ends_with_exactly_one_newline() {
 }
 
 fn seed_review(root: &Path, camera: &str, start_ms: i64, end_ms: Option<i64>) -> i64 {
+    seed_review_severity(
+        root,
+        camera,
+        "alert",
+        start_ms,
+        end_ms,
+        end_ms.unwrap_or(start_ms),
+    )
+}
+
+fn seed_review_severity(
+    root: &Path,
+    camera: &str,
+    severity: &str,
+    start_ms: i64,
+    end_ms: Option<i64>,
+    last_activity_ms: i64,
+) -> i64 {
     let conn = Connection::open(root.join("index.sqlite")).expect("raw connection opens");
     conn.execute(
         "INSERT INTO reviews (camera, severity, start_ts, end_ts, last_activity_ts)
-         VALUES (?1, 'alert', ?2, ?3, ?4)",
-        params![camera, start_ms, end_ms, end_ms.unwrap_or(start_ms)],
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![camera, severity, start_ms, end_ms, last_activity_ms],
     )
     .expect("review row inserted");
     conn.query_row("SELECT last_insert_rowid()", [], |row| row.get(0))
         .expect("review id read")
+}
+
+fn set_review_severity(root: &Path, id: i64, severity: &str) {
+    let conn = Connection::open(root.join("index.sqlite")).expect("raw connection opens");
+    conn.execute(
+        "UPDATE reviews SET severity = ?2 WHERE id = ?1",
+        params![id, severity],
+    )
+    .expect("review severity changed");
+}
+
+fn seed_motion(root: &Path, camera: &str, second_ms: i64) {
+    let conn = Connection::open(root.join("index.sqlite")).expect("raw connection opens");
+    conn.execute(
+        "INSERT INTO motion (camera, second) VALUES (?1, ?2)",
+        params![camera, second_ms / 1000],
+    )
+    .expect("motion row inserted");
+}
+
+fn motion_row_count(root: &Path, camera: &str) -> i64 {
+    let conn = Connection::open(root.join("index.sqlite")).expect("raw connection opens");
+    conn.query_row(
+        "SELECT COUNT(*) FROM motion WHERE camera = ?1",
+        params![camera],
+        |row| row.get(0),
+    )
+    .expect("motion count read")
+}
+
+fn class_triple(
+    motion_days: u32,
+    detection_days: u32,
+    alert_days: u32,
+) -> HashMap<String, ClassDays> {
+    let mut days = HashMap::new();
+    days.insert(
+        "front".to_owned(),
+        ClassDays {
+            motion_days,
+            detection_days,
+            alert_days,
+        },
+    );
+    days
 }
 
 fn review_ids(root: &Path, camera: &str) -> Vec<i64> {
@@ -1041,30 +1088,13 @@ fn review_ids(root: &Path, camera: &str) -> Vec<i64> {
         .expect("ids read")
 }
 
-fn review_pass(root: &Path, index: &mut Index, event_days: &HashMap<String, u32>, enforce: bool) {
-    let class_days: HashMap<String, corvette_media_bridge::index::ClassDays> = event_days
-        .iter()
-        .map(|(camera, days)| {
-            (
-                camera.clone(),
-                corvette_media_bridge::index::ClassDays {
-                    motion_days: *days,
-                    detection_days: *days,
-                    alert_days: *days,
-                },
-            )
-        })
-        .collect();
-    expiry::run_pass(
-        root,
-        index,
-        NOW,
-        &retention(&[("front", 7)]),
-        &class_days,
-        enforce,
-        &mut || 0,
-    )
-    .expect("pass runs");
+fn review_pass(
+    root: &Path,
+    index: &mut Index,
+    class_days: &HashMap<String, ClassDays>,
+    enforce: bool,
+) {
+    expiry::run_pass(root, index, NOW, class_days, enforce, &mut || 0).expect("pass runs");
 }
 
 fn root_snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
@@ -1084,7 +1114,7 @@ fn a_closed_review_past_the_floor_loses_its_row_and_its_picture() {
     seed_review(&root, "front", start, Some(start + 90_000));
     review_picture::write(&root, "front", start, id, b"jpeg").expect("picture written");
     let doomed = review_picture::picture_path(&root, "front", start, id);
-    review_pass(&root, &mut index, &retention(&[("front", 7)]), true);
+    review_pass(&root, &mut index, &classes(&[("front", 7)]), true);
     let left = review_ids(&root, "front");
     assert!(left.is_empty(), "both rows left, the fileless one too");
     assert!(!doomed.exists(), "the picture left with the row");
@@ -1101,7 +1131,7 @@ fn a_young_or_open_review_keeps_its_row_and_picture() {
     let open_id = seed_review(&root, "front", open_start, None);
     review_picture::write(&root, "front", young_start, young_id, b"jpeg").expect("young written");
     review_picture::write(&root, "front", open_start, open_id, b"jpeg").expect("open written");
-    review_pass(&root, &mut index, &retention(&[("front", 7)]), true);
+    review_pass(&root, &mut index, &classes(&[("front", 7)]), true);
     let kept = review_ids(&root, "front");
     assert_eq!(kept, vec![young_id, open_id], "both rows stay");
     let young_path = review_picture::picture_path(&root, "front", young_start, young_id);
@@ -1119,7 +1149,7 @@ fn zero_event_retention_days_prunes_no_rows_and_removes_no_picture() {
     let id = seed_review(&root, "front", start, Some(start + 60_000));
     review_picture::write(&root, "front", start, id, b"jpeg").expect("picture written");
     let path = review_picture::picture_path(&root, "front", start, id);
-    review_pass(&root, &mut index, &retention(&[("front", 0)]), true);
+    review_pass(&root, &mut index, &classes(&[("front", 0)]), true);
     assert_eq!(review_ids(&root, "front"), vec![id], "zero means never");
     assert!(path.is_file());
     std::fs::remove_dir_all(&root).expect("temp root removed");
@@ -1133,7 +1163,7 @@ fn a_dry_run_prunes_no_rows_and_removes_no_picture() {
     let id = seed_review(&root, "front", start, Some(start + 60_000));
     review_picture::write(&root, "front", start, id, b"jpeg").expect("picture written");
     let before = root_snapshot(&root);
-    review_pass(&root, &mut index, &retention(&[("front", 7)]), false);
+    review_pass(&root, &mut index, &classes(&[("front", 7)]), false);
     assert_eq!(review_ids(&root, "front"), vec![id], "the row stays");
     assert_eq!(root_snapshot(&root), before, "dry run touches no file");
     std::fs::remove_dir_all(&root).expect("temp root removed");
@@ -1150,7 +1180,7 @@ fn pruning_a_front_review_leaves_the_back_cameras_picture_untouched() {
     assert_ne!(aged_id, fresh_id, "review ids are global");
     review_picture::write(&root, "front", aged_start, aged_id, b"aged").expect("aged written");
     review_picture::write(&root, "back", fresh_start, fresh_id, b"fresh").expect("fresh written");
-    let days = retention(&[("front", 7), ("back", 7)]);
+    let days = classes(&[("front", 7), ("back", 7)]);
     review_pass(&root, &mut index, &days, true);
     let aged_path = review_picture::picture_path(&root, "front", aged_start, aged_id);
     let fresh_path = review_picture::picture_path(&root, "back", fresh_start, fresh_id);
@@ -1176,7 +1206,7 @@ fn pruning_a_picture_touches_nothing_else_in_the_tree() {
     let mut before = root_snapshot(&root);
     before.retain(|(relative, _)| *relative != doomed_relative);
     before.sort();
-    review_pass(&root, &mut index, &retention(&[("front", 7)]), true);
+    review_pass(&root, &mut index, &classes(&[("front", 7)]), true);
     let after = root_snapshot(&root);
     assert_eq!(after, before, "only the pruned picture changed");
     std::fs::remove_dir_all(&root).expect("temp root removed");
@@ -1198,7 +1228,7 @@ fn a_failed_picture_unlink_is_logged_and_the_prune_completes() {
         let hour_dir = doomed.parent().expect("the hour directory").to_path_buf();
         std::fs::set_permissions(&hour_dir, std::fs::Permissions::from_mode(0o555))
             .expect("hour directory made read-only");
-        review_pass(&root, &mut index, &retention(&[("front", 7)]), true);
+        review_pass(&root, &mut index, &classes(&[("front", 7)]), true);
         std::fs::set_permissions(&hour_dir, std::fs::Permissions::from_mode(0o755))
             .expect("hour directory restored");
         let left = review_ids(&root, "front");
@@ -1226,4 +1256,353 @@ fn a_failed_picture_unlink_is_logged_and_the_prune_completes() {
     let counted = stderr.contains("reviews=1 motion=0 pictures=0");
     assert!(counted, "pictures=0 was counted\n{stderr}");
     assert!(!stderr.contains(".jpg"), "the line names no path\n{stderr}");
+}
+
+#[test]
+fn an_open_review_older_than_its_window_still_keeps_the_footage_under_it() {
+    let root = fresh_root("class-open");
+    let mut index = open_index(&root);
+    seed_piece(&root, &mut index, 1, NOW - 40 * DAY, NOW - 40 * DAY + 1000);
+    seed_piece(&root, &mut index, 2, NOW - DAY, NOW);
+    seed_review_severity(&root, "front", "alert", NOW - 40 * DAY, None, NOW - 5 * DAY);
+    let report = expiry::run_pass(
+        &root,
+        &mut index,
+        NOW,
+        &class_triple(7, 7, 30),
+        true,
+        &mut || 0,
+    )
+    .expect("pass runs");
+    assert_eq!(report.deleted, 0, "an open row never ages");
+    assert!(
+        file_present(&root, NOW - 40 * DAY, 1),
+        "the open review keeps its first piece"
+    );
+    std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+#[test]
+fn a_closed_alert_older_than_its_window_keeps_nothing_it_overlaps() {
+    let root = fresh_root("class-closed-old");
+    let mut index = open_index(&root);
+    seed_piece(&root, &mut index, 1, NOW - 40 * DAY, NOW - 40 * DAY + 1000);
+    seed_piece(&root, &mut index, 2, NOW - DAY, NOW);
+    seed_review(
+        &root,
+        "front",
+        NOW - 40 * DAY,
+        Some(NOW - 40 * DAY + 60_000),
+    );
+    let report = expiry::run_pass(
+        &root,
+        &mut index,
+        NOW,
+        &classes(&[("front", 30)]),
+        true,
+        &mut || 0,
+    )
+    .expect("pass runs");
+    assert_eq!(
+        report.deleted, 1,
+        "the review released it and the fallback ages too"
+    );
+    assert!(
+        !file_present(&root, NOW - 40 * DAY, 1),
+        "the overlapped piece is gone"
+    );
+    assert!(
+        review_ids(&root, "front").is_empty(),
+        "the row ages in the same pass"
+    );
+    std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+#[test]
+fn a_detection_review_raised_to_alert_moves_its_pieces_to_the_alert_window() {
+    let root = fresh_root("class-raised");
+    let mut index = open_index(&root);
+    seed_piece(&root, &mut index, 1, NOW - 20 * DAY, NOW - 20 * DAY + 1000);
+    seed_piece(
+        &root,
+        &mut index,
+        2,
+        NOW - 20 * DAY + 3_600_000,
+        NOW - 20 * DAY + 3_601_000,
+    );
+    seed_piece(&root, &mut index, 3, NOW - DAY, NOW);
+    let raised = seed_review_severity(
+        &root,
+        "front",
+        "detection",
+        NOW - 20 * DAY,
+        Some(NOW - 20 * DAY + 60_000),
+        NOW - 20 * DAY + 60_000,
+    );
+    seed_review_severity(
+        &root,
+        "front",
+        "detection",
+        NOW - 20 * DAY + 3_600_000,
+        Some(NOW - 20 * DAY + 3_660_000),
+        NOW - 20 * DAY + 3_660_000,
+    );
+    set_review_severity(&root, raised, "alert");
+    let report = expiry::run_pass(
+        &root,
+        &mut index,
+        NOW,
+        &class_triple(7, 10, 30),
+        true,
+        &mut || 0,
+    )
+    .expect("pass runs");
+    assert_eq!(
+        report.deleted, 1,
+        "only the still-detection piece has aged out"
+    );
+    assert!(
+        file_present(&root, NOW - 20 * DAY, 1),
+        "the raised review keeps its footage"
+    );
+    assert!(
+        !file_present(&root, NOW - 20 * DAY + 3_600_000, 2),
+        "the unraised piece aged at the detection window"
+    );
+    std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+#[test]
+fn continuous_footage_with_no_row_ages_at_the_smallest_non_zero_window() {
+    let root = fresh_root("class-fallback");
+    let mut index = open_index(&root);
+    seed_piece(&root, &mut index, 1, NOW - 3 * DAY, NOW - 3 * DAY + 1000);
+    seed_piece(&root, &mut index, 2, NOW - DAY, NOW);
+    let report = expiry::run_pass(
+        &root,
+        &mut index,
+        NOW,
+        &class_triple(2, 30, 30),
+        true,
+        &mut || 0,
+    )
+    .expect("pass runs");
+    assert_eq!(report.deleted, 1, "the motion window is the smallest");
+    assert!(
+        !file_present(&root, NOW - 3 * DAY, 1),
+        "the older continuous piece is gone"
+    );
+    assert!(
+        file_present(&root, NOW - DAY, 2),
+        "the younger continuous piece stays"
+    );
+    std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+#[test]
+fn a_camera_with_three_zero_windows_never_ages_its_footage() {
+    let root = fresh_root("class-all-zero");
+    let mut index = open_index(&root);
+    seed_piece(
+        &root,
+        &mut index,
+        1,
+        NOW - 400 * DAY,
+        NOW - 400 * DAY + 1000,
+    );
+    seed_piece(
+        &root,
+        &mut index,
+        2,
+        NOW - 500 * DAY,
+        NOW - 500 * DAY + 1000,
+    );
+    seed_piece(&root, &mut index, 3, NOW - DAY, NOW);
+    let report = expiry::run_pass(
+        &root,
+        &mut index,
+        NOW,
+        &class_triple(0, 0, 0),
+        true,
+        &mut || 0,
+    )
+    .expect("pass runs");
+    assert_eq!(report.deleted, 0, "three zeros never expire");
+    assert_eq!(row_set(&index).len(), 3, "every row stays");
+    std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+#[test]
+fn a_zero_detection_window_keeps_a_centuries_old_closed_reviews_footage() {
+    let root = fresh_root("class-zero-window");
+    let mut index = open_index(&root);
+    seed_piece(
+        &root,
+        &mut index,
+        1,
+        NOW - 400 * DAY,
+        NOW - 400 * DAY + 1000,
+    );
+    seed_piece(&root, &mut index, 2, NOW - DAY, NOW);
+    seed_review_severity(
+        &root,
+        "front",
+        "detection",
+        NOW - 400 * DAY,
+        Some(NOW - 400 * DAY + 60_000),
+        NOW - 400 * DAY + 60_000,
+    );
+    let report = expiry::run_pass(
+        &root,
+        &mut index,
+        NOW,
+        &class_triple(7, 0, 7),
+        true,
+        &mut || 0,
+    )
+    .expect("pass runs");
+    assert_eq!(
+        report.deleted, 0,
+        "a zero window is unbounded for what it flags"
+    );
+    assert!(
+        file_present(&root, NOW - 400 * DAY, 1),
+        "the old review's footage stays"
+    );
+    std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+#[test]
+fn motion_pieces_age_at_the_motion_window_and_the_row_leaves_with_its_piece() {
+    let root = fresh_root("class-motion");
+    let mut index = open_index(&root);
+    seed_piece(&root, &mut index, 1, NOW - 15 * DAY, NOW - 15 * DAY + 1000);
+    seed_motion(&root, "front", NOW - 15 * DAY);
+    seed_piece(&root, &mut index, 2, NOW - 25 * DAY, NOW - 25 * DAY + 1000);
+    seed_motion(&root, "front", NOW - 25 * DAY);
+    seed_piece(&root, &mut index, 3, NOW - DAY, NOW);
+    let report = expiry::run_pass(
+        &root,
+        &mut index,
+        NOW,
+        &class_triple(20, 10, 10),
+        true,
+        &mut || 0,
+    )
+    .expect("pass runs");
+    assert_eq!(
+        report.deleted, 1,
+        "the fifteen-day piece is inside the motion window"
+    );
+    assert!(
+        file_present(&root, NOW - 15 * DAY, 1),
+        "motion keeps past the smaller detection window"
+    );
+    assert!(
+        !file_present(&root, NOW - 25 * DAY, 2),
+        "the twenty-five-day motion piece has aged"
+    );
+    assert_eq!(
+        motion_row_count(&root, "front"),
+        1,
+        "the old motion row aged with its footage"
+    );
+    std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+#[test]
+fn a_piece_touched_by_two_classes_lives_until_the_later_keep_until() {
+    let root = fresh_root("class-two");
+    let mut index = open_index(&root);
+    seed_piece(&root, &mut index, 1, NOW - 10 * DAY, NOW - 10 * DAY + 1000);
+    seed_motion(&root, "front", NOW - 10 * DAY);
+    seed_review_severity(
+        &root,
+        "front",
+        "detection",
+        NOW - 10 * DAY - 60_000,
+        Some(NOW - 10 * DAY + 30_000),
+        NOW - 10 * DAY + 30_000,
+    );
+    seed_piece(&root, &mut index, 2, NOW - DAY, NOW);
+    let first = expiry::run_pass(
+        &root,
+        &mut index,
+        NOW,
+        &class_triple(7, 30, 30),
+        true,
+        &mut || 0,
+    )
+    .expect("first pass runs");
+    assert_eq!(
+        first.deleted, 0,
+        "the detection window outlasts the motion window"
+    );
+    assert!(
+        file_present(&root, NOW - 10 * DAY, 1),
+        "motion has released it, detection holds"
+    );
+    seed_piece(&root, &mut index, 3, NOW + 24 * DAY, NOW + 24 * DAY + 1000);
+    let second = expiry::run_pass(
+        &root,
+        &mut index,
+        NOW + 25 * DAY,
+        &class_triple(7, 30, 30),
+        true,
+        &mut || 0,
+    )
+    .expect("second pass runs");
+    assert_eq!(second.deleted, 2, "both keep-untils have passed");
+    assert!(
+        !file_present(&root, NOW - 10 * DAY, 1),
+        "the piece leaves when the last class releases it"
+    );
+    std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+#[test]
+fn a_long_closed_review_keeps_its_first_piece_until_the_row_itself_expires() {
+    let root = fresh_root("class-long-review");
+    let mut index = open_index(&root);
+    seed_piece(&root, &mut index, 1, NOW - 40 * DAY, NOW - 40 * DAY + 1000);
+    seed_piece(&root, &mut index, 2, NOW - 11 * DAY, NOW - 11 * DAY + 1000);
+    seed_piece(&root, &mut index, 3, NOW - DAY, NOW);
+    seed_review(&root, "front", NOW - 40 * DAY, Some(NOW - 10 * DAY));
+    let first = expiry::run_pass(
+        &root,
+        &mut index,
+        NOW,
+        &classes(&[("front", 30)]),
+        true,
+        &mut || 0,
+    )
+    .expect("first pass runs");
+    assert_eq!(first.deleted, 0, "the review end plus its window is ahead");
+    assert!(
+        file_present(&root, NOW - 40 * DAY, 1),
+        "the opening piece lives while the row lives"
+    );
+    seed_piece(&root, &mut index, 4, NOW + 29 * DAY, NOW + 29 * DAY + 1000);
+    let second = expiry::run_pass(
+        &root,
+        &mut index,
+        NOW + 30 * DAY + 1,
+        &classes(&[("front", 30)]),
+        true,
+        &mut || 0,
+    )
+    .expect("second pass runs");
+    assert_eq!(
+        second.deleted, 3,
+        "the row's end plus the window has passed"
+    );
+    assert!(
+        !file_present(&root, NOW - 40 * DAY, 1),
+        "the opening piece leaves with the row"
+    );
+    assert!(
+        review_ids(&root, "front").is_empty(),
+        "the row prunes in the same pass"
+    );
+    std::fs::remove_dir_all(&root).expect("temp root removed");
 }

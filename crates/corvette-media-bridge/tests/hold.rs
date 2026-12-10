@@ -18,6 +18,23 @@ fn maps(entries: &[(&str, u32)]) -> HashMap<String, u32> {
         .collect()
 }
 
+/// Review classes at `days` with a 7-day motion window, matching these tests' video maps.
+fn review_maps(entries: &[(&str, u32)]) -> HashMap<String, ClassDays> {
+    entries
+        .iter()
+        .map(|(camera, days)| {
+            (
+                (*camera).to_owned(),
+                ClassDays {
+                    motion_days: 7,
+                    detection_days: *days,
+                    alert_days: *days,
+                },
+            )
+        })
+        .collect()
+}
+
 fn class_maps(entries: &[(&str, u32)]) -> HashMap<String, ClassDays> {
     entries
         .iter()
@@ -245,13 +262,12 @@ fn a_piece_overlapping_a_young_review_survives_a_pass_that_would_otherwise_delet
         &root,
         &mut index,
         NOW,
-        &maps(&[("front", 7)]),
         &class_maps(&[("front", 30)]),
         true,
         &mut || 0,
     )
     .expect("pass runs");
-    assert_eq!(report.held, 1, "the held piece counts");
+    assert_eq!(report.held, 0, "expiry counts no holds");
     assert_eq!(report.would_delete, 0);
     assert_eq!(report.deleted, 0);
     assert!(file_present(&root, "front", NOW - 8 * DAY - 1000, 1));
@@ -285,13 +301,12 @@ fn a_review_holds_at_exactly_the_age_limit_and_releases_one_millisecond_later() 
         &root,
         &mut index,
         NOW,
-        &maps(&[("front", 7)]),
         &class_maps(&[("front", 30)]),
         true,
         &mut || 0,
     )
     .expect("pass at the limit runs");
-    assert_eq!(first.held, 1, "an age of exactly 30 days is still held");
+    assert_eq!(first.held, 0, "expiry counts no holds");
     assert_eq!(first.deleted, 0);
     assert!(file_present(&root, "front", NOW - 30 * DAY - 1000, 1));
 
@@ -299,13 +314,11 @@ fn a_review_holds_at_exactly_the_age_limit_and_releases_one_millisecond_later() 
         &root,
         &mut index,
         NOW + 1,
-        &maps(&[("front", 7)]),
         &class_maps(&[("front", 30)]),
         true,
         &mut || 0,
     )
     .expect("pass past the limit runs");
-    assert_eq!(second.held, 0, "30 days plus a millisecond has passed");
     assert_eq!(second.deleted, 1);
     assert!(!file_present(&root, "front", NOW - 30 * DAY - 1000, 1));
     std::fs::remove_dir_all(&root).expect("temp root removed");
@@ -346,16 +359,12 @@ fn a_piece_overlapping_only_an_open_review_is_held_and_one_starting_at_its_last_
         &root,
         &mut index,
         NOW,
-        &maps(&[("front", 7)]),
-        &class_maps(&[("front", 30)]),
+        &review_maps(&[("front", 30)]),
         true,
         &mut || 0,
     )
     .expect("pass runs");
-    assert_eq!(
-        report.held, 1,
-        "the open review's last activity ends the interval"
-    );
+    assert_eq!(report.held, 0, "expiry counts no holds");
     assert_eq!(report.deleted, 1);
     assert!(file_present(&root, "front", NOW - 10 * DAY - 1000, 1));
     assert!(!file_present(&root, "front", NOW - 10 * DAY, 2));
@@ -406,13 +415,12 @@ fn unheld_pieces_still_expire_and_a_piece_touching_the_review_start_is_not_held(
         &root,
         &mut index,
         NOW,
-        &maps(&[("front", 7)]),
-        &class_maps(&[("front", 30)]),
+        &review_maps(&[("front", 30)]),
         true,
         &mut || 0,
     )
     .expect("pass runs");
-    assert_eq!(report.held, 1);
+    assert_eq!(report.held, 0, "expiry counts no holds");
     assert_eq!(report.deleted, 2);
     assert!(file_present(&root, "front", NOW - 8 * DAY - 1000, 1));
     assert!(!file_present(&root, "front", NOW - 20 * DAY - 1000, 2));
@@ -457,13 +465,12 @@ fn one_cameras_young_review_never_holds_the_other_cameras_expired_piece() {
         &root,
         &mut index,
         NOW,
-        &maps(&[("front", 7), ("back", 7)]),
-        &class_maps(&[("front", 30), ("back", 30)]),
+        &review_maps(&[("front", 30), ("back", 30)]),
         true,
         &mut || 0,
     )
     .expect("pass runs");
-    assert_eq!(report.held, 1);
+    assert_eq!(report.held, 0, "expiry counts no holds");
     assert_eq!(report.deleted, 1);
     assert!(file_present(&root, "front", NOW - 8 * DAY - 1000, 1));
     assert!(!file_present(&root, "back", NOW - 8 * DAY - 1000, 1));
@@ -497,7 +504,6 @@ fn a_review_holding_every_expired_piece_leaves_the_guard_quiet() {
         &root,
         &mut index,
         NOW,
-        &maps(&[("front", 7)]),
         &class_maps(&[("front", 30)]),
         true,
         &mut || 0,
@@ -505,20 +511,19 @@ fn a_review_holding_every_expired_piece_leaves_the_guard_quiet() {
     .expect("pass runs");
     assert_eq!(
         report.refused_cameras, 0,
-        "the held pieces leave no over-retention set"
+        "the class windows leave no over-retention set"
     );
-    assert_eq!(report.held, 3);
+    assert_eq!(report.held, 0, "expiry counts no holds");
     assert_eq!(report.deleted, 0);
     assert_eq!(row_set(&index).len(), 3);
     std::fs::remove_dir_all(&root).expect("temp root removed");
 }
 
 const DRY_TOKEN: &str = "dry-child";
-const DRY_TEST: &str =
-    "a_dry_run_reports_held_without_touching_files_rows_or_rows_past_the_age_limit";
+const DRY_TEST: &str = "a_dry_run_touches_nothing_and_reports_no_holds";
 
 #[test]
-fn a_dry_run_reports_held_without_touching_files_rows_or_rows_past_the_age_limit() {
+fn a_dry_run_touches_nothing_and_reports_no_holds() {
     if std::env::var(CHILD_ENV).unwrap_or_default() == DRY_TOKEN {
         corvette_log::set_level(corvette_log::Component::Storage, corvette_log::Level::Debug);
         let root = fresh_root("dry-child");
@@ -566,13 +571,12 @@ fn a_dry_run_reports_held_without_touching_files_rows_or_rows_past_the_age_limit
             &root,
             &mut index,
             NOW,
-            &maps(&[("front", 7)]),
-            &class_maps(&[("front", 30)]),
+            &review_maps(&[("front", 30)]),
             false,
             &mut || 0,
         )
         .expect("dry pass runs");
-        assert_eq!(report.held, 1, "the dry run reports the held count");
+        assert_eq!(report.held, 0, "the dry run counts no holds");
         assert_eq!(report.would_delete, 1);
         assert_eq!(report.deleted, 0);
 
@@ -600,8 +604,8 @@ fn a_dry_run_reports_held_without_touching_files_rows_or_rows_past_the_age_limit
     );
     assert_eq!(
         count_prefix(&triples, "", "storage", "front: expiry-held"),
-        1,
-        "held is logged\n{stderr}"
+        0,
+        "expiry logs no held line\n{stderr}"
     );
     assert_eq!(
         count_prefix(&triples, "", "storage", "front: expiry-would-delete"),
@@ -766,7 +770,6 @@ fn row_pruning_removes_only_closed_rows_older_than_the_limit_and_never_an_open_o
             &root,
             &mut index,
             NOW,
-            &maps(&[("front", 7)]),
             &class_maps(&[("front", 30)]),
             true,
             &mut || 0,
@@ -833,26 +836,24 @@ fn reopening_the_index_leaves_the_hold_behaviour_unchanged() {
             &root,
             &mut index,
             NOW,
-            &maps(&[("front", 7)]),
             &class_maps(&[("front", 30)]),
             true,
             &mut || 0,
         )
         .expect("first pass runs");
-        assert_eq!(first.held, 1);
+        assert_eq!(first.held, 0, "expiry counts no holds");
     }
     let mut index = open_index(&root);
     let second = expiry::run_pass(
         &root,
         &mut index,
         NOW,
-        &maps(&[("front", 7)]),
         &class_maps(&[("front", 30)]),
         true,
         &mut || 0,
     )
     .expect("pass after reopen runs");
-    assert_eq!(second.held, 1);
+    assert_eq!(second.held, 0, "expiry counts no holds");
     assert_eq!(second.deleted, 0);
     assert!(file_present(&root, "front", NOW - 8 * DAY - 1000, 1));
     assert_eq!(row_set(&index).len(), 2);
@@ -892,13 +893,12 @@ fn a_zero_window_holds_without_ageing_out_and_prunes_nothing() {
         &root,
         &mut index,
         NOW,
-        &maps(&[("front", 7)]),
         &class_maps(&[("front", 0)]),
         true,
         &mut || 0,
     )
     .expect("pass runs");
-    assert_eq!(report.held, 1, "zero never ages out");
+    assert_eq!(report.held, 0, "expiry counts no holds");
     assert_eq!(report.deleted, 0);
     assert!(file_present(&root, "front", NOW - 400 * DAY - 1000, 1));
     assert_eq!(

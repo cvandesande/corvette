@@ -411,7 +411,6 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         &root,
         &mut index,
         PieceRecorder::wall_clock_ms(),
-        &retention_days,
         &class_days,
         enforce,
         &mut PieceRecorder::wall_clock_ms,
@@ -641,10 +640,9 @@ fn note_startup_expiry(report: &expiry::PassReport) {
     corvette_log::info(
         corvette_log::Component::Storage,
         format_args!(
-            "expiry startup pass would-delete={} deleted={} held={} refused-cameras={} step-failures={}",
+            "expiry startup pass would-delete={} deleted={} refused-cameras={} step-failures={}",
             report.would_delete,
             report.deleted,
-            report.held,
             report.refused_cameras,
             report.step_failures.iter().sum::<usize>()
         ),

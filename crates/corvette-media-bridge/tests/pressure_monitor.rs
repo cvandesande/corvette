@@ -1,5 +1,5 @@
 use corvette_media_bridge::index::{
-    EXPIRY_PASS_INTERVAL_MS, ExpiryWiring, Index, IndexWrite, PieceRow,
+    ClassDays, EXPIRY_PASS_INTERVAL_MS, ExpiryWiring, Index, IndexWrite, PieceRow,
 };
 use corvette_media_bridge::utc::utc_parts;
 use std::collections::HashMap;
@@ -23,6 +23,22 @@ fn fresh_root(name: &str) -> PathBuf {
 
 fn open_index(root: &Path) -> Index {
     Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4)]).expect("index opens")
+}
+
+fn classes(entries: &[(&str, u32)]) -> HashMap<String, ClassDays> {
+    entries
+        .iter()
+        .map(|(camera, days)| {
+            (
+                (*camera).to_owned(),
+                ClassDays {
+                    motion_days: *days,
+                    detection_days: *days,
+                    alert_days: *days,
+                },
+            )
+        })
+        .collect()
 }
 
 fn retention(entries: &[(&str, u32)]) -> HashMap<String, u32> {
@@ -557,7 +573,7 @@ fn pressure_ticks_do_not_run_the_expiry_pass_early_and_the_hourly_expiry_still_f
         root: root.clone(),
         retention_days: retention(&[("front", 7)]),
         event_retention_days: HashMap::new(),
-        class_days: HashMap::new(),
+        class_days: classes(&[("front", 7)]),
         enforce: true,
         clock: Box::new(move || clock_for_clock.load(Ordering::SeqCst)),
         recording_cameras: 1,

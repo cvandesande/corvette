@@ -136,8 +136,7 @@ fn classify(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Word {
 fn storage_and_gate_words(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Option<Word> {
     use corvette_log::Component;
     let word = match event {
-        "expiry-held"
-        | "expiry-would-delete"
+        "expiry-would-delete"
         | "expiry-pruned"
         | "expiry-picture-failed"
         | "expiry-step-failed"
