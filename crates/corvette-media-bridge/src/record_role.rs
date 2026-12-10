@@ -404,6 +404,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
     run_startup_recovery(&root, &mut index)?;
     let retention_days = per_recording_camera(record, video_days);
     let event_retention_days = per_recording_camera(record, event_days);
+    let class_days = per_recording_camera(record, class_days);
     let enforce = record.storage.retention_enforce;
     let expiry_step = startup::Step::begin("storage", "expiry");
     let expiry_report = expiry::run_pass(
@@ -411,7 +412,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         &mut index,
         PieceRecorder::wall_clock_ms(),
         &retention_days,
-        &event_retention_days,
+        &class_days,
         enforce,
         &mut PieceRecorder::wall_clock_ms,
     )
@@ -449,6 +450,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
             root: root.clone(),
             retention_days,
             event_retention_days,
+            class_days,
             enforce,
             clock: Box::new(PieceRecorder::wall_clock_ms),
             recording_cameras: cameras.len(),
@@ -488,31 +490,22 @@ fn per_recording_camera<T>(
         .collect()
 }
 
+const fn class_days(camera: &CameraRecord) -> index::ClassDays {
+    index::ClassDays {
+        motion_days: camera.motion_retention_days,
+        detection_days: camera.detection_retention_days,
+        alert_days: camera.alert_retention_days,
+    }
+}
+
 /// The class triple's smallest non-zero window, `0` when all three are `0`: the interim video and scrub clock.
-fn video_days(camera: &CameraRecord) -> u32 {
-    [
-        camera.motion_retention_days,
-        camera.detection_retention_days,
-        camera.alert_retention_days,
-    ]
-    .into_iter()
-    .filter(|days| *days > 0)
-    .min()
-    .unwrap_or(0)
+const fn video_days(camera: &CameraRecord) -> u32 {
+    class_days(camera).interim_video_days()
 }
 
 /// The class triple's longest window, `0` when any is `0`: the interim row clock.
-fn event_days(camera: &CameraRecord) -> u32 {
-    let days = [
-        camera.motion_retention_days,
-        camera.detection_retention_days,
-        camera.alert_retention_days,
-    ];
-    if days.contains(&0) {
-        0
-    } else {
-        days.into_iter().max().unwrap_or(0)
-    }
+const fn event_days(camera: &CameraRecord) -> u32 {
+    class_days(camera).interim_event_days()
 }
 
 /// Sweeps the leftover temp names, starts the picture thread, and hands back one queue sender per qualifying camera; `None` wiring means no camera pictures and starts nothing.

@@ -77,6 +77,34 @@ WHERE r.camera = ?1
   AND NOT (?2 > COALESCE(r.end_ts, r.last_activity_ts))
 ";
 
+/// Pieces that touch one review class: `?1` camera, `?2` severity, `?3` the longest a piece can run, `?4` the class floor or `NULL` for no floor. The overlap and piece-side seek bound are the hold query's without its age condition; open rows always touch, closed rows touch while their `end_ts` sits at or after the floor.
+pub const REVIEW_CLASS_SQL: &str = "
+SELECT DISTINCT p.seq
+FROM reviews r
+JOIN pieces p
+  ON p.camera = r.camera
+ AND p.start_ts > r.start_ts - ?3
+ AND p.start_ts < COALESCE(r.end_ts, r.last_activity_ts)
+ AND p.end_ts > r.start_ts
+WHERE r.camera = ?1
+  AND r.severity = ?2
+  AND (?4 IS NULL OR r.end_ts IS NULL OR r.end_ts >= ?4)
+ORDER BY p.seq
+";
+
+/// Pieces whose half-open span covers a motion second: `?1` camera. The piece bounds become second-range bounds on the `UNIQUE(camera, second)` key: a row covers `second * 1000` up to the next second, so a second touches the piece when `second * 1000` lies inside the span.
+pub const MOTION_CLASS_SQL: &str = "
+SELECT p.seq
+FROM pieces p
+WHERE p.camera = ?1
+  AND EXISTS (
+    SELECT 1 FROM motion m
+    WHERE m.camera = p.camera
+      AND m.second >= p.start_ts / 1000
+      AND m.second <= (p.end_ts - 1) / 1000)
+ORDER BY p.seq
+";
+
 /// Overlap probe against review rows for one staged piece: `from_ms`/`to_ms` is the piece span with its end extended by the lead-in, `now_ms` is where an open item ends, `alerts_only` counts only alert severity.
 #[derive(Debug)]
 pub struct ReviewOverlap<'a> {
@@ -772,19 +800,56 @@ impl Index {
 
     /// # Errors
     pub fn held_seqs(&self, camera: &str, age_floor_ms: i64) -> Result<Vec<u64>, IndexError> {
+        let span = MAX_PIECE_SPAN_MS;
+        self.seqs(
+            camera,
+            "reviews hold",
+            REVIEWS_HOLD_SQL,
+            &[&camera, &age_floor_ms, &span],
+        )
+    }
+
+    /// Piece sequences that touch one review class at `floor_ms`: open rows plus closed rows ending at or after the floor, `None` meaning every closed row touches.
+    /// # Errors
+    pub fn review_class_seqs(
+        &self,
+        camera: &str,
+        severity: &str,
+        floor_ms: Option<i64>,
+    ) -> Result<Vec<u64>, IndexError> {
+        let span = i64::from(MAX_PIECE_SPAN_MS);
+        self.seqs(
+            camera,
+            "review class",
+            REVIEW_CLASS_SQL,
+            &[&camera, &severity, &span, &floor_ms],
+        )
+    }
+
+    /// Piece sequences whose span covers at least one motion second of the camera.
+    /// # Errors
+    pub fn motion_class_seqs(&self, camera: &str) -> Result<Vec<u64>, IndexError> {
+        self.seqs(camera, "motion class", MOTION_CLASS_SQL, &[&camera])
+    }
+
+    /// One ascending sequence list from one query, `bind` matching the statement's parameters in order.
+    fn seqs(
+        &self,
+        camera: &str,
+        label: &'static str,
+        sql: &str,
+        bind: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<u64>, IndexError> {
         let mut statement = self
             .conn
-            .prepare(REVIEWS_HOLD_SQL)
-            .map_err(|source| query("reviews hold", camera, source))?;
+            .prepare(sql)
+            .map_err(|source| query(label, camera, source))?;
         let mut rows = statement
-            .query(params![camera, age_floor_ms, MAX_PIECE_SPAN_MS])
-            .map_err(|source| query("reviews hold", camera, source))?;
+            .query(bind)
+            .map_err(|source| query(label, camera, source))?;
         let mut seqs = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .map_err(|source| query("reviews hold", camera, source))?
-        {
-            seqs.push(int_column(row, 0, "reviews hold", camera)?);
+        while let Some(row) = rows.next().map_err(|source| query(label, camera, source))? {
+            seqs.push(int_column(row, 0, label, camera)?);
         }
         Ok(seqs)
     }
@@ -833,46 +898,91 @@ impl Index {
             .map_err(|source| query("motion overlap", camera, source))
     }
 
-    /// Deletes closed rows older than `age_floor_ms` from `events`, `reviews` and `motion` in one transaction; the counts are `[events, reviews, motion, pictures]`.
+    /// Deletes closed rows whose class window has passed in one transaction; the counts are `[events, reviews, motion, pictures]`.
     ///
-    /// `unlink_pictures` receives `(id, start_ts)` of the reviews the same predicate deletes, with the open transaction, before those rows go; it returns the picture count.
+    /// `unlink_pictures` receives `(id, start_ts)` of the reviews the same predicates delete, with the open transaction, before those rows go; it returns the picture count.
+    ///
+    /// A motion row ages from `second * 1000` at the motion window, a closed review from `end_ts` at its severity's own window, and an event row from `end_ts` at the longer of the two review windows with `0` in either meaning never; an open review never ages.
     pub(crate) fn prune_rows(
         &mut self,
         camera: &str,
-        age_floor_ms: i64,
+        now_ms: i64,
+        class_days: ClassDays,
         unlink_pictures: impl FnOnce(&rusqlite::Transaction, &[(i64, i64)]) -> usize,
     ) -> Result<[usize; 4], IndexError> {
         let tx = self
             .conn
             .transaction()
             .map_err(|source| query("prune", camera, source))?;
-        let doomed = {
+        let review_classes: [(&str, Option<i64>); 2] = [
+            (
+                "detection",
+                crate::expiry::cutoff_ms(now_ms, Some(class_days.detection_days)),
+            ),
+            (
+                "alert",
+                crate::expiry::cutoff_ms(now_ms, Some(class_days.alert_days)),
+            ),
+        ];
+        let mut doomed: Vec<(i64, i64)> = Vec::new();
+        for (severity, floor_ms) in review_classes {
+            let Some(floor_ms) = floor_ms else { continue };
             let mut statement = tx
                 .prepare(
                     "SELECT id, start_ts FROM reviews
-                     WHERE camera = ?1 AND end_ts IS NOT NULL AND ?2 > end_ts",
+                     WHERE camera = ?1 AND severity = ?2 AND end_ts IS NOT NULL AND ?3 > end_ts",
                 )
                 .map_err(|source| query("prune picture list", camera, source))?;
             let found = statement
-                .query_map(params![camera, age_floor_ms], |row| {
+                .query_map(params![camera, severity, floor_ms], |row| {
                     Ok((row.get(0)?, row.get(1)?))
                 })
                 .map_err(|source| query("prune picture list", camera, source))?;
-            found
-                .collect::<Result<Vec<(i64, i64)>, _>>()
-                .map_err(|source| query("prune picture list", camera, source))?
-        };
+            doomed.extend(
+                found
+                    .collect::<Result<Vec<(i64, i64)>, _>>()
+                    .map_err(|source| query("prune picture list", camera, source))?,
+            );
+        }
         let mut counts = [0usize; 4];
         counts[3] = unlink_pictures(&tx, &doomed);
-        for (count, statement) in counts.iter_mut().take(3).zip([
-            "DELETE FROM events WHERE camera = ?1 AND end_ts IS NOT NULL AND ?2 > end_ts",
-            "DELETE FROM reviews WHERE camera = ?1 AND end_ts IS NOT NULL AND ?2 > end_ts",
-            "DELETE FROM motion WHERE camera = ?1 AND ?2 > second * 1000",
-        ]) {
-            *count = tx
-                .execute(statement, params![camera, age_floor_ms])
-                .map_err(|source| query("prune", camera, source))?;
-        }
+        let event_floor = if class_days.detection_days == 0 || class_days.alert_days == 0 {
+            None
+        } else {
+            crate::expiry::cutoff_ms(
+                now_ms,
+                Some(class_days.detection_days.max(class_days.alert_days)),
+            )
+        };
+        counts[0] = match event_floor {
+            Some(floor_ms) => tx
+                .execute(
+                    "DELETE FROM events WHERE camera = ?1 AND end_ts IS NOT NULL AND ?2 > end_ts",
+                    params![camera, floor_ms],
+                )
+                .map_err(|source| query("prune", camera, source))?,
+            None => 0,
+        };
+        counts[1] = review_classes
+            .into_iter()
+            .filter_map(|(severity, floor_ms)| Some((severity, floor_ms?)))
+            .map(|(severity, floor_ms)| {
+                tx.execute(
+                    "DELETE FROM reviews WHERE camera = ?1 AND severity = ?2 AND end_ts IS NOT NULL AND ?3 > end_ts",
+                    params![camera, severity, floor_ms],
+                )
+                .map_err(|source| query("prune", camera, source))
+            })
+            .sum::<Result<usize, IndexError>>()?;
+        counts[2] = match crate::expiry::cutoff_ms(now_ms, Some(class_days.motion_days)) {
+            Some(floor_ms) => tx
+                .execute(
+                    "DELETE FROM motion WHERE camera = ?1 AND ?2 > second * 1000",
+                    params![camera, floor_ms],
+                )
+                .map_err(|source| query("prune", camera, source))?,
+            None => 0,
+        };
         tx.commit()
             .map_err(|source| query("prune", camera, source))?;
         Ok(counts)
@@ -1390,11 +1500,55 @@ pub const EXPIRY_PASS_INTERVAL_MS: i64 = 3_600_000;
 
 pub type FreeSpaceReader = Box<dyn Fn(&Path) -> std::io::Result<u64> + Send>;
 
-/// Storage root, per-camera `retention_days` and `event_retention_days`, dry-run switch, injected clock and injected free-space reader for the hourly expiry pass and the pressure pass.
+/// One camera's three class retention windows in days; a `0` window keeps its class forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClassDays {
+    pub motion_days: u32,
+    pub detection_days: u32,
+    pub alert_days: u32,
+}
+
+impl ClassDays {
+    /// The interim video clock: the smallest non-zero window, `0` when all three are `0`.
+    #[must_use]
+    pub const fn interim_video_days(&self) -> u32 {
+        let windows = [self.motion_days, self.detection_days, self.alert_days];
+        let mut smallest = 0;
+        let mut index = 0;
+        while index < windows.len() {
+            if windows[index] != 0 && (smallest == 0 || windows[index] < smallest) {
+                smallest = windows[index];
+            }
+            index += 1;
+        }
+        smallest
+    }
+
+    /// The interim row clock: the longest window, `0` when any window is `0`.
+    #[must_use]
+    pub const fn interim_event_days(&self) -> u32 {
+        if self.motion_days == 0 || self.detection_days == 0 || self.alert_days == 0 {
+            return 0;
+        }
+        let longest = if self.motion_days > self.detection_days {
+            self.motion_days
+        } else {
+            self.detection_days
+        };
+        if self.alert_days > longest {
+            self.alert_days
+        } else {
+            longest
+        }
+    }
+}
+
+/// Storage root, per-camera class-days windows, the interim `retention_days` and `event_retention_days` maps until the hold code retires, dry-run switch, injected clock and injected free-space reader for the hourly expiry pass and the pressure pass.
 pub struct ExpiryWiring {
     pub root: PathBuf,
     pub retention_days: HashMap<String, u32>,
     pub event_retention_days: HashMap<String, u32>,
+    pub class_days: HashMap<String, ClassDays>,
     pub enforce: bool,
     pub clock: Box<dyn Fn() -> i64 + Send>,
     pub recording_cameras: usize,
@@ -1407,6 +1561,7 @@ impl std::fmt::Debug for ExpiryWiring {
             .field("root", &self.root)
             .field("retention_days", &self.retention_days)
             .field("event_retention_days", &self.event_retention_days)
+            .field("class_days", &self.class_days)
             .field("enforce", &self.enforce)
             .field("clock", &"injected")
             .field("recording_cameras", &self.recording_cameras)
@@ -1438,6 +1593,9 @@ pub fn spawn_writer_with_expiry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DAY_MS: i64 = 86_400_000;
+    const NOW_MS: i64 = 1_790_000_000_000;
 
     #[test]
     fn a_repeated_motion_tick_writes_the_row_once() {
@@ -1643,20 +1801,359 @@ mod tests {
             .expect("closed review row");
         let saw_rows_present = std::cell::Cell::new(None);
         let counts = index
-            .prune_rows("front", 3000, |tx, doomed| {
-                let present = doomed.iter().all(|(id, _)| {
-                    tx.prepare("SELECT 1 FROM reviews WHERE id = ?1")
-                        .is_ok_and(|mut statement| statement.exists([*id]).unwrap_or(false))
-                });
-                saw_rows_present.set(Some(doomed.len() == 1 && present));
-                0
-            })
+            .prune_rows(
+                "front",
+                100 * DAY_MS,
+                ClassDays {
+                    motion_days: 1,
+                    detection_days: 1,
+                    alert_days: 1,
+                },
+                |tx, doomed| {
+                    let present = doomed.iter().all(|(id, _)| {
+                        tx.prepare("SELECT 1 FROM reviews WHERE id = ?1")
+                            .is_ok_and(|mut statement| statement.exists([*id]).unwrap_or(false))
+                    });
+                    saw_rows_present.set(Some(doomed.len() == 1 && present));
+                    0
+                },
+            )
             .expect("prune runs");
         assert_eq!(counts, [0, 1, 0, 0], "the closed row past the floor left");
         assert_eq!(
             saw_rows_present.get(),
             Some(true),
             "the unlink point runs before the row delete"
+        );
+        std::fs::remove_dir_all(&root).expect("temp root removed");
+    }
+
+    fn temp_index(name: &str) -> (std::path::PathBuf, Index) {
+        let root =
+            std::env::temp_dir().join(format!("corvette-index-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp root created");
+        let index = Index::open(
+            &root.join("index.sqlite"),
+            &[("front".to_owned(), 4u32), ("back".to_owned(), 4u32)],
+        )
+        .expect("index opens");
+        (root, index)
+    }
+
+    fn piece(camera: &str, seq: u64, start_ms: i64, end_ms: i64) -> PieceRow {
+        PieceRow {
+            camera: camera.to_owned(),
+            seq,
+            start_ms,
+            end_ms,
+            duration_s: 1.0,
+            path: format!("recordings/{camera}/x-{seq}.mp4"),
+            size_bytes: 1,
+            codec: "h264".to_owned(),
+        }
+    }
+
+    fn seed_closed_review(index: &Index, severity: &str, start_ms: i64, end_ms: i64) {
+        index
+            .conn
+            .execute(
+                "INSERT INTO reviews (camera, severity, start_ts, end_ts, last_activity_ts)
+                 VALUES ('front', ?1, ?2, ?3, ?3)",
+                params![severity, start_ms, end_ms],
+            )
+            .expect("closed review row");
+    }
+
+    fn seed_open_review(index: &Index, severity: &str, start_ms: i64, last_activity_ms: i64) {
+        index
+            .conn
+            .execute(
+                "INSERT INTO reviews (camera, severity, start_ts, end_ts, last_activity_ts)
+                 VALUES ('front', ?1, ?2, NULL, ?3)",
+                params![severity, start_ms, last_activity_ms],
+            )
+            .expect("open review row");
+    }
+
+    fn seed_closed_event(index: &Index, end_ms: i64) {
+        index
+            .conn
+            .execute(
+                "INSERT INTO events (camera, track_id, label, start_ts, end_ts, last_motion_ts, box_json, zones_json)
+                 VALUES ('front', ?1, 'car', ?2, ?3, ?2, '[]', '[]')",
+                params![end_ms.to_string(), end_ms - 60_000, end_ms],
+            )
+            .expect("closed event row");
+    }
+
+    #[test]
+    fn review_class_membership_flags_exactly_the_touching_pieces() {
+        let (root, mut index) = temp_index("review-membership");
+        let alert = NOW_MS - 10 * DAY_MS;
+        let detection = NOW_MS - 5 * DAY_MS;
+        let open_start = NOW_MS - 2 * DAY_MS;
+        let open_end = NOW_MS - DAY_MS;
+        seed_closed_review(&index, "alert", alert, alert + 600_000);
+        seed_closed_review(&index, "detection", detection, detection + 60_000);
+        seed_open_review(&index, "alert", open_start, open_end);
+        index
+            .insert(&piece("front", 1, alert - 1000, alert + 1000))
+            .expect("piece inside the alert");
+        index
+            .insert(&piece("front", 2, detection + 10_000, detection + 40_000))
+            .expect("piece inside the detection");
+        index
+            .insert(&piece("front", 3, open_start + 10_000, open_start + 80_000))
+            .expect("piece inside the open review");
+        index
+            .insert(&piece("front", 4, alert - 5_000, alert))
+            .expect("piece ending at the alert start");
+        index
+            .insert(&piece("front", 5, alert + 600_000, alert + 660_000))
+            .expect("piece starting at the alert end");
+        index
+            .insert(&piece(
+                "front",
+                6,
+                alert - i64::from(MAX_PIECE_SPAN_MS) + 1,
+                alert + 1,
+            ))
+            .expect("piece of the longest allowed span overlapping the alert start");
+        index
+            .insert(&piece("front", 7, open_end + 1_000, open_end + 61_000))
+            .expect("piece past the open review's last activity");
+        let alerts = index
+            .review_class_seqs("front", "alert", Some(NOW_MS - 30 * DAY_MS))
+            .expect("alert set reads");
+        assert_eq!(
+            alerts,
+            vec![1, 3, 6],
+            "the closed alert, the open row counted through last_activity, and the longest-span overlap"
+        );
+        let detections = index
+            .review_class_seqs("front", "detection", Some(NOW_MS - 30 * DAY_MS))
+            .expect("detection set reads");
+        assert_eq!(detections, vec![2], "each severity flags its own pieces");
+        std::fs::remove_dir_all(&root).expect("temp root removed");
+    }
+
+    #[test]
+    fn a_review_closed_before_the_class_floor_keeps_nothing_it_overlaps() {
+        let (root, mut index) = temp_index("review-floor");
+        let aged_end = NOW_MS - 400 * DAY_MS;
+        let boundary_end = NOW_MS - 30 * DAY_MS;
+        seed_closed_review(&index, "alert", aged_end - 60_000, aged_end);
+        seed_closed_review(&index, "alert", boundary_end - 60_000, boundary_end);
+        index
+            .insert(&piece("front", 1, aged_end - 30_000, aged_end + 30_000))
+            .expect("piece on the aged row");
+        index
+            .insert(&piece(
+                "front",
+                2,
+                boundary_end - 30_000,
+                boundary_end + 30_000,
+            ))
+            .expect("piece on the boundary row");
+        let kept = index
+            .review_class_seqs("front", "alert", Some(boundary_end))
+            .expect("floored set reads");
+        assert_eq!(
+            kept,
+            vec![2],
+            "a row ending exactly at the floor still touches its piece"
+        );
+        let all = index
+            .review_class_seqs("front", "alert", None)
+            .expect("unfloored set reads");
+        assert_eq!(all, vec![1, 2], "without a floor every closed row counts");
+        std::fs::remove_dir_all(&root).expect("temp root removed");
+    }
+
+    #[test]
+    fn motion_class_membership_covers_a_second_exactly() {
+        let (root, mut index) = temp_index("motion-membership");
+        let second = 1_780_000_000i64;
+        index.insert_motion("front", second).expect("motion row");
+        index
+            .insert_motion("front", second + 10)
+            .expect("motion row");
+        index
+            .insert_motion("back", second)
+            .expect("other camera motion row");
+        index
+            .insert(&piece("front", 1, second * 1000 - 500, second * 1000 + 500))
+            .expect("piece across the second's start");
+        index
+            .insert(&piece(
+                "front",
+                2,
+                (second + 10) * 1000,
+                (second + 10) * 1000 + 1000,
+            ))
+            .expect("piece covering a whole second");
+        index
+            .insert(&piece(
+                "front",
+                3,
+                (second + 1) * 1000,
+                (second + 1) * 1000 + 1000,
+            ))
+            .expect("piece starting when the first second ends");
+        index
+            .insert(&piece("back", 1, second * 1000, second * 1000 + 1000))
+            .expect("other camera piece");
+        let flagged = index.motion_class_seqs("front").expect("motion set reads");
+        assert_eq!(
+            flagged,
+            vec![1, 2],
+            "a second touching the half-open span counts, one ending at its start does not"
+        );
+        let back = index.motion_class_seqs("back").expect("other set reads");
+        assert_eq!(back, vec![1], "each camera reads its own seconds");
+        std::fs::remove_dir_all(&root).expect("temp root removed");
+    }
+
+    #[test]
+    fn each_row_table_ages_at_its_own_class_window() {
+        let (root, mut index) = temp_index("prune-classes");
+        seed_closed_review(
+            &index,
+            "detection",
+            NOW_MS - 31 * DAY_MS - 60_000,
+            NOW_MS - 31 * DAY_MS,
+        );
+        seed_closed_review(
+            &index,
+            "detection",
+            NOW_MS - 29 * DAY_MS - 60_000,
+            NOW_MS - 29 * DAY_MS,
+        );
+        seed_closed_review(
+            &index,
+            "detection",
+            NOW_MS - 30 * DAY_MS - 60_000,
+            NOW_MS - 30 * DAY_MS,
+        );
+        seed_closed_review(
+            &index,
+            "alert",
+            NOW_MS - 45 * DAY_MS - 60_000,
+            NOW_MS - 45 * DAY_MS,
+        );
+        seed_open_review(
+            &index,
+            "alert",
+            NOW_MS - 400 * DAY_MS,
+            NOW_MS - 400 * DAY_MS,
+        );
+        seed_closed_event(&index, NOW_MS - 61 * DAY_MS);
+        seed_closed_event(&index, NOW_MS - 45 * DAY_MS);
+        index
+            .insert_motion("front", (NOW_MS - 2 * DAY_MS) / 1000)
+            .expect("aged motion row");
+        index
+            .insert_motion("front", (NOW_MS - DAY_MS) / 1000)
+            .expect("boundary motion row");
+        let counts = index
+            .prune_rows(
+                "front",
+                NOW_MS,
+                ClassDays {
+                    motion_days: 1,
+                    detection_days: 30,
+                    alert_days: 60,
+                },
+                |_tx, _doomed| 0,
+            )
+            .expect("prune runs");
+        assert_eq!(counts, [1, 1, 1, 0], "one doomed row per table");
+        let mut statement = index
+            .conn
+            .prepare("SELECT severity, end_ts FROM reviews ORDER BY id")
+            .expect("select prepares");
+        let kept = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+            })
+            .expect("query runs")
+            .collect::<Result<Vec<(String, Option<i64>)>, _>>()
+            .expect("rows read");
+        assert_eq!(
+            kept,
+            vec![
+                ("detection".to_owned(), Some(NOW_MS - 29 * DAY_MS)),
+                ("detection".to_owned(), Some(NOW_MS - 30 * DAY_MS)),
+                ("alert".to_owned(), Some(NOW_MS - 45 * DAY_MS)),
+                ("alert".to_owned(), None),
+            ],
+            "the detection row ends at the detection window, the older alert row lives at the alert window, a boundary row stays, the open row never ages"
+        );
+        let events_left: i64 = index
+            .conn
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .expect("event count reads");
+        assert_eq!(
+            events_left, 1,
+            "the event row at the longer review window stays, the one past it left"
+        );
+        let motion_left: i64 = index
+            .conn
+            .query_row("SELECT COUNT(*) FROM motion", [], |row| row.get(0))
+            .expect("motion count reads");
+        assert_eq!(motion_left, 1, "the motion row past the motion window left");
+        std::fs::remove_dir_all(&root).expect("temp root removed");
+    }
+
+    #[test]
+    fn a_zero_window_never_prunes_and_a_zero_review_window_keeps_event_rows() {
+        let (root, mut index) = temp_index("prune-zero");
+        seed_closed_review(
+            &index,
+            "detection",
+            NOW_MS - 400 * DAY_MS - 60_000,
+            NOW_MS - 400 * DAY_MS,
+        );
+        seed_closed_review(
+            &index,
+            "alert",
+            NOW_MS - 400 * DAY_MS - 60_000,
+            NOW_MS - 400 * DAY_MS,
+        );
+        seed_closed_event(&index, NOW_MS - 400 * DAY_MS);
+        index
+            .insert_motion("front", (NOW_MS - 400 * DAY_MS) / 1000)
+            .expect("motion row");
+        let never = index
+            .prune_rows(
+                "front",
+                NOW_MS,
+                ClassDays {
+                    motion_days: 0,
+                    detection_days: 0,
+                    alert_days: 0,
+                },
+                |_tx, _doomed| 0,
+            )
+            .expect("zero pass runs");
+        assert_eq!(never, [0, 0, 0, 0], "every zero window keeps everything");
+        let mixed = index
+            .prune_rows(
+                "front",
+                NOW_MS,
+                ClassDays {
+                    motion_days: 0,
+                    detection_days: 0,
+                    alert_days: 30,
+                },
+                |_tx, _doomed| 0,
+            )
+            .expect("mixed pass runs");
+        assert_eq!(
+            mixed,
+            [0, 1, 0, 0],
+            "the alert row goes at the alert window while the zero detection window keeps its row and, being zero, keeps every event row forever"
         );
         std::fs::remove_dir_all(&root).expect("temp root removed");
     }

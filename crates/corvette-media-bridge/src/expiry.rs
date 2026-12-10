@@ -1,6 +1,6 @@
 //! Removes stored footage past each camera's retention, and nothing else.
 
-use crate::index::{Index, IndexError, PieceRow};
+use crate::index::{ClassDays, Index, IndexError, PieceRow};
 use crate::review_picture;
 use crate::supervise::log_event;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -76,6 +76,16 @@ pub(crate) fn age_floor_ms(now_ms: i64, event_retention_days: u32) -> i64 {
         return i64::MIN;
     }
     now_ms.saturating_sub(i64::from(event_retention_days).saturating_mul(DAY_MS))
+}
+
+/// The interim row clock per camera, the hold floor's event-day map until the hold code retires.
+fn interim_row_clocks<T: BuildHasher>(
+    class_days: &HashMap<String, ClassDays, T>,
+) -> HashMap<String, u32> {
+    class_days
+        .iter()
+        .map(|(camera, days)| (camera.clone(), days.interim_event_days()))
+        .collect()
 }
 
 /// Per-camera age floors for cameras that own expiring footage; a camera that never expires needs no hold.
@@ -172,7 +182,7 @@ pub fn run_pass<S: BuildHasher, T: BuildHasher>(
     index: &mut Index,
     now_ms: i64,
     retention_days: &HashMap<String, u32, S>,
-    event_retention_days: &HashMap<String, u32, T>,
+    class_days: &HashMap<String, ClassDays, T>,
     enforce: bool,
     clock: &mut dyn FnMut() -> i64,
 ) -> Result<PassReport, ExpiryError> {
@@ -181,7 +191,7 @@ pub fn run_pass<S: BuildHasher, T: BuildHasher>(
         index,
         now_ms,
         retention_days,
-        event_retention_days,
+        class_days,
         &mut PassControls {
             enforce,
             crash_after: 0,
@@ -200,7 +210,7 @@ pub fn run_pass_crash_after<S: BuildHasher, T: BuildHasher>(
     index: &mut Index,
     now_ms: i64,
     retention_days: &HashMap<String, u32, S>,
-    event_retention_days: &HashMap<String, u32, T>,
+    class_days: &HashMap<String, ClassDays, T>,
     enforce: bool,
     steps: u8,
 ) -> Result<PassReport, ExpiryError> {
@@ -210,7 +220,7 @@ pub fn run_pass_crash_after<S: BuildHasher, T: BuildHasher>(
         index,
         now_ms,
         retention_days,
-        event_retention_days,
+        class_days,
         &mut PassControls {
             enforce,
             crash_after: steps,
@@ -239,13 +249,14 @@ fn run_pass_at<S: BuildHasher, T: BuildHasher>(
     index: &mut Index,
     now_ms: i64,
     retention_days: &HashMap<String, u32, S>,
-    event_retention_days: &HashMap<String, u32, T>,
+    class_days: &HashMap<String, ClassDays, T>,
     controls: &mut PassControls<'_>,
 ) -> Result<PassReport, ExpiryError> {
     let rows = index
         .all_pieces()
         .map_err(|source| ExpiryError::ReadRows { source })?;
-    let floors = camera_floors(now_ms, retention_days, event_retention_days);
+    let event_days = interim_row_clocks(class_days);
+    let floors = camera_floors(now_ms, retention_days, &event_days);
     let held =
         held_from_floors(index, &floors).map_err(|source| ExpiryError::ReadRows { source })?;
     let mut held_by_camera: BTreeMap<&str, usize> = BTreeMap::new();
@@ -337,7 +348,7 @@ fn run_pass_at<S: BuildHasher, T: BuildHasher>(
         return Ok(report);
     }
     if controls.enforce {
-        prune_event_rows(root, index, now_ms, event_retention_days)?;
+        prune_event_rows(root, index, now_ms, class_days)?;
     }
     Ok(report)
 }
@@ -346,11 +357,11 @@ fn prune_event_rows<T: BuildHasher>(
     root: &Path,
     index: &mut Index,
     now_ms: i64,
-    event_retention_days: &HashMap<String, u32, T>,
+    class_days: &HashMap<String, ClassDays, T>,
 ) -> Result<(), ExpiryError> {
-    for (camera, days) in event_retention_days {
+    for (camera, days) in class_days {
         let counts = index
-            .prune_rows(camera, age_floor_ms(now_ms, *days), |_tx, doomed| {
+            .prune_rows(camera, now_ms, *days, |_tx, doomed| {
                 unlink_review_pictures(root, camera, doomed)
             })
             .map_err(|source| ExpiryError::ReadRows { source })?;
@@ -570,6 +581,22 @@ mod tests {
             .collect()
     }
 
+    fn class_uniform(entries: &[(&str, u32)]) -> HashMap<String, ClassDays> {
+        entries
+            .iter()
+            .map(|(camera, days)| {
+                (
+                    (*camera).to_owned(),
+                    ClassDays {
+                        motion_days: *days,
+                        detection_days: *days,
+                        alert_days: *days,
+                    },
+                )
+            })
+            .collect()
+    }
+
     fn aged(rows: &[(u64, i64)]) -> Vec<PieceRow> {
         rows.iter()
             .map(|(seq, days_ago)| piece("front", *seq, NOW - days_ago * DAY_MS))
@@ -751,9 +778,9 @@ mod tests {
         .expect("review row inserted");
         drop(raw);
         let days = retention(&[("front", 7)]);
-        let event_days = retention(&[("front", 30)]);
+        let class_days = class_uniform(&[("front", 30)]);
         let ((), quiet) = crate::supervise::captured_during(|| {
-            run_pass(&root, &mut index, NOW, &days, &event_days, false, &mut || 0)
+            run_pass(&root, &mut index, NOW, &days, &class_days, false, &mut || 0)
                 .expect("dry pass runs");
         });
         assert!(
@@ -764,7 +791,7 @@ mod tests {
         );
         corvette_log::set_level(corvette_log::Component::Storage, corvette_log::Level::Debug);
         let ((), loud) = crate::supervise::captured_during(|| {
-            run_pass(&root, &mut index, NOW, &days, &event_days, false, &mut || 0)
+            run_pass(&root, &mut index, NOW, &days, &class_days, false, &mut || 0)
                 .expect("dry pass runs");
         });
         corvette_log::set_level(corvette_log::Component::Storage, corvette_log::Level::Info);

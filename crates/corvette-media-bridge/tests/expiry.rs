@@ -636,6 +636,7 @@ fn the_writer_thread_runs_the_expiry_pass_when_the_clock_passes_the_hour() {
         root: root.clone(),
         retention_days: retention(&[("front", 7)]),
         event_retention_days: HashMap::new(),
+        class_days: HashMap::new(),
         enforce: true,
         clock: Box::new(move || clock_for_wiring.load(Ordering::SeqCst)),
         recording_cameras: 1,
@@ -1041,12 +1042,25 @@ fn review_ids(root: &Path, camera: &str) -> Vec<i64> {
 }
 
 fn review_pass(root: &Path, index: &mut Index, event_days: &HashMap<String, u32>, enforce: bool) {
+    let class_days: HashMap<String, corvette_media_bridge::index::ClassDays> = event_days
+        .iter()
+        .map(|(camera, days)| {
+            (
+                camera.clone(),
+                corvette_media_bridge::index::ClassDays {
+                    motion_days: *days,
+                    detection_days: *days,
+                    alert_days: *days,
+                },
+            )
+        })
+        .collect();
     expiry::run_pass(
         root,
         index,
         NOW,
         &retention(&[("front", 7)]),
-        event_days,
+        &class_days,
         enforce,
         &mut || 0,
     )

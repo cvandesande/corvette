@@ -588,7 +588,7 @@ fn writer_loop(
                 &mut index,
                 now_ms,
                 &wiring.retention_days,
-                &wiring.event_retention_days,
+                &wiring.class_days,
                 wiring.enforce,
                 &mut || (wiring.clock)(),
             );

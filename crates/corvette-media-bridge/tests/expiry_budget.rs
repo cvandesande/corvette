@@ -35,6 +35,24 @@ fn retention(entries: &[(&str, u32)]) -> HashMap<String, u32> {
         .collect()
 }
 
+fn class_uniform(
+    entries: &[(&str, u32)],
+) -> HashMap<String, corvette_media_bridge::index::ClassDays> {
+    entries
+        .iter()
+        .map(|(camera, days)| {
+            (
+                (*camera).to_owned(),
+                corvette_media_bridge::index::ClassDays {
+                    motion_days: *days,
+                    detection_days: *days,
+                    alert_days: *days,
+                },
+            )
+        })
+        .collect()
+}
+
 fn piece_relative_path(start_ms: i64, seq: u64) -> String {
     let p = utc_parts(start_ms);
     format!(
@@ -407,6 +425,7 @@ fn the_writer_thread_lands_an_insert_within_the_budget_while_the_backlog_drains(
         root: root.clone(),
         retention_days: retention(&[("front", 7)]),
         event_retention_days: HashMap::new(),
+        class_days: HashMap::new(),
         enforce: true,
         clock: Box::new(move || {
             let read = clock_cell.get();
@@ -612,9 +631,9 @@ fn a_budget_stop_defers_the_event_prune_until_a_pass_finishes_the_backlog() {
     }
     seed_old_closed_rows(&root);
     let days = retention(&[("front", 7)]);
-    let event_days = retention(&[("front", 30)]);
+    let class_days = class_uniform(&[("front", 30)]);
     let mut clock = stepped_clock(NOW);
-    let stopped = expiry::run_pass(&root, &mut index, NOW, &days, &event_days, true, &mut clock)
+    let stopped = expiry::run_pass(&root, &mut index, NOW, &days, &class_days, true, &mut clock)
         .expect("budgeted pass runs");
     assert!(stopped.budget_hit);
     assert_eq!(
@@ -631,7 +650,7 @@ fn a_budget_stop_defers_the_event_prune_until_a_pass_finishes_the_backlog() {
         &mut index,
         NOW,
         &days,
-        &event_days,
+        &class_days,
         true,
         &mut || NOW,
     )

@@ -1,5 +1,5 @@
 use corvette_media_bridge::expiry;
-use corvette_media_bridge::index::{Index, PieceRow};
+use corvette_media_bridge::index::{ClassDays, Index, PieceRow};
 use corvette_media_bridge::pressure;
 use corvette_media_bridge::utc::utc_parts;
 use rusqlite::{Connection, params};
@@ -15,6 +15,22 @@ fn maps(entries: &[(&str, u32)]) -> HashMap<String, u32> {
     entries
         .iter()
         .map(|(camera, days)| ((*camera).to_owned(), *days))
+        .collect()
+}
+
+fn class_maps(entries: &[(&str, u32)]) -> HashMap<String, ClassDays> {
+    entries
+        .iter()
+        .map(|(camera, days)| {
+            (
+                (*camera).to_owned(),
+                ClassDays {
+                    motion_days: *days,
+                    detection_days: *days,
+                    alert_days: *days,
+                },
+            )
+        })
         .collect()
 }
 
@@ -230,7 +246,7 @@ fn a_piece_overlapping_a_young_review_survives_a_pass_that_would_otherwise_delet
         &mut index,
         NOW,
         &maps(&[("front", 7)]),
-        &maps(&[("front", 30)]),
+        &class_maps(&[("front", 30)]),
         true,
         &mut || 0,
     )
@@ -270,7 +286,7 @@ fn a_review_holds_at_exactly_the_age_limit_and_releases_one_millisecond_later() 
         &mut index,
         NOW,
         &maps(&[("front", 7)]),
-        &maps(&[("front", 30)]),
+        &class_maps(&[("front", 30)]),
         true,
         &mut || 0,
     )
@@ -284,7 +300,7 @@ fn a_review_holds_at_exactly_the_age_limit_and_releases_one_millisecond_later() 
         &mut index,
         NOW + 1,
         &maps(&[("front", 7)]),
-        &maps(&[("front", 30)]),
+        &class_maps(&[("front", 30)]),
         true,
         &mut || 0,
     )
@@ -331,7 +347,7 @@ fn a_piece_overlapping_only_an_open_review_is_held_and_one_starting_at_its_last_
         &mut index,
         NOW,
         &maps(&[("front", 7)]),
-        &maps(&[("front", 30)]),
+        &class_maps(&[("front", 30)]),
         true,
         &mut || 0,
     )
@@ -391,7 +407,7 @@ fn unheld_pieces_still_expire_and_a_piece_touching_the_review_start_is_not_held(
         &mut index,
         NOW,
         &maps(&[("front", 7)]),
-        &maps(&[("front", 30)]),
+        &class_maps(&[("front", 30)]),
         true,
         &mut || 0,
     )
@@ -442,7 +458,7 @@ fn one_cameras_young_review_never_holds_the_other_cameras_expired_piece() {
         &mut index,
         NOW,
         &maps(&[("front", 7), ("back", 7)]),
-        &maps(&[("front", 30), ("back", 30)]),
+        &class_maps(&[("front", 30), ("back", 30)]),
         true,
         &mut || 0,
     )
@@ -482,7 +498,7 @@ fn a_review_holding_every_expired_piece_leaves_the_guard_quiet() {
         &mut index,
         NOW,
         &maps(&[("front", 7)]),
-        &maps(&[("front", 30)]),
+        &class_maps(&[("front", 30)]),
         true,
         &mut || 0,
     )
@@ -551,7 +567,7 @@ fn a_dry_run_reports_held_without_touching_files_rows_or_rows_past_the_age_limit
             &mut index,
             NOW,
             &maps(&[("front", 7)]),
-            &maps(&[("front", 30)]),
+            &class_maps(&[("front", 30)]),
             false,
             &mut || 0,
         )
@@ -751,7 +767,7 @@ fn row_pruning_removes_only_closed_rows_older_than_the_limit_and_never_an_open_o
             &mut index,
             NOW,
             &maps(&[("front", 7)]),
-            &maps(&[("front", 30)]),
+            &class_maps(&[("front", 30)]),
             true,
             &mut || 0,
         )
@@ -818,7 +834,7 @@ fn reopening_the_index_leaves_the_hold_behaviour_unchanged() {
             &mut index,
             NOW,
             &maps(&[("front", 7)]),
-            &maps(&[("front", 30)]),
+            &class_maps(&[("front", 30)]),
             true,
             &mut || 0,
         )
@@ -831,7 +847,7 @@ fn reopening_the_index_leaves_the_hold_behaviour_unchanged() {
         &mut index,
         NOW,
         &maps(&[("front", 7)]),
-        &maps(&[("front", 30)]),
+        &class_maps(&[("front", 30)]),
         true,
         &mut || 0,
     )
@@ -877,7 +893,7 @@ fn a_zero_window_holds_without_ageing_out_and_prunes_nothing() {
         &mut index,
         NOW,
         &maps(&[("front", 7)]),
-        &maps(&[("front", 0)]),
+        &class_maps(&[("front", 0)]),
         true,
         &mut || 0,
     )

@@ -452,10 +452,24 @@ fn gated_wiring(
     event_retention_days: HashMap<String, u32>,
     now_ms: i64,
 ) -> index::ExpiryWiring {
+    let class_days = event_retention_days
+        .iter()
+        .map(|(camera, days)| {
+            (
+                camera.clone(),
+                index::ClassDays {
+                    motion_days: *days,
+                    detection_days: *days,
+                    alert_days: *days,
+                },
+            )
+        })
+        .collect();
     index::ExpiryWiring {
         root,
         retention_days,
         event_retention_days,
+        class_days,
         enforce: true,
         clock: Box::new(move || now_ms),
         recording_cameras: 1,
@@ -611,6 +625,7 @@ fn the_writer_thread_runs_the_gating_tick() {
             root: block,
             retention_days: HashMap::new(),
             event_retention_days: HashMap::new(),
+            class_days: HashMap::new(),
             enforce: true,
             clock: Box::new(move || clock_reader.load(Ordering::SeqCst)),
             recording_cameras: 1,
