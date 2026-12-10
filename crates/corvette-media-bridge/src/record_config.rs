@@ -8,12 +8,19 @@ use toml_edit::{DocumentMut, Item, Table};
 pub const CAMERA_TOML_PATH_ENV_VAR: &str = "CORVETTE_CAMERA_TOML";
 
 const DEFAULT_PIECE_SECONDS: u32 = 4;
-const DEFAULT_RETENTION_DAYS: u32 = 7;
-const DEFAULT_EVENT_RETENTION_DAYS: u32 = 30;
+const DEFAULT_MOTION_RETENTION_DAYS: u32 = 7;
+const DEFAULT_DETECTION_RETENTION_DAYS: u32 = 30;
+const DEFAULT_ALERT_RETENTION_DAYS: u32 = 30;
 const MAX_PIECE_SECONDS: u32 = 60;
 /// The longest a piece can run: the recorder closes at the first keyframe at or after the cut, so twice the 60-second `record.piece_seconds` parse ceiling bounds every storable piece.
 pub const MAX_PIECE_SPAN_MS: u32 = MAX_PIECE_SECONDS * 2_000;
 const MAX_RETENTION_DAYS: u32 = 3650;
+const RETIRED_RETENTION_KEYS: [&str; 3] = [
+    "record.retention_days",
+    "record.event_retention_days",
+    "scrub.retention_days",
+];
+const RETIRED_RETENTION_RULE: &str = "replaced by record.motion_retention_days, record.detection_retention_days and record.alert_retention_days";
 const DEFAULT_PRE_ROLL_SECONDS: u32 = 5;
 const MAX_PRE_ROLL_SECONDS: u32 = 60;
 const DEFAULT_SCRUB_PICTURES_PER_SECOND: u32 = 5;
@@ -54,8 +61,9 @@ pub struct CameraRecord {
     pub enabled: bool,
     pub record_enabled: bool,
     pub piece_seconds: u32,
-    pub retention_days: u32,
-    pub event_retention_days: u32,
+    pub motion_retention_days: u32,
+    pub detection_retention_days: u32,
+    pub alert_retention_days: u32,
     pub gating: Gating,
     pub scrub: Scrub,
     pub decode: Decode,
@@ -140,11 +148,10 @@ impl Review {
     }
 }
 
-/// The camera's scrub picture settings; the parser defaults retention to the camera's own record retention.
+/// The camera's scrub picture settings.
 #[derive(Debug, Clone)]
 pub struct Scrub {
     pub enabled: bool,
-    pub retention_days: u32,
     pub pictures_per_second: u32,
 }
 
@@ -152,7 +159,6 @@ impl Default for Scrub {
     fn default() -> Self {
         Self {
             enabled: true,
-            retention_days: DEFAULT_RETENTION_DAYS,
             pictures_per_second: DEFAULT_SCRUB_PICTURES_PER_SECOND,
         }
     }
@@ -393,34 +399,31 @@ fn camera_from(
                 )
             })?,
     };
-    let retention_days = match int_at(table, "record.retention_days", &name)? {
-        None => DEFAULT_RETENTION_DAYS,
-        Some(value) => u32::try_from(value)
-            .ok()
-            .filter(|days| *days <= MAX_RETENTION_DAYS)
-            .ok_or_else(|| {
-                field(
-                    &name,
-                    "record.retention_days",
-                    "expected an integer in 0 to 3650",
-                )
-            })?,
-    };
-    let event_retention_days = match int_at(table, "record.event_retention_days", &name)? {
-        None => DEFAULT_EVENT_RETENTION_DAYS,
-        Some(value) => u32::try_from(value)
-            .ok()
-            .filter(|days| *days <= MAX_RETENTION_DAYS)
-            .ok_or_else(|| {
-                field(
-                    &name,
-                    "record.event_retention_days",
-                    "expected an integer in 0 to 3650",
-                )
-            })?,
-    };
+    for key in RETIRED_RETENTION_KEYS {
+        if lookup(table, key, &name)?.is_some() {
+            return Err(field(&name, key, RETIRED_RETENTION_RULE));
+        }
+    }
+    let motion_retention_days = days_at(
+        table,
+        "record.motion_retention_days",
+        DEFAULT_MOTION_RETENTION_DAYS,
+        &name,
+    )?;
+    let detection_retention_days = days_at(
+        table,
+        "record.detection_retention_days",
+        DEFAULT_DETECTION_RETENTION_DAYS,
+        &name,
+    )?;
+    let alert_retention_days = days_at(
+        table,
+        "record.alert_retention_days",
+        DEFAULT_ALERT_RETENTION_DAYS,
+        &name,
+    )?;
     let gating = gating_at(table, &name)?;
-    let scrub = scrub_at(table, &name, retention_days)?;
+    let scrub = scrub_at(table, &name)?;
     let (decode, render_node) = decode_at(table, &name)?;
     let review = review_at(table, &name)?;
     Ok(CameraRecord {
@@ -428,8 +431,9 @@ fn camera_from(
         enabled,
         record_enabled,
         piece_seconds,
-        retention_days,
-        event_retention_days,
+        motion_retention_days,
+        detection_retention_days,
+        alert_retention_days,
         gating,
         scrub,
         decode,
@@ -543,22 +547,23 @@ fn gating_at(table: &Table, name: &str) -> Result<Gating, RecordConfigError> {
     })
 }
 
-fn scrub_at(table: &Table, name: &str, retention_default: u32) -> Result<Scrub, RecordConfigError> {
-    let defaults = Scrub::default();
-    let enabled = bool_at(table, "scrub.enabled", defaults.enabled, name)?;
-    let retention_days = match int_at(table, "scrub.retention_days", name)? {
-        None => retention_default,
-        Some(value) => u32::try_from(value)
+fn days_at(
+    table: &Table,
+    path: &str,
+    default: u32,
+    camera: &str,
+) -> Result<u32, RecordConfigError> {
+    int_at(table, path, camera)?.map_or(Ok(default), |value| {
+        u32::try_from(value)
             .ok()
             .filter(|days| *days <= MAX_RETENTION_DAYS)
-            .ok_or_else(|| {
-                field(
-                    name,
-                    "scrub.retention_days",
-                    "expected an integer in 0 to 3650",
-                )
-            })?,
-    };
+            .ok_or_else(|| field(camera, path, "expected an integer in 0 to 3650"))
+    })
+}
+
+fn scrub_at(table: &Table, name: &str) -> Result<Scrub, RecordConfigError> {
+    let defaults = Scrub::default();
+    let enabled = bool_at(table, "scrub.enabled", defaults.enabled, name)?;
     let pictures_per_second = match int_at(table, "scrub.pictures_per_second", name)? {
         None => defaults.pictures_per_second,
         Some(value) => u32::try_from(value)
@@ -574,7 +579,6 @@ fn scrub_at(table: &Table, name: &str, retention_default: u32) -> Result<Scrub, 
     };
     Ok(Scrub {
         enabled,
-        retention_days,
         pictures_per_second,
     })
 }

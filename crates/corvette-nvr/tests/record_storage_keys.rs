@@ -188,16 +188,16 @@ fn the_served_schema_holds_no_record_or_staging_keys() {
     );
 }
 
-const FORMERLY_REFUSED: &str = "
+const CLASS_TABLES: &str = "
 [cameras.record]
 enabled = true
-retention_days = 14
 piece_seconds = 8
-event_retention_days = 45
+motion_retention_days = 14
+detection_retention_days = 40
+alert_retention_days = 45
 
 [cameras.scrub]
 enabled = true
-retention_days = 21
 pictures_per_second = 2
 
 [storage]
@@ -208,36 +208,100 @@ path = \"/media/corvette\"
 ";
 
 #[test]
-fn a_camera_file_with_every_formerly_refused_key_parses_in_both_parsers() {
-    let text = format!("{TWO_CAMERAS}{FORMERLY_REFUSED}");
-    let record =
-        record_config::parse(&text).expect("the record parser accepts the formerly-refused keys");
+fn a_camera_file_with_the_class_keys_parses_in_both_parsers() {
+    let text = format!("{TWO_CAMERAS}{CLASS_TABLES}");
+    let record = record_config::parse(&text).expect("the record parser accepts the class keys");
     let front = &record.cameras[1];
     assert!(front.record_enabled);
-    assert_eq!(front.retention_days, 14);
+    assert_eq!(front.motion_retention_days, 14);
+    assert_eq!(front.detection_retention_days, 40);
+    assert_eq!(front.alert_retention_days, 45);
     assert_eq!(front.piece_seconds, 8);
-    assert_eq!(front.event_retention_days, 45);
     assert!(record.storage.retention_enforce);
     assert_eq!(
         record.storage.block_path,
         Some(std::path::PathBuf::from("/media/corvette"))
     );
     assert!(front.scrub.enabled);
-    assert_eq!(front.scrub.retention_days, 21);
     assert_eq!(front.scrub.pictures_per_second, 2);
-    let back = &record.cameras[0];
-    assert!(back.scrub.enabled);
-    assert_eq!(
-        back.scrub.retention_days, back.retention_days,
-        "the scrub retention default is this camera's own record retention"
-    );
-    Config::from_toml(&text).expect("the detection parser accepts the formerly-refused keys");
+    assert!(record.cameras[0].scrub.enabled);
+    Config::from_toml(&text).expect("the detection parser accepts the class keys");
     assert_eq!(served_bytes(&text), SERVED_BEFORE.as_bytes());
 }
 
 #[test]
+fn the_three_class_keys_default_when_absent_in_both_parsers() {
+    let record = record_config::parse(TWO_CAMERAS).expect("the defaults parse");
+    let back = &record.cameras[0];
+    assert_eq!(back.motion_retention_days, 7);
+    assert_eq!(back.detection_retention_days, 30);
+    assert_eq!(back.alert_retention_days, 30);
+    Config::from_toml(TWO_CAMERAS).expect("the detection parser accepts the absent keys");
+}
+
+#[test]
+fn each_retired_retention_key_is_refused_by_both_parsers_naming_the_class_keys() {
+    let class_keys = [
+        "record.motion_retention_days",
+        "record.detection_retention_days",
+        "record.alert_retention_days",
+    ];
+    let refusals = [
+        (
+            "piece_seconds = 8",
+            "retention_days = 14",
+            "record.retention_days",
+            "cameras[1].record.retention_days",
+            "14",
+        ),
+        (
+            "piece_seconds = 8",
+            "event_retention_days = 45",
+            "record.event_retention_days",
+            "cameras[1].record.event_retention_days",
+            "45",
+        ),
+        (
+            "pictures_per_second = 2",
+            "retention_days = 21",
+            "scrub.retention_days",
+            "cameras[1].scrub.retention_days",
+            "21",
+        ),
+    ];
+    for (anchor, line, key, path, value) in refusals {
+        let text =
+            format!("{TWO_CAMERAS}{CLASS_TABLES}").replace(anchor, &format!("{anchor}\n{line}"));
+        let error = record_config::parse(&text)
+            .err()
+            .unwrap_or_else(|| panic!("{key} must be refused by the record parser"))
+            .to_string();
+        assert!(error.contains(key), "{error} must name {key}");
+        for class_key in class_keys {
+            assert!(error.contains(class_key), "{error} must name {class_key}");
+        }
+        assert!(
+            !error.contains(&format!("= {value}")),
+            "{error} must not echo the value"
+        );
+        let error = Config::from_toml(&text)
+            .err()
+            .unwrap_or_else(|| panic!("{key} must be refused by the detection parser"))
+            .to_string();
+        assert!(error.contains(path), "{error} must name {path}");
+        for class_key in class_keys {
+            assert!(error.contains(class_key), "{error} must name {class_key}");
+        }
+        assert!(
+            !error.contains(&format!("= {value}")),
+            "{error} must not echo the value"
+        );
+    }
+}
+
+#[test]
 fn detection_refuses_an_unknown_key_under_scrub() {
-    let text = format!("{TWO_CAMERAS}{FORMERLY_REFUSED}").replace(
+    let text = format!("{TWO_CAMERAS}{CLASS_TABLES}").replace(
         "pictures_per_second = 2",
         "pictures_per_second = 2\nbogus = 1",
     );
@@ -250,7 +314,7 @@ fn detection_refuses_an_unknown_key_under_scrub() {
 
 #[test]
 fn detection_refuses_the_replaced_scrub_density_key() {
-    let text = format!("{TWO_CAMERAS}{FORMERLY_REFUSED}")
+    let text = format!("{TWO_CAMERAS}{CLASS_TABLES}")
         .replace("pictures_per_second = 2", "interval_seconds = 2");
     let error = Config::from_toml(&text)
         .err()

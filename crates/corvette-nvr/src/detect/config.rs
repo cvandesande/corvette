@@ -108,13 +108,15 @@ const RECORD_KEYS: &[&str] = &[
     "keep",
     "keep_motion",
     "pre_roll_seconds",
-    "retention_days",
+    "motion_retention_days",
+    "detection_retention_days",
+    "alert_retention_days",
     "piece_seconds",
-    "event_retention_days",
     "when_detection_down",
     "gate_enforce",
 ];
-const SCRUB_KEYS: &[&str] = &["enabled", "retention_days", "pictures_per_second"];
+const SCRUB_KEYS: &[&str] = &["enabled", "pictures_per_second"];
+const RETIRED_RETENTION_RULE: &str = "replaced by record.motion_retention_days, record.detection_retention_days and record.alert_retention_days";
 const REVIEW_KEYS: &[&str] = &[
     "alert_labels",
     "detection_labels",
@@ -1894,6 +1896,13 @@ fn named_table_at(value: &Value, base: &str, keys: &[&str], out: &mut Vec<Violat
     reject_unknown(object, Locator { base, link: dotted }, keys, out);
 }
 
+/// True for the three retired retention keys, which get a replacement message instead of the unknown-key list.
+fn retired_retention_key(base: &str, key: &str) -> bool {
+    let table = base.rsplit('.').next().unwrap_or(base);
+    (table == "record" && matches!(key, "retention_days" | "event_retention_days"))
+        || (table == "scrub" && key == "retention_days")
+}
+
 fn reject_unknown(
     object: &Map<String, Value>,
     at: Locator<'_>,
@@ -1905,14 +1914,22 @@ fn reject_unknown(
         .map(|key| Value::String((*key).to_owned()))
         .collect();
     for (key, value) in object {
-        if !known.contains(&key.as_str()) {
-            let scalar = value.is_string() || value.is_number() || value.as_bool().is_some();
-            out.push(Violation {
-                found: scalar.then(|| value.clone()),
-                allowed: Some(Value::Array(names.clone())),
-                ..Violation::new(at.key(key), "unknown key".to_owned())
-            });
+        if known.contains(&key.as_str()) {
+            continue;
         }
+        if retired_retention_key(at.base, key) {
+            out.push(Violation::new(
+                at.key(key),
+                RETIRED_RETENTION_RULE.to_owned(),
+            ));
+            continue;
+        }
+        let scalar = value.is_string() || value.is_number() || value.as_bool().is_some();
+        out.push(Violation {
+            found: scalar.then(|| value.clone()),
+            allowed: Some(Value::Array(names.clone())),
+            ..Violation::new(at.key(key), "unknown key".to_owned())
+        });
     }
 }
 

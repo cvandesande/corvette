@@ -245,8 +245,9 @@ fn startup_record(root: &Path) -> RecordConfig {
             enabled: true,
             record_enabled: true,
             piece_seconds: 4,
-            retention_days: 7,
-            event_retention_days: 30,
+            motion_retention_days: 7,
+            detection_retention_days: 30,
+            alert_retention_days: 30,
             decode: Decode::Cpu,
             render_node: "/dev/dri/renderD128".to_owned(),
             gating: Gating {

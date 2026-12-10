@@ -13,8 +13,9 @@ enabled = false
 [cameras.record]
 enabled = true
 piece_seconds = 8
-retention_days = 14
-event_retention_days = 45
+motion_retention_days = 14
+detection_retention_days = 40
+alert_retention_days = 45
 
 [cameras.source.main]
 host = "127.0.0.1"
@@ -39,8 +40,9 @@ path = "/srv/corvette"
     assert!(!front.enabled);
     assert!(front.record_enabled);
     assert_eq!(front.piece_seconds, 8);
-    assert_eq!(front.retention_days, 14);
-    assert_eq!(front.event_retention_days, 45);
+    assert_eq!(front.motion_retention_days, 14);
+    assert_eq!(front.detection_retention_days, 40);
+    assert_eq!(front.alert_retention_days, 45);
     assert!(front.streams.main);
     assert!(!front.streams.sub);
     assert!(!front.records());
@@ -49,8 +51,9 @@ path = "/srv/corvette"
     assert!(living.enabled);
     assert!(living.record_enabled);
     assert_eq!(living.piece_seconds, 4);
-    assert_eq!(living.retention_days, 7);
-    assert_eq!(living.event_retention_days, 30);
+    assert_eq!(living.motion_retention_days, 7);
+    assert_eq!(living.detection_retention_days, 30);
+    assert_eq!(living.alert_retention_days, 30);
     assert!(!living.streams.main);
     assert!(living.streams.sub);
     assert!(!living.records());
@@ -83,7 +86,9 @@ path = "/srv/corvette"
     assert!(front.enabled);
     assert!(front.record_enabled);
     assert_eq!(front.piece_seconds, 4);
-    assert_eq!(front.retention_days, 7);
+    assert_eq!(front.motion_retention_days, 7);
+    assert_eq!(front.detection_retention_days, 30);
+    assert_eq!(front.alert_retention_days, 30);
     assert!(front.records());
     assert!(config.warnings.is_empty());
     assert_eq!(
@@ -107,24 +112,24 @@ fn each_bad_setting_is_refused_naming_camera_and_key() {
             "record.piece_seconds",
         ),
         (
-            "[[cameras]]\nname = \"front\"\n[cameras.record]\nretention_days = -1\n",
+            "[[cameras]]\nname = \"front\"\n[cameras.record]\nmotion_retention_days = -1\n",
             "front",
-            "record.retention_days",
+            "record.motion_retention_days",
         ),
         (
-            "[[cameras]]\nname = \"front\"\n[cameras.record]\nretention_days = 3651\n",
+            "[[cameras]]\nname = \"front\"\n[cameras.record]\nmotion_retention_days = 3651\n",
             "front",
-            "record.retention_days",
+            "record.motion_retention_days",
         ),
         (
-            "[[cameras]]\nname = \"front\"\n[cameras.record]\nevent_retention_days = -1\n",
+            "[[cameras]]\nname = \"front\"\n[cameras.record]\ndetection_retention_days = -1\n",
             "front",
-            "record.event_retention_days",
+            "record.detection_retention_days",
         ),
         (
-            "[[cameras]]\nname = \"front\"\n[cameras.record]\nevent_retention_days = 3651\n",
+            "[[cameras]]\nname = \"front\"\n[cameras.record]\nalert_retention_days = 3651\n",
             "front",
-            "record.event_retention_days",
+            "record.alert_retention_days",
         ),
         ("[[cameras]]\nname = \"\"\n", "file", "cameras[0].name"),
         (
@@ -455,32 +460,7 @@ fn absent_scrub_keys_default_to_enabled_five_pictures_per_second() {
 
     let scrub = &config.cameras[0].scrub;
     assert!(scrub.enabled);
-    assert_eq!(scrub.retention_days, 7);
     assert_eq!(scrub.pictures_per_second, 5);
-}
-
-#[test]
-fn scrub_retention_default_is_each_cameras_own_record_retention() {
-    let text = r#"
-[[cameras]]
-name = "front"
-
-[cameras.record]
-retention_days = 14
-
-[[cameras]]
-name = "back"
-
-[cameras.record]
-retention_days = 30
-
-[storage.block]
-path = "/srv/corvette"
-"#;
-    let config = record_config::parse(text).expect("per-camera scrub defaults parse");
-
-    assert_eq!(config.cameras[0].scrub.retention_days, 14);
-    assert_eq!(config.cameras[1].scrub.retention_days, 30);
 }
 
 #[test]
@@ -491,7 +471,6 @@ name = "front"
 
 [cameras.scrub]
 enabled = false
-retention_days = 0
 pictures_per_second = 30
 
 [storage.block]
@@ -501,7 +480,6 @@ path = "/srv/corvette"
 
     let scrub = &config.cameras[0].scrub;
     assert!(!scrub.enabled);
-    assert_eq!(scrub.retention_days, 0);
     assert_eq!(scrub.pictures_per_second, 30);
 }
 
@@ -512,21 +490,6 @@ fn each_bad_scrub_setting_is_refused_naming_camera_and_key() {
             "[[cameras]]\nname = \"front\"\n[cameras.scrub]\nenabled = \"yes\"\n",
             "front",
             "scrub.enabled",
-        ),
-        (
-            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\nretention_days = -1\n",
-            "front",
-            "scrub.retention_days",
-        ),
-        (
-            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\nretention_days = 3651\n",
-            "front",
-            "scrub.retention_days",
-        ),
-        (
-            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\nretention_days = \"7\"\n",
-            "front",
-            "scrub.retention_days",
         ),
         (
             "[[cameras]]\nname = \"front\"\n[cameras.scrub]\npictures_per_second = 0\n",
@@ -634,5 +597,59 @@ fn bad_review_cutoff_values_are_refused_naming_camera_and_key() {
             .to_string();
         assert!(error.contains(camera), "{error} must name {camera}");
         assert!(error.contains(key), "{error} must name {key}");
+    }
+}
+
+#[test]
+fn class_windows_accept_zero_and_the_max_window() {
+    let text = "[[cameras]]\nname = \"front\"\n\n[cameras.record]\nmotion_retention_days = 0\ndetection_retention_days = 3650\nalert_retention_days = 3650\n\n[storage.block]\npath = \"/srv/corvette\"\n";
+    let config = record_config::parse(text).expect("zero and the maximum parse");
+
+    let front = &config.cameras[0];
+    assert_eq!(front.motion_retention_days, 0);
+    assert_eq!(front.detection_retention_days, 3650);
+    assert_eq!(front.alert_retention_days, 3650);
+}
+
+#[test]
+fn each_retired_retention_key_is_refused_naming_the_class_keys() {
+    let refusals: &[(&str, &str, &str)] = &[
+        (
+            "[cameras.record]\nretention_days = 14\n",
+            "record.retention_days",
+            "14",
+        ),
+        (
+            "[cameras.record]\nevent_retention_days = 45\n",
+            "record.event_retention_days",
+            "45",
+        ),
+        (
+            "[cameras.scrub]\nretention_days = 21\n",
+            "scrub.retention_days",
+            "21",
+        ),
+    ];
+    let class_keys = [
+        "record.motion_retention_days",
+        "record.detection_retention_days",
+        "record.alert_retention_days",
+    ];
+    for (section, key, value) in refusals {
+        let text = format!(
+            "[[cameras]]\nname = \"front\"\n\n{section}\n[storage.block]\npath = \"/srv/corvette\"\n"
+        );
+        let error = record_config::parse(&text)
+            .err()
+            .unwrap_or_else(|| panic!("{key} must be refused"))
+            .to_string();
+        assert!(error.contains(key), "{error} must name {key}");
+        for class_key in class_keys {
+            assert!(error.contains(class_key), "{error} must name {class_key}");
+        }
+        assert!(
+            !error.contains(&format!("= {value}")),
+            "{error} must not echo the value"
+        );
     }
 }
