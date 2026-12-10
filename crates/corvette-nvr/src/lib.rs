@@ -638,6 +638,7 @@ enabled = false
                         media: None,
                         mqtt: None,
                         web: None,
+                        log: crate::detect::LogConfig::default(),
                         cameras: Vec::new(),
                     },
                     camera.clone(),

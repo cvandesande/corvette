@@ -36,6 +36,7 @@ fn config(labels: &Path) -> Config {
         media: None,
         mqtt: None,
         web: None,
+        log: corvette_nvr::detect::LogConfig::default(),
         cameras: vec![front_camera()],
     }
 }

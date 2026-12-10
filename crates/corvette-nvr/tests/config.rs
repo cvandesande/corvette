@@ -1,13 +1,14 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use corvette_log::{Component, Level};
 use corvette_nvr::detect::{
     ACCESS_KEYS, AREA_KEYS, CAMERA_KEYS, CONFIG_KEYS, CONFIRM_MAX, CONFIRM_MIN_EXCLUSIVE, Config,
     DEFAULT_CONFIRM_THRESHOLD, DEFAULT_MQTT_MAX_SNAPSHOT_BYTES, DEFAULT_MQTT_PORT,
-    DEFAULT_PAD_PIXELS, DEFAULT_STREAM_PATH, DEFAULT_STREAM_PORT, MAX_DEADLINE_MS, MAX_EDGE,
-    MAX_FPS, MAX_MQTT_MAX_SNAPSHOT_BYTES, MAX_MQTT_PORT, MAX_PAD_PIXELS, MAX_POLYGON_COORD,
-    MAX_STREAM_PORT, MEDIA_KEYS, MIN_CAMERAS, MIN_DEADLINE_MS, MIN_EDGE, MIN_FPS,
-    MIN_MQTT_MAX_SNAPSHOT_BYTES, MIN_MQTT_PORT, MIN_POLYGON_COORD, MIN_POLYGON_POINTS,
+    DEFAULT_PAD_PIXELS, DEFAULT_STREAM_PATH, DEFAULT_STREAM_PORT, LogConfig, MAX_DEADLINE_MS,
+    MAX_EDGE, MAX_FPS, MAX_MQTT_MAX_SNAPSHOT_BYTES, MAX_MQTT_PORT, MAX_PAD_PIXELS,
+    MAX_POLYGON_COORD, MAX_STREAM_PORT, MEDIA_KEYS, MIN_CAMERAS, MIN_DEADLINE_MS, MIN_EDGE,
+    MIN_FPS, MIN_MQTT_MAX_SNAPSHOT_BYTES, MIN_MQTT_PORT, MIN_POLYGON_COORD, MIN_POLYGON_POINTS,
     MIN_STREAM_PORT, MQTT_KEYS, MQTT_TLS_KEYS, POINT_COORDINATES, REQUIRED_ACCESS_KEYS,
     REQUIRED_AREA_KEYS, REQUIRED_CAMERA_KEYS, REQUIRED_CONFIG_KEYS, REQUIRED_STREAM_KEYS,
     SOURCE_KEYS, STREAM_KEYS, StreamSource,
@@ -788,6 +789,7 @@ fn to_value_saturates_a_deadline_to_u64_max_milliseconds() {
         media: None,
         mqtt: None,
         web: None,
+        log: LogConfig::default(),
         cameras: Vec::new(),
     };
     assert_eq!(huge.to_value()["deadline_ms"].as_u64(), Some(u64::MAX));
@@ -2024,4 +2026,84 @@ fn web_refusal_never_quotes_a_canary_value() {
         !refusal.to_string().contains("canary"),
         "the message must carry no found text"
     );
+}
+
+fn log_file(table: &str) -> String {
+    MINIMAL_AREA.replace("deadline_ms = 100", &format!("deadline_ms = 100\n{table}"))
+}
+
+fn level_of(config: &Config, wanted: Component) -> Level {
+    config
+        .log
+        .levels
+        .iter()
+        .find(|(component, _)| *component == wanted)
+        .expect("component present")
+        .1
+}
+
+#[test]
+fn log_absent_resolves_every_component_to_info() {
+    let config = Config::from_toml(MINIMAL_AREA).expect("loads");
+    assert_eq!(config.log.default_level, Level::Info);
+    assert_eq!(config.log.levels.len(), 15);
+    assert!(
+        config
+            .log
+            .levels
+            .iter()
+            .all(|(_, level)| *level == Level::Info)
+    );
+}
+
+#[test]
+fn log_level_key_sets_every_component() {
+    let config = Config::from_toml(&log_file("[log]\nlevel = \"error\"\n")).expect("loads");
+    assert_eq!(config.log.default_level, Level::Error);
+    assert_eq!(level_of(&config, Component::Nvr), Level::Error);
+    assert!(
+        config
+            .log
+            .levels
+            .iter()
+            .all(|(_, level)| *level == Level::Error)
+    );
+}
+
+#[test]
+fn log_component_key_overrides_the_default() {
+    let text = log_file("[log]\nlevel = \"error\"\nrecorder = \"debug\"\n");
+    let config = Config::from_toml(&text).expect("loads");
+    assert_eq!(level_of(&config, Component::Recorder), Level::Debug);
+    assert_eq!(level_of(&config, Component::Nvr), Level::Error);
+}
+
+#[test]
+fn log_refusals_name_the_key_and_echo_no_value() {
+    let canary = "caNary-7f3a";
+    for (table, want) in [
+        (
+            format!("[log]\nbogus = \"{canary}\"\n"),
+            "log.bogus: unknown key",
+        ),
+        (
+            format!("[log]\nlevel = \"{canary}\"\n"),
+            "log.level: unknown log level name",
+        ),
+        (
+            format!("[log]\nrecorder = \"{canary}\"\n"),
+            "log.recorder: unknown log level name",
+        ),
+        (
+            "[log]\nlevel = 42\n".to_owned(),
+            "log.level: expected a string, found an integer",
+        ),
+    ] {
+        let refusal = Config::from_toml(&log_file(&table)).expect_err("refused");
+        assert_eq!(refusal.to_string(), want);
+        assert!(
+            !refusal.to_string().contains(canary),
+            "the message must echo no value: {want}"
+        );
+    }
 }

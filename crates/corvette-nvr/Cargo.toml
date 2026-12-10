@@ -11,6 +11,7 @@ argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] } #
 aws-lc-rs = { version = "1.18.0", default-features = false, features = ["aws-lc-sys"] } # PBKDF2 verify, constant-time compare, salt fill
 corvette-api = { path = "../corvette-api" }
 corvette-detect-proto = { path = "../corvette-detect-proto" }
+corvette-log = { path = "../corvette-log" }
 corvette-media-bridge = { path = "../corvette-media-bridge" }
 corvette-yolo = { path = "../corvette-yolo" }
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }

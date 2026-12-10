@@ -62,6 +62,7 @@ fn loaded_config(dir: &Path) -> Config {
         media: None,
         mqtt: None,
         web: None,
+        log: corvette_nvr::detect::LogConfig::default(),
         cameras: vec![],
     }
 }

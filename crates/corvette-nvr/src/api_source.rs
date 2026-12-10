@@ -87,6 +87,7 @@ mod tests {
             cameras,
             mqtt: None,
             web: None,
+            log: crate::detect::LogConfig::default(),
         }
     }
 

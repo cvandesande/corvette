@@ -348,6 +348,7 @@ fn api_camera_config(enabled: bool) -> Config {
         cameras: vec![camera("front"), camera("back")],
         mqtt: None,
         web: None,
+        log: corvette_nvr::detect::LogConfig::default(),
     }
 }
 

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use corvette_nvr::detect::{CameraConfig, CameraPlan, Config, stream_address};
+use corvette_nvr::detect::{CameraConfig, CameraPlan, Config, LogConfig, stream_address};
 
 const FIXTURE: &str = include_str!("fixtures/detection-direct.toml");
 const CANARY: &str = "p@ss:wor/d 1";
@@ -64,6 +64,7 @@ fn plan_for(sample: &Config) -> (PathBuf, CameraPlan) {
         media: None,
         mqtt: None,
         web: None,
+        log: LogConfig::default(),
         cameras: sample.cameras.clone(),
     };
     let plan = CameraPlan::new(&plan_config, &sample.cameras[0]).expect("the plan");

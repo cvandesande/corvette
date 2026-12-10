@@ -437,6 +437,7 @@ dependencies = [
  "aws-lc-rs",
  "corvette-api",
  "corvette-detect-proto",
+ "corvette-log",
  "corvette-media-bridge",
  "corvette-nvr",
  "corvette-yolo",

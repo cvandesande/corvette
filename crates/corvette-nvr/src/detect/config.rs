@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use corvette_log::{Component, Level};
 use serde_json::{Map, Value};
 
 use crate::detect::ffmpeg::{DEFAULT_RENDER_NODE, Decode};
@@ -64,6 +65,30 @@ pub const MQTT_KEYS: &[&str] = &[
 pub const MQTT_TLS_KEYS: &[&str] = &["ca_file", "client_cert", "client_key"];
 const WEB_KEYS: &[&str] = &["public_url"];
 const PUBLIC_URL_RULE: &str = "expected an absolute http or https URL with a host, no path, query, fragment or trailing slash";
+const LOG_LEVELS: [Level; 5] = [
+    Level::Error,
+    Level::Warn,
+    Level::Info,
+    Level::Debug,
+    Level::Trace,
+];
+const LOG_COMPONENTS: [Component; 15] = [
+    Component::Nvr,
+    Component::Cameras,
+    Component::Api,
+    Component::Detect,
+    Component::Worker,
+    Component::Mqtt,
+    Component::Rtsp,
+    Component::Recorder,
+    Component::Gate,
+    Component::Staging,
+    Component::Storage,
+    Component::Scrub,
+    Component::Index,
+    Component::Events,
+    Component::Serve,
+];
 pub const CAMERA_KEYS: &[&str] = &[
     "name",
     "display",
@@ -151,6 +176,7 @@ pub struct Config {
     pub media: Option<MediaConfig>,
     pub mqtt: Option<MqttConfig>,
     pub web: Option<WebConfig>,
+    pub log: LogConfig,
     pub cameras: Vec<CameraConfig>,
 }
 
@@ -233,6 +259,24 @@ impl fmt::Debug for MqttConfig {
 #[derive(Clone, Debug)]
 pub struct WebConfig {
     pub public_url: String,
+}
+
+/// The `[log]` table: the default level and every component's effective level, resolved at load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogConfig {
+    pub default_level: Level,
+    pub levels: Vec<(Component, Level)>,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            default_level: Level::Info,
+            levels: LOG_COMPONENTS
+                .map(|component| (component, Level::Info))
+                .to_vec(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -412,6 +456,7 @@ impl Config {
         let web = root
             .get("web")
             .map_or(Some(None), |web| Some(web_at(web, "web", &mut out)));
+        let log = log_table(root, &mut out);
         let cameras = match root.get("cameras") {
             Some(Value::Array(list)) => {
                 if list.len() < MIN_CAMERAS {
@@ -461,6 +506,7 @@ impl Config {
                 media,
                 mqtt,
                 web,
+                log,
                 cameras: cameras_ok,
             }),
             _ => Err(out),
@@ -860,6 +906,65 @@ fn web_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<WebConf
     }
     Some(WebConfig {
         public_url: public_url.to_owned(),
+    })
+}
+
+fn log_keys() -> Vec<&'static str> {
+    let mut keys = vec!["level"];
+    keys.extend(LOG_COMPONENTS.map(Component::name));
+    keys
+}
+
+fn log_table(root: &Map<String, Value>, out: &mut Vec<Violation>) -> LogConfig {
+    root.get("log").map_or_else(LogConfig::default, |value| {
+        log_at(value, "log", out).unwrap_or_default()
+    })
+}
+
+fn level_names() -> Value {
+    Value::Array(
+        LOG_LEVELS
+            .iter()
+            .map(|level| Value::String(level.name().to_owned()))
+            .collect(),
+    )
+}
+
+fn level_at(found: &Value, path: String, out: &mut Vec<Violation>) -> Option<Level> {
+    let Some(text) = found.as_str() else {
+        out.push(wrong_type_at(path, "a string", found));
+        return None;
+    };
+    let Ok(level) = Level::from_key(text) else {
+        out.push(Violation {
+            allowed: Some(level_names()),
+            ..Violation::new(path, "unknown log level name".to_owned())
+        });
+        return None;
+    };
+    Some(level)
+}
+
+/// The `[log]` table: `level` defaults to `info`; each component's effective level is the
+/// default or its own key. Refusals name the key and never echo the value.
+fn log_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<LogConfig> {
+    let object = object_at(value, base, out)?;
+    let at = Locator { base, link: dotted };
+    reject_unknown(object, at, &log_keys(), out);
+    let default_level = object.get("level").map_or(Some(Level::Info), |found| {
+        level_at(found, at.key("level"), out)
+    })?;
+    let mut levels = Vec::with_capacity(LOG_COMPONENTS.len());
+    for component in LOG_COMPONENTS {
+        let name = component.name();
+        let level = object.get(name).map_or(Some(default_level), |found| {
+            level_at(found, at.key(name), out)
+        })?;
+        levels.push((component, level));
+    }
+    Some(LogConfig {
+        default_level,
+        levels,
     })
 }
 
@@ -1735,11 +1840,12 @@ fn object_at<'v>(
     }
 }
 
-/// The root keys of the camera file: the served keys plus the recorder's `storage`
-/// table, which loads without validation — the record parser owns those rules.
+/// The root keys of the camera file: the served keys plus `storage` and `log`, the two
+/// file-only tables the detection API and its schema leave out.
 fn file_config_keys() -> Vec<&'static str> {
     let mut keys = CONFIG_KEYS.to_vec();
     keys.push("storage");
+    keys.push("log");
     keys
 }
 

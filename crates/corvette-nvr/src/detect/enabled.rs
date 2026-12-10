@@ -773,6 +773,7 @@ mod tests {
             media: None,
             mqtt: None,
             web: None,
+            log: crate::detect::LogConfig::default(),
             cameras: vec![],
         }
     }
