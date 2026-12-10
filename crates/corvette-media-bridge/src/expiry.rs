@@ -725,4 +725,71 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn per_piece_storage_lines_are_quiet_at_the_default_level_and_shown_at_debug() {
+        let root = std::env::temp_dir().join(format!(
+            "corvette-expiry-quiet-level-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("temp root created");
+        let mut index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 10)])
+            .expect("index opens");
+        for (seq, days_ago) in [(1u64, 8), (2, 9), (3, 1)] {
+            index
+                .insert(&piece("front", seq, NOW - i64::from(days_ago) * DAY_MS))
+                .expect("piece row inserted");
+        }
+        let raw =
+            rusqlite::Connection::open(root.join("index.sqlite")).expect("raw connection opens");
+        raw.execute(
+            "INSERT INTO reviews (camera, severity, start_ts, end_ts, last_activity_ts)
+             VALUES ('front', 'alert', ?1, ?2, ?2)",
+            rusqlite::params![NOW - 8 * DAY_MS - 5000, NOW - 8 * DAY_MS + 500],
+        )
+        .expect("review row inserted");
+        drop(raw);
+        let days = retention(&[("front", 7)]);
+        let event_days = retention(&[("front", 30)]);
+        let ((), quiet) = crate::supervise::captured_during(|| {
+            run_pass(&root, &mut index, NOW, &days, &event_days, false, &mut || 0)
+                .expect("dry pass runs");
+        });
+        assert!(
+            quiet
+                .iter()
+                .all(|(_, _, sentence)| !sentence.starts_with("front: expiry-")),
+            "the per-piece lines are debug lines: {quiet:?}"
+        );
+        corvette_log::set_level(corvette_log::Component::Storage, corvette_log::Level::Debug);
+        let ((), loud) = crate::supervise::captured_during(|| {
+            run_pass(&root, &mut index, NOW, &days, &event_days, false, &mut || 0)
+                .expect("dry pass runs");
+        });
+        corvette_log::set_level(corvette_log::Component::Storage, corvette_log::Level::Info);
+        assert!(
+            !loud.is_empty(),
+            "capture caught nothing at debug; the count below would be vacuous"
+        );
+        assert_eq!(
+            loud.iter()
+                .filter(
+                    |(level, component, sentence)| *level == corvette_log::Level::Debug
+                        && *component == corvette_log::Component::Storage
+                        && sentence.starts_with("front: expiry-would-delete")
+                )
+                .count(),
+            1,
+            "one per-camera would-delete line in the debug window"
+        );
+        assert_eq!(
+            loud.iter()
+                .filter(|(_, _, sentence)| sentence.starts_with("front: expiry-held"))
+                .count(),
+            1,
+            "the held line appears at the debug level"
+        );
+        fs::remove_dir_all(&root).expect("temp root removed");
+    }
 }

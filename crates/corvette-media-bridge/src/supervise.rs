@@ -54,6 +54,9 @@ enum Word {
 
 fn classify(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Word {
     use corvette_log::Component;
+    if let Some(word) = storage_and_gate_words(unit, event, detail) {
+        return word;
+    }
     match event {
         "camera-started" => Word::Sentence(
             if camera_joined_after_startup() {
@@ -96,6 +99,83 @@ fn classify(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Word {
         ),
         _ => Word::OldLine,
     }
+}
+
+fn storage_and_gate_words(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Option<Word> {
+    use corvette_log::Component;
+    let word = match event {
+        "expiry-held"
+        | "expiry-would-delete"
+        | "expiry-pruned"
+        | "expiry-picture-failed"
+        | "expiry-step-failed"
+        | "pressure-step-failed"
+        | "pressure-would-delete" => Word::Sentence(
+            corvette_log::Level::Debug,
+            Component::Storage,
+            format!("{unit}: {event} {detail}"),
+        ),
+        "expiry-refused" | "expiry-alert" | "pressure-alert" => Word::Sentence(
+            corvette_log::Level::Warn,
+            Component::Storage,
+            format!("{unit}: {event} {detail}"),
+        ),
+        "expiry-pass-failed" | "pressure-pass-failed" => Word::Sentence(
+            corvette_log::Level::Warn,
+            Component::Storage,
+            format!("{event} {detail}"),
+        ),
+        "pressure-free-unreadable" => Word::Sentence(
+            corvette_log::Level::Error,
+            Component::Storage,
+            format!("{event} {detail}"),
+        ),
+        "pressure-free-readable" => Word::Sentence(
+            corvette_log::Level::Info,
+            Component::Storage,
+            event.to_owned(),
+        ),
+        "gate-leftover" | "gate-leftover-present" | "gate-leftover-unreadable" => Word::Sentence(
+            corvette_log::Level::Debug,
+            Component::Staging,
+            format!("{unit}: {event} {detail}"),
+        ),
+        "gate-leftover-failed" => Word::Sentence(
+            corvette_log::Level::Error,
+            Component::Staging,
+            format!("{unit}: {event} {detail}"),
+        ),
+        "gate-part-removed" | "gate-cap-move" => Word::Sentence(
+            corvette_log::Level::Debug,
+            Component::Gate,
+            format!("{unit}: {event} {detail}"),
+        ),
+        "gate-query-failed"
+        | "gate-drop-failed"
+        | "gate-part-failed"
+        | "gate-staging-unreadable" => Word::Sentence(
+            corvette_log::Level::Warn,
+            Component::Gate,
+            format!("{unit}: {event} {detail}"),
+        ),
+        "gate-move-failed" => Word::Sentence(
+            corvette_log::Level::Error,
+            Component::Gate,
+            format!("{unit}: {event} {detail}"),
+        ),
+        "gate-staging-readable" => Word::Sentence(
+            corvette_log::Level::Info,
+            Component::Gate,
+            format!("{unit}: {event}"),
+        ),
+        "gate-swap" => Word::Sentence(
+            corvette_log::Level::Warn,
+            Component::Gate,
+            format!("{event} {detail}"),
+        ),
+        _ => return None,
+    };
+    Some(word)
 }
 
 fn entry_point(level: corvette_log::Level) -> fn(corvette_log::Component, String) {

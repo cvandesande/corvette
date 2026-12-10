@@ -922,24 +922,110 @@ mod tests {
         );
         let mut index = index::Index::open(&root.join("index.sqlite"), &[(camera.to_owned(), 4)])
             .expect("index opens");
-        let report = pass.run(&mut index, &Coverage::new(), 1_266_000);
+        let (report, triples) =
+            crate::supervise::captured_during(|| pass.run(&mut index, &Coverage::new(), 1_266_000));
         assert_eq!(
             report.would_drop, 2,
             "both pieces take the dry-run decision"
         );
         assert_eq!(report.failed, 2, "both junk pieces fail to move");
-        let ours: Vec<String> = crate::supervise::captured_logs()
-            .into_iter()
-            .filter(|l| l.contains(&format!("unit=\"{camera}\"")))
-            .collect();
         assert!(
-            ours.iter().all(|l| !l.contains("gate-would-drop")),
-            "{ours:?}"
+            !triples.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
         );
-        assert!(ours.iter().all(|l| !l.contains("event=gate ")), "{ours:?}");
         assert!(
-            ours.iter().any(|l| l.contains("event=gate-move-failed ")),
-            "a failing move still logs: {ours:?}"
+            triples.iter().any(
+                |(level, component, sentence)| *level == corvette_log::Level::Error
+                    && *component == corvette_log::Component::Gate
+                    && sentence.starts_with(&format!("{camera}: gate-move-failed "))
+            ),
+            "a failing move still logs: {triples:?}"
+        );
+        assert!(
+            triples
+                .iter()
+                .all(|(_, _, sentence)| !sentence.contains("gate-would-drop")
+                    && !sentence.starts_with(&format!("{camera}: gate "))
+                    && !sentence.starts_with("gate ")),
+            "{triples:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cap_move_line_is_quiet_at_the_default_level_and_shown_at_debug() {
+        use crate::record_config::{RecordMode, WhenDetectionDown};
+        let camera = "gatecap";
+        let root = std::env::temp_dir().join(format!(
+            "corvette-gate-nolog-{camera}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("temp root created");
+        let staging = root.join("staging");
+        let dir = staging.join(camera);
+        fs::create_dir_all(&dir).expect("staging dir created");
+        for (seq, start_ms) in [(3u64, 1_000_000_i64), (4, 1_010_000)] {
+            fs::write(
+                dir.join(format!("{}-{seq}-{}.mp4", start_ms, start_ms + 100_000)),
+                b"not-mp4",
+            )
+            .expect("junk piece written");
+        }
+        let mut gating_map = HashMap::new();
+        gating_map.insert(
+            camera.to_owned(),
+            Gating {
+                mode: RecordMode::Events,
+                keep: RecordKeep::Detections,
+                keep_motion: false,
+                pre_roll_seconds: 5,
+                when_detection_down: WhenDetectionDown::Drop,
+                gate_enforce: false,
+            },
+        );
+        let pass = GatePass::new(
+            staging,
+            root.join("block"),
+            gating_map,
+            0,
+            CapturedBytes::default(),
+        );
+        let mut index = index::Index::open(&root.join("index.sqlite"), &[(camera.to_owned(), 4)])
+            .expect("index opens");
+        let tick = |index: &mut index::Index| {
+            crate::supervise::captured_during(|| pass.run(index, &Coverage::new(), 1_266_000))
+        };
+        let (quiet_report, quiet) = tick(&mut index);
+        assert_eq!(quiet_report.would_drop, 2, "both pieces hit the cap");
+        assert!(
+            !quiet.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
+        );
+        assert!(
+            quiet
+                .iter()
+                .all(|(_, _, sentence)| !sentence.contains("gate-cap-move")),
+            "the per-piece cap move is a debug line: {quiet:?}"
+        );
+        corvette_log::set_level(corvette_log::Component::Gate, corvette_log::Level::Debug);
+        let (loud_report, loud) = tick(&mut index);
+        corvette_log::set_level(corvette_log::Component::Gate, corvette_log::Level::Info);
+        assert_eq!(loud_report.would_drop, 2);
+        assert!(
+            !loud.is_empty(),
+            "capture caught nothing at debug; the count below would be vacuous"
+        );
+        assert_eq!(
+            loud.iter()
+                .filter(
+                    |(level, component, sentence)| *level == corvette_log::Level::Debug
+                        && *component == corvette_log::Component::Gate
+                        && sentence.starts_with(&format!("{camera}: gate-cap-move "))
+                )
+                .count(),
+            2,
+            "one debug line per capped piece"
         );
         let _ = fs::remove_dir_all(&root);
     }

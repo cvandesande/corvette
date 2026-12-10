@@ -120,6 +120,27 @@ fn spawn_child(token: &str, test_name: &str) -> std::process::Output {
         .expect("the child test runs")
 }
 
+/// Grammar lines carry fixed columns: level at bytes 9..14, component padded at 15..24.
+fn grammar_triples(stderr: &str) -> Vec<(&str, &str, &str)> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            let level = line.get(9..14)?;
+            if !matches!(level, "ERROR" | "WARN " | "INFO " | "DEBUG" | "TRACE") {
+                return None;
+            }
+            if line.as_bytes().get(2) != Some(&b':')
+                || line.as_bytes().get(5) != Some(&b':')
+                || line.as_bytes().get(14) != Some(&b' ')
+                || line.as_bytes().get(24) != Some(&b' ')
+            {
+                return None;
+            }
+            Some((level, line.get(15..24)?.trim_end(), line.get(25..)?))
+        })
+        .collect()
+}
+
 #[test]
 fn enforce_deletes_exactly_the_expired_pieces_and_writes_one_log_line_each() {
     let root = fresh_root("enforce-normal");
@@ -250,17 +271,38 @@ fn a_four_hundred_day_clock_jump_refuses_the_pass_and_deletes_nothing() {
     let output = spawn_child(GUARD_TOKEN, GUARD_TEST);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "the child run failed:\n{stderr}");
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
     assert_eq!(
-        stderr.matches("event=expiry-refused").count(),
+        triples
+            .iter()
+            .filter(|(level, component, sentence)| *level == "WARN "
+                && *component == "storage"
+                && sentence.starts_with("front: expiry-refused"))
+            .count(),
         1,
         "one refusal line\n{stderr}"
     );
     assert_eq!(
-        stderr.matches("event=expiry-alert").count(),
+        triples
+            .iter()
+            .filter(|(level, component, sentence)| *level == "WARN "
+                && *component == "storage"
+                && sentence.starts_with("front: expiry-alert"))
+            .count(),
         1,
         "one alert line\n{stderr}"
     );
-    assert_eq!(stderr.matches("event=expiry-step-failed").count(), 0);
+    assert_eq!(
+        triples
+            .iter()
+            .filter(|(_, _, sentence)| sentence.contains("expiry-step-failed"))
+            .count(),
+        0
+    );
 }
 
 #[test]
@@ -326,6 +368,7 @@ fn tree_snapshot(dir: &Path, root: &Path, out: &mut Vec<(String, Vec<u8>)>) {
 #[test]
 fn a_dry_run_changes_no_file_and_no_row_and_logs_one_would_delete_summary_per_camera() {
     if std::env::var(CHILD_ENV).unwrap_or_default() == DRY_RUN_TOKEN {
+        corvette_log::set_level(corvette_log::Component::Storage, corvette_log::Level::Debug);
         let root = fresh_root("dry-run-child");
         let mut index = open_index(&root);
         for seq in 1..=3 {
@@ -369,8 +412,17 @@ fn a_dry_run_changes_no_file_and_no_row_and_logs_one_would_delete_summary_per_ca
     let output = spawn_child(DRY_RUN_TOKEN, DRY_RUN_TEST);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "the child run failed:\n{stderr}");
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
     assert_eq!(
-        stderr.matches("event=expiry-would-delete").count(),
+        triples
+            .iter()
+            .filter(|(_, component, sentence)| *component == "storage"
+                && sentence.starts_with("front: expiry-would-delete"))
+            .count(),
         1,
         "one summary line for the camera\n{stderr}"
     );
@@ -1122,6 +1174,7 @@ const PICTURE_FAIL_TEST: &str = "a_failed_picture_unlink_is_logged_and_the_prune
 #[test]
 fn a_failed_picture_unlink_is_logged_and_the_prune_completes() {
     if std::env::var(CHILD_ENV).unwrap_or_default() == PICTURE_FAIL_TOKEN {
+        corvette_log::set_level(corvette_log::Component::Storage, corvette_log::Level::Debug);
         let root = fresh_root("picture-fail");
         let mut index = open_index(&root);
         let start = NOW - 8 * DAY;
@@ -1143,7 +1196,17 @@ fn a_failed_picture_unlink_is_logged_and_the_prune_completes() {
     let output = spawn_child(PICTURE_FAIL_TOKEN, PICTURE_FAIL_TEST);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "the child run failed:\n{stderr}");
-    let failures = stderr.matches("event=expiry-picture-failed").count();
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
+    let failures = triples
+        .iter()
+        .filter(|(_, component, sentence)| {
+            *component == "storage" && sentence.starts_with("front: expiry-picture-failed")
+        })
+        .count();
     assert_eq!(failures, 1, "one failure line\n{stderr}");
     assert!(stderr.contains("id=1"), "the line names the id\n{stderr}");
     let counted = stderr.contains("reviews=1 motion=0 pictures=0");

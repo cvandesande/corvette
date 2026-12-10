@@ -548,6 +548,27 @@ fn child_stderr(test: &str) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// Grammar lines carry fixed columns: level at bytes 9..14, component padded at 15..24.
+fn grammar_triples(stderr: &str) -> Vec<(&str, &str, &str)> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            let level = line.get(9..14)?;
+            if !matches!(level, "ERROR" | "WARN " | "INFO " | "DEBUG" | "TRACE") {
+                return None;
+            }
+            if line.as_bytes().get(2) != Some(&b':')
+                || line.as_bytes().get(5) != Some(&b':')
+                || line.as_bytes().get(14) != Some(&b' ')
+                || line.as_bytes().get(24) != Some(&b' ')
+            {
+                return None;
+            }
+            Some((level, line.get(15..24)?.trim_end(), line.get(25..)?))
+        })
+        .collect()
+}
+
 fn deadline_field(name: &str) -> (Field, scrub_pictures::ScrubSender) {
     let f = field(name);
     f.staged(1, START, END);
@@ -626,8 +647,31 @@ fn an_unreadable_staging_listing_is_logged_once_and_recovers() {
         return;
     }
     let stderr = child_stderr(STAGING_TEST);
-    assert_eq!(stderr.matches("event=gate-staging-unreadable").count(), 2);
-    assert_eq!(stderr.matches("event=gate-staging-readable").count(), 1);
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
+    assert_eq!(
+        triples
+            .iter()
+            .filter(|(level, component, sentence)| *level == "WARN "
+                && *component == "gate"
+                && sentence.starts_with("front: gate-staging-unreadable"))
+            .count(),
+        2,
+        "one unreadable line per streak and one for the startup\n{stderr}"
+    );
+    assert_eq!(
+        triples
+            .iter()
+            .filter(|(level, component, sentence)| *level == "INFO "
+                && *component == "gate"
+                && sentence.starts_with("front: gate-staging-readable"))
+            .count(),
+        1,
+        "the recovery is logged once\n{stderr}"
+    );
     assert!(
         stderr.contains("when=startup"),
         "the startup line names its moment"

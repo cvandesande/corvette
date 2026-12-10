@@ -192,6 +192,27 @@ fn spawn_child(token: &str, test_name: &str) -> std::process::Output {
         .expect("the child test runs")
 }
 
+/// Grammar lines carry fixed columns: level at bytes 9..14, component padded at 15..24.
+fn grammar_triples(stderr: &str) -> Vec<(&str, &str, &str)> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            let level = line.get(9..14)?;
+            if !matches!(level, "ERROR" | "WARN " | "INFO " | "DEBUG" | "TRACE") {
+                return None;
+            }
+            if line.as_bytes().get(2) != Some(&b':')
+                || line.as_bytes().get(5) != Some(&b':')
+                || line.as_bytes().get(14) != Some(&b' ')
+                || line.as_bytes().get(24) != Some(&b' ')
+            {
+                return None;
+            }
+            Some((level, line.get(15..24)?.trim_end(), line.get(25..)?))
+        })
+        .collect()
+}
+
 // The below-hard-floor scenario, shared by the alert and dry-run tests: free 0, one expired
 // piece and five within-retention pieces of 2000 bytes each, floors measured from the two
 // last-hour pieces at 20000 bytes, so the hard floor is reached after five planned pieces.
@@ -335,29 +356,54 @@ fn below_the_hard_floor_within_retention_pieces_go_oldest_first_and_each_camera_
     let output = spawn_child(ALERT_TOKEN, ALERT_TEST);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "the child run failed:\n{stderr}");
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
     assert_eq!(
-        stderr.matches("event=pressure-alert").count(),
-        2,
+        triples
+            .iter()
+            .filter(|(level, component, sentence)| *level == "WARN "
+                && *component == "storage"
+                && sentence.starts_with("front: pressure-alert"))
+            .count(),
+        1,
+        "one alert line per affected camera\n{stderr}"
+    );
+    assert_eq!(
+        triples
+            .iter()
+            .filter(|(level, component, sentence)| *level == "WARN "
+                && *component == "storage"
+                && sentence.starts_with("back: pressure-alert"))
+            .count(),
+        1,
         "one alert line per affected camera\n{stderr}"
     );
     assert!(
-        stderr.contains(
-            "unit=\"front\" event=pressure-alert detail=\"days_held=2 configured_days=7 deleted=3\""
-        ),
+        triples.iter().any(|(_, _, sentence)| *sentence
+            == "front: pressure-alert days_held=2 configured_days=7 deleted=3"),
         "front alert names days held, configured days and count\n{stderr}"
     );
     assert!(
-        stderr.contains(
-            "unit=\"back\" event=pressure-alert detail=\"days_held=0 configured_days=7 deleted=2\""
-        ),
+        triples.iter().any(|(_, _, sentence)| *sentence
+            == "back: pressure-alert days_held=0 configured_days=7 deleted=2"),
         "back alert names days held, configured days and count\n{stderr}"
     );
-    assert_eq!(stderr.matches("event=pressure-step-failed").count(), 0);
+    assert_eq!(
+        triples
+            .iter()
+            .filter(|(_, _, sentence)| sentence.contains("pressure-step-failed"))
+            .count(),
+        0
+    );
 }
 
 #[test]
 fn a_dry_run_changes_no_file_and_no_row_and_logs_one_would_delete_line_per_planned_piece() {
     if std::env::var(CHILD_ENV).unwrap_or_default() == DRY_RUN_TOKEN {
+        corvette_log::set_level(corvette_log::Component::Storage, corvette_log::Level::Debug);
         let root = fresh_root("dry-run-child");
         let mut index = open_index(&root);
         seed_below_hard_floor(&root, &mut index);
@@ -398,8 +444,17 @@ fn a_dry_run_changes_no_file_and_no_row_and_logs_one_would_delete_line_per_plann
     let output = spawn_child(DRY_RUN_TOKEN, DRY_RUN_TEST);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "the child run failed:\n{stderr}");
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
     assert_eq!(
-        stderr.matches("event=pressure-would-delete").count(),
+        triples
+            .iter()
+            .filter(|(_, component, sentence)| *component == "storage"
+                && sentence.contains("pressure-would-delete"))
+            .count(),
         6,
         "one would-delete line per planned piece\n{stderr}"
     );

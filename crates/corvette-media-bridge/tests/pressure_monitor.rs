@@ -159,6 +159,43 @@ fn spawn_child(token: &str, test_name: &str) -> std::process::Output {
         .expect("the child test runs")
 }
 
+fn count_prefix(
+    triples: &[(&str, &str, &str)],
+    level: &str,
+    component: &str,
+    prefix: &str,
+) -> usize {
+    triples
+        .iter()
+        .filter(|(line_level, line_component, sentence)| {
+            (level.is_empty() || *line_level == level)
+                && *line_component == component
+                && sentence.starts_with(prefix)
+        })
+        .count()
+}
+
+/// Grammar lines carry fixed columns: level at bytes 9..14, component padded at 15..24.
+fn grammar_triples(stderr: &str) -> Vec<(&str, &str, &str)> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            let level = line.get(9..14)?;
+            if !matches!(level, "ERROR" | "WARN " | "INFO " | "DEBUG" | "TRACE") {
+                return None;
+            }
+            if line.as_bytes().get(2) != Some(&b':')
+                || line.as_bytes().get(5) != Some(&b':')
+                || line.as_bytes().get(14) != Some(&b' ')
+                || line.as_bytes().get(24) != Some(&b' ')
+            {
+                return None;
+            }
+            Some((level, line.get(15..24)?.trim_end(), line.get(25..)?))
+        })
+        .collect()
+}
+
 #[test]
 fn free_above_the_floor_keeps_everything_across_pressure_ticks() {
     let root = fresh_root("above-floor");
@@ -314,6 +351,7 @@ fn below_the_floor_the_first_pressure_tick_deletes_expired_pieces_oldest_first_a
 #[test]
 fn a_dry_run_monitor_tick_deletes_nothing_and_logs_each_would_delete_line() {
     if std::env::var(CHILD_ENV).unwrap_or_default() == DRY_TOKEN {
+        corvette_log::set_level(corvette_log::Component::Storage, corvette_log::Level::Debug);
         let root = fresh_root("dry-child");
         let mut index = open_index(&root);
         seed_piece(&root, &mut index, 1, 2 * DAY - 1000, 2 * DAY, 100);
@@ -386,8 +424,17 @@ fn a_dry_run_monitor_tick_deletes_nothing_and_logs_each_would_delete_line() {
     let output = spawn_child(DRY_TOKEN, DRY_TEST);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "the child run failed:\n{stderr}");
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
     assert_eq!(
-        stderr.matches("event=pressure-would-delete").count(),
+        triples
+            .iter()
+            .filter(|(_, component, sentence)| *component == "storage"
+                && sentence.contains("pressure-would-delete"))
+            .count(),
         2,
         "one would-delete line per planned piece\n{stderr}"
     );
@@ -476,13 +523,18 @@ fn an_unreadable_free_figure_is_logged_once_per_failure_streak_and_recovers_once
     let output = spawn_child(FLAP_TOKEN, FLAP_TEST);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "the child run failed:\n{stderr}");
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
     assert_eq!(
-        stderr.matches("event=pressure-free-unreadable").count(),
+        count_prefix(&triples, "ERROR", "storage", "pressure-free-unreadable"),
         1,
         "one unreadable line for the whole failure streak\n{stderr}"
     );
     assert_eq!(
-        stderr.matches("event=pressure-free-readable").count(),
+        count_prefix(&triples, "INFO ", "storage", "pressure-free-readable"),
         1,
         "one readable line on recovery\n{stderr}"
     );

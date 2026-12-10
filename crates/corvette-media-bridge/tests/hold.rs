@@ -166,6 +166,43 @@ fn spawn_child(token: &str, test_name: &str) -> std::process::Output {
         .expect("the child test runs")
 }
 
+fn count_prefix(
+    triples: &[(&str, &str, &str)],
+    level: &str,
+    component: &str,
+    prefix: &str,
+) -> usize {
+    triples
+        .iter()
+        .filter(|(line_level, line_component, sentence)| {
+            (level.is_empty() || *line_level == level)
+                && *line_component == component
+                && sentence.starts_with(prefix)
+        })
+        .count()
+}
+
+/// Grammar lines carry fixed columns: level at bytes 9..14, component padded at 15..24.
+fn grammar_triples(stderr: &str) -> Vec<(&str, &str, &str)> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            let level = line.get(9..14)?;
+            if !matches!(level, "ERROR" | "WARN " | "INFO " | "DEBUG" | "TRACE") {
+                return None;
+            }
+            if line.as_bytes().get(2) != Some(&b':')
+                || line.as_bytes().get(5) != Some(&b':')
+                || line.as_bytes().get(14) != Some(&b' ')
+                || line.as_bytes().get(24) != Some(&b' ')
+            {
+                return None;
+            }
+            Some((level, line.get(15..24)?.trim_end(), line.get(25..)?))
+        })
+        .collect()
+}
+
 #[test]
 fn a_piece_overlapping_a_young_review_survives_a_pass_that_would_otherwise_delete_it() {
     let root = fresh_root("young-review");
@@ -467,6 +504,7 @@ const DRY_TEST: &str =
 #[test]
 fn a_dry_run_reports_held_without_touching_files_rows_or_rows_past_the_age_limit() {
     if std::env::var(CHILD_ENV).unwrap_or_default() == DRY_TOKEN {
+        corvette_log::set_level(corvette_log::Component::Storage, corvette_log::Level::Debug);
         let root = fresh_root("dry-child");
         let mut index = open_index(&root);
         seed_piece(
@@ -539,17 +577,25 @@ fn a_dry_run_reports_held_without_touching_files_rows_or_rows_past_the_age_limit
     let output = spawn_child(DRY_TOKEN, DRY_TEST);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "the child run failed:\n{stderr}");
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
     assert_eq!(
-        stderr.matches("event=expiry-held").count(),
+        count_prefix(&triples, "", "storage", "front: expiry-held"),
         1,
         "held is logged\n{stderr}"
     );
     assert_eq!(
-        stderr.matches("event=expiry-would-delete").count(),
+        count_prefix(&triples, "", "storage", "front: expiry-would-delete"),
         1,
         "one would-delete line\n{stderr}"
     );
-    assert_eq!(stderr.matches("event=expiry-pruned").count(), 0);
+    assert_eq!(
+        count_prefix(&triples, "", "storage", "front: expiry-pruned"),
+        0
+    );
 }
 
 #[test]
@@ -643,8 +689,13 @@ fn a_hard_floor_pressure_pass_takes_a_held_piece_and_the_alert_line_names_the_da
     let output = spawn_child(PRESSURE_TOKEN, PRESSURE_TEST);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "the child run failed:\n{stderr}");
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
     assert_eq!(
-        stderr.matches("event=pressure-alert").count(),
+        count_prefix(&triples, "WARN ", "storage", "front: pressure-alert"),
         1,
         "one alert naming the camera and days\n{stderr}"
     );
@@ -657,6 +708,7 @@ const PRUNE_TEST: &str =
 #[test]
 fn row_pruning_removes_only_closed_rows_older_than_the_limit_and_never_an_open_one() {
     if std::env::var(CHILD_ENV).unwrap_or_default() == PRUNE_TOKEN {
+        corvette_log::set_level(corvette_log::Component::Storage, corvette_log::Level::Debug);
         let root = fresh_root("prune-child");
         let mut index = open_index(&root);
         seed_event(
@@ -726,8 +778,13 @@ fn row_pruning_removes_only_closed_rows_older_than_the_limit_and_never_an_open_o
     let output = spawn_child(PRUNE_TOKEN, PRUNE_TEST);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "the child run failed:\n{stderr}");
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
     assert_eq!(
-        stderr.matches("event=expiry-pruned").count(),
+        count_prefix(&triples, "", "storage", "front: expiry-pruned"),
         1,
         "the prune is logged\n{stderr}"
     );
