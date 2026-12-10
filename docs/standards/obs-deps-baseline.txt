@@ -41,6 +41,7 @@ corvette-api
 corvette-detect-proto
 corvette-detect-tools
 corvette-detect-worker
+corvette-log
 corvette-media-bridge
 corvette-ncnn
 corvette-nvr
