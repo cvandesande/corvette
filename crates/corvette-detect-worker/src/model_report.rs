@@ -1,10 +1,7 @@
-//! The worker's model-load lines: what the load is doing, and which model finished loading.
+//! The worker's model-load line: which model finished loading, with its files and timings.
 
 use std::path::Path;
 use std::time::Duration;
-
-/// Plain sentence for the begin line: what the load does and why it can be slow.
-pub const MODEL_LOAD_DOING: &str = "loading the detection model onto the graphics card and compiling its shaders; the first run can take up to a minute";
 
 /// One line naming the loaded model: its name, both files with byte counts, the input geometry, the device used and the load time.
 #[must_use]

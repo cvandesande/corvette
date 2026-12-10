@@ -496,13 +496,56 @@ fps = 5
 enabled = false
 "#;
 
+    /// The run inputs with no cameras and no mqtt: only the startup step lines are under test.
+    fn startup_components(
+        api: ApiServer,
+        hls_store: Arc<corvette_media_bridge::hls::MultiCameraHlsStore>,
+        window_stills: Arc<api_server::window_still::WindowStills>,
+    ) -> Components {
+        let local: SocketAddr = "127.0.0.1:0".parse().expect("a port-zero address parses");
+        Components {
+            api,
+            bridge_config: config::Config {
+                rtsp_bind_addr: local,
+                fmp4_ws_bind_addr: local,
+                hls_bind_addr: local,
+                cameras: Vec::new(),
+            },
+            bridge_hls_store: hls_store,
+            bridge_recording: None,
+            bridge_boot_off: Vec::new(),
+            bridge_switch_names: HashMap::new(),
+            review_transitions: None,
+            window_stills,
+            detect_args: vec![std::ffi::OsString::from("--bogus-detect-arg")],
+            detect_env_socket: None,
+            detect_env_ipc_socket: None,
+            mqtt: None,
+            review_store: None,
+            public_url: None,
+        }
+    }
+
+    /// Index of the last captured triple with this level, component and sentence prefix.
+    fn last_line(
+        logs: &[corvette_log::Triple],
+        level: corvette_log::Level,
+        component: corvette_log::Component,
+        prefix: &str,
+    ) -> usize {
+        logs.iter()
+            .rposition(|(seen, maker, sentence)| {
+                *seen == level && *maker == component && sentence.starts_with(prefix)
+            })
+            .unwrap_or_else(|| panic!("no {prefix} line in {logs:?}"))
+    }
+
     #[tokio::test]
     async fn the_ready_line_follows_every_step_end_line() {
         let dir =
             std::env::temp_dir().join(format!("corvette-nvr-startup-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir created");
-        let before = startup::captured_logs().len();
         let camera_file = crate::detect::Config::from_toml(MINIMAL_CAMERA_FILE)
             .expect("the minimal camera file parses");
         let hls_store = Arc::new(corvette_media_bridge::hls::MultiCameraHlsStore::default());
@@ -517,59 +560,61 @@ enabled = false
             crate::api_source::from_camera_file(&camera_file),
             "127.0.0.1:1".to_owned(),
         ));
-        let api = ApiServer::bind(
-            &dir.join("api.sock"),
-            Duration::from_secs(30),
-            config_source,
-            &dir.join("db.sqlite"),
-        )
-        .expect("the api socket binds");
-        let local: SocketAddr = "127.0.0.1:0".parse().expect("a port-zero address parses");
-        let outcome = run(
-            Components {
-                api,
-                bridge_config: config::Config {
-                    rtsp_bind_addr: local,
-                    fmp4_ws_bind_addr: local,
-                    hls_bind_addr: local,
-                    cameras: Vec::new(),
-                },
-                bridge_hls_store: hls_store,
-                bridge_recording: None,
-                bridge_boot_off: Vec::new(),
-                bridge_switch_names: HashMap::new(),
-                review_transitions: None,
-                window_stills,
-                detect_args: vec![std::ffi::OsString::from("--bogus-detect-arg")],
-                detect_env_socket: None,
-                detect_env_ipc_socket: None,
-                mqtt: None,
-                review_store: None,
-                public_url: None,
-            },
-            async {},
-        )
-        .await
-        .expect("run drains on the immediate stop");
-        let logs: Vec<String> = startup::captured_logs().into_iter().skip(before).collect();
-        let ready = logs
-            .iter()
-            .rposition(|l| l.contains("event=startup-ready "))
-            .expect("the ready line was logged");
+        let socket_path = dir.join("api.sock");
+        let (outcome, logs) = startup::captured_while(async {
+            let api = ApiServer::bind(
+                &socket_path,
+                Duration::from_secs(30),
+                config_source,
+                &dir.join("db.sqlite"),
+            )
+            .expect("the api socket binds");
+            run(startup_components(api, hls_store, window_stills), async {})
+                .await
+                .expect("run drains on the immediate stop")
+        })
+        .await;
         assert!(
-            logs[ready].contains("elapsed_ms=") && logs[ready].contains("serving="),
-            "{}",
-            logs[ready]
+            !logs.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
         );
-        for step in ["api-bind", "bridge-start", "detection-start"] {
-            let end = logs
-                .iter()
-                .rposition(|l| l.contains(&format!("event={step}-end ")))
-                .unwrap_or_else(|| panic!("no {step}-end line in {logs:?}"));
+        let ready = last_line(
+            &logs,
+            corvette_log::Level::Info,
+            corvette_log::Component::Nvr,
+            "startup-ready ",
+        );
+        let ready_sentence = &logs[ready].2;
+        assert!(
+            ready_sentence.contains("elapsed_ms=") && ready_sentence.contains("serving="),
+            "{ready_sentence}"
+        );
+        let bind = last_line(
+            &logs,
+            corvette_log::Level::Info,
+            corvette_log::Component::Api,
+            &format!("socket {} bound in ", socket_path.display()),
+        );
+        assert!(
+            logs[bind].2.ends_with(" ms"),
+            "the bind line states the time in milliseconds: {}",
+            logs[bind].2
+        );
+        assert!(
+            bind < ready,
+            "the api socket line must precede startup-ready"
+        );
+        for step in ["bridge-start", "detection-start"] {
+            let end = last_line(
+                &logs,
+                corvette_log::Level::Info,
+                corvette_log::Component::Nvr,
+                &format!("{step}-end "),
+            );
             assert!(
-                logs[end].contains("elapsed_ms="),
+                logs[end].2.contains("elapsed_ms="),
                 "the collapsed end line carries the elapsed time: {}",
-                logs[end]
+                logs[end].2
             );
             assert!(
                 end < ready,
@@ -577,7 +622,9 @@ enabled = false
             );
         }
         assert!(
-            !logs.iter().any(|l| l.contains("-begin ")),
+            !logs
+                .iter()
+                .any(|(_, _, sentence)| sentence.contains("-begin")),
             "a startup step logs only its collapsed end line: {logs:?}"
         );
         let _ = outcome.exit;

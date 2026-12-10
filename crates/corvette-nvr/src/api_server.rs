@@ -60,6 +60,8 @@ fn system_clock() -> f64 {
 enum Word {
     OldLine,
     Sentence(corvette_log::Level, corvette_log::Component, String),
+    /// A repeating fault: the first occurrence warns, the shared window closes counted.
+    CountedFault(String),
 }
 
 /// Every unit this helper serves is an api route, so every tabled word is component api.
@@ -91,6 +93,13 @@ fn classify_word(unit: &str, event: &str, detail: &str) -> Word {
         "clip-link-read-error" | "clip-link-task-error" | "probe-error" => Level::Error,
         "recording-index-readable" => Level::Info,
         "chunk-built" => Level::Debug,
+        "accept-error"
+        | "request-incomplete"
+        | "connection-timeout"
+        | "response-write-error"
+        | "request-read-error" => {
+            return Word::CountedFault(format!("{unit}: {event} {detail}"));
+        }
         // A word no family tabled yet keeps its exact old line until its item assigns it.
         _ => return Word::OldLine,
     };
@@ -100,6 +109,23 @@ fn classify_word(unit: &str, event: &str, detail: &str) -> Word {
         format!("{unit}: {event} {detail}")
     };
     Word::Sentence(level, Api, sentence)
+}
+
+/// The one shared fault window: no camera is in scope at these sites, so the key is the component alone.
+static API_FAULTS: std::sync::OnceLock<std::sync::Mutex<corvette_log::RateWindow>> =
+    std::sync::OnceLock::new();
+
+fn api_faults() -> &'static std::sync::Mutex<corvette_log::RateWindow> {
+    API_FAULTS.get_or_init(std::sync::Mutex::default)
+}
+
+/// Closes every open fault window as the clock would at `now`, so a burst's summary line arrives inside a test.
+#[cfg(test)]
+pub(crate) fn close_api_faults_at(now: u64) {
+    api_faults()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .close_expired(now);
 }
 
 fn entry_point(level: corvette_log::Level) -> fn(corvette_log::Component, String) {
@@ -120,6 +146,17 @@ pub(crate) fn log_event(unit: &str, event: &str, detail: impl std::fmt::Display)
             eprintln!("corvette-api-server unit=\"{unit}\" event={event} detail=\"{detail}\"");
         }
         Word::Sentence(level, component, sentence) => entry_point(level)(component, sentence),
+        Word::CountedFault(sentence) => {
+            let now = corvette_log::now_epoch_seconds();
+            let first = api_faults()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .observe(now, corvette_log::Component::Api, None, event)
+                == corvette_log::Occurrence::First;
+            if first {
+                corvette_log::warn(corvette_log::Component::Api, sentence);
+            }
+        }
     }
 }
 
@@ -296,7 +333,12 @@ impl ApiServer {
             login_limiter: Arc::new(auth::rate_limit::RateLimiter::new()),
             proxy_depth: auth::rate_limit::DEFAULT_PROXY_DEPTH,
         };
-        step.end(format_args!("socket={}", socket_path.display()));
+        let bound_ms = step.elapsed().as_millis();
+        step.stop();
+        corvette_log::info(
+            corvette_log::Component::Api,
+            format_args!("socket {} bound in {bound_ms} ms", socket_path.display()),
+        );
         Ok(server)
     }
 
@@ -1641,7 +1683,7 @@ mod tests {
     fn an_unassigned_word_keeps_its_exact_old_line() {
         let ((), captured) = crate::startup::captured_during(|| {
             log_event("status", "fetch-error", "detection socket closed");
-            log_event("listener", "accept-error", "too many open files");
+            log_event("status", "no-family-word", "still on the old line");
         });
         assert!(
             captured.contains(&(
@@ -1654,8 +1696,48 @@ mod tests {
         assert!(
             !captured
                 .iter()
-                .any(|(_, _, sentence)| sentence.contains("accept-error")),
+                .any(|(_, _, sentence)| sentence.contains("no-family-word")),
             "a word no family tabled keeps its old line instead of the crate: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn an_api_fault_burst_warns_once_then_closes_with_one_count() {
+        let ((), captured) = crate::startup::captured_during(|| {
+            close_api_faults_at(corvette_log::now_epoch_seconds() + 61);
+            for _ in 0..412 {
+                log_event(
+                    "http",
+                    "connection-timeout",
+                    "peer did not complete a request",
+                );
+            }
+            close_api_faults_at(corvette_log::now_epoch_seconds() + 61);
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
+        );
+        let immediate = captured
+            .iter()
+            .filter(|(level, component, sentence)| {
+                *level == corvette_log::Level::Warn
+                    && *component == corvette_log::Component::Api
+                    && sentence.starts_with("http: connection-timeout")
+                    && !sentence.contains("lines rejected")
+            })
+            .count();
+        assert_eq!(
+            immediate, 1,
+            "the first faulty connection warns at once and the rest stay quiet: {captured:?}"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Warn,
+                corvette_log::Component::Api,
+                "connection-timeout 412 lines rejected in 60 s".to_string(),
+            )),
+            "the closed window counts the burst without naming a camera: {captured:?}"
         );
     }
 

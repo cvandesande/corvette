@@ -165,7 +165,9 @@ Rules by event class, not per event:
   with counts and elapsed time, the environment report.
 - **debug** — the per-piece, per-tick and per-attempt detail that quiet logs moved off
   info: per staging piece, per watchdog tick, per client disconnect, per reconnect
-  attempt, progress lines inside a long pass, per-object detection audit.
+  attempt, progress lines inside a long background pass, per-object detection audit.
+  Startup progress lines are info (see Startup sequence): an operator watching a start
+  sees every step each time.
 - **trace** — detail no operator reads routinely: per-packet content, per-frame values.
 
 Anything that can fire once per packet or per damaged line while a stream misbehaves is

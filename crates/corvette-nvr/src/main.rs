@@ -351,7 +351,7 @@ fn api_server(
             .with_window_stills(window_stills),
         Err(err) => {
             corvette_log::error(
-                Component::Nvr,
+                Component::Api,
                 format_args!("failed to bind {socket_path}: {err}"),
             );
             return None;

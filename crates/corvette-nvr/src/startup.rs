@@ -15,33 +15,14 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
 static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-#[cfg(test)]
-pub(crate) static TEST_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-#[cfg(test)]
-pub(crate) fn captured_logs() -> Vec<String> {
-    TEST_LOG
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-}
-
-enum Word {
-    OldLine,
-    Sentence(Level, Component, String),
-}
-
-fn classify(event: &str, detail: &str) -> Word {
+fn classify(event: &str, detail: &str) -> (Level, Component, String) {
     if event == "starting" {
-        return Word::Sentence(Level::Info, Component::Nvr, format!("starting {detail}"));
+        return (Level::Info, Component::Nvr, format!("starting {detail}"));
     }
     if event == "cameras" {
-        return Word::Sentence(Level::Info, Component::Cameras, detail.to_owned());
+        return (Level::Info, Component::Cameras, detail.to_owned());
     }
-    if event == "startup-ready" || event.ends_with("-end") {
-        return Word::Sentence(Level::Info, Component::Nvr, format!("{event} {detail}"));
-    }
-    Word::OldLine
+    (Level::Info, Component::Nvr, format!("{event} {detail}"))
 }
 
 fn entry_point(level: Level) -> fn(Component, String) {
@@ -54,20 +35,10 @@ fn entry_point(level: Level) -> fn(Component, String) {
     }
 }
 
-/// One startup line: a word the grammar carries goes out in the one-line format, and a word
-/// it does not keeps its exact old line until its family assigns it.
-fn log_line(unit: &str, event: &str, detail: impl std::fmt::Display) {
-    let detail = detail.to_string();
-    let old_line = format!("corvette-nvr unit=\"{unit}\" event={event} detail=\"{detail}\"");
-    match classify(event, &detail) {
-        Word::Sentence(level, component, sentence) => entry_point(level)(component, sentence),
-        Word::OldLine => eprintln!("{old_line}"),
-    }
-    #[cfg(test)]
-    TEST_LOG
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(old_line);
+/// One startup line through the crate; every word this file writes has its family row.
+fn log_line(_unit: &str, event: &str, detail: impl std::fmt::Display) {
+    let (level, component, sentence) = classify(event, &detail.to_string());
+    entry_point(level)(component, sentence);
 }
 
 pub fn announce_start() {
@@ -152,7 +123,7 @@ impl Step {
     }
 
     pub fn end(&self, counts: impl std::fmt::Display) {
-        self.stop_pacer();
+        self.stop();
         let counts = counts.to_string();
         let detail = if counts.is_empty() {
             format!("elapsed_ms={}", self.started.elapsed().as_millis())
@@ -162,7 +133,12 @@ impl Step {
         log_line(self.unit, &format!("{}-end", self.phase), detail);
     }
 
-    fn stop_pacer(&self) {
+    #[must_use]
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    pub(crate) fn stop(&self) {
         if let Some(pacer) = &self.pacer {
             pacer.abort();
         }
@@ -171,7 +147,7 @@ impl Step {
 
 impl Drop for Step {
     fn drop(&mut self) {
-        self.stop_pacer();
+        self.stop();
     }
 }
 

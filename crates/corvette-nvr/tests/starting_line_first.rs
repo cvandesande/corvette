@@ -81,8 +81,8 @@ fn a_config_at_error_level_leaves_the_startup_silent_after_the_start_line() {
         "nothing after the start line appears at info: [{stderr}]"
     );
     assert!(
-        rest.contains("failed to bind") && rest.contains("ERROR"),
-        "the bind failure proves the config was read and still shows: [{stderr}]"
+        rest.contains("failed to bind") && rest.contains("ERROR api "),
+        "the bind failure proves the config was read and answers under component api: [{stderr}]"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
