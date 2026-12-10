@@ -1060,26 +1060,21 @@ fn own_uid() -> Result<u32, String> {
         .map_err(|error| format!("this process's uid could not be read: {error}"))
 }
 
-/// How the family table of one event word says to write its line.
-enum Word {
-    OldLine,
-    Sentence(corvette_log::Level, corvette_log::Component, String),
-}
-
-fn classify_word(unit: &str, event: &str, detail: &str) -> Word {
+fn classify_word(
+    unit: &str,
+    event: &str,
+    detail: &str,
+) -> (corvette_log::Level, corvette_log::Component, String) {
     use corvette_log::{Component::Detect, Level};
     match event {
         // The audit sentence reads as prose: the word is two plain words, as the gate script greps it.
-        "config-loaded" => Word::Sentence(
+        "config-loaded" => (
             Level::Info,
             Detect,
             format!("{unit}: config loaded {detail}"),
         ),
         "socket-bound" | "shutdown-signal" | "shutdown-complete" => {
-            Word::Sentence(Level::Info, Detect, format!("{unit}: {event} {detail}"))
-        }
-        "config-readable" => {
-            Word::Sentence(Level::Warn, Detect, format!("{unit}: {event} {detail}"))
+            (Level::Info, Detect, format!("{unit}: {event} {detail}"))
         }
         "config-failed"
         | "camera-plan-failed"
@@ -1090,11 +1085,9 @@ fn classify_word(unit: &str, event: &str, detail: &str) -> Word {
         | "socket-refused"
         | "socket-unlink-failed"
         | "socket-mode-failed"
-        | "probe-failed" => {
-            Word::Sentence(Level::Error, Detect, format!("{unit}: {event} {detail}"))
-        }
-        // A word no family tabled yet keeps its exact old line until its item assigns it.
-        _ => Word::OldLine,
+        | "probe-failed" => (Level::Error, Detect, format!("{unit}: {event} {detail}")),
+        // Warn answers the family's fault rows, config-readable included, and any word no row tabled.
+        _ => (Level::Warn, Detect, format!("{unit}: {event} {detail}")),
     }
 }
 
@@ -1110,12 +1103,8 @@ fn entry_point(level: corvette_log::Level) -> fn(corvette_log::Component, String
 
 fn log_event(unit: &str, event: &str, detail: impl std::fmt::Display) {
     let detail = detail.to_string();
-    match classify_word(unit, event, &detail) {
-        Word::OldLine => {
-            eprintln!("corvette-detect unit=\"{unit}\" event={event} detail=\"{detail}\"");
-        }
-        Word::Sentence(level, component, sentence) => entry_point(level)(component, sentence),
-    }
+    let (level, component, sentence) = classify_word(unit, event, &detail);
+    entry_point(level)(component, sentence);
 }
 
 fn usage_error(message: &str) -> ExitCode {
@@ -1126,7 +1115,7 @@ fn usage_error(message: &str) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{ServeShutdownGuard, WorkerLaunch, worker_arguments};
+    use super::{ServeShutdownGuard, WorkerLaunch, log_event, worker_arguments};
     use crate::detect::{EventFeed, ServiceState};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -1179,6 +1168,25 @@ mod tests {
         assert!(
             stream.next_line().await.is_none(),
             "the open queue closes with the guard"
+        );
+    }
+
+    #[test]
+    fn a_word_no_family_tabled_warns_with_unit_event_and_detail() {
+        let ((), captured) = crate::startup::captured_during(|| {
+            log_event("service", "no-family-word", "not in any table");
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the assertion below would be vacuous"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Warn,
+                corvette_log::Component::Detect,
+                "service: no-family-word not in any table".to_string(),
+            )),
+            "a word absent from the table warns instead of vanishing: {captured:?}"
         );
     }
 }

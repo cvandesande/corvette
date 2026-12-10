@@ -114,7 +114,6 @@ pub use worker_link::{LinkState, WorkerLink};
 
 /// How the family table of one event word says to write its line.
 enum Word {
-    OldLine,
     Sentence(corvette_log::Level, corvette_log::Component, String),
     /// A repeating fault: the first occurrence warns, the shared window closes counted.
     CountedFault(String),
@@ -126,17 +125,6 @@ fn classify_word(unit: &str, event: &str, detail: &str) -> Word {
         "connected" | "inference-restored" | "config-applied" | "camera-toggled"
         | "cameras-stopped" => Word::Sentence(
             corvette_log::Level::Info,
-            Detect,
-            format!("{unit}: {event} {detail}"),
-        ),
-        "source-gap"
-        | "inference-unavailable"
-        | "runner-failed"
-        | "runner-restart"
-        | "camera-start-failed"
-        | "config-read-failed"
-        | "stop-timeout" => Word::Sentence(
-            corvette_log::Level::Warn,
             Detect,
             format!("{unit}: {event} {detail}"),
         ),
@@ -190,8 +178,12 @@ fn classify_word(unit: &str, event: &str, detail: &str) -> Word {
             },
             format!("{unit}: {event} {detail}"),
         ),
-        // A word no family tabled yet keeps its exact old line until its item assigns it.
-        _ => Word::OldLine,
+        // Warn answers the family's fault rows and any word no row tabled.
+        _ => Word::Sentence(
+            corvette_log::Level::Warn,
+            Detect,
+            format!("{unit}: {event} {detail}"),
+        ),
     }
 }
 
@@ -225,9 +217,6 @@ fn entry_point(level: corvette_log::Level) -> fn(corvette_log::Component, String
 pub(crate) fn log_event(unit: &str, event: &str, detail: impl std::fmt::Display) {
     let detail = detail.to_string();
     match classify_word(unit, event, &detail) {
-        Word::OldLine => {
-            eprintln!("corvette-detect unit=\"{unit}\" event={event} detail=\"{detail}\"");
-        }
         Word::Sentence(level, component, sentence) => entry_point(level)(component, sentence),
         Word::CountedFault(sentence) => {
             let now = corvette_log::now_epoch_seconds();
@@ -326,6 +315,25 @@ mod tests {
                 "front: restart delay_ms=250".to_string(),
             )),
             "a camera supervisor's restart line stays under detect: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn a_word_no_family_tabled_warns_with_unit_event_and_detail() {
+        let ((), captured) = crate::startup::captured_during(|| {
+            log_event("front", "no-family-word", "not in any table");
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the assertion below would be vacuous"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Warn,
+                corvette_log::Component::Detect,
+                "front: no-family-word not in any table".to_string(),
+            )),
+            "a word absent from the table warns instead of vanishing: {captured:?}"
         );
     }
 }

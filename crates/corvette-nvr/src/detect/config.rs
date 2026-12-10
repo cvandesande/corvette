@@ -649,7 +649,7 @@ fn camera_at(
         });
         name = None;
     }
-    // The name reaches every log line as unit="<name>", URLs and secret file names,
+    // The name reaches every log line as the quoted unit name, URLs and secret file names,
     // so only a slug is accepted: typeable, link-safe, and never quote-forging.
     if let Some(found) = name.clone().filter(|name| !camera_name_is_slug(name)) {
         out.push(Violation {

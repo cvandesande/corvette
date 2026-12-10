@@ -15,14 +15,22 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
 static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-fn classify(event: &str, detail: &str) -> (Level, Component, String) {
+fn classify(unit: &str, event: &str, detail: &str) -> (Level, Component, String) {
     if event == "starting" {
         return (Level::Info, Component::Nvr, format!("starting {detail}"));
     }
     if event == "cameras" {
         return (Level::Info, Component::Cameras, detail.to_owned());
     }
-    (Level::Info, Component::Nvr, format!("{event} {detail}"))
+    if event == "startup-ready" || event.ends_with("-end") {
+        return (Level::Info, Component::Nvr, format!("{event} {detail}"));
+    }
+    // An untabled word warns, so a new event string carries its unit, event and detail.
+    (
+        Level::Warn,
+        Component::Nvr,
+        format!("{unit}: {event} {detail}"),
+    )
 }
 
 fn entry_point(level: Level) -> fn(Component, String) {
@@ -36,8 +44,8 @@ fn entry_point(level: Level) -> fn(Component, String) {
 }
 
 /// One startup line through the crate; every word this file writes has its family row.
-fn log_line(_unit: &str, event: &str, detail: impl std::fmt::Display) {
-    let (level, component, sentence) = classify(event, &detail.to_string());
+fn log_line(unit: &str, event: &str, detail: impl std::fmt::Display) {
+    let (level, component, sentence) = classify(unit, event, &detail.to_string());
     entry_point(level)(component, sentence);
 }
 
@@ -332,5 +340,23 @@ mod tests {
         );
         let lines = sentences(&captured, Component::Nvr, "probe-step in progress");
         assert_eq!(lines, ["probe-step in progress: 8 s"]);
+    }
+
+    #[test]
+    fn a_word_no_family_tabled_warns_with_unit_event_and_detail() {
+        let ((), captured) =
+            captured_during(|| log_line("startup", "no-family-word", "not in any table"));
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the assertion below would be vacuous"
+        );
+        assert!(
+            captured.contains(&(
+                Level::Warn,
+                Component::Nvr,
+                "startup: no-family-word not in any table".to_string(),
+            )),
+            "a future event string warns rather than slipping out as info: {captured:?}"
+        );
     }
 }

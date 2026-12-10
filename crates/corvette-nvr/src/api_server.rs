@@ -58,7 +58,6 @@ fn system_clock() -> f64 {
 }
 
 enum Word {
-    OldLine,
     Sentence(corvette_log::Level, corvette_log::Component, String),
     /// A repeating fault: the first occurrence warns, the shared window closes counted.
     CountedFault(String),
@@ -68,27 +67,6 @@ enum Word {
 fn classify_word(unit: &str, event: &str, detail: &str) -> Word {
     use corvette_log::{Component::Api, Level};
     let level = match event {
-        "fetch-error"
-        | "socket-unset"
-        | "detection-socket-unset"
-        | "relay-error"
-        | "objects-fetch-error"
-        | "objects-answer"
-        | "status-fetch-error"
-        | "status-answer"
-        | "status-shape"
-        | "recording-index-unreadable"
-        | "recording-piece-unreadable"
-        | "recording-piece-malformed"
-        | "recording-download-stalled"
-        | "chunk-unreadable"
-        | "chunk-tree-unreadable"
-        | "chunk-file-unreadable"
-        | "chunk-too-large"
-        | "chunk-file-skipped"
-        | "decoder-missing"
-        | "decoder-failed"
-        | "decoder-overflow" => Level::Warn,
         // A route fault that answers 503 is warn; a failed database read is the broken dependency itself.
         "clip-link-read-error" | "clip-link-task-error" | "probe-error" => Level::Error,
         "recording-index-readable" => Level::Info,
@@ -100,8 +78,8 @@ fn classify_word(unit: &str, event: &str, detail: &str) -> Word {
         | "request-read-error" => {
             return Word::CountedFault(format!("{unit}: {event} {detail}"));
         }
-        // A word no family tabled yet keeps its exact old line until its item assigns it.
-        _ => return Word::OldLine,
+        // Warn answers the family's fault rows and any word no row tabled.
+        _ => Level::Warn,
     };
     let sentence = if detail.is_empty() {
         format!("{unit}: {event}")
@@ -138,13 +116,10 @@ fn entry_point(level: corvette_log::Level) -> fn(corvette_log::Component, String
     }
 }
 
-/// One structured log line: a tabled word goes out in the one line format, the rest on the old line.
+/// One structured log line: every word goes out in the one line format, at its family's level.
 pub(crate) fn log_event(unit: &str, event: &str, detail: impl std::fmt::Display) {
     let detail = detail.to_string();
     match classify_word(unit, event, &detail) {
-        Word::OldLine => {
-            eprintln!("corvette-api-server unit=\"{unit}\" event={event} detail=\"{detail}\"");
-        }
         Word::Sentence(level, component, sentence) => entry_point(level)(component, sentence),
         Word::CountedFault(sentence) => {
             let now = corvette_log::now_epoch_seconds();
@@ -1372,7 +1347,6 @@ async fn activity(
     let body = if cameras.is_empty() {
         activity::empty_body(&query)
     } else {
-        // rusqlite is synchronous: the index read moves off the async worker.
         let index_path = index_path.to_path_buf();
         let storage_root = storage_root.to_path_buf();
         let read = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<u8>> {
@@ -1680,24 +1654,21 @@ mod tests {
     }
 
     #[test]
-    fn an_unassigned_word_keeps_its_exact_old_line() {
+    fn a_word_no_family_tabled_warns_with_unit_event_and_detail() {
         let ((), captured) = crate::startup::captured_during(|| {
-            log_event("status", "fetch-error", "detection socket closed");
-            log_event("status", "no-family-word", "still on the old line");
+            log_event("status", "no-family-word", "not in any table");
         });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the assertion below would be vacuous"
+        );
         assert!(
             captured.contains(&(
                 corvette_log::Level::Warn,
                 corvette_log::Component::Api,
-                "status: fetch-error detection socket closed".to_string(),
+                "status: no-family-word not in any table".to_string(),
             )),
-            "capture caught nothing; the count below would be vacuous: {captured:?}"
-        );
-        assert!(
-            !captured
-                .iter()
-                .any(|(_, _, sentence)| sentence.contains("no-family-word")),
-            "a word no family tabled keeps its old line instead of the crate: {captured:?}"
+            "a word absent from the table warns instead of vanishing: {captured:?}"
         );
     }
 
