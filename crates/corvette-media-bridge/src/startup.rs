@@ -104,14 +104,12 @@ impl PassProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    static SEQUENCE_LOCK: Mutex<()> = Mutex::new(());
-
-    fn progress_lines(event: &str) -> Vec<String> {
-        crate::supervise::captured_logs()
-            .into_iter()
-            .filter(|line| line.contains(&format!("event={event}")))
+    fn progress_lines<'a>(captured: &'a [corvette_log::Triple], event: &str) -> Vec<&'a String> {
+        captured
+            .iter()
+            .filter(|(_, _, sentence)| sentence.starts_with(&format!("probe: {event} done=")))
+            .map(|(_, _, sentence)| sentence)
             .collect()
     }
 
@@ -134,79 +132,72 @@ mod tests {
 
     #[test]
     fn progress_lines_carry_counts_and_come_at_most_one_per_interval() {
-        let _guard = SEQUENCE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = progress_lines("startup-test-progress").len();
-        let mut capped = PassProgress::new(
-            "probe",
-            "startup-test-progress",
-            Duration::from_secs(100_000),
-        );
-        for _ in 0..50 {
-            capped.tick(None);
-        }
-        assert_eq!(
-            progress_lines("startup-test-progress").len(),
-            before,
+        let ((), quiet) = crate::supervise::captured_during(|| {
+            let mut capped = PassProgress::new(
+                "probe",
+                "startup-test-progress",
+                Duration::from_secs(100_000),
+            );
+            for _ in 0..50 {
+                capped.tick(None);
+            }
+        });
+        assert!(
+            progress_lines(&quiet, "startup-test-progress").is_empty(),
             "a huge injected interval must emit no progress line at all"
         );
-        let mut every = PassProgress::new("probe", "startup-test-progress", Duration::ZERO);
-        for _ in 0..6 {
-            every.tick(Some(100));
-        }
-        let lines = progress_lines("startup-test-progress");
-        assert_eq!(lines.len(), before + 6, "one line per zero-length interval");
+        let ((), captured) = crate::supervise::captured_during(|| {
+            let mut every = PassProgress::new("probe", "startup-test-progress", Duration::ZERO);
+            for _ in 0..6 {
+                every.tick(Some(100));
+            }
+        });
         assert!(
-            lines[before].contains("done=1 ") && lines[before].contains("total=100"),
-            "{}",
-            lines[before]
+            !captured.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
         );
+        let lines = progress_lines(&captured, "startup-test-progress");
+        assert_eq!(lines.len(), 6, "one line per zero-length interval");
         assert!(
-            lines[before + 3].contains("done=4 "),
+            lines[0].contains("done=1 ") && lines[0].contains("total=100"),
             "{}",
-            lines[before + 3]
+            lines[0]
         );
+        assert!(lines[3].contains("done=4 "), "{}", lines[3]);
         assert!(
-            lines[..before + 4]
+            lines[..4]
                 .iter()
                 .all(|l| !l.contains("remaining_estimate_s=")),
             "nothing below five percent"
         );
         assert!(
-            lines[before + 4].contains("done=5 ")
-                && lines[before + 4].contains("remaining_estimate_s="),
+            lines[4].contains("done=5 ") && lines[4].contains("remaining_estimate_s="),
             "{}",
-            lines[before + 4]
+            lines[4]
         );
     }
 
     #[test]
     fn a_middle_interval_logs_at_the_first_tick_at_or_after_each_boundary_and_never_between() {
-        let _guard = SEQUENCE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = progress_lines("startup-test-paced").len();
-        let mut paced = PassProgress::new("probe", "startup-test-paced", Duration::from_secs(10));
-        let base = paced.started;
-        for secs in [0_u64, 3, 9, 10, 11, 19, 20, 21] {
-            paced.tick_at(base + Duration::from_secs(secs), None);
-        }
-        let lines = progress_lines("startup-test-paced");
+        let ((), captured) = crate::supervise::captured_during(|| {
+            let mut paced =
+                PassProgress::new("probe", "startup-test-paced", Duration::from_secs(10));
+            let base = paced.started;
+            for secs in [0_u64, 3, 9, 10, 11, 19, 20, 21] {
+                paced.tick_at(base + Duration::from_secs(secs), None);
+            }
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
+        );
+        let lines = progress_lines(&captured, "startup-test-paced");
         assert_eq!(
             lines.len(),
-            before + 2,
+            2,
             "eight ticks across two boundaries log exactly twice"
         );
-        assert!(
-            lines[before].contains("done=4 elapsed_s=10"),
-            "{}",
-            lines[before]
-        );
-        assert!(
-            lines[before + 1].contains("done=7 elapsed_s=20"),
-            "{}",
-            lines[before + 1]
-        );
+        assert!(lines[0].contains("done=4 elapsed_s=10"), "{}", lines[0]);
+        assert!(lines[1].contains("done=7 elapsed_s=20"), "{}", lines[1]);
     }
 }

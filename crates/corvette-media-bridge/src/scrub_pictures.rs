@@ -1316,28 +1316,22 @@ mod tests {
                 .all(|(_, _, sentence)| !sentence.starts_with("scrub-scan-begin")),
             "the begin half folds into the end line"
         );
-        let progress = crate::supervise::captured_logs()
+        let progress = lines
             .iter()
-            .filter(|l| l.contains("event=scrub-scan-progress "))
+            .filter(|(_, _, sentence)| sentence.starts_with("scrub-scan-progress "))
             .count();
         assert_eq!(progress, 4, "one line per file at the zero interval");
         for i in 0..2 {
             fs::write(parts.join(format!("late{i}")), b"x").expect("part file written");
         }
-        let before = crate::supervise::captured_logs()
-            .iter()
-            .filter(|l| l.contains("event=scrub-scan-progress "))
-            .count();
-        assert_eq!(
-            super::sweep_parts_with_interval(&root, Duration::from_secs(100_000)),
-            2
-        );
-        assert_eq!(
-            crate::supervise::captured_logs()
+        let (swept, later) = crate::supervise::captured_during(|| {
+            super::sweep_parts_with_interval(&root, Duration::from_secs(100_000))
+        });
+        assert_eq!(swept, 2);
+        assert!(
+            later
                 .iter()
-                .filter(|l| l.contains("event=scrub-scan-progress "))
-                .count(),
-            before,
+                .all(|(_, _, sentence)| !sentence.starts_with("scrub-scan-progress ")),
             "a huge interval logs no progress line"
         );
         fs::remove_dir_all(&root).expect("temp root removed");

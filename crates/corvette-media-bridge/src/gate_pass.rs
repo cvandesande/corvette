@@ -835,7 +835,6 @@ mod tests {
             1 << 30,
             CapturedBytes::default(),
         );
-        let logs_before = crate::supervise::captured_logs().len();
         let ((), lines) = crate::supervise::captured_during(|| {
             pass.startup_sweep_with_interval(&mut index, &seqs, Duration::ZERO);
             pass.startup_sweep_with_interval(&mut index, &seqs, Duration::from_secs(100_000));
@@ -864,20 +863,23 @@ mod tests {
                 .all(|(_, _, sentence)| !sentence.starts_with("staging-sweep-begin")),
             "the begin half is folded into the end line"
         );
-        let logs: Vec<String> = crate::supervise::captured_logs()
-            .into_iter()
-            .skip(logs_before)
+        let progress: Vec<&String> = lines
+            .iter()
+            .filter(|(level, component, sentence)| {
+                *level == corvette_log::Level::Info
+                    && *component == corvette_log::Component::Staging
+                    && sentence.starts_with("staging-sweep-progress ")
+            })
+            .map(|(_, _, sentence)| sentence)
             .collect();
         assert_eq!(
-            logs.iter()
-                .filter(|l| l.contains("event=staging-sweep-progress "))
-                .count(),
+            progress.len(),
             3,
             "three files at the zero interval, none at the huge one"
         );
-        assert!(logs.iter().any(|l| l.contains("done=3 ")
-            && l.contains("total=3")
-            && l.contains("remaining_estimate_s=")));
+        assert!(progress.iter().any(|s| s.contains("done=3 ")
+            && s.contains("total=3")
+            && s.contains("remaining_estimate_s=")));
         fs::remove_dir_all(&root).expect("temp root removed");
     }
 

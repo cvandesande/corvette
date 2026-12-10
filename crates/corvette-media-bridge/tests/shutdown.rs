@@ -184,7 +184,12 @@ fn send_sigterm_and_expect_zero(child: &mut std::process::Child) {
     }
 }
 
-fn spawn_bridge(dir: &Path, cameras_json: &str, camera_toml: Option<&str>) -> std::process::Child {
+fn spawn_bridge(
+    dir: &Path,
+    cameras_json: &str,
+    camera_toml: Option<&str>,
+    stderr: std::process::Stdio,
+) -> std::process::Child {
     let bridge_cfg = dir.join("bridge.json");
     std::fs::write(
         &bridge_cfg,
@@ -203,7 +208,7 @@ fn spawn_bridge(dir: &Path, cameras_json: &str, camera_toml: Option<&str>) -> st
         .env_remove(corvette_media_bridge::event_consumer::TRACK_EVENTS_SOCKET_ENV_VAR)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(stderr);
     if let Some(toml) = camera_toml {
         command.env(
             corvette_media_bridge::record_config::CAMERA_TOML_PATH_ENV_VAR,
@@ -216,7 +221,7 @@ fn spawn_bridge(dir: &Path, cameras_json: &str, camera_toml: Option<&str>) -> st
 #[test]
 fn the_bridge_process_exits_zero_on_sigterm_without_recording() {
     let dir = temp_root("sigterm-off");
-    let mut child = spawn_bridge(&dir, "[]", None);
+    let mut child = spawn_bridge(&dir, "[]", None, std::process::Stdio::null());
     send_sigterm_and_expect_zero(&mut child);
     std::fs::remove_dir_all(&dir).expect("temp dir removed");
 }
@@ -242,11 +247,62 @@ fn the_bridge_process_exits_zero_on_sigterm_with_recording_configured() {
         &dir,
         r#"[{"name":"gate","host":"127.0.0.1","port":1,"path":"/"}]"#,
         Some(camera_toml.to_str().expect("utf-8 path")),
+        std::process::Stdio::null(),
     );
     send_sigterm_and_expect_zero(&mut child);
     assert!(
         block_root.join("index.sqlite").is_file(),
         "the recording index was created while the bridge ran"
     );
+    std::fs::remove_dir_all(&dir).expect("temp dir removed");
+}
+
+/// The running process writes its stderr only through the one-line grammar, startup and stop lines alike.
+#[test]
+fn every_line_the_bridge_process_writes_has_the_one_line_shape() {
+    let dir = temp_root("shape");
+    let block_root = dir.join("blocks");
+    std::fs::create_dir_all(&block_root).expect("block root created");
+    let camera_toml = dir.join("cameras.toml");
+    std::fs::write(
+        &camera_toml,
+        format!(
+            "[[cameras]]\nname = \"gate\"\n\n[cameras.source]\nmain = \"rtsp://127.0.0.1:1/\"\n\n[storage.block]\npath = \"{}\"\n",
+            block_root.display()
+        ),
+    )
+    .expect("camera toml written");
+    let mut child = spawn_bridge(
+        &dir,
+        r#"[{"name":"gate","host":"127.0.0.1","port":1,"path":"/"}]"#,
+        Some(camera_toml.to_str().expect("utf-8 path")),
+        std::process::Stdio::piped(),
+    );
+    send_sigterm_and_expect_zero(&mut child);
+    let mut stderr = child.stderr.take().expect("stderr was piped");
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut text).expect("stderr readable");
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(
+        !lines.is_empty(),
+        "the bridge wrote nothing to stderr; the shape checks below would be vacuous"
+    );
+    for line in &lines {
+        let bytes = line.as_bytes();
+        let shaped = bytes.len() > 25
+            && bytes[..2].iter().all(u8::is_ascii_digit)
+            && bytes[2] == b':'
+            && bytes[3..5].iter().all(u8::is_ascii_digit)
+            && bytes[5] == b':'
+            && bytes[6..8].iter().all(u8::is_ascii_digit)
+            && bytes[8] == b' '
+            && matches!(
+                bytes.get(9..14),
+                Some(b"ERROR" | b"WARN " | b"INFO " | b"DEBUG" | b"TRACE")
+            )
+            && bytes[14] == b' '
+            && bytes[24] == b' ';
+        assert!(shaped, "not `HH:MM:SS LEVEL component sentence`: {line}");
+    }
     std::fs::remove_dir_all(&dir).expect("temp dir removed");
 }

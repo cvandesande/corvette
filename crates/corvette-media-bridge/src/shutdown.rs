@@ -189,4 +189,42 @@ mod tests {
             "an unsettled record role must keep the drain from finishing"
         );
     }
+
+    #[test]
+    fn a_record_role_that_ends_without_the_final_flag_logs_the_loss_under_the_process() {
+        let ((), captured) = crate::supervise::captured_during(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime for the settle path");
+            runtime.block_on(async {
+                // A dropped sender is how the record role ends without setting the final flag.
+                let (settled_tx, settled_rx) = watch::channel(false);
+                drop(settled_tx);
+                let camera = RunningCamera {
+                    client: dialing_nothing(),
+                    restream_feed: spawn_supervised_with("idle".to_string(), hang),
+                    fmp4_repackage: spawn_supervised_with("idle/fmp4".to_string(), hang),
+                    hls_segment: spawn_supervised_with("idle/hls".to_string(), hang),
+                    record: Some(RecordUnit {
+                        supervised: spawn_supervised_with("gone/record".to_string(), hang),
+                        settled: settled_rx,
+                    }),
+                };
+                stop_running_camera(camera).await;
+            });
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the check below would be vacuous"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Warn,
+                corvette_log::Component::Nvr,
+                "settle-lost record role ended without finalizing".to_string(),
+            )),
+            "the lost record role is named under the process it ran in: {captured:?}"
+        );
+    }
 }
