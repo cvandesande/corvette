@@ -1163,11 +1163,13 @@ async fn each_piece_failure_logs_exactly_one_fixed_word_line() {
             .expect("run the log child");
         assert!(output.status.success(), "event {event}:\n{output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let line = format!(
-            "corvette-api-server unit=\"playlist\" event={event} detail=\"camera=front seq=0\""
-        );
+        assert!(!stderr.is_empty(), "the child wrote no stderr at all");
+        let sentence = format!("playlist: {event} camera=front seq=0");
         assert_eq!(
-            stderr.matches(line.as_str()).count(),
+            stderr
+                .lines()
+                .filter(|line| line.contains("WARN  api") && line.contains(&sentence))
+                .count(),
             1,
             "event {event}: {stderr}"
         );

@@ -57,9 +57,70 @@ fn system_clock() -> f64 {
         .as_secs_f64()
 }
 
-/// One structured log line; this workspace has no logging framework.
+enum Word {
+    OldLine,
+    Sentence(corvette_log::Level, corvette_log::Component, String),
+}
+
+/// Every unit this helper serves is an api route, so every tabled word is component api.
+fn classify_word(unit: &str, event: &str, detail: &str) -> Word {
+    use corvette_log::{Component::Api, Level};
+    let level = match event {
+        "fetch-error"
+        | "socket-unset"
+        | "detection-socket-unset"
+        | "relay-error"
+        | "objects-fetch-error"
+        | "objects-answer"
+        | "status-fetch-error"
+        | "status-answer"
+        | "status-shape"
+        | "recording-index-unreadable"
+        | "recording-piece-unreadable"
+        | "recording-piece-malformed"
+        | "recording-download-stalled"
+        | "chunk-unreadable"
+        | "chunk-tree-unreadable"
+        | "chunk-file-unreadable"
+        | "chunk-too-large"
+        | "chunk-file-skipped"
+        | "decoder-missing"
+        | "decoder-failed"
+        | "decoder-overflow" => Level::Warn,
+        // A route fault that answers 503 is warn; a failed database read is the broken dependency itself.
+        "clip-link-read-error" | "clip-link-task-error" | "probe-error" => Level::Error,
+        "recording-index-readable" => Level::Info,
+        "chunk-built" => Level::Debug,
+        // A word no family tabled yet keeps its exact old line until its item assigns it.
+        _ => return Word::OldLine,
+    };
+    let sentence = if detail.is_empty() {
+        format!("{unit}: {event}")
+    } else {
+        format!("{unit}: {event} {detail}")
+    };
+    Word::Sentence(level, Api, sentence)
+}
+
+fn entry_point(level: corvette_log::Level) -> fn(corvette_log::Component, String) {
+    match level {
+        corvette_log::Level::Error => corvette_log::error,
+        corvette_log::Level::Warn => corvette_log::warn,
+        corvette_log::Level::Info => corvette_log::info,
+        corvette_log::Level::Debug => corvette_log::debug,
+        corvette_log::Level::Trace => corvette_log::trace,
+    }
+}
+
+/// One structured log line: a tabled word goes out in the one line format, the rest on the old line.
 pub(crate) fn log_event(unit: &str, event: &str, detail: impl std::fmt::Display) {
-    eprintln!("corvette-api-server unit=\"{unit}\" event={event} detail=\"{detail}\"");
+    let detail = detail.to_string();
+    match classify_word(unit, event, &detail) {
+        Word::OldLine => {
+            eprintln!("corvette-api-server unit=\"{unit}\" event={event} detail=\"{detail}\"");
+        }
+        Word::Sentence(level, component, sentence) => entry_point(level)(component, sentence),
+    }
 }
 
 #[derive(Clone)]
@@ -1516,6 +1577,86 @@ mod tests {
             block.extend_from_slice(header.as_bytes());
         }
         parse_request(&block)
+    }
+
+    #[test]
+    fn tabled_words_go_out_as_the_component_level_and_sentence_their_families_chose() {
+        // The debug row needs the level the `[log] api = "debug"` key would resolve to.
+        corvette_log::set_level(corvette_log::Component::Api, corvette_log::Level::Debug);
+        let ((), captured) = crate::startup::captured_during(|| {
+            log_event("status", "fetch-error", "detection socket closed");
+            log_event("status", "recording-index-unreadable", "");
+            log_event("status", "recording-index-readable", "");
+            log_event("scrub", "chunk-built", "camera=front pictures=2");
+            log_event("database", "probe-error", "index unreadable");
+        });
+        corvette_log::set_level(corvette_log::Component::Api, corvette_log::Level::Info);
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Warn,
+                corvette_log::Component::Api,
+                "status: fetch-error detection socket closed".to_string(),
+            )),
+            "a route fault that keeps serving answers warn: {captured:?}"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Warn,
+                corvette_log::Component::Api,
+                "status: recording-index-unreadable".to_string(),
+            )),
+            "the unreadable streak warns, with no empty detail hanging behind it: {captured:?}"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Info,
+                corvette_log::Component::Api,
+                "status: recording-index-readable".to_string(),
+            )),
+            "the index answering again is a state change at info: {captured:?}"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Debug,
+                corvette_log::Component::Api,
+                "scrub: chunk-built camera=front pictures=2".to_string(),
+            )),
+            "the routine per-request chunk line sits at debug: {captured:?}"
+        );
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Error,
+                corvette_log::Component::Api,
+                "database: probe-error index unreadable".to_string(),
+            )),
+            "a failed database read is the broken dependency and errors: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn an_unassigned_word_keeps_its_exact_old_line() {
+        let ((), captured) = crate::startup::captured_during(|| {
+            log_event("status", "fetch-error", "detection socket closed");
+            log_event("listener", "accept-error", "too many open files");
+        });
+        assert!(
+            captured.contains(&(
+                corvette_log::Level::Warn,
+                corvette_log::Component::Api,
+                "status: fetch-error detection socket closed".to_string(),
+            )),
+            "capture caught nothing; the count below would be vacuous: {captured:?}"
+        );
+        assert!(
+            !captured
+                .iter()
+                .any(|(_, _, sentence)| sentence.contains("accept-error")),
+            "a word no family tabled keeps its old line instead of the crate: {captured:?}"
+        );
     }
 
     #[test]

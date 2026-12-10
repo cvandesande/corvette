@@ -626,8 +626,17 @@ async fn two_identical_in_flight_requests_share_one_build_and_answer_identically
         .expect("run the build child");
     let stderr = String::from_utf8_lossy(&child.stderr);
     assert!(child.status.success(), "child failed:\n{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("DEBUG api") && line.contains("scrub: chunk-built")),
+        "no chunk line in the child's stderr; the count below would be vacuous: {stderr}"
+    );
     assert_eq!(
-        stderr.matches("event=chunk-built").count(),
+        stderr
+            .lines()
+            .filter(|line| line.contains("DEBUG api") && line.contains("scrub: chunk-built"))
+            .count(),
         1,
         "exactly one build for two identical requests:\n{stderr}"
     );
@@ -638,6 +647,8 @@ async fn coalesced_build_child() {
     if std::env::var(BUILD_CHILD_ENV).is_err() {
         return;
     }
+    // The chunk line sits at debug; the child raises the api level as `[log] api = "debug"` would.
+    corvette_log::set_level(corvette_log::Component::Api, corvette_log::Level::Debug);
     let env = TestEnv::start("coalesce").await;
     env.picture_file(
         "front",

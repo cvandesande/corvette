@@ -475,8 +475,18 @@ mod tests {
             .expect("run the stall child");
         assert!(output.status.success(), "stall child:\n{output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let line = "corvette-api-server unit=\"playlist\" event=recording-download-stalled detail=\"camera=front\"";
-        assert_eq!(stderr.matches(line).count(), 1, "{stderr}");
+        assert!(!stderr.is_empty(), "the child wrote no stderr at all");
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| {
+                    line.contains("WARN  api")
+                        && line.contains("playlist: recording-download-stalled camera=front")
+                })
+                .count(),
+            1,
+            "{stderr}"
+        );
     }
 
     /// Child of the stall test: a client that never reads; the injected bound ends the stream.

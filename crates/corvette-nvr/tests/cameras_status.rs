@@ -1035,13 +1035,29 @@ async fn the_recording_index_logs_one_failure_line_per_run_and_one_on_recovery()
             .expect("run the streak child");
         assert!(output.status.success(), "mode {mode}:\n{output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.lines().any(|line| line.contains("WARN  api")
+                && line.contains("status: recording-index-unreadable")),
+            "no unreadable line in the child's stderr; the counts below would be vacuous: {stderr}"
+        );
         assert_eq!(
-            stderr.matches("event=recording-index-unreadable").count(),
+            stderr
+                .lines()
+                .filter(|line| {
+                    line.contains("WARN  api")
+                        && line.contains("status: recording-index-unreadable")
+                })
+                .count(),
             unreadable,
             "mode {mode}: {stderr}"
         );
         assert_eq!(
-            stderr.matches("event=recording-index-readable").count(),
+            stderr
+                .lines()
+                .filter(|line| {
+                    line.contains("INFO  api") && line.contains("status: recording-index-readable")
+                })
+                .count(),
             readable,
             "mode {mode}: {stderr}"
         );
