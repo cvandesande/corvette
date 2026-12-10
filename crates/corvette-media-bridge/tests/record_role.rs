@@ -603,6 +603,45 @@ async fn a_lagged_overflow_closes_the_open_piece_short_and_a_later_keyframe_star
     cleanup(&root);
 }
 
+/// Grammar lines carry fixed columns: level at bytes 9..14, component padded at 15..24.
+fn grammar_triples(stderr: &str) -> Vec<(&str, &str, &str)> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            let level = line.get(9..14)?;
+            if !matches!(level, "ERROR" | "WARN " | "INFO " | "DEBUG" | "TRACE") {
+                return None;
+            }
+            if line.as_bytes().get(2) != Some(&b':')
+                || line.as_bytes().get(5) != Some(&b':')
+                || line.as_bytes().get(14) != Some(&b' ')
+                || line.as_bytes().get(24) != Some(&b' ')
+            {
+                return None;
+            }
+            Some((level, line.get(15..24)?.trim_end(), line.get(25..)?))
+        })
+        .collect()
+}
+
+fn assert_one_watchdog_warn(stderr: &str) {
+    let triples = grammar_triples(stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the count below would be vacuous"
+    );
+    assert_eq!(
+        triples
+            .iter()
+            .filter(|(level, component, sentence)| *level == "WARN "
+                && *component == "recorder"
+                && sentence.starts_with("cam-w: record-watchdog"))
+            .count(),
+        1,
+        "one watchdog event per silent stretch\n{stderr}"
+    );
+}
+
 const WATCHDOG_TEST_NAME: &str =
     "a_silent_feed_closes_the_open_piece_once_and_recording_resumes_at_a_keyframe";
 const RECORD_WATCHDOG_CHILD_RUN: &str = "RECORD_WATCHDOG_CHILD_RUN";
@@ -622,8 +661,7 @@ fn a_silent_feed_closes_the_open_piece_once_and_recording_resumes_at_a_keyframe(
             .expect("the child test runs");
         let stderr = String::from_utf8_lossy(&child.stderr);
         assert!(child.status.success(), "the child run failed:\n{stderr}");
-        let fires = stderr.matches("event=record-watchdog").count();
-        assert_eq!(fires, 1, "one watchdog event per silent stretch\n{stderr}");
+        assert_one_watchdog_warn(&stderr);
         return;
     }
 

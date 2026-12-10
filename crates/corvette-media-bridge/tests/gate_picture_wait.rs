@@ -591,7 +591,21 @@ fn the_deadline_flip_logs_scrub_picture_timeout_once() {
         return;
     }
     let stderr = child_stderr(TIMEOUT_TEST);
-    assert_eq!(stderr.matches("event=scrub-picture-timeout").count(), 1);
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the count below would be vacuous"
+    );
+    assert_eq!(
+        triples
+            .iter()
+            .filter(|(level, component, sentence)| *level == "WARN "
+                && *component == "scrub"
+                && sentence.starts_with("front: scrub-picture-timeout"))
+            .count(),
+        1,
+        "one timeout line for the expired piece\n{stderr}"
+    );
 }
 
 #[test]
@@ -606,7 +620,16 @@ fn a_waiting_piece_logs_no_timeout_line() {
         return;
     }
     let stderr = child_stderr(WAITING_TEST);
-    assert_eq!(stderr.matches("event=scrub-picture-timeout").count(), 0);
+    assert_eq!(
+        grammar_triples(&stderr)
+            .iter()
+            .filter(|(level, component, sentence)| *level == "WARN "
+                && *component == "scrub"
+                && sentence.starts_with("front: scrub-picture-timeout"))
+            .count(),
+        0,
+        "a waiting piece logs no timeout line\n{stderr}"
+    );
 }
 
 #[test]

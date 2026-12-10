@@ -63,6 +63,52 @@ fn logged_stderr(test: &str) -> String {
         .expect("the child test runs");
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
+
+/// Grammar lines carry fixed columns: level at bytes 9..14, component padded at 15..24.
+fn grammar_triples(stderr: &str) -> Vec<(&str, &str, &str)> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            let level = line.get(9..14)?;
+            if !matches!(level, "ERROR" | "WARN " | "INFO " | "DEBUG" | "TRACE") {
+                return None;
+            }
+            if line.as_bytes().get(2) != Some(&b':')
+                || line.as_bytes().get(5) != Some(&b':')
+                || line.as_bytes().get(14) != Some(&b' ')
+                || line.as_bytes().get(24) != Some(&b' ')
+            {
+                return None;
+            }
+            Some((level, line.get(15..24)?.trim_end(), line.get(25..)?))
+        })
+        .collect()
+}
+
+fn count_prefix(
+    triples: &[(&str, &str, &str)],
+    level: &str,
+    component: &str,
+    prefix: &str,
+) -> usize {
+    triples
+        .iter()
+        .filter(|(line_level, line_component, sentence)| {
+            (level.is_empty() || *line_level == level)
+                && *line_component == component
+                && sentence.starts_with(prefix)
+        })
+        .count()
+}
+
+fn count_word(triples: &[(&str, &str, &str)], component: &str, word: &str) -> usize {
+    triples
+        .iter()
+        .filter(|(_, line_component, sentence)| {
+            *line_component == component && sentence.contains(word)
+        })
+        .count()
+}
 const WAIT: Duration = Duration::from_secs(15);
 const PICTURE_PRINTER: &str =
     "i=0; while [ $i -lt 10 ]; do printf '\\377\\330\\377\\331'; i=$((i+1)); done";
@@ -643,15 +689,15 @@ fn a_failure_streak_logs_once_and_a_new_streak_logs_again() {
         .expect("the child test runs");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "the child run failed:\n{stderr}");
-    assert_eq!(
-        stderr.matches("event=scrub-failed").count(),
-        2,
-        "one line per failure streak, not per failure\n{stderr}"
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
     );
     assert_eq!(
-        stderr.matches("unit=\"front\" event=scrub-failed").count(),
+        count_prefix(&triples, "WARN ", "scrub", "front: scrub-failed"),
         2,
-        "both lines name the camera"
+        "one line per failure streak, not per failure\n{stderr}"
     );
 }
 
@@ -953,10 +999,18 @@ fn extra_pictures_pair_with_the_planned_times_and_log_once() {
         return;
     }
     let stderr = logged_stderr(SURPLUS_TEST);
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
     assert_eq!(
-        stderr
-            .matches("unit=\"front\" event=scrub-count-mismatch")
-            .count(),
+        count_prefix(
+            &triples,
+            "WARN ",
+            "scrub",
+            "front: scrub-count-mismatch camera=front"
+        ),
         1,
         "one line for the differing counts\n{stderr}"
     );
@@ -964,8 +1018,9 @@ fn extra_pictures_pair_with_the_planned_times_and_log_once() {
         stderr.contains("planned=10 actual=12"),
         "the line names both counts\n{stderr}"
     );
-    assert!(
-        !stderr.contains("event=scrub-failed"),
+    assert_eq!(
+        count_word(&triples, "scrub", "scrub-failed"),
+        0,
         "a surplus is accepted, not a failure\n{stderr}"
     );
 }
@@ -982,10 +1037,18 @@ fn a_shorter_picture_stream_publishes_a_shorter_strip_and_logs_once() {
         return;
     }
     let stderr = logged_stderr(SHORT_TEST);
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
     assert_eq!(
-        stderr
-            .matches("unit=\"front\" event=scrub-count-mismatch")
-            .count(),
+        count_prefix(
+            &triples,
+            "WARN ",
+            "scrub",
+            "front: scrub-count-mismatch camera=front"
+        ),
         1,
         "one line for the differing counts\n{stderr}"
     );
@@ -993,8 +1056,9 @@ fn a_shorter_picture_stream_publishes_a_shorter_strip_and_logs_once() {
         stderr.contains("planned=10 actual=9"),
         "the line names both counts\n{stderr}"
     );
-    assert!(
-        !stderr.contains("event=scrub-failed"),
+    assert_eq!(
+        count_word(&triples, "scrub", "scrub-failed"),
+        0,
         "a deficit shortens the strip, it is not a failure\n{stderr}"
     );
 }
@@ -1019,12 +1083,18 @@ fn a_picture_stream_with_no_pictures_fails_the_run_without_a_mismatch_line() {
         return;
     }
     let stderr = logged_stderr(ZERO_TEST);
+    let triples = grammar_triples(&stderr);
     assert!(
-        stderr.contains("event=scrub-failed"),
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
+    assert_eq!(
+        count_prefix(&triples, "WARN ", "scrub", "front: scrub-failed"),
+        1,
         "zero pictures stays a failure\n{stderr}"
     );
     assert_eq!(
-        stderr.matches("event=scrub-count-mismatch").count(),
+        count_word(&triples, "scrub", "scrub-count-mismatch"),
         0,
         "the failing piece logs the failure alone\n{stderr}"
     );
@@ -1043,7 +1113,7 @@ fn an_equal_picture_count_publishes_every_picture_and_logs_nothing() {
     }
     let stderr = logged_stderr(EQUAL_TEST);
     assert_eq!(
-        stderr.matches("event=scrub-count-mismatch").count(),
+        count_word(&grammar_triples(&stderr), "scrub", "scrub-count-mismatch"),
         0,
         "matching counts are not an event\n{stderr}"
     );
@@ -2405,7 +2475,10 @@ fn a_clean_picture_tree_logs_no_tree_shape_line() {
         return;
     }
     let stderr = logged_stderr(TREE_CLEAN_TEST);
-    assert_eq!(stderr.matches("event=scrub-tree-shape").count(), 0);
+    assert_eq!(
+        count_word(&grammar_triples(&stderr), "scrub", "scrub-tree-shape"),
+        0
+    );
 }
 
 #[test]
@@ -2430,10 +2503,18 @@ fn a_backfill_row_without_its_piece_is_logged_once() {
         return;
     }
     let stderr = logged_stderr(SKIP_TEST);
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the count below would be vacuous"
+    );
     assert_eq!(
-        stderr
-            .matches("event=scrub-backfill-skip detail=\"start=")
-            .count(),
+        count_prefix(
+            &triples,
+            "WARN ",
+            "scrub",
+            "front: scrub-backfill-skip start="
+        ),
         1
     );
 }
@@ -2462,7 +2543,10 @@ fn backfill_rows_with_their_pieces_log_no_skip_line() {
         return;
     }
     let stderr = logged_stderr(SKIP_CLEAN_TEST);
-    assert_eq!(stderr.matches("event=scrub-backfill-skip").count(), 0);
+    assert_eq!(
+        count_word(&grammar_triples(&stderr), "scrub", "scrub-backfill-skip"),
+        0
+    );
 }
 
 const SUPPRESS_TEST: &str = "suppressed_mismatches_are_counted_and_reported_in_the_next_line";
@@ -2493,8 +2577,13 @@ fn suppressed_mismatches_are_counted_and_reported_in_the_next_line() {
         return;
     }
     let stderr = logged_stderr(SUPPRESS_TEST);
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
     assert_eq!(
-        stderr.matches("event=scrub-count-mismatch").count(),
+        count_word(&triples, "scrub", "scrub-count-mismatch"),
         2,
         "one line at the first piece, the next only after the interval\n{stderr}"
     );

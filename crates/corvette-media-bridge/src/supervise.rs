@@ -57,6 +57,12 @@ fn classify(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Word {
     if let Some(word) = storage_and_gate_words(unit, event, detail) {
         return word;
     }
+    if let Some(word) = scrub_words(unit, event, detail) {
+        return word;
+    }
+    if let Some(word) = recorder_words(unit, event, detail) {
+        return word;
+    }
     match event {
         "camera-started" => Word::Sentence(
             if camera_joined_after_startup() {
@@ -172,6 +178,74 @@ fn storage_and_gate_words(unit: &str, event: &str, detail: &dyn std::fmt::Displa
             corvette_log::Level::Warn,
             Component::Gate,
             format!("{event} {detail}"),
+        ),
+        _ => return None,
+    };
+    Some(word)
+}
+
+fn scrub_words(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Option<Word> {
+    use corvette_log::Component;
+    let word = match event {
+        "scrub-picture-timeout"
+        | "scrub-queue-refused"
+        | "scrub-failed"
+        | "scrub-count-mismatch"
+        | "scrub-expiry-failed"
+        | "scrub-refused"
+        | "scrub-tree-shape"
+        | "scrub-tally-failed"
+        | "scrub-pressure-failed"
+        | "scrub-backfill-skip" => Word::Sentence(
+            corvette_log::Level::Warn,
+            Component::Scrub,
+            format!("{unit}: {event} {detail}"),
+        ),
+        "scrub-backfill" | "scrub-sweep" | "picture-sweep" => Word::Sentence(
+            corvette_log::Level::Warn,
+            Component::Scrub,
+            format!("{event} {detail}"),
+        ),
+        "scrub-expired" | "scrub-pressure" => Word::Sentence(
+            corvette_log::Level::Debug,
+            Component::Scrub,
+            format!("{unit}: {event} {detail}"),
+        ),
+        _ => return None,
+    };
+    Some(word)
+}
+
+fn recorder_words(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Option<Word> {
+    use corvette_log::Component;
+    let word = match event {
+        "record-write-failed" => Word::Sentence(
+            corvette_log::Level::Error,
+            Component::Recorder,
+            format!("{unit}: {event} {detail}"),
+        ),
+        "record-lagged"
+        | "record-discontinuity"
+        | "record-index-queue-full"
+        | "record-camera-unknown" => Word::Sentence(
+            corvette_log::Level::Warn,
+            Component::Recorder,
+            format!("{unit}: {event} {detail}"),
+        ),
+        "record-watchdog" => Word::Sentence(
+            corvette_log::Level::Warn,
+            Component::Recorder,
+            format!("{unit}: {event}"),
+        ),
+        "record-resumed" => Word::Sentence(
+            corvette_log::Level::Info,
+            Component::Recorder,
+            format!("{unit}: {event}"),
+        ),
+        "cutoff-close" => Word::Sentence(
+            corvette_log::Level::Info,
+            Component::Recorder,
+            format!("{unit}: {event} {detail}"),
         ),
         _ => return None,
     };

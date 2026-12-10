@@ -363,15 +363,18 @@ pub async fn record_task(
 
 fn run_startup_recovery(root: &Path, index: &mut Index) -> Result<(), RecordSetupError> {
     let report = recovery::scan(root, index).map_err(|source| RecordSetupError::Scan { source })?;
-    eprintln!(
-        "corvette-media-bridge: record recovery inserted={} rows-dropped={} parts-removed={} trash-removed={} quarantined={} skipped-dirs={} rows-refused={}",
-        report.inserted,
-        report.rows_dropped,
-        report.part_removed,
-        report.trash_removed,
-        report.quarantined,
-        report.skipped_dirs,
-        report.rows_refused
+    corvette_log::info(
+        corvette_log::Component::Recorder,
+        format_args!(
+            "record recovery inserted={} rows-dropped={} parts-removed={} trash-removed={} quarantined={} skipped-dirs={} rows-refused={}",
+            report.inserted,
+            report.rows_dropped,
+            report.part_removed,
+            report.trash_removed,
+            report.quarantined,
+            report.skipped_dirs,
+            report.rows_refused
+        ),
     );
     Ok(())
 }
@@ -615,13 +618,16 @@ fn start_up_gate(
 }
 
 fn note_startup_expiry(report: &expiry::PassReport) {
-    eprintln!(
-        "corvette-media-bridge: expiry startup pass would-delete={} deleted={} held={} refused-cameras={} step-failures={}",
-        report.would_delete,
-        report.deleted,
-        report.held,
-        report.refused_cameras,
-        report.step_failures.iter().sum::<usize>()
+    corvette_log::info(
+        corvette_log::Component::Storage,
+        format_args!(
+            "expiry startup pass would-delete={} deleted={} held={} refused-cameras={} step-failures={}",
+            report.would_delete,
+            report.deleted,
+            report.held,
+            report.refused_cameras,
+            report.step_failures.iter().sum::<usize>()
+        ),
     );
 }
 
