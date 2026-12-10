@@ -65,6 +65,10 @@ fn usage_errors_exit_2_and_print_the_usage_on_stderr() {
         assert_eq!(code_of(&output), 2, "args {args:?} must exit 2");
         assert!(stdout_of(&output).is_empty(), "args {args:?} stdout");
         let stderr = stderr_of(&output);
+        assert!(
+            stderr.starts_with("corvette-detect-worker: "),
+            "a usage error stays direct command output: args {args:?} stderr {stderr}"
+        );
         assert!(stderr.contains(offence), "args {args:?} stderr {stderr}");
         assert!(stderr.contains("usage:"), "args {args:?} stderr {stderr}");
     }
@@ -199,9 +203,17 @@ fn a_missing_model_exits_3_and_creates_no_socket() {
     assert_eq!(status.code().expect("exit code"), 3);
     assert!(!stderr.is_empty());
     let stderr_text = String::from_utf8_lossy(&stderr);
+    let first = stderr_text
+        .lines()
+        .next()
+        .unwrap_or_else(|| panic!("stderr is empty: [{stderr_text}]"));
     assert!(
-        stderr_text.starts_with("corvette-detect-worker: device cpu\n"),
-        "stderr {stderr_text}"
+        first.contains("INFO  worker") && first.contains("device cpu"),
+        "the device line opens stderr in the one-line grammar: [{first}]"
+    );
+    assert!(
+        stderr_text.contains("ERROR") && stderr_text.contains("model load failed"),
+        "the load failure is one error line: {stderr_text}"
     );
     assert!(!socket.exists(), "serving socket must not exist");
 }

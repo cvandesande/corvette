@@ -32,6 +32,9 @@ impl Terminator for ProcessExit {
 }
 
 pub fn fatal(terminator: &dyn Terminator, reason: FatalReason, detail: &str) {
-    eprintln!("corvette-detect-worker: fatal: {reason:?}: {detail}");
+    corvette_log::error(
+        corvette_log::Component::Worker,
+        format_args!("fatal: {reason:?}: {detail}"),
+    );
     terminator.terminate(reason.exit_code());
 }

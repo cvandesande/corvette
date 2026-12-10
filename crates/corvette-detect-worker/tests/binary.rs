@@ -304,8 +304,12 @@ fn the_worker_logs_the_loaded_model_with_its_files_and_load_time() {
     let mut text = String::new();
     stderr.read_to_string(&mut text).expect("stderr readable");
     assert!(
-        text.contains("loading the detection model"),
-        "begin sentence missing: {text}"
+        !text.is_empty(),
+        "the worker wrote nothing to stderr: [{text}]"
+    );
+    assert!(
+        text.contains("INFO  worker"),
+        "the lines carry the grammar: {text}"
     );
     assert!(
         text.contains("model=net loaded"),

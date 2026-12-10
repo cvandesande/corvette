@@ -4,6 +4,7 @@
 use super::*;
 use crate::api_server::window_still::{DECODE_DEADLINE, PictureBytes};
 use crate::mqtt::fake_broker::FakeBroker;
+use corvette_log::{Component, Level};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -182,8 +183,24 @@ async fn wait_for_file(path: &std::path::Path, what: &str) {
     }
 }
 
-async fn wait_for_lines(lines: &Mutex<Vec<String>>, target: usize) {
-    while lines.lock().expect("lines").len() < target {
+fn streak_sentences(captured: &[corvette_log::Triple], prefix: &str) -> Vec<String> {
+    captured
+        .iter()
+        .filter(|(_, component, sentence)| {
+            *component == Component::Mqtt && sentence.starts_with(prefix)
+        })
+        .map(|(_, _, sentence)| sentence.clone())
+        .collect()
+}
+
+async fn wait_for_streak_lines(target: usize) {
+    while streak_sentences(
+        &corvette_log::captured(),
+        "the still capture for camera front",
+    )
+    .len()
+        < target
+    {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -274,49 +291,79 @@ async fn interval_zero_publishes_no_still_and_no_camera_config() {
 
 #[tokio::test]
 async fn a_failing_capture_publishes_nothing_and_its_streak_logs_once_each_way() {
-    static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    fn record(line: &str) {
-        LINES.lock().expect("lines").push(line.to_owned());
-    }
-    tokio::time::pause();
-    let broker = FakeBroker::start().expect("broker");
-    let mut notes = broker.publish_notes();
-    let deliver = Arc::new(AtomicBool::new(false));
-    let settings = settings_for(
-        &broker,
-        vec![camera("front", true)],
-        Duration::from_secs(10),
-        Some(stills(Arc::clone(&deliver))),
-    );
-    let (tx, rx) = mpsc::channel(16);
-    let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, record);
-    await_publishes(&broker, &mut notes, "corvette/front/enabled/state", 1).await;
-    tokio::time::advance(Duration::from_secs(25)).await;
-    let lines = LINES.lock().expect("lines").clone();
-    assert_eq!(lines.len(), 1, "a streak of failures logs once: {lines:?}");
-    assert!(lines[0].contains("front"), "the line names the camera");
-    assert_eq!(
-        still_count(&broker, "front"),
-        0,
-        "a failed capture publishes nothing"
-    );
-    deliver.store(true, Ordering::Relaxed);
-    tokio::time::resume();
-    let recovery = async {
-        await_publishes(&broker, &mut notes, "corvette/front/still", 1).await;
-        wait_for_lines(&LINES, 2).await;
-    };
-    tokio::time::timeout(WAIT, recovery)
-        .await
-        .expect("the recovered capture publishes and logs");
-    let lines = LINES.lock().expect("lines").clone();
-    assert_eq!(lines.len(), 2, "the streak end logs once: {lines:?}");
+    let ((), captured) = crate::startup::captured_while(async {
+        tokio::time::pause();
+        let broker = FakeBroker::start().expect("broker");
+        let mut notes = broker.publish_notes();
+        let deliver = Arc::new(AtomicBool::new(false));
+        let settings = settings_for(
+            &broker,
+            vec![camera("front", true)],
+            Duration::from_secs(10),
+            Some(stills(Arc::clone(&deliver))),
+        );
+        let (tx, rx) = mpsc::channel(16);
+        let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
+        await_publishes(&broker, &mut notes, "corvette/front/enabled/state", 1).await;
+        tokio::time::advance(Duration::from_secs(25)).await;
+        let lines = corvette_log::captured();
+        assert!(
+            !lines.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
+        );
+        let failing = streak_sentences(&lines, "the still capture for camera front is failing");
+        assert_eq!(
+            failing.len(),
+            1,
+            "a streak of failures logs once: {failing:?}"
+        );
+        assert!(failing[0].contains("front"), "the line names the camera");
+        assert_eq!(
+            still_count(&broker, "front"),
+            0,
+            "a failed capture publishes nothing"
+        );
+        deliver.store(true, Ordering::Relaxed);
+        tokio::time::resume();
+        let recovery = async {
+            await_publishes(&broker, &mut notes, "corvette/front/still", 1).await;
+            wait_for_streak_lines(2).await;
+        };
+        tokio::time::timeout(WAIT, recovery)
+            .await
+            .expect("the recovered capture publishes and logs");
+        handle.stop().await;
+        drop(tx);
+    })
+    .await;
     assert!(
-        lines[1].contains("recovered after"),
-        "the end line counts the streak: {lines:?}"
+        !captured.is_empty(),
+        "capture caught nothing; the assertions below would be vacuous"
     );
-    handle.stop().await;
-    drop(tx);
+    let failing = streak_sentences(&captured, "the still capture for camera front is failing");
+    assert_eq!(
+        failing.len(),
+        1,
+        "the failure streak logs one line: {failing:?}"
+    );
+    assert!(
+        captured
+            .iter()
+            .any(|(level, component, sentence)| *level == Level::Warn
+                && *component == Component::Mqtt
+                && sentence.starts_with("the still capture for camera front is failing")),
+        "the failure line is a warn under mqtt"
+    );
+    let recovered = streak_sentences(
+        &captured,
+        "the still capture for camera front recovered after",
+    );
+    assert_eq!(
+        recovered.len(),
+        1,
+        "the streak end logs once: {recovered:?}"
+    );
+    assert!(recovered[0].contains("recovered after"), "{recovered:?}");
 }
 
 #[tokio::test]

@@ -2,6 +2,7 @@
 //!
 //! Availability, discovery, state, commands and stats through one [`CameraControl`].
 
+use corvette_log::Component;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -61,7 +62,7 @@ pub fn snapshot_fits(
 }
 
 pub fn log_still_line(line: &str) {
-    eprintln!("corvette-nvr: mqtt {line}");
+    corvette_log::warn(Component::Mqtt, line);
 }
 
 #[derive(Debug)]

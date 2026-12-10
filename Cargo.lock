@@ -391,6 +391,7 @@ name = "corvette-detect-worker"
 version = "0.1.0"
 dependencies = [
  "corvette-detect-proto",
+ "corvette-log",
  "corvette-ncnn",
  "corvette-yolo",
 ]

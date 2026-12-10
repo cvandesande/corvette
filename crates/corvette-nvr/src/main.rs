@@ -135,8 +135,11 @@ fn warn_mqtt_commands_without_login(camera_file: &corvette_nvr::detect::Config) 
         .as_ref()
         .is_some_and(|mqtt| mqtt.enabled && mqtt.commands_without_login())
     {
-        eprintln!(
-            "corvette-nvr: [mqtt] commands are on without a username: anyone reaching the broker can switch cameras off"
+        corvette_log::warn(
+            Component::Mqtt,
+            format_args!(
+                "commands are on without a username: anyone reaching the broker can switch cameras off"
+            ),
         );
     }
 }

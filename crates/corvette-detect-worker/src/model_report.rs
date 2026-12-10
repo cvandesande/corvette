@@ -17,7 +17,7 @@ pub fn model_load_line(param: &Path, bin: &Path, device: &str, elapsed: Duration
     let model =
         Path::file_stem(param).map_or(String::new(), |stem| stem.to_string_lossy().into_owned());
     format!(
-        "corvette-detect-worker: model={model} loaded device={device} param={} param_bytes={} bin={} bin_bytes={} input={}x{} classes={} load_ms={}",
+        "model={model} loaded device={device} param={} param_bytes={} bin={} bin_bytes={} input={}x{} classes={} load_ms={}",
         file_name(param),
         bytes(param),
         file_name(bin),
@@ -52,7 +52,7 @@ mod tests {
     fn the_loaded_line_carries_every_field_from_the_fixture_files() {
         let (param, bin) = fixture("fields");
         let line = model_load_line(&param, &bin, "0 Radeon", Duration::from_millis(3456));
-        assert!(line.starts_with("corvette-detect-worker: "), "{line}");
+        assert!(line.starts_with("model=net-fixture"), "{line}");
         assert!(line.contains("model=net-fixture"), "{line}");
         assert!(line.contains("device=0 Radeon"), "{line}");
         assert!(line.contains("param=net-fixture.param"), "{line}");

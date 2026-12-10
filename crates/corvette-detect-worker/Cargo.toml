@@ -8,6 +8,7 @@ description = "Engine contract, fatal exit path and socket serve loop of the Cor
 
 [dependencies]
 corvette-detect-proto = { path = "../corvette-detect-proto" }
+corvette-log = { path = "../corvette-log" }
 corvette-ncnn = { path = "../corvette-ncnn" }
 corvette-yolo = { path = "../corvette-yolo" }
 

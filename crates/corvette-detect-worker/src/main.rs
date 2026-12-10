@@ -11,14 +11,13 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use corvette_detect_worker::{
-    MODEL_LOAD_DOING, NcnnEngine, ProcessExit, ServeEnd, model_load_line, serve,
-};
+use corvette_detect_worker::{NcnnEngine, ProcessExit, ServeEnd, model_load_line, serve};
+use corvette_log::{Component, Level};
 use corvette_ncnn::Device;
 
 const USAGE: &str = "\
 usage: corvette-detect-worker --param PATH --bin PATH --socket PATH
-       --max-deadline-ms N [--device VALUE]
+       --max-deadline-ms N [--device VALUE] [--log-level VALUE]
        corvette-detect-worker --help
 exit codes:
      0  help
@@ -42,6 +41,7 @@ struct ServeConfig {
     socket: PathBuf,
     max_deadline_ms: u32,
     device: Option<String>,
+    log_level: Level,
 }
 
 #[derive(Default)]
@@ -51,6 +51,7 @@ struct FlagSlots {
     socket: Option<PathBuf>,
     max_deadline_ms: Option<u32>,
     device: Option<String>,
+    log_level: Option<Level>,
 }
 
 impl FlagSlots {
@@ -88,6 +89,14 @@ impl FlagSlots {
         Self::reject("device", previous.as_ref())
     }
 
+    fn set_log_level(&mut self, value: &OsStr) -> Result<(), String> {
+        let text = text(value);
+        let level =
+            Level::from_key(&text).map_err(|reason| format!("flag --log-level: {reason}"))?;
+        let previous = self.log_level.replace(level);
+        Self::reject("log-level", previous.as_ref())
+    }
+
     fn reject<T>(name: &str, previous: Option<&T>) -> Result<(), String> {
         if previous.is_some() {
             return Err(format!("flag --{name} given twice"));
@@ -115,7 +124,10 @@ fn main() -> ExitCode {
             let _ = std::io::stdout().write_all(USAGE.as_bytes());
             ExitCode::SUCCESS
         }
-        Ok(Command::Serve(config)) => run_serve(&config),
+        Ok(Command::Serve(config)) => {
+            corvette_log::set_level(Component::Worker, config.log_level);
+            run_serve(&config)
+        }
     }
 }
 
@@ -154,17 +166,8 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
                 slots.set_device(argument(args, index, &flag)?)?;
                 index += 2;
             }
-            // Validated so a bad level fails the launch; the lines carrying it arrive with the worker's own writer.
             "--log-level" => {
-                let value = text(argument(args, index, &flag)?);
-                if !matches!(
-                    value.as_str(),
-                    "error" | "warn" | "info" | "debug" | "trace"
-                ) {
-                    return Err(format!(
-                        "flag --log-level has value {value}, expected one of error, warn, info, debug, trace"
-                    ));
-                }
+                slots.set_log_level(argument(args, index, &flag)?)?;
                 index += 2;
             }
             other => return Err(format!("unknown argument {other}")),
@@ -178,6 +181,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
             .max_deadline_ms
             .ok_or("missing required flag --max-deadline-ms")?,
         device: slots.device,
+        log_level: slots.log_level.unwrap_or(Level::Info),
     }))
 }
 
@@ -195,7 +199,10 @@ fn run_serve(config: &ServeConfig) -> ExitCode {
     let device = match select_device(config.device.as_deref().unwrap_or("default")) {
         Ok(device) => device,
         Err(reason) => {
-            eprintln!("corvette-detect-worker: device selection failed: {reason}");
+            corvette_log::error(
+                Component::Worker,
+                format_args!("device selection failed: {reason}"),
+            );
             return ExitCode::from(EXIT_STARTUP);
         }
     };
@@ -206,13 +213,18 @@ fn run_serve(config: &ServeConfig) -> ExitCode {
             .find(|info| info.index == index)
             .map(|info| info.name),
     };
-    eprintln!("{}", format_device_line(device, name.as_deref()));
-    eprintln!("corvette-detect-worker: {MODEL_LOAD_DOING}");
+    corvette_log::info(
+        Component::Worker,
+        format_device_line(device, name.as_deref()),
+    );
     let started = std::time::Instant::now();
     let mut engine = match NcnnEngine::load(&config.param, &config.bin, device) {
         Ok(engine) => engine,
         Err(error) => {
-            eprintln!("corvette-detect-worker: model load failed: {error}");
+            corvette_log::error(
+                Component::Worker,
+                format_args!("model load failed: {error}"),
+            );
             return ExitCode::from(EXIT_STARTUP);
         }
     };
@@ -222,21 +234,27 @@ fn run_serve(config: &ServeConfig) -> ExitCode {
             format!("{index} {}", name.unwrap_or_else(|| "unknown".to_owned()))
         }
     };
-    eprintln!(
-        "{}",
-        model_load_line(&config.param, &config.bin, &device_label, started.elapsed())
+    corvette_log::info(
+        Component::Worker,
+        model_load_line(&config.param, &config.bin, &device_label, started.elapsed()),
     );
     let listener = match claim_socket(&config.socket) {
         Ok(listener) => listener,
         Err(reason) => {
-            eprintln!("corvette-detect-worker: serving socket refused: {reason}");
+            corvette_log::error(
+                Component::Worker,
+                format_args!("serving socket refused: {reason}"),
+            );
             return ExitCode::from(EXIT_STARTUP);
         }
     };
-    eprintln!(
-        "corvette-detect-worker: ready {} {} ms",
-        config.socket.display(),
-        config.max_deadline_ms
+    corvette_log::info(
+        Component::Worker,
+        format_args!(
+            "ready {} {} ms",
+            config.socket.display(),
+            config.max_deadline_ms
+        ),
     );
     let stop = AtomicBool::new(false);
     let _guard = StopOnDrop(&stop);
@@ -251,7 +269,7 @@ fn run_serve(config: &ServeConfig) -> ExitCode {
         Ok(ServeEnd::Fatal(reason)) => exit_from_i32(reason.exit_code()),
         Ok(ServeEnd::Stopped) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("corvette-detect-worker: serve failed: {error}");
+            corvette_log::error(Component::Worker, format_args!("serve failed: {error}"));
             ExitCode::from(EXIT_STARTUP)
         }
     }
@@ -271,11 +289,10 @@ fn select_device(spec: &str) -> Result<Device, String> {
 }
 
 fn format_device_line(device: Device, name: Option<&str>) -> String {
-    let label = match device {
+    match device {
         Device::Cpu => "device cpu".to_string(),
         Device::Vulkan { index } => format!("device {index} {}", name.unwrap_or("unknown")),
-    };
-    format!("corvette-detect-worker: {label}")
+    }
 }
 
 fn device_spec(text: &str) -> Option<()> {
@@ -408,7 +425,7 @@ mod tests {
     fn the_startup_line_names_the_selected_device() {
         let cpu = format_device_line(Device::Cpu, None);
         let gpu = format_device_line(Device::Vulkan { index: 1 }, Some("AMD Radeon RX 560"));
-        assert_eq!(cpu, "corvette-detect-worker: device cpu");
-        assert_eq!(gpu, "corvette-detect-worker: device 1 AMD Radeon RX 560");
+        assert_eq!(cpu, "device cpu");
+        assert_eq!(gpu, "device 1 AMD Radeon RX 560");
     }
 }
