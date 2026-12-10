@@ -4,6 +4,7 @@
 use crate::index::{Index, IndexError, PieceRow};
 use crate::piece_walk;
 use crate::startup::{self, PROGRESS_INTERVAL, PassProgress};
+use corvette_log::Component;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -188,7 +189,7 @@ fn sweep(
         }
         std::fs::remove_file(entry.path())
             .map_err(|source| io_error("remove swept file", entry.path(), source))?;
-        eprintln!("corvette-media-bridge: recovery {outcome}");
+        corvette_log::debug(Component::Recorder, format_args!("recovery {outcome}"));
         *count += 1;
     }
     Ok(())
@@ -235,7 +236,7 @@ fn scan_camera_tree(
             continue;
         }
         if !valid_camera_name(&camera) {
-            eprintln!("corvette-media-bridge: recovery skipped-directory");
+            corvette_log::debug(Component::Recorder, "recovery skipped-directory");
             report.skipped_dirs += 1;
             continue;
         }
@@ -342,9 +343,9 @@ fn scan_piece_file(
     index.insert(&row).map_err(index_error)?;
     walked.insert(place_key);
     report.inserted += 1;
-    eprintln!(
-        "corvette-media-bridge: recovery inserted camera={} seq={seq}",
-        place.camera
+    corvette_log::debug(
+        Component::Recorder,
+        format_args!("recovery inserted camera={} seq={seq}", place.camera),
     );
     Ok(())
 }
@@ -373,12 +374,12 @@ fn quarantine(
         .map_err(|error| io_error("quarantine move", place.path.to_path_buf(), error))?;
     match why {
         Quarantined::NameUnparseable => {
-            eprintln!("corvette-media-bridge: recovery quarantined name-unparseable");
+            corvette_log::warn(Component::Recorder, "recovery quarantined name-unparseable");
         }
         Quarantined::Seq(seq) => {
-            eprintln!(
-                "corvette-media-bridge: recovery quarantined camera={} seq={seq}",
-                place.camera
+            corvette_log::warn(
+                Component::Recorder,
+                format_args!("recovery quarantined camera={} seq={seq}", place.camera),
             );
         }
     }
@@ -408,9 +409,12 @@ fn drop_dangling_rows(
         progress.tick(Some(total));
         if !stored_path_is_safe(&row.path) {
             report.rows_refused += 1;
-            eprintln!(
-                "corvette-media-bridge: recovery row-path-refused camera={} seq={}",
-                row.camera, row.seq
+            corvette_log::warn(
+                Component::Recorder,
+                format_args!(
+                    "recovery row-path-refused camera={} seq={}",
+                    row.camera, row.seq
+                ),
             );
             continue;
         }
@@ -426,9 +430,9 @@ fn drop_dangling_rows(
         }
         index.remove(&row.camera, row.seq).map_err(index_error)?;
         report.rows_dropped += 1;
-        eprintln!(
-            "corvette-media-bridge: recovery row-dropped camera={} seq={}",
-            row.camera, row.seq
+        corvette_log::debug(
+            Component::Recorder,
+            format_args!("recovery row-dropped camera={} seq={}", row.camera, row.seq),
         );
     }
     Ok(())
@@ -438,7 +442,6 @@ fn drop_dangling_rows(
 mod tests {
     use super::*;
     use crate::index::Index;
-    use crate::supervise::captured_logs;
     use corvette_log::{Component, Level};
     use std::sync::Mutex;
 
@@ -454,13 +457,6 @@ mod tests {
 
     fn open_index(dir: &Path) -> Index {
         Index::open(&dir.join("index.sqlite"), &[("cam".to_string(), 10)]).expect("index opened")
-    }
-
-    fn event_lines(event: &str) -> Vec<String> {
-        captured_logs()
-            .into_iter()
-            .filter(|line| line.contains(&format!("event={event} ")))
-            .collect()
     }
 
     fn junk_files(dir: &Path, first: u32, count: u32) {
@@ -510,17 +506,29 @@ mod tests {
         let root = temp_store("recovery-own-total");
         let mut index = open_index(&root);
         indexed_pieces(&root, &mut index, 6);
-        let before = event_lines("recovery-progress").len();
-        let report = scan_with_interval(&root, &mut index, Duration::ZERO)
-            .expect("a store where every row has its file reconciles");
+        let (report, captured) = crate::supervise::captured_during(|| {
+            scan_with_interval(&root, &mut index, Duration::ZERO)
+                .expect("a store where every row has its file reconciles")
+        });
         assert_eq!(
             (report.inserted, report.rows_dropped, report.quarantined),
             (0, 0, 0),
             "a matched store changes nothing"
         );
-        let lines = event_lines("recovery-progress");
-        let fresh = &lines[before..];
-        let with_total: Vec<&String> = fresh.iter().filter(|l| l.contains(" total=")).collect();
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
+        );
+        let with_total: Vec<&String> = captured
+            .iter()
+            .filter(|(level, component, sentence)| {
+                *level == Level::Info
+                    && *component == Component::Recorder
+                    && sentence.starts_with("recovery-progress")
+                    && sentence.contains(" total=")
+            })
+            .map(|(_, _, sentence)| sentence)
+            .collect();
         assert!(
             !with_total.is_empty(),
             "the index-row pass must log progress against its own total"
@@ -572,6 +580,34 @@ mod tests {
         assert_eq!(report.rows_dropped, 0);
         assert!(!hour.join("1700000000000-9.mp4").exists());
         assert!(root.join("lost+found/cam-1700000000000-9.mp4").exists());
+        std::fs::remove_dir_all(&root).expect("temp store removed");
+    }
+
+    #[test]
+    fn a_moved_aside_file_logs_its_own_warn_line() {
+        let _guard = STARTUP_LOG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_store("recovery-quarantine-line");
+        junk_files(&root.join("recordings/cam/2026-12-07/12"), 0, 1);
+        let mut index = open_index(&root);
+        let ((), captured) = crate::supervise::captured_during(|| {
+            scan(&root, &mut index).expect("a name the walk cannot place quarantines");
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the count below would be vacuous"
+        );
+        let fault = (
+            Level::Warn,
+            Component::Recorder,
+            "recovery quarantined name-unparseable".to_string(),
+        );
+        assert_eq!(
+            captured.iter().filter(|triple| *triple == &fault).count(),
+            1,
+            "one warn line names the file the pass could not place: {captured:?}"
+        );
         std::fs::remove_dir_all(&root).expect("temp store removed");
     }
 
@@ -690,24 +726,38 @@ mod tests {
             .unwrap();
         junk_files(&hour, 0, 12);
         let mut index = open_index(root);
-        let before = event_lines("recovery-progress").len();
-        scan_with_interval(root, &mut index, Duration::ZERO).expect("junk files quarantine");
-        let after = event_lines("recovery-progress");
-        assert_eq!(
-            after.len() - before,
-            12,
-            "one line per file at the zero interval"
+        let ((), captured) = crate::supervise::captured_during(|| {
+            scan_with_interval(root, &mut index, Duration::ZERO).expect("junk files quarantine");
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
         );
-        let fresh = &after[before..];
-        assert!(fresh.last().is_some_and(|l| l.contains("done=12")));
-        assert!(fresh.iter().all(|l| !l.contains("total=")));
+        let progress: Vec<&String> = captured
+            .iter()
+            .filter(|(level, component, sentence)| {
+                *level == Level::Info
+                    && *component == Component::Recorder
+                    && sentence.starts_with("recovery-progress")
+            })
+            .map(|(_, _, sentence)| sentence)
+            .collect();
+        assert_eq!(progress.len(), 12, "one line per file at the zero interval");
+        assert!(progress.last().is_some_and(|l| l.contains("done=12")));
+        assert!(progress.iter().all(|l| !l.contains("total=")));
         junk_files(&hour, 100, 5);
-        let before = event_lines("recovery-progress").len();
-        scan_with_interval(root, &mut index, Duration::from_secs(100_000)).expect("scan");
-        assert_eq!(
-            event_lines("recovery-progress").len(),
-            before,
-            "a huge interval logs no progress line"
+        let ((), captured) = crate::supervise::captured_during(|| {
+            scan_with_interval(root, &mut index, Duration::from_secs(100_000)).expect("scan");
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the count below would be vacuous"
+        );
+        assert!(
+            captured
+                .iter()
+                .all(|(_, _, sentence)| !sentence.starts_with("recovery-progress")),
+            "a huge interval logs no progress line: {captured:?}"
         );
         std::fs::remove_dir_all(root).expect("temp store removed");
     }

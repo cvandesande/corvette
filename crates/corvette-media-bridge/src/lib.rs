@@ -405,3 +405,150 @@ pub async fn start_with_recording(
 
     Ok(listener)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use corvette_log::{Component, Level};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    struct Fixture {
+        provider: Arc<MultiCameraProvider>,
+        hls_store: Arc<MultiCameraHlsStore>,
+        stop: shutdown::Shutdown,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let (_trigger, stop) = shutdown::Shutdown::channel();
+            Self {
+                provider: Arc::new(MultiCameraProvider::default()),
+                hls_store: Arc::new(MultiCameraHlsStore::default()),
+                stop,
+            }
+        }
+
+        fn roles(&self) -> CameraRoles<'_> {
+            CameraRoles {
+                provider: &self.provider,
+                hls_store: &self.hls_store,
+                recording: None,
+                stop: &self.stop,
+            }
+        }
+    }
+
+    fn parked(name: &str) -> Supervised {
+        let name = name.to_owned();
+        supervise::spawn_supervised_with(name, std::future::pending::<()>)
+    }
+
+    #[test]
+    fn a_switch_on_for_a_name_no_spec_holds_logs_a_cameras_warn() {
+        let fixture = Fixture::new();
+        let ((), triples) = supervise::captured_during(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime for one switch")
+                .block_on(async {
+                    let specs: HashMap<String, (CameraSpec, Fmp4Camera)> = HashMap::new();
+                    let mut handles: HashMap<String, CameraHandle> = HashMap::new();
+                    apply_switch(
+                        &mut handles,
+                        &specs,
+                        &fixture.roles(),
+                        CameraSwitch {
+                            camera: "ghost".to_owned(),
+                            enabled: true,
+                        },
+                    )
+                    .await;
+                    assert!(handles.is_empty(), "an unknown name dials nothing");
+                });
+        });
+        assert!(
+            !triples.is_empty(),
+            "capture caught nothing; the count below would be vacuous"
+        );
+        let refused = (
+            Level::Warn,
+            Component::Cameras,
+            "ghost: switch-unknown-camera no registration of this name is configured".to_string(),
+        );
+        assert_eq!(
+            triples.iter().filter(|line| *line == &refused).count(),
+            1,
+            "the switch that found no registration logs once: {triples:?}"
+        );
+    }
+
+    #[test]
+    fn a_switch_off_whose_open_piece_never_settles_logs_a_cameras_warn() {
+        let fixture = Fixture::new();
+        let ((), triples) = supervise::captured_during(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("a paused runtime for one settle deadline")
+                .block_on(async {
+                    let spec = CameraSpec {
+                        name: "settle".to_owned(),
+                        host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        port: 1,
+                        path: "/live".to_owned(),
+                        username: String::new(),
+                        password: String::new(),
+                        channel_capacity: None,
+                    };
+                    let (_settled, settled) = tokio::sync::watch::channel(false);
+                    let running = RunningCamera {
+                        client: Arc::new(Client::new(spec.to_camera_config())),
+                        restream_feed: parked("settle/restream-feed"),
+                        fmp4_repackage: parked("settle/fmp4-repackage"),
+                        hls_segment: parked("settle/hls-segment"),
+                        record: Some(RecordUnit {
+                            supervised: parked("settle/record"),
+                            settled,
+                        }),
+                    };
+                    let (camera_stop, _watched) = shutdown::Shutdown::channel();
+                    let mut handles: HashMap<String, CameraHandle> = HashMap::new();
+                    handles.insert(
+                        "settle".to_owned(),
+                        CameraHandle {
+                            camera_stop,
+                            running,
+                        },
+                    );
+                    let specs: HashMap<String, (CameraSpec, Fmp4Camera)> = HashMap::new();
+                    apply_switch(
+                        &mut handles,
+                        &specs,
+                        &fixture.roles(),
+                        CameraSwitch {
+                            camera: "settle".to_owned(),
+                            enabled: false,
+                        },
+                    )
+                    .await;
+                    assert!(handles.is_empty(), "the off switch took the handle out");
+                });
+        });
+        assert!(
+            !triples.is_empty(),
+            "capture caught nothing; the count below would be vacuous"
+        );
+        let timeout_line = (
+            Level::Warn,
+            Component::Cameras,
+            "settle: switch-off-settle-timeout the open piece did not settle; the roles and connection were released by the drop anyway".to_string(),
+        );
+        assert_eq!(
+            triples.iter().filter(|line| *line == &timeout_line).count(),
+            1,
+            "the settle deadline logs once: {triples:?}"
+        );
+    }
+}

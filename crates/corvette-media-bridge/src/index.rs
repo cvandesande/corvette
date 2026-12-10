@@ -6,6 +6,7 @@ use crate::review_transitions::{self, ReviewChange, ReviewSink, ReviewTransition
 use crate::reviews;
 use crate::reviews::ReviewCutoffs;
 use crate::supervise::log_event;
+use corvette_log::Component;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1283,16 +1284,19 @@ pub(crate) fn apply_write(index: &mut Index, coverage: &Coverage, write: IndexWr
     match write {
         IndexWrite::Piece(row) => {
             if index.insert(&row).is_err() {
-                eprintln!(
-                    "corvette-media-bridge: index insert failed camera={} seq={}",
-                    row.camera, row.seq
+                corvette_log::error(
+                    Component::Index,
+                    format_args!("index insert failed camera={} seq={}", row.camera, row.seq),
                 );
                 coverage.mark_lost(&row.camera, row.end_ms);
             }
         }
         IndexWrite::Event(event) => {
             if let Err(source) = index.apply_event_write(&event) {
-                eprintln!("corvette-media-bridge: event write failed: {source}");
+                corvette_log::error(
+                    Component::Index,
+                    format_args!("event write failed: {source}"),
+                );
                 match &event {
                     EventWrite::Open {
                         camera, start_ts, ..
@@ -1308,13 +1312,19 @@ pub(crate) fn apply_write(index: &mut Index, coverage: &Coverage, write: IndexWr
         }
         IndexWrite::Review(activity) => {
             if let Err(source) = index.apply_review_activity(&activity) {
-                eprintln!("corvette-media-bridge: review write failed: {source}");
+                corvette_log::error(
+                    Component::Index,
+                    format_args!("review write failed: {source}"),
+                );
                 coverage.mark_lost(&activity.camera, activity.activity_ts);
             }
         }
         IndexWrite::Motion { camera, second } => {
             if let Err(source) = index.insert_motion(&camera, second) {
-                eprintln!("corvette-media-bridge: motion tick failed: {source}");
+                corvette_log::error(
+                    Component::Index,
+                    format_args!("motion tick failed: {source}"),
+                );
                 coverage.mark_lost(&camera, second.saturating_mul(1000));
             }
         }
@@ -1322,14 +1332,20 @@ pub(crate) fn apply_write(index: &mut Index, coverage: &Coverage, write: IndexWr
         IndexWrite::Sweep { now_ms, reviews } => {
             match index.close_stale_events(now_ms, &reviews) {
                 Err(source) => {
-                    eprintln!("corvette-media-bridge: event cutoff sweep failed: {source}");
+                    corvette_log::error(
+                        Component::Index,
+                        format_args!("event cutoff sweep failed: {source}"),
+                    );
                 }
                 Ok(0) => {}
                 Ok(closed) => log_event("events", "cutoff-close", format_args!("closed={closed}")),
             }
             match index.close_stale_reviews(now_ms, &reviews) {
                 Err(source) => {
-                    eprintln!("corvette-media-bridge: review cutoff sweep failed: {source}");
+                    corvette_log::error(
+                        Component::Index,
+                        format_args!("review cutoff sweep failed: {source}"),
+                    );
                 }
                 Ok(0) => {}
                 Ok(closed) => log_event("reviews", "cutoff-close", format_args!("closed={closed}")),
@@ -1338,7 +1354,10 @@ pub(crate) fn apply_write(index: &mut Index, coverage: &Coverage, write: IndexWr
         IndexWrite::CloseCameraReviews { camera, cutoffs } => {
             match index.close_camera_reviews(&camera, cutoffs) {
                 Err(source) => {
-                    eprintln!("corvette-media-bridge: review off close failed: {source}");
+                    corvette_log::error(
+                        Component::Index,
+                        format_args!("review off close failed: {source}"),
+                    );
                 }
                 Ok(0) => {}
                 Ok(closed) => log_event(&camera, "cutoff-close", format_args!("closed={closed}")),
@@ -1466,6 +1485,47 @@ mod tests {
         assert!(
             !coverage.is_covered("front", 1_780_000_001_000, 1_780_000_003_000),
             "the rejected row ends the interval, so the next advance opens a new one"
+        );
+    }
+
+    #[test]
+    fn a_rejected_index_write_logs_its_failure_as_one_error_line() {
+        let root =
+            std::env::temp_dir().join(format!("corvette-index-write-error-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("temp root created");
+        let mut index = Index::open(&root.join("index.sqlite"), &[("errcam".to_owned(), 4u32)])
+            .expect("index opens");
+        let coverage = Coverage::new();
+        let row = PieceRow {
+            camera: "errcam".to_owned(),
+            seq: u64::MAX,
+            start_ms: 1_780_000_001_000,
+            end_ms: 1_780_000_002_000,
+            duration_s: 1.0,
+            path: "recordings/errcam/x.mp4".to_owned(),
+            size_bytes: 1,
+            codec: "h264".to_owned(),
+        };
+        let ((), triples) = crate::supervise::captured_during(|| {
+            apply_write(&mut index, &coverage, IndexWrite::Piece(row));
+        });
+        assert!(
+            !triples.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
+        );
+        let failure = (
+            corvette_log::Level::Error,
+            Component::Index,
+            "index insert failed camera=errcam seq=18446744073709551615".to_string(),
+        );
+        assert_eq!(
+            triples.iter().filter(|triple| *triple == &failure).count(),
+            1,
+            "the rejected row logs exactly one error line: {triples:?}"
+        );
+        assert!(
+            !coverage.is_covered("errcam", 1_780_000_001_000, 1_780_000_002_000),
+            "the same write still ends the coverage"
         );
     }
 

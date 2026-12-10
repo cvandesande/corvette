@@ -875,12 +875,16 @@ mod tests {
     use super::*;
     use crate::index::{Index, PIECE_CHANNEL_CAPACITY, apply_write};
     use corvette_detect_proto::{AliveLine, AliveState, encode_alive_line, encode_track_line};
+    use corvette_log::{Component, Level};
     use std::sync::mpsc::{Receiver, TryRecvError};
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixListener;
 
     const CLOCK_MS: i64 = 60_500;
     const BACKOFF: Duration = Duration::from_millis(5);
+
+    /// One window serves the whole events family, so the tests that fault in it take turns.
+    static FAULT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     struct Rig {
         socket: PathBuf,
@@ -1069,6 +1073,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_kind_line_between_two_alive_lines_keeps_the_camera_covered() {
+        let _turn = FAULT_TESTS.lock().await;
         let mut rig = rig("unknown-kind");
         let listener = UnixListener::bind(&rig.socket).expect("listener binds");
         start_consumer(&rig);
@@ -1239,5 +1244,64 @@ mod tests {
             !rig.coverage.is_covered("front", 60_000, 62_000),
             "the dropped event write ended the interval directly"
         );
+    }
+
+    #[tokio::test]
+    async fn a_damaged_line_burst_warns_once_then_closes_with_one_count() {
+        let _turn = FAULT_TESTS.lock().await;
+        let rig = rig("fault-burst");
+        let mut writer = EventWriter::new(review_all());
+        let mut feed = FeedHealth::new(rig.coverage.clone());
+        let mut splitter = LineSplitter::new();
+        let damaged = b"1\tb\tfront\tunseen\t2\n";
+        let ((), captured) = crate::supervise::captured_during(|| {
+            close_faults_at(corvette_log::now_epoch_seconds() + 61);
+            for _ in 0..412 {
+                forward_lines(
+                    &rig.sender,
+                    &mut writer,
+                    &mut feed,
+                    &mut splitter,
+                    damaged,
+                    CLOCK_MS,
+                )
+                .expect("the index sender is live");
+            }
+            close_faults_at(corvette_log::now_epoch_seconds() + 61);
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
+        );
+        let immediate = captured
+            .iter()
+            .filter(|(level, component, sentence)| {
+                *level == Level::Warn
+                    && *component == Component::Events
+                    && sentence.starts_with("track-events-line")
+                    && !sentence.contains("lines rejected")
+            })
+            .count();
+        assert_eq!(
+            immediate, 1,
+            "the first damaged line warns at once and the rest stay quiet: {captured:?}"
+        );
+        let summary = (
+            Level::Warn,
+            Component::Events,
+            "track-events-line 412 lines rejected in 60 s".to_string(),
+        );
+        assert!(
+            captured.contains(&summary),
+            "the closed window counts the burst with no camera prefix: {captured:?}"
+        );
+    }
+
+    /// Closes every open events-fault window as the clock would 61 s later, so a burst's summary line arrives inside the test.
+    fn close_faults_at(now: u64) {
+        crate::supervise::event_faults()
+            .lock()
+            .expect("the fault window is never poisoned")
+            .close_expired(now);
     }
 }

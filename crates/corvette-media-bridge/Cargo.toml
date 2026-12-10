@@ -34,6 +34,7 @@ corvette-rtsp-client = { path = "../corvette-rtsp-client", features = ["mock-cam
 rtsp-types = "0.1.3"
 sdp-types = "0.2.0"
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect"] }
+tokio = { version = "1.53.1", features = ["net", "rt-multi-thread", "sync", "time", "io-util", "macros", "test-util"] } # test-util: the switch-off settle deadline runs on a paused clock
 
 [lints]
 workspace = true

@@ -50,6 +50,12 @@ enum Word {
     OldLine,
     StepBeginFoldedIntoEnd,
     Sentence(corvette_log::Level, corvette_log::Component, String),
+    /// A fault that repeats while a feed misbehaves: the first occurrence warns, the window closes counted.
+    WindowedFault {
+        component: corvette_log::Component,
+        key: String,
+        sentence: String,
+    },
 }
 
 fn classify(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Word {
@@ -61,6 +67,15 @@ fn classify(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Word {
         return word;
     }
     if let Some(word) = recorder_words(unit, event, detail) {
+        return word;
+    }
+    if let Some(word) = review_words(unit, event, detail) {
+        return word;
+    }
+    if let Some(word) = events_words(event, detail) {
+        return word;
+    }
+    if let Some(word) = switch_words(unit, event, detail) {
         return word;
     }
     match event {
@@ -252,6 +267,85 @@ fn recorder_words(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Op
     Some(word)
 }
 
+/// The review pipeline's words, both under the recorder that owns the review stream.
+fn review_words(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Option<Word> {
+    use corvette_log::Component;
+    let word = match event {
+        "transitions-dropped" => Word::Sentence(
+            corvette_log::Level::Warn,
+            Component::Recorder,
+            format!("{event} {detail}"),
+        ),
+        "reviews-off" => Word::Sentence(
+            corvette_log::Level::Error,
+            Component::Recorder,
+            format!("{unit}: {event} {detail}"),
+        ),
+        _ => return None,
+    };
+    Some(word)
+}
+
+/// The events consumer's words: its unit is the fixed word `events`, so the sentence carries no prefix.
+fn events_words(event: &str, detail: &dyn std::fmt::Display) -> Option<Word> {
+    use corvette_log::Component;
+    let word = match event {
+        "track-events-line" | "track-events-time" | "track-events-box" | "track-events-zones"
+        | "events-chunk" => Word::WindowedFault {
+            component: Component::Events,
+            key: event.to_owned(),
+            sentence: format!("{event} {detail}"),
+        },
+        "track-events-queue"
+        | "track-events-read"
+        | "events-read"
+        | "events-request"
+        | "events-head"
+        | "events-eof"
+        | "track-events-disconnected"
+        | "events-disconnected"
+        | "track-events-socket-unbacked" => Word::Sentence(
+            corvette_log::Level::Warn,
+            Component::Events,
+            format!("{event} {detail}"),
+        ),
+        "track-events-dial" | "events-dial" => Word::Sentence(
+            corvette_log::Level::Debug,
+            Component::Events,
+            format!("{event} {detail}"),
+        ),
+        "recovery" => Word::Sentence(
+            corvette_log::Level::Info,
+            Component::Recorder,
+            format!("{event} {detail}"),
+        ),
+        _ => return None,
+    };
+    Some(word)
+}
+
+/// The switch words: a switch that does not land is the camera's own running state.
+fn switch_words(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Option<Word> {
+    use corvette_log::Component;
+    let word = match event {
+        "switch-unknown-camera" | "switch-off-settle-timeout" => Word::Sentence(
+            corvette_log::Level::Warn,
+            Component::Cameras,
+            format!("{unit}: {event} {detail}"),
+        ),
+        _ => return None,
+    };
+    Some(word)
+}
+
+/// The one shared events-fault window: no camera is in scope at these sites, so the key is the component alone.
+static EVENT_FAULTS: std::sync::OnceLock<std::sync::Mutex<corvette_log::RateWindow>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn event_faults() -> &'static std::sync::Mutex<corvette_log::RateWindow> {
+    EVENT_FAULTS.get_or_init(std::sync::Mutex::default)
+}
+
 fn entry_point(level: corvette_log::Level) -> fn(corvette_log::Component, String) {
     match level {
         corvette_log::Level::Error => corvette_log::error,
@@ -276,6 +370,23 @@ pub fn log_event(unit: &str, event: &str, detail: impl std::fmt::Display) {
         }
         Word::OldLine => {
             eprintln!("{old_line}");
+            #[cfg(test)]
+            mirror_old_line(&old_line);
+        }
+        Word::WindowedFault {
+            component,
+            key,
+            sentence,
+        } => {
+            let now = corvette_log::now_epoch_seconds();
+            let first = event_faults()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .observe(now, component, None, &key)
+                == corvette_log::Occurrence::First;
+            if first {
+                corvette_log::warn(component, sentence);
+            }
             #[cfg(test)]
             mirror_old_line(&old_line);
         }
