@@ -26,11 +26,11 @@ failure is a property the new path states in terms it can keep.
 Stage one changes the detection settings of a camera that exists, and only the keys
 that only the detection service consumes: `confirm_threshold`, `area.*` and `fps`.
 Reads of these keys sit under `detect/`; `fps` sets only the detection service's own
-decode child, and the scrub pass has its own rate.
+decode child, and the strip writer gates its own picture rate.
 
 Each other key stays restart-only for a stated reason:
 
-- `decode`, `render_node`: they also drive the scrub picture pass and the live-window
+- `decode`, `render_node`: they also drive the strip writer's pictures and the live-window
   stills.
 - `width`, `height`: the API camera list holds the startup size.
 - `source.*`: a changed address has no success test (the RTSP client redials with

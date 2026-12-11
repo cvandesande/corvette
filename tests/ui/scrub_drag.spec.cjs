@@ -174,9 +174,9 @@ async function stubRecordingsPage(page, cameras, scrub = {}, markers = {}, range
     const end = Number(params.get("end"));
     const camera = params.get("camera");
     const url = `/corvette/api/v1/media/${camera}/start/${start - 4}/end/${end + 4}/master.m3u8`;
-    // Player window asks carry the full-size still height; motion thumb
-    // fetches share this route but answer a different feature.
-    if (params.get("height") === "720") {
+    // The player window spans about 900 s around the playhead; motion thumb
+    // fetches share this route but answer a different feature with short spans.
+    if (end - start >= 899) {
       clipLinkRequests.push({ camera, start, end, url });
     }
     return route.fulfill({

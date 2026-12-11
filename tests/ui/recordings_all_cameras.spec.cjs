@@ -17,9 +17,8 @@ const { refuseMalformedClipLinkQuery } = require("./clip_link_query.cjs");
 // Item R4 adds D-3(d)'s no-footage representation: a camera with zero
 // retained recordings anywhere in the loaded range gets an explicit
 // placeholder, and a camera with a real gap at the shared scrub position
-// (but clips elsewhere in range) gets a dimmed still frame at its own
-// nearest playable time, labeled with its signed offset from the scrub
-// position. Resolved 2026-09-06 (a targeted fix after independent review):
+// (but clips elsewhere in range) gets a plain text label naming the missing
+// span, with its signed offset from the scrub position. Resolved 2026-09-06 (a targeted fix after independent review):
 // a camera with previews but no clips at all gets the SAME gap treatment,
 // sourced from its nearest preview instead -- Frigate prunes recording
 // clips and preview intervals independently per `retain.mode`, so a
@@ -533,7 +532,7 @@ test("a camera with no recordings anywhere in range shows the no-recordings plac
 // shows its own per-tile gap treatment (R4, untouched by this item) at each
 // of those instants, preserving this test's original intent under D-2(b)'s
 // own accepted tradeoff.
-test("a real gap at the scrubbed time shows a dimmed nearest-frame preview with a signed offset label", async ({
+test("a real gap at the scrubbed time shows a plain label and a signed offset", async ({
   page,
 }) => {
   const now = Date.now() / 1000;
@@ -577,15 +576,9 @@ test("a real gap at the scrubbed time shows a dimmed nearest-frame preview with 
   // signal from moving away from the requested instant at all, even though
   // camera-0 alone lacks footage for it.
   await expectPlayheadValueNear(playhead, now - 1750);
-  const gapSrc = await tile
-    .locator(".all-cameras-tile-gap-preview")
-    .getAttribute("src");
-  const still = gapSrc.match(
-    /^\/corvette\/api\/v1\/media\/camera-0\/start\/([\d.]+)\/end\/([\d.]+)\/still\.jpg\?height=270$/,
+  await expect(tile.locator(".all-cameras-tile-gap-label")).toHaveText(
+    "no picture from this span",
   );
-  expect(still, `gap still address: ${gapSrc}`).not.toBeNull();
-  expect(Number(still[1])).toBeCloseTo(now - 1700.5, 1);
-  expect(Number(still[2])).toBeCloseTo(now - 1699.5, 1);
   await expect(tile.locator(".all-cameras-tile-gap-offset")).toContainText("+50s");
 
   // Nearer to camera-0's first clip's own end margin (`now - 1801`, one
@@ -593,15 +586,9 @@ test("a real gap at the scrubbed time shows a dimmed nearest-frame preview with 
   // the nearest footage is now *earlier* than the scrub position.
   await scrubTo(now - 1795);
   await expectPlayheadValueNear(playhead, now - 1795);
-  const flippedSrc = await tile
-    .locator(".all-cameras-tile-gap-preview")
-    .getAttribute("src");
-  const flippedStill = flippedSrc.match(
-    /^\/corvette\/api\/v1\/media\/camera-0\/start\/([\d.]+)\/end\/([\d.]+)\/still\.jpg\?height=270$/,
+  await expect(tile.locator(".all-cameras-tile-gap-label")).toHaveText(
+    "no picture from this span",
   );
-  expect(flippedStill, `gap still address: ${flippedSrc}`).not.toBeNull();
-  expect(Number(flippedStill[1])).toBeCloseTo(now - 1801.5, 1);
-  expect(Number(flippedStill[2])).toBeCloseTo(now - 1800.5, 1);
   await expect(tile.locator(".all-cameras-tile-gap-offset")).toContainText("-6s");
 
   // Scrubbing back into real coverage removes the gap placeholder and

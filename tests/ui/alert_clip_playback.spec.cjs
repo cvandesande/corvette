@@ -350,7 +350,6 @@ test("a motion entry plays the link the server issues for its range", async ({ p
   const clipLinkUrl = new URL(stubbed.clipLinkRequests[0]);
   expect(clipLinkUrl.pathname).toBe("/corvette/api/v1/clip-link");
   expect(clipLinkUrl.searchParams.get("camera")).toBe("front");
-  expect(clipLinkUrl.searchParams.get("height")).toBe("360");
   expect(clipLinkUrl.searchParams.get("start")).toBe(String(stubbed.fixture.motion.start));
   expect(clipLinkUrl.searchParams.get("end")).toBe(String(stubbed.fixture.motion.end));
   expect(stubbed.activityRequests).toHaveLength(0);

@@ -1576,9 +1576,9 @@ main {
 }
 
 /* A real gap at the shared scrub position, with footage elsewhere in range:
-   the nearest available frame, dimmed so it reads as "not this instant"
-   rather than as live video, plus its signed offset from the scrub
-   position (D-3(d)). */
+   either a held frame, dimmed so it reads as "not this instant" rather than
+   as live video, or a plain text label naming the missing span, plus its
+   signed offset from the scrub position. */
 .all-cameras-tile-gap {
   position: absolute;
   inset: 0;
@@ -1590,6 +1590,18 @@ main {
   object-fit: contain;
   opacity: 0.45;
   filter: grayscale(35%);
+}
+
+.all-cameras-tile-gap-label {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: 0.6rem;
+  color: #a9b4b4;
+  font-size: 0.8rem;
 }
 
 .all-cameras-tile-gap-offset {

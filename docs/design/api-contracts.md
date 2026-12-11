@@ -11,11 +11,9 @@ A review record can outlive its thumbnail, snapshot, or recording, and every
 asset can have a different retention policy. Corvette reports thumbnail,
 snapshot, and playable-clip availability as independent current capabilities.
 An available clip includes its playback URL. A review's snapshot capability is
-a recorded piece covering the midpoint of the review — `(start + now) / 2`
-while it is open — and its availability is issued as `media.snapshot` by
-"Reviews list through `/corvette/api/v1/events`". Under the review picture
-contract the snapshot capability is the review's stored picture, with its
-availability issued by the same field.
+the review's stored picture of "A review's picture is a boxed detection
+frame", and its availability is issued as `media.snapshot` by "Reviews list
+through `/corvette/api/v1/events`".
 
 Clients do not synthesize media URLs from review identifiers or timestamps,
 infer video availability from the presence of a review, or discover
@@ -709,8 +707,9 @@ upstream and not a configuration worth parsing.
 
 Every response the service sends — success and error alike — is JSON with
 `Content-Type: application/json`, with these exceptions: the still route's `200` is the
-camera's picture, `Content-Type: image/jpeg`; the range still route and the review
-picture route answer their `200` with `Content-Type: image/jpeg`; the playlist route's
+camera's picture, `Content-Type: image/jpeg`; the range still route, the review
+picture route and the picture route answer their `200` with
+`Content-Type: image/jpeg`; the playlist route's
 playlists carry `application/vnd.apple.mpegurl` and its init and segment files carry
 `video/mp4`; the errors the configuration routes answer are
 `application/problem+json`, the RFC 9457 problem details the configuration routes
@@ -731,16 +730,17 @@ where `code` is a stable machine value to branch on and `message` describes the 
   where the mode reads the token.
 - `not_found` (`404`): a path under the prefix that names no route, the range-link route
   answering for a camera that does not exist, that the caller's role may not see, or that
-  has no recorded footage overlapping the requested range, or the still route answering
-  for a camera that does not exist or that the caller's role may not see.
-- `config_unavailable` (`503`): the activity, range-link, scrub chunk, still, status,
-  objects or detection status route has no usable Frigate configuration.
+  has no recorded footage overlapping the requested range, or the still route or the
+  picture route answering for a camera that does not exist or that the caller's role
+  may not see.
+- `config_unavailable` (`503`): the activity, range-link, scrub chunk, picture, still,
+  status, objects or detection status route has no usable Frigate configuration.
 - `database_unavailable` (`503`): the range-link route could not read the
   recording store it opens. The underlying error is logged, not returned.
 - `recording_unavailable` (`503`): the recordings route, the events routes, the activity
-  route or the scrub chunk route could not read
-  Corvette's recording index or its stored scrub pictures, because the index file is absent,
-  unreadable or corrupt, or a picture listing or picture file cannot be read; pictures that
+  route, the scrub chunk route or the picture route could not read
+  Corvette's recording index or the strip store, because the index file is absent,
+  unreadable or corrupt, or a minute file cannot be read; pictures that
   are simply not stored answer `no_preview`, not this code. No answer or log line carries
   the underlying error or names the index path. A read-only mount of the index cannot be
   served between recorder runs, after the recorder closes it cleanly, until the recorder
@@ -748,10 +748,10 @@ where `code` is a stable machine value to branch on and `message` describes the 
   inside its `recording` field instead.
 - `range_unsatisfiable` (`416`): the playlist route could not satisfy the request's
   `Range` header on a segment; the answer names the total length and nothing else.
-- `no_picture` (`404`): the still route, the scrub chunk route or the range-still route
-  found a camera the caller may see that is switched off.
+- `no_picture` (`404`): the still route, the scrub chunk route, the picture route or the
+  range-still route found a camera the caller may see that is switched off.
 - `no_preview` (`404`): the scrub chunk route found no stored picture in the requested
-  span.
+  span, or the picture route found none within two seconds of the asked instant.
 - `picture_unavailable` (`503`): the still route could not get a usable picture from the
   backing; the reason is logged, not returned.
 - `frame_unavailable` (`503`): the range-still route could not decode a frame, because the
@@ -1095,9 +1095,10 @@ location blanks `Remote-User` and `Remote-Role`; the client's `Cookie` and
 does `/live/mse/ws/` — Corvette's own fMP4-over-WebSocket repackager route, unused
 by the UI, which keeps Frigate's login until retired. The service's own socket
 routes enforce the caller's role camera grants when they answer — camera
-still, clip link and the playlist, download and range-still handlers each refuse a
+still, clip link, scrub chunk, picture and the playlist, download and range-still
+handlers each refuse a
 camera outside the caller's grants (`playlist.rs:191`, `download.rs:42`,
-`range_still.rs:262` in
+`range_still.rs:262`, `scrub.rs`, `pictures.rs` in
 `crates/corvette-nvr/src/api_server/`; `api_server.rs:1036,1161,1230` in `crates/corvette-nvr/src/`). Through the front that coverage is narrower: the
 vod location answers recorded playback itself — its mapping lookup and file reads
 never reach the service — and the session check on `/live/hls/` and on the vod
@@ -1272,7 +1273,7 @@ file answers the same way without being read whole. A piece file longer
 than 64 MiB is refused the same way before it is read.
 
 Because the recorder is the only writer of the `recordings/` tree — the
-scrub writer and the review picture writer keep their own trees under the
+strip writer and the review picture writer keep their own trees under the
 storage root — the path
 check treats the tree as the recorder writes it, and a symbolic link placed
 under the root is followed like any other piece file. Segment numbers are
@@ -1393,17 +1394,16 @@ in the activity answer, or a range a person selects on the timeline. This `clip-
 answers the link that plays a camera's recorded footage for such a range, and the client
 never builds the playlist address itself.
 
-`GET /corvette/api/v1/clip-link?camera=&start=&end=[&height=]` answers
+`GET /corvette/api/v1/clip-link?camera=&start=&end=` answers
 `{"url": "<address>", "still": "<address>"}`:
 
 - `camera` is required and names one camera.
 - `start` and `end` are required Unix seconds, decimal fractions allowed, finite and not
   negative, with `start < end` and a range of at most 31 days (2678400 s), the bounds of
   the activity route's `after` and `before`.
-- `height` is optional and sizes the issued `still`: a whole number of pixels from 1 to
-  720, default 270, the bounds the range-still route states for it.
 - Names and values are percent-decoded (`+` stays `+`). A missing required parameter, an
-  unknown, repeated or value-less parameter, an empty segment (`&&` or a trailing `&`), a
+  unknown (a `height` query among them), repeated or value-less parameter, an empty
+  segment (`&&` or a trailing `&`), a
   malformed escape or one that decodes to invalid UTF-8, or a value outside these rules
   answers `400` `bad_request` with a message naming the reason.
 
@@ -1419,11 +1419,13 @@ from — so a link is issued only for footage the playlist route serves.
 camera percent-encoded and the requested range padded as that section states, and it has the
 same shape as the `url` of a review's `media.clip`.
 
-`still` is the address "A recorded range answers one still picture" defines over the
-requested range as asked, unpadded, carrying the caller's `height`. Its key is always
-present: it is `null` when no stored piece covers the range midpoint `(start + end) / 2`,
-that section's instant. A `null` `still` beside a `url` says the range plays and has no
-frame to open it with.
+`still` is an address "One strip picture answers at an instant" defines, naming the
+window picture found by a strip store read alone: the store's first picture no
+earlier than one second before `start` — that look-back opens only where a motion
+row touches the range — and no later than five seconds after `start`. Its key is
+always present: it is `null` when the store holds no picture in that window, and
+an unreadable store reads as an empty one so the link still plays. A `null`
+`still` beside a `url` says the range plays and has no frame to open it with.
 
 A camera that does not exist, a camera the caller's role may not see, and a camera with no
 recorded footage overlapping the range each answer `404` `not_found` with the same `code`
@@ -1520,17 +1522,28 @@ still on a no-recording tile from that store.
 
 ## Scrub pictures answer as one chunk per span
 
-`GET /corvette/api/v1/scrub/<camera>/<start>/<end>` answers the low-quality
+`GET /corvette/api/v1/scrub/<camera>/<start>/<end>` answers the strip
 pictures Corvette keeps for a camera between `start` and `end`, Unix seconds with
 `start <= end` and a span of at most 300 s, as one `200`
 `application/octet-stream` body: a header listing each picture's offset in
 milliseconds from `start` and its length in bytes, then the JPEG pictures in time
-order. Corvette makes pictures for every recorded piece, including footage the
-recording gate did not keep, while the camera's class windows hold
-them and `scrub.enabled` is set; a failed run, a full queue or a pressure removal
-leaves a span with no pictures, so a span may hold pictures and no playable
-footage, or neither. A camera whose privacy switch is off answers `404 no_picture`
-for every well-formed span of that camera: scrub pictures are the camera's pictures, and the
+order. The strip writer in the NVR process makes the pictures from frames
+detection has already decoded, at most one per camera per second while a motion
+second or a confirmed tracked object is active — activity within the last five
+seconds — and one every ten seconds otherwise, each a JPEG shrunk toward 320 pixels wide by
+the nearest whole-pixel ratio, so a source whose width is a multiple of 320 lands exactly on
+320. The
+per-camera frame ring keeps every frame as the newest, and motion frames and
+frames holding confirmed objects mark the camera's activity seconds; a beat
+whose freshest frame is older than two seconds is skipped, so a camera's source
+gap is a picture gap too. Because the writer reads detection's frames, footage
+the recording gate did not keep still has pictures. Pressure removal or a source
+gap leaves a span with no pictures, so a span may hold pictures and no playable
+footage, or neither. The timeline labels a held-picture gap "no picture from
+this span"; where the gap overlaps no motion row on a day the store holds
+pictures, the label is "footage was not kept (no motion)". A camera whose
+privacy switch is off answers `404 no_picture`
+for every well-formed span of that camera: strip pictures are the camera's pictures, and the
 camera supplies none while it is in privacy mode ("The enabled switch is a privacy
 mode", and it states the fallback on a failed status read). The answer carries
 `Cache-Control: no-store`, because picture
@@ -1538,12 +1551,13 @@ retention, pressure deletion, logout and grant changes must take effect
 immediately. A malformed segment or a span over 300 s answers `400`
 `bad_request`; a camera that does not exist or that the caller's role may not see
 answers `404` `not_found` "No such camera."; a span with no picture answers `404`
-`no_preview`; pictures that cannot be listed or read answer `503`
-`recording_unavailable`, and so does a span whose overlapping picture files together
-exceed 64 MiB — their total is measured before anything is read, so the route never
+`no_preview`; minute files that cannot be read answer `503`
+`recording_unavailable`, and so does a span whose overlapped minute files together
+exceed 64 MiB — their total size is measured before any is read, so the route never
 reads more than that. No usable configuration copy answers `503`
-`config_unavailable` under the condition the cameras route documents. A picture file
-that does not parse is skipped and logged, and the rest of the span is served.
+`config_unavailable` under the condition the cameras route documents. A record
+that does not parse ends its minute file's read at that record, and the rest of
+the span is served.
 Identical in-flight requests — same camera, `start` and `end` — are coalesced
 server-side: a duplicate waits for the in-flight answer instead of building a second
 one.
@@ -1552,11 +1566,40 @@ The header is exact: the four bytes `SCRH`, version `1` as a 4-byte big-endian
 integer, the picture count as a 4-byte big-endian integer, then per picture its
 offset in milliseconds from `start` as an 8-byte big-endian integer and its length
 in bytes as a 4-byte big-endian integer; the JPEG pictures follow the header
-concatenated in the header's order. The route reads the picture tree under
-`<media root>/scrub/<camera>/<YYYY-MM-DD>/<HH>/` — directory listings and picture
-files only — and spans it widened at the front by the longest piece a picture can
-cover, so a piece that started before `start` contributes its in-span pictures.
+concatenated in the header's order. The store is one append-only file per camera
+minute under `<media root>/strip/<camera>/<YYYY-MM-DD>/<HH>/<MM>.strip`, holding
+records of wall-clock milliseconds, a byte length and JPEG bytes appended in
+time order; each record's own length is the step, and a reader hops record to
+record across the minute files a span overlaps (up to six, since a span is at
+most 300 s), and answers every record whose instant falls in the span.
 The route accepts `GET` only and ignores a query string, with the identity rules
+"Corvette's own API lives under `/corvette/api/v1/`" states for every route.
+
+## One strip picture answers at an instant
+
+`GET /corvette/api/v1/pictures/<camera>/<epoch-ms>` answers one stored strip
+picture as its JPEG bytes: the nearest stored picture within two seconds of
+`<epoch-ms>`, Unix milliseconds, the earlier picture winning when two sit the
+same distance from the asked instant. `<camera>` is a percent-encoded path
+segment (`+` stays `+`) and `<epoch-ms>` is a whole number written with ASCII
+digits; one minute file answers a request — two when the two-second window
+crosses a minute edge — and each record's own length is the step.
+
+The answer is `200` with `Content-Type: image/jpeg`, `Cache-Control: no-store`
+— retention and privacy change what is stored — and closes the connection; a
+`Range` header is ignored. A malformed camera escape and an `<epoch-ms>` that is
+not a whole number of milliseconds answer `400` `bad_request` with a message
+naming the reason, before any store read. A camera that does not exist, a camera
+name carrying bytes outside `A-Za-z0-9_-`, and a camera the caller's role may not
+see each answer `404` `not_found` "No such camera.". A camera whose privacy
+switch is off answers `404` `no_picture`: strip pictures are the camera's
+pictures, and the camera supplies none while it is in privacy mode ("The enabled
+switch is a privacy mode", and it states the fallback on a failed status read).
+No stored picture within the two-second window answers `404` `no_preview`; an
+unreadable store answers `503` `recording_unavailable`, whose reason is logged
+and never returned. No usable configuration copy answers `503`
+`config_unavailable` under the condition the cameras route documents. The route
+accepts `GET` only and ignores a query string, with the identity rules
 "Corvette's own API lives under `/corvette/api/v1/`" states for every route.
 
 ## Reviews list through `/corvette/api/v1/events`
@@ -1618,10 +1661,7 @@ playlist route" defines, with the four-second padding that section states.
 
 `media.snapshot` follows "Media availability is explicit" the same way, and
 like `media.clip` its availability is answered at query time, never from a
-stored flag. Today it answers a range-still address at the review's
-midpoint — `(start + now) / 2` while the review is open — and is `null`
-unless a recorded piece covers that instant. Under the review picture
-contract `media.snapshot` is present as `{"url": ...}` exactly when the
+stored flag. `media.snapshot` is present as `{"url": ...}` exactly when the
 review's stored picture exists — written at the review's open, replaced by
 a better-scoring later frame while the review is open, not yet expired —
 and the URL is the address "A review's picture is a boxed detection frame"
@@ -1722,7 +1762,7 @@ its picture with a frame showing an alert-labelled object. The NVR process's
 review publisher writes the file and makes the picture's MQTT publishes,
 one producer keeping that order, and every replace lands atomically, so
 each reader sees one whole file or the other. The picture lives on the
-storage root beside the recordings and scrub trees —
+storage root beside the recordings and strip trees —
 `reviews/<camera>/<date>/<hour>/<review id>.jpg`, named by the review id —
 and expires with its review row, at the camera's `record.detection_retention_days`
 or `record.alert_retention_days` window by the review's severity: pruning
@@ -2126,14 +2166,13 @@ writer's tick in `crates/corvette-media-bridge/src/gate_pass.rs`.
 | `record.pre_roll_seconds` | `5` | the lead-in in seconds, 0-60 |
 | `record.when_detection_down` | `"keep"` | both values wait the same grace window; after it `"keep"` moves the unproved piece to disk and `"drop"` drops it |
 | `record.gate_enforce` | `false` | `false` is a dry run: every piece moves to disk and nothing is dropped |
-| `record.motion_retention_days` | `7` | days the camera keeps footage, rows and scrub pictures of the motion class, integer 0-3650; `0` never expires; deleting needs `storage.retention_enforce`, and enforced pressure deletion can remove footage inside its window when the disk runs low |
+| `record.motion_retention_days` | `7` | days the camera keeps footage, rows and strip pictures of the motion class, integer 0-3650; `0` never expires; deleting needs `storage.retention_enforce`, and enforced pressure deletion can remove footage inside its window when the disk runs low |
 | `record.detection_retention_days` | `30` | the same for the detection class, the reviews of severity `detection`: a closed review keeps its footage, row and picture until its end plus this window; an open review keeps all of them |
 | `record.alert_retention_days` | `30` | the same for the alert class, the reviews of severity `alert` |
-| `storage.retention_enforce` | `false` | while `true`, deletion runs: footage, index rows, review pictures and scrub pictures age out on the class windows, and low-disk pressure deletion can remove the oldest footage early; while `false`, footage and rows record intent only: the dry run logs what it would delete and touches nothing; scrub picture hours are neither deleted nor logged, and the backfill still makes no picture for a piece past its class windows |
+| `storage.retention_enforce` | `false` | while `true`, deletion runs: footage, index rows, review pictures and strip pictures age out on the class windows, and low-disk pressure deletion can remove the oldest footage early; while `false`, footage and rows record intent only: the dry run logs what it would delete and touches nothing; strip picture hours are neither deleted nor logged |
 | `storage.staging.path` | — | required when any camera uses events mode; startup refuses unless the path is a tmpfs mount |
 | `storage.staging.max_mb` | `640` | staging cap in MiB, 16-65536 |
-| `scrub.enabled` | `true` | the camera keeps low-quality scrub pictures of its recorded pieces |
-| `scrub.pictures_per_second` | `5` | pictures kept per second of footage, 1-30 |
+| `scrub.enabled` | `true` | the camera keeps strip pictures; the strip writer reads it at startup, so a change takes effect at the next restart, and a camera with it off writes no pictures |
 | `review.alert_labels` | `["person","car"]` | the labels whose events make a review an `alert` |
 | `review.detection_labels` | every label | when present, only these labels' events create rows |
 | `review.alert_seconds` | `40` | the alert inactivity cutoff in seconds, integer 1-3600; the contract for the in-progress build |
@@ -2142,7 +2181,7 @@ writer's tick in `crates/corvette-media-bridge/src/gate_pass.rs`.
 
 `record.keep_motion` is recommended on per camera where the investigation scenario
 applies, so a motion moment that never became an event is kept as playable video beside
-its scrub pictures; the cost is every windy or rainy second on that camera, each kept as
+its strip pictures; the cost is every windy or rainy second on that camera, each kept as
 video.
 
 Each staged piece is a finished MP4 named `<start_ms>-<seq>-<end_ms>.mp4` under a
@@ -2183,9 +2222,10 @@ the sweep deletes and a failed such delete.
 Each camera declares `record.motion_retention_days`, `record.detection_retention_days` and
 `record.alert_retention_days`, and a `0` window never expires. A camera file carrying
 `record.retention_days`, `record.event_retention_days` or `scrub.retention_days` is refused with a
-message naming the three class keys.
+message naming the three class keys, and one carrying `scrub.pictures_per_second` is refused
+with a message that the picture rate follows detection activity and no key configures it.
 
-Corvette recomputes on every expiry pass which classes touch each piece and each scrub hour:
+Corvette recomputes on every expiry pass which classes touch each piece and each strip hour:
 
 - A motion row touches the pieces that contain its second. A review row of severity `detection`
   or `alert` touches the pieces and hours it overlaps, and an open review reaches as far as its
@@ -2195,26 +2235,24 @@ Corvette recomputes on every expiry pass which classes touch each piece and each
 - Footage no class keeps, whether no class touches it or only closed reviews past their window do,
   ages at its end plus the camera's smallest non-zero class window and never expires when all three
   are `0`; a released piece therefore goes within 120 s of its review's release.
-- A piece or scrub hour ages out once every class that touches it has stopped keeping it. A
+- A piece or strip hour ages out once every class that touches it has stopped keeping it. A
   detection review raised to `alert` moves its footage, pictures and row to the alert window.
 - Index rows age on their own class: a closed `detection` review at the detection window, an
   `alert` review at the alert window, a motion row at the motion window from its second, and an
   event row from its own end at the longer of the detection and alert windows, never when either is
   `0`. An open review or an open event never ages.
 - Disk pressure uses the same rule. The free-space floor is the bytes recorded in the last hour, or a
-  fixed allowance per recording camera before an hour exists, plus the last hour of scrub pictures;
-  the hard floor is a quarter of it. Below the floor pressure takes expired footage and scrub hours,
+  fixed allowance per recording camera before an hour exists, plus the last hour of strip pictures;
+  the hard floor is a quarter of it. Below the floor pressure takes expired footage and strip hours,
   oldest end first, until free space reaches the floor; below the hard floor it takes the oldest
-  remaining footage and scrub hours, open reviews included, never inside a camera's newest hour.
+  remaining footage and strip hours, open reviews included, never inside a camera's newest hour.
   Class membership is read only once free space is below the floor.
-- A scrub hour follows the same rule over the hour's span, and the backfill makes no picture for a
-  piece the expiry rule would take now. A class touches an hour only through a live piece row it
-  touches in that hour, so an hour whose pieces pressure already took, or a gap, ages at the
-  fallback window. A piece that crosses an hour edge can outlast its hour by up to 120 s, so its
-  picture can be deleted and made once more before the piece goes. A scrub pass that cannot read the
-  recording index deletes nothing.
+- A strip hour follows the same rule over the hour's span. A class touches an hour only through a
+  live piece row it touches in that hour, so an hour whose pieces pressure already took, or a gap,
+  ages at the fallback window. A strip expiry pass that cannot read the recording index removes
+  nothing.
 - The expiry pass refuses a camera whose pass would remove more than 90 percent of its pieces, the
-  scrub pass one that would remove more than 90 percent of its hours, and an expiry pass stops at
+  strip expiry pass one that would remove more than 90 percent of its hours, and an expiry pass stops at
   its 5 s budget, leaving the row prune to the next pass.
 - A camera that is not recording is not aged.
 
@@ -2222,9 +2260,11 @@ The Events page asks the `clip-link` route for each motion card. A `not_found` a
 card and the page remembers the absence, except for a window that ended within the last 180 s
 (the 60 s gate grace plus the 120 s piece bound), whose footage may still be staging: that card
 stays and the page asks again on the next refresh of the event list. A failed request keeps the
-card and is asked again on the next refresh. A link without a midpoint picture keeps its card and a
-placeholder. The filter runs before the empty heading and the compact count, so both match the
-cards shown.
+card and is asked again on the next refresh. A motion card whose window overlaps a same-camera
+review with a stored picture shows that review's boxed picture, that of the earliest such review
+when several overlap; otherwise the card shows the link's `still`, and where the link carries
+none it keeps its placeholder. The filter runs before the empty heading and the
+compact count, so both match the cards shown.
 
 ## The detection configuration is read, validated and applied through the API
 
@@ -2328,7 +2368,7 @@ fallback both ways.
 ### The enabled switch is a privacy mode
 
 What exists today: the camera list and the status route read the runtime switch
-from a fresh detection status read on every request; the camera-still, scrub and
+from a fresh detection status read on every request; the camera-still, scrub, picture and
 range-still routes read it through the two-second cached read and answer
 `no_picture` for a switched-off camera, while the status route answers
 `off_by_choice`; an off stops that camera's detection; MQTT publishes the
@@ -2338,8 +2378,8 @@ camera; the health line shows "Off by choice". Everything else in this subsectio
 is the contract for the build that follows.
 
 The runtime `enabled` switch is the camera's full privacy mode. An accepted off
-closes the camera entirely: detection stops, the camera records nothing, no scrub
-pictures are made, no live window is served, the still, scrub and range still
+closes the camera entirely: detection stops, the camera records nothing, no strip
+pictures are made, no live window is served, the still, scrub, picture and range still
 routes answer `no_picture`, and the camera publishes no snapshot or still on
 MQTT. The camera stays a camera: it keeps its name, its configuration entry and
 its place in every list, and the status route answers the neutral `off_by_choice`
@@ -2348,9 +2388,10 @@ for it — the health line shows "Off by choice", a healthy reading.
 Footage recorded before the switch stands exactly as it is: the playlist and
 download routes keep serving it, and coverage while the camera is off is a gap
 there like any other — uncovered instants answer the way this file already
-answers an uncovered instant. Scrub pictures and range stills are the camera's
-pictures: while the switch is off those two routes refuse the camera with
-`no_picture`, and recorded footage answers again once the switch is back on.
+answers an uncovered instant. Strip pictures and range stills are the camera's
+pictures: while the switch is off the scrub, picture and range-still routes refuse
+the camera with `no_picture`, and recorded footage answers again once the switch
+is back on.
 
 An accepted off settles what is in flight for that camera, except staged pieces.
 Pieces staged before the off are not dropped at the off: with detection stopped no
@@ -2390,7 +2431,7 @@ toggle and outranks the camera file's `enabled` for as long as the entry exists;
 a toggle updates the entry.
 
 Every answer that reads a camera's on-or-off state — the status route, the camera
-list, the still, scrub and range still routes, the live transports and the MQTT
+list, the still, scrub, picture and range still routes, the live transports and the MQTT
 still loop — reads this one runtime switch. When the detection status read fails
 or no detection socket exists, the routes that read the switch fall back to the
 boot value, the value the camera started with. Today that is the camera file's

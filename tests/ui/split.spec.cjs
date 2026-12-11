@@ -278,7 +278,7 @@ test.describe("recording timeline", () => {
       return route.fulfill({
         json: {
           url: `/corvette/api/v1/media/front/start/${start - 4}/end/${end + 4}/master.m3u8`,
-          still: `/corvette/api/v1/media/front/start/${start}/end/${end}/still.jpg?height=${params.get("height")}`,
+          still: `/corvette/api/v1/media/front/start/${start}/end/${end}/still.jpg`,
         },
       });
     });
@@ -369,7 +369,10 @@ test.describe("recording timeline", () => {
     await expect.poll(() => playhead.inputValue().then(Number)).toBeCloseTo(now - 210, 0);
 
     await page.getByRole("button", { name: "Play", exact: true }).click();
-    expect(clipLinkRequests.some((url) => url.includes("height=720"))).toBe(true);
+    expect(
+      clipLinkRequests.some((url) => url.includes("camera=front") && url.includes("start=")),
+    ).toBe(true);
+    expect(clipLinkRequests.every((url) => !url.includes("height="))).toBe(true);
     await expect(video).toHaveAttribute(
       "data-playlist-url",
       `/corvette/api/v1/media/front/start/${now - 214}/end/${now - 176}/master.m3u8`,
@@ -377,7 +380,7 @@ test.describe("recording timeline", () => {
     await expect(video).toHaveAttribute(
       "poster",
       new RegExp(
-        `/corvette/api/v1/media/front/start/${now - 210}/end/${now - 180}/still\\.jpg\\?height=720$`,
+        `/corvette/api/v1/media/front/start/${now - 210}/end/${now - 180}/still\\.jpg$`,
       ),
     );
   });
@@ -435,7 +438,7 @@ test.describe("recording timeline", () => {
       return route.fulfill({
         json: {
           url: `/corvette/api/v1/media/front/start/${start - 4}/end/${end + 4}/master.m3u8`,
-          still: `/corvette/api/v1/media/front/start/${start}/end/${end}/still.jpg?height=${params.get("height")}`,
+          still: `/corvette/api/v1/media/front/start/${start}/end/${end}/still.jpg`,
         },
       });
     });
@@ -724,7 +727,7 @@ test("recent events are filtered review activity from the last six hours", async
       return route.fulfill({ json: activityAnswer(params, [alertReview(alertBounds)], []) });
     }
     mergedMotionStillPath =
-      `/corvette/api/v1/media/back/start/${before - 180}/end/${before - 120}/still.jpg?height=360&grant=issued-by-the-route`;
+      `/corvette/api/v1/media/back/start/${before - 180}/end/${before - 120}/still.jpg?grant=issued-by-the-route`;
     return route.fulfill({
       json: activityAnswer(params, [], [
         { start: before - 180, level: 42, cameras: ["back"] },
@@ -743,7 +746,7 @@ test("recent events are filtered review activity from the last six hours", async
       json: {
         url: `${base}/master.m3u8`,
         // The query is an address only the route could invent, so showing it proves the page used the answer.
-        still: `${base}/still.jpg?height=${params.get("height")}&grant=issued-by-the-route`,
+        still: `${base}/still.jpg?grant=issued-by-the-route`,
       },
     });
   });
