@@ -1,23 +1,24 @@
-//! Query parsing and the index reads behind `GET /corvette/api/v1/clip-link`.
+//! Query parsing and the reads behind `GET /corvette/api/v1/clip-link`.
 
-use crate::api_server::activity::{check_range, parse_parameters, parse_timestamp};
+use crate::api_server::activity::{
+    check_range, parse_parameters, parse_timestamp, percent_encode_segment,
+};
 use crate::api_server::events::CLIP_EXISTS_SQL;
-use crate::api_server::range_still::{checked_height, piece_covers, still_address};
 use crate::api_server::recordings::to_millis;
-use crate::api_server::still::DEFAULT_HEIGHT;
-use rusqlite::params;
+use crate::strip_store;
+use rusqlite::{OptionalExtension, params};
+use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClipLinkQuery {
     pub(crate) camera: String,
     pub(crate) start: f64,
     pub(crate) end: f64,
-    pub(crate) height: u32,
 }
 
 impl ClipLinkQuery {
     pub(crate) fn parse(query: &str) -> Result<Self, String> {
-        let params = parse_parameters(query, &["camera", "start", "end", "height"])?;
+        let params = parse_parameters(query, &["camera", "start", "end"])?;
         let camera = params
             .get("camera")
             .map(String::as_str)
@@ -36,17 +37,16 @@ impl ClipLinkQuery {
             .ok_or_else(|| "missing query parameter `end`".to_owned())
             .and_then(|value| parse_timestamp("end", value))?;
         check_range("start", "end", start, end)?;
-        let height = params
-            .get("height")
-            .map_or(Ok(DEFAULT_HEIGHT), |value| checked_height(value))?;
         Ok(Self {
             camera: camera.to_owned(),
             start,
             end,
-            height,
         })
     }
 }
+
+const WINDOW_LOOKBACK_MS: i64 = 1_000;
+const WINDOW_AHEAD_MS: i64 = 5_000;
 
 /// Whether stored pieces overlap `[start, end)`; the query binds `end` to the first placeholder.
 pub(crate) fn has_recorded_footage(
@@ -62,15 +62,53 @@ pub(crate) fn has_recorded_footage(
     )
 }
 
-/// The range-still address over `[start, end)`, `None` when no piece covers its midpoint.
-pub(crate) fn midpoint_still(
+fn motion_in_range(
     connection: &rusqlite::Connection,
     camera: &str,
     start: f64,
     end: f64,
-    height: u32,
+) -> rusqlite::Result<bool> {
+    connection
+        .query_row(
+            "SELECT 1 FROM motion WHERE camera = ?1 AND second >= ?2 AND second < ?3 LIMIT 1",
+            params![camera, start, end],
+            |_| Ok(true),
+        )
+        .optional()
+        .map(|row| row.is_some())
+}
+
+/// The window picture's address; an unreadable store answers like an empty window, so the link plays.
+pub(crate) fn window_still(
+    connection: &rusqlite::Connection,
+    store_root: &Path,
+    camera: &str,
+    start: f64,
+    end: f64,
 ) -> rusqlite::Result<Option<String>> {
-    let midpoint_ms = to_millis(f64::midpoint(start, end));
-    let covered = piece_covers(connection, camera, midpoint_ms)?;
-    Ok(covered.then(|| still_address(camera, start, end, height)))
+    let lookback = if motion_in_range(connection, camera, start, end)? {
+        WINDOW_LOOKBACK_MS
+    } else {
+        0
+    };
+    let start_ms = to_millis(start);
+    let window = strip_store::read_range(
+        store_root,
+        camera,
+        start_ms - lookback,
+        start_ms + WINDOW_AHEAD_MS,
+    );
+    Ok(window.ok().and_then(|records| {
+        records
+            .first()
+            .map(|record| picture_address(camera, record.wall_ms))
+    }))
+}
+
+fn picture_address(camera: &str, wall_ms: i64) -> String {
+    format!(
+        "/corvette/api/v1/pictures/{}/{}",
+        percent_encode_segment(camera),
+        wall_ms
+    )
 }

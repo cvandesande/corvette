@@ -1,7 +1,7 @@
 //! One still frame decoded from recorded footage for the range-still route.
 
 use crate::api_server::activity::{
-    MAX_RANGE_SECONDS, parse_parameters, parse_timestamp, percent_decode, percent_encode_segment,
+    MAX_RANGE_SECONDS, parse_parameters, parse_timestamp, percent_decode,
 };
 use crate::api_server::camera_enabled;
 use crate::api_server::config::ConfigSource;
@@ -38,18 +38,9 @@ const MAX_CACHED_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const JPEG_QUALITY: &str = "2";
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
-// `media.clip`'s half-open overlap check (`events.rs` `CLIP_EXISTS_SQL`) pinned to one millisecond: `at_ms` becomes `[at_ms, at_ms + 1)`; `piece_covers` answers the same predicate as a `bool`.
+// `media.clip`'s half-open overlap check (`events.rs` `CLIP_EXISTS_SQL`) pinned to one millisecond: `at_ms` becomes `[at_ms, at_ms + 1)`.
 const COVERING_PIECE_SQL: &str = "SELECT seq, start_ts, path FROM pieces \
      WHERE camera = ?1 AND start_ts < ?2 AND end_ts > ?3 ORDER BY start_ts, seq LIMIT 1";
-
-pub(crate) fn piece_covers(
-    connection: &rusqlite::Connection,
-    camera: &str,
-    at_ms: i64,
-) -> rusqlite::Result<bool> {
-    let sql = format!("SELECT EXISTS(SELECT 1 FROM ({COVERING_PIECE_SQL}) t)");
-    connection.query_row(&sql, params![camera, at_ms + 1, at_ms], |row| row.get(0))
-}
 
 /// The raw parts of one range-still address; `handle` validates the values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,17 +63,6 @@ pub(crate) fn still_parts(path: &str) -> Option<RangeStillPath<'_>> {
         start,
         end,
     })
-}
-
-/// The range-still address for one camera range, `height` pixels tall.
-pub(crate) fn still_address(camera: &str, start: f64, end: f64, height: u32) -> String {
-    format!(
-        "{}media/{}/start/{}/end/{}/still.jpg?height={height}",
-        crate::api_server::API_PREFIX,
-        percent_encode_segment(camera),
-        start,
-        end,
-    )
 }
 
 pub(crate) fn checked_height(value: &str) -> Result<u32, String> {

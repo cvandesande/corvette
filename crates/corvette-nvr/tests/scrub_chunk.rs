@@ -1,11 +1,12 @@
-//! Exercises the scrub chunk route against hand-built picture files on disk.
+//! Exercises the scrub chunk route against hand-built strip store files on disk.
 
 use corvette_api::ErrorBody;
-use corvette_api::scrub::{self, Picture};
 use corvette_nvr::api_server::config::{ConfigSource, DEFAULT_CACHE_TTL};
 use corvette_nvr::api_server::{ApiServer, CONNECTION_TIMEOUT};
+use corvette_nvr::strip_store;
 use serde_json::json;
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -66,42 +67,30 @@ impl TestEnv {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 
-    fn hour_dir(&self, camera: &str, date: &str, hour: &str) -> PathBuf {
-        let dir = self.root.join("scrub").join(camera).join(date).join(hour);
-        std::fs::create_dir_all(&dir).expect("picture directory");
-        dir
+    fn record(&self, camera: &str, wall_ms: i64, jpeg: &[u8]) {
+        strip_store::append(&self.root, camera, wall_ms, jpeg).expect("store a record");
     }
 
-    fn picture_file(
-        &self,
-        camera: &str,
-        date: &str,
-        hour: &str,
-        start_ms: i64,
-        end_ms: i64,
-        pictures: &[(u64, &[u8])],
-    ) -> PathBuf {
-        let owned: Vec<Picture<'_>> = pictures
-            .iter()
-            .map(|(offset_ms, jpeg)| Picture {
-                offset_ms: *offset_ms,
-                jpeg,
-            })
-            .collect();
-        let bytes = scrub::encode(&owned).expect("fixture file encodes");
-        self.raw_file(
-            camera,
-            date,
-            hour,
-            &format!("{start_ms}-{end_ms}.scrub"),
-            &bytes,
-        )
+    /// Extra bytes at the end of the minute file holding `wall_ms`, unreadable as a record.
+    fn torn_tail(&self, camera: &str, wall_ms: i64) {
+        let path = strip_store::minute_path(&self.root, camera, wall_ms);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open the minute file")
+            .write_all(&[0_u8; 4])
+            .expect("torn tail");
     }
 
-    fn raw_file(&self, camera: &str, date: &str, hour: &str, name: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.hour_dir(camera, date, hour).join(name);
-        std::fs::write(&path, bytes).expect("write picture file");
-        path
+    /// Enlarges the minute file holding `wall_ms` without adding readable records.
+    fn grow_minute_file(&self, camera: &str, wall_ms: i64, len: u64) {
+        let path = strip_store::minute_path(&self.root, camera, wall_ms);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open the sparse minute file")
+            .set_len(len)
+            .expect("grow the sparse minute file");
     }
 }
 
@@ -303,14 +292,9 @@ fn serve_detection_fixture(path: &Path, answer: Arc<Mutex<Vec<u8>>>) {
 #[tokio::test]
 async fn the_chunk_answer_lists_millisecond_offsets_then_the_pictures_in_time_order() {
     let env = TestEnv::start("shape").await;
-    env.picture_file(
-        "front",
-        "1970-01-01",
-        "00",
-        1_000_000,
-        1_004_000,
-        &[(123, b"first"), (2_000, b"second"), (4_000, b"third")],
-    );
+    env.record("front", 1_000_123, b"first");
+    env.record("front", 1_002_000, b"second");
+    env.record("front", 1_004_000, b"third");
     let raw = exchange(
         &env.socket,
         &scrub_request("front", "1000", "1004", "admin"),
@@ -333,19 +317,10 @@ async fn the_chunk_answer_lists_millisecond_offsets_then_the_pictures_in_time_or
 #[tokio::test]
 async fn span_ends_hold_at_millisecond_resolution_and_pictures_outside_are_absent() {
     let env = TestEnv::start("bounds").await;
-    env.picture_file(
-        "front",
-        "1970-01-01",
-        "00",
-        996_000,
-        1_004_000,
-        &[
-            (3_999, b"just-before"),
-            (4_000, b"first-millisecond"),
-            (6_000, b"last-millisecond"),
-            (6_001, b"just-after"),
-        ],
-    );
+    env.record("front", 999_999, b"just-before");
+    env.record("front", 1_000_000, b"first-millisecond");
+    env.record("front", 1_002_000, b"last-millisecond");
+    env.record("front", 1_002_001, b"just-after");
     let raw = exchange(
         &env.socket,
         &scrub_request("front", "1000", "1002", "admin"),
@@ -365,24 +340,13 @@ async fn span_ends_hold_at_millisecond_resolution_and_pictures_outside_are_absen
 }
 
 #[tokio::test]
-async fn a_span_widened_at_the_front_draws_the_previous_hour_and_keeps_time_order() {
+async fn a_span_starts_at_its_first_millisecond_and_ignores_the_earlier_minute_file() {
     let env = TestEnv::start("wide").await;
-    env.picture_file(
-        "front",
-        "1970-01-01",
-        "00",
-        3_480_000,
-        3_601_000,
-        &[(120_000, b"a"), (121_000, b"b")],
-    );
-    env.picture_file(
-        "front",
-        "1970-01-01",
-        "01",
-        3_602_000,
-        3_606_000,
-        &[(0, b"c"), (4_000, b"d")],
-    );
+    env.record("front", 3_599_000, b"early");
+    env.record("front", 3_600_000, b"a");
+    env.record("front", 3_601_000, b"b");
+    env.record("front", 3_602_000, b"c");
+    env.record("front", 3_606_000, b"d");
     let raw = exchange(
         &env.socket,
         &scrub_request("front", "3600", "3900", "admin"),
@@ -411,14 +375,7 @@ async fn a_span_without_pictures_answers_no_preview() {
     )
     .await;
     assert_error(&missing, "no_preview");
-    env.picture_file(
-        "front",
-        "1970-01-01",
-        "00",
-        0,
-        500_000,
-        &[(400_000, b"early")],
-    );
+    env.record("front", 400_000, b"early");
     let outside = exchange(&env.socket, &scrub_request("front", "800", "900", "admin")).await;
     assert_error(&outside, "no_preview");
     env.finish();
@@ -427,14 +384,8 @@ async fn a_span_without_pictures_answers_no_preview() {
 #[tokio::test]
 async fn a_three_hundred_second_span_is_answered_and_wider_or_unparsable_ranges_are_bad_requests() {
     let env = TestEnv::start("cap").await;
-    env.picture_file(
-        "front",
-        "1970-01-01",
-        "00",
-        1_000_000,
-        1_301_000,
-        &[(0, b"first"), (300_000, b"last")],
-    );
+    env.record("front", 1_000_000, b"first");
+    env.record("front", 1_300_000, b"last");
     let exact = exchange(
         &env.socket,
         &scrub_request("front", "1000", "1300", "admin"),
@@ -486,84 +437,49 @@ async fn a_camera_outside_the_role_or_unnameable_answers_no_such_camera() {
 #[tokio::test]
 async fn a_picture_tree_that_cannot_be_listed_answers_recording_unavailable() {
     let env = TestEnv::start("listing").await;
-    let file = env.picture_file(
-        "front",
-        "1970-01-01",
-        "00",
-        1_000_000,
-        1_004_000,
-        &[(0, b"one")],
-    );
-    let hour = file.parent().expect("hour directory");
-    std::fs::set_permissions(hour, std::fs::Permissions::from_mode(0o000)).expect("block hour");
+    env.record("front", 1_000_000, b"one");
+    let minute_dir = strip_store::minute_path(&env.root, "front", 1_000_000)
+        .parent()
+        .expect("minute directory")
+        .to_path_buf();
+    std::fs::set_permissions(&minute_dir, std::fs::Permissions::from_mode(0o000))
+        .expect("block minute directory");
     let raw = exchange(
         &env.socket,
         &scrub_request("front", "1000", "1004", "admin"),
     )
     .await;
     assert_error(&raw, "recording_unavailable");
-    std::fs::set_permissions(hour, std::fs::Permissions::from_mode(0o755)).expect("restore hour");
+    std::fs::set_permissions(&minute_dir, std::fs::Permissions::from_mode(0o755))
+        .expect("restore minute directory");
     env.finish();
 }
 
 #[tokio::test]
 async fn a_picture_file_that_cannot_be_read_answers_recording_unavailable() {
     let env = TestEnv::start("file-read").await;
-    let good = env.picture_file(
-        "front",
-        "1970-01-01",
-        "00",
-        1_000_000,
-        1_004_000,
-        &[(0, b"one")],
-    );
-    let blocked = env.picture_file(
-        "front",
-        "1970-01-01",
-        "00",
-        1_004_000,
-        1_008_000,
-        &[(0, b"two")],
-    );
+    env.record("front", 1_000_000, b"one");
+    env.record("front", 1_022_000, b"two");
+    let blocked = strip_store::minute_path(&env.root, "front", 1_022_000);
     std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000))
-        .expect("block picture file");
+        .expect("block minute file");
     let raw = exchange(
         &env.socket,
-        &scrub_request("front", "1000", "1006", "admin"),
+        &scrub_request("front", "1000", "1022", "admin"),
     )
     .await;
     assert_error(&raw, "recording_unavailable");
     std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o644))
-        .expect("restore picture file");
-    let _ = good;
+        .expect("restore minute file");
     env.finish();
 }
 
 #[tokio::test]
-async fn an_unparsable_picture_file_is_skipped_and_the_rest_of_the_span_is_served() {
+async fn a_torn_tail_ends_the_minute_file_and_the_rest_of_the_span_is_served() {
     let env = TestEnv::start("skip").await;
-    env.picture_file(
-        "front",
-        "1970-01-01",
-        "00",
-        1_000_000,
-        1_004_000,
-        &[(0, b"one"), (4_000, b"two")],
-    );
-    env.raw_file(
-        "front",
-        "1970-01-01",
-        "00",
-        "1_000_000-1_004_000.txt",
-        b"not a scrub file",
-    );
-    env.raw_file(
-        "front",
-        "1970-01-01",
-        "00",
-        "1004000-1008000.scrub",
-        b"garbage inside a picture name",
-    );
+    env.record("front", 1_000_000, b"one");
+    env.record("front", 1_004_000, b"two");
+    env.torn_tail("front", 1_004_000);
     let raw = exchange(
         &env.socket,
         &scrub_request("front", "1000", "1004", "admin"),
@@ -575,16 +491,20 @@ async fn an_unparsable_picture_file_is_skipped_and_the_rest_of_the_span_is_serve
         parse_chunk(&body),
         vec![(0, b"one".to_vec()), (4_000, b"two".to_vec())]
     );
-    let only_junk = env.picture_file(
-        "back",
-        "1970-01-01",
-        "00",
-        1_000_000,
-        1_004_000,
-        &[(0, b"x")],
-    );
-    let bytes = std::fs::read(&only_junk).expect("fixture reads back");
-    std::fs::write(&only_junk, &bytes[..bytes.len() / 2]).expect("truncate");
+    // A span whose only file holds one torn record answers no preview.
+    let only_torn = strip_store::minute_path(&env.root, "back", 1_000_000);
+    std::fs::create_dir_all(only_torn.parent().expect("minute directory"))
+        .expect("minute directory");
+    std::fs::write(
+        &only_torn,
+        [
+            1_000_500_i64.to_le_bytes().as_slice(),
+            900_u32.to_le_bytes().as_slice(),
+            b"partial",
+        ]
+        .concat(),
+    )
+    .expect("write a torn file");
     let truncated = exchange(&env.socket, &scrub_request("back", "1000", "1004", "admin")).await;
     assert_error(&truncated, "no_preview");
     env.finish();
@@ -593,21 +513,8 @@ async fn an_unparsable_picture_file_is_skipped_and_the_rest_of_the_span_is_serve
 #[tokio::test]
 async fn a_span_whose_picture_files_exceed_the_read_cap_answers_recording_unavailable() {
     let env = TestEnv::start("bytes-cap").await;
-    env.picture_file(
-        "front",
-        "1970-01-01",
-        "00",
-        1_000_000,
-        1_004_000,
-        &[(0, b"one")],
-    );
-    let fat = env.raw_file("front", "1970-01-01", "00", "1000000-1008000.scrub", b"");
-    std::fs::File::options()
-        .write(true)
-        .open(&fat)
-        .expect("open the sparse file")
-        .set_len(64 * 1024 * 1024 + 1)
-        .expect("grow the sparse file");
+    env.record("front", 1_000_000, b"one");
+    env.grow_minute_file("front", 1_000_000, 64 * 1024 * 1024 + 1);
     let raw = exchange(
         &env.socket,
         &scrub_request("front", "1000", "1004", "admin"),
@@ -650,14 +557,9 @@ async fn coalesced_build_child() {
     // The chunk line sits at debug; the child raises the api level as `[log] api = "debug"` would.
     corvette_log::set_level(corvette_log::Component::Api, corvette_log::Level::Debug);
     let env = TestEnv::start("coalesce").await;
-    env.picture_file(
-        "front",
-        "1970-01-01",
-        "00",
-        1_000_000,
-        1_300_000,
-        &[(0, b"one"), (150_000, b"two"), (300_000, b"three")],
-    );
+    env.record("front", 1_000_000, b"one");
+    env.record("front", 1_150_000, b"two");
+    env.record("front", 1_300_000, b"three");
     let request = scrub_request("front", "1000", "1300", "admin");
     let mut first = UnixStream::connect(&env.socket).await.expect("connect");
     let mut second = UnixStream::connect(&env.socket).await.expect("connect");
@@ -678,14 +580,7 @@ async fn coalesced_build_child() {
 #[tokio::test]
 async fn a_span_for_a_camera_the_service_reports_off_answers_no_picture() {
     let env = TestEnv::start("off-by-service").await;
-    env.picture_file(
-        "front",
-        "1970-01-01",
-        "00",
-        1_000_000,
-        1_004_000,
-        &[(123, b"first")],
-    );
+    env.record("front", 1_000_123, b"first");
     env.set_detection(br#"{"cameras":[{"camera":"front","state":"off"}]}"#);
 
     let refused = exchange(
@@ -700,14 +595,7 @@ async fn a_span_for_a_camera_the_service_reports_off_answers_no_picture() {
 #[tokio::test]
 async fn a_span_for_a_camera_the_service_reports_on_is_served() {
     let env = TestEnv::start("on-by-service").await;
-    env.picture_file(
-        "front",
-        "1970-01-01",
-        "00",
-        1_000_000,
-        1_004_000,
-        &[(123, b"first")],
-    );
+    env.record("front", 1_000_123, b"first");
     env.set_detection(br#"{"cameras":[{"camera":"front","state":"running","fps_in":5.1}]}"#);
 
     let served = exchange(

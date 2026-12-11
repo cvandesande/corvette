@@ -23,6 +23,7 @@ pub mod detection;
 pub mod detection_config;
 pub mod download;
 pub mod events;
+pub mod pictures;
 pub mod playlist;
 pub mod range_still;
 pub mod rebase;
@@ -1016,6 +1017,9 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
     if let Some(address) = scrub::chunk_parts(&request.path) {
         return scrub::handle(request, config, detection, media_root, address, chunks).await;
     }
+    if let Some(address) = pictures::picture_parts(&request.path) {
+        return pictures::handle(request, config, detection, media_root, address).await;
+    }
     if let Some(segment) = events::picture_id_segment(&request.path) {
         return event_picture(request, config, index, media_root, segment).await;
     }
@@ -1042,7 +1046,7 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
             .await
         }
         Route::Cameras => cameras(config, request.camera_access(), detection).await,
-        Route::ClipLink => clip_link(request, config, index, clock).await,
+        Route::ClipLink => clip_link(request, config, index, media_root, clock).await,
         Route::DetectionStatus => {
             detection::status(config, request.camera_access(), detection).await
         }
@@ -1366,6 +1370,7 @@ async fn clip_link(
     request: &Request,
     config: &ConfigSource,
     index_path: &Path,
+    media_root: &Path,
     clock: &Clock,
 ) -> Response {
     let query = match clip_link::ClipLinkQuery::parse(&request.query) {
@@ -1380,13 +1385,14 @@ async fn clip_link(
         return no_footage();
     }
     let index_path = index_path.to_path_buf();
+    let store_root = media_root.to_path_buf();
     let camera = query.camera.clone();
-    let (start, end, height) = (query.start, query.end, query.height);
+    let (start, end) = (query.start, query.end);
     let read = tokio::task::spawn_blocking(move || -> rusqlite::Result<(bool, Option<String>)> {
         let connection = database::open_read_only(&index_path)?;
         let has_footage = clip_link::has_recorded_footage(&connection, &camera, start, end)?;
         let still = has_footage
-            .then(|| clip_link::midpoint_still(&connection, &camera, start, end, height))
+            .then(|| clip_link::window_still(&connection, &store_root, &camera, start, end))
             .transpose()?
             .flatten();
         Ok((has_footage, still))

@@ -1,6 +1,6 @@
 //! `GET /corvette/api/v1/scrub/<camera>/<start>/<end>`: one span's stored pictures.
 //!
-//! Assembled from the picture tree by listings and file reads only, so that one
+//! Assembled from the strip minute files by file reads only, so that one
 //! identical in-flight span is built once however many requests wait on it.
 
 use crate::api_server::activity::percent_decode;
@@ -12,19 +12,16 @@ use crate::api_server::{
     API_PREFIX, Request, Response, bad_request, camera_not_found, config_unavailable,
     error_response, log_event, no_picture,
 };
-use corvette_api::scrub::{self, PictureFile};
-use corvette_media_bridge::record_config::MAX_PIECE_SPAN_MS;
-use corvette_media_bridge::utc::utc_parts;
+use crate::strip_store::{self, StripRecord};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::OnceCell;
 
-const TREE_DIR: &str = "scrub";
-const HOUR_MS: i64 = 3_600_000;
+const MINUTE_MS: i64 = 60_000;
 const SPAN_CAP_SECONDS: i64 = 300;
 // Same ceiling as the recording playlist route's per-piece bound, checked before reading.
 const SPAN_BYTES_CAP: u64 = 64 * 1024 * 1024;
@@ -187,119 +184,30 @@ fn whole_number(text: &str) -> Option<i64> {
         .filter(|value| *value <= limit)
 }
 
-fn named_span(name: &str) -> Option<(i64, i64)> {
-    let stem = name.strip_suffix(".scrub")?;
-    let (start, end) = stem.split_once('-')?;
-    Some((whole_number(start)?, whole_number(end)?))
-}
-
-/// One picture file overlapping the span: path, declared start, name for log lines.
-struct PicturePiece {
-    path: PathBuf,
-    start_ms: i64,
-    name: String,
-}
-
-/// One kept picture: time, its file's start and name (deterministic tie-breaks), length, bytes.
-struct ChosenPicture {
-    at: i64,
-    piece_start: i64,
-    name: String,
-    len: u32,
-    jpeg: Vec<u8>,
-}
-
-fn chosen(
-    file: &PictureFile<'_>,
-    piece: &PicturePiece,
-    start_ms: i64,
-    end_ms: i64,
-) -> Option<Vec<ChosenPicture>> {
-    let mut picked = Vec::new();
-    for picture in file.pictures() {
-        let len = u32::try_from(picture.jpeg.len()).ok()?;
-        let Ok(offset) = i64::try_from(picture.offset_ms) else {
-            continue;
-        };
-        let Some(at) = piece.start_ms.checked_add(offset) else {
-            continue;
-        };
-        if at >= start_ms && at <= end_ms {
-            picked.push(ChosenPicture {
-                at,
-                piece_start: piece.start_ms,
-                name: piece.name.clone(),
-                len,
-                jpeg: picture.jpeg.to_vec(),
-            });
-        }
-    }
-    Some(picked)
-}
-
-/// The picture files overlapping `[start_ms, end_ms]` and their combined size; `None`
-/// when a listing or metadata cannot be read, absent hour directories contributing nothing.
-fn overlapping_pieces(
-    camera_dir: &Path,
-    camera: &str,
-    start_ms: i64,
-    end_ms: i64,
-) -> Option<(Vec<PicturePiece>, u64)> {
-    let wide_start = start_ms - i64::from(MAX_PIECE_SPAN_MS);
-    let mut pieces: Vec<PicturePiece> = Vec::new();
+/// The overlapped minute files' combined size, measured before any is read; `None` when one is unreadable.
+fn overlapped_span_bytes(root: &Path, camera: &str, start_ms: i64, end_ms: i64) -> Option<u64> {
     let mut span_bytes: u64 = 0;
-    for hour in wide_start.div_euclid(HOUR_MS)..=end_ms.div_euclid(HOUR_MS) {
-        let parts = utc_parts(hour * HOUR_MS);
-        let hour_dir = camera_dir
-            .join(format!(
-                "{:04}-{:02}-{:02}",
-                parts.year, parts.month, parts.day
-            ))
-            .join(format!("{:02}", parts.hour));
-        let listing = match std::fs::read_dir(&hour_dir) {
-            Ok(listing) => listing,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(_) => {
-                log_event("scrub", "chunk-tree-unreadable", format!("camera={camera}"));
-                return None;
-            }
-        };
-        for entry in listing {
-            let Ok(entry) = entry else {
-                log_event("scrub", "chunk-tree-unreadable", format!("camera={camera}"));
-                return None;
-            };
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let Some(piece) = named_span(name) else {
-                continue;
-            };
-            if piece.1 < start_ms || piece.0 > end_ms {
-                continue;
-            }
-            let Ok(metadata) = entry.metadata() else {
-                log_event(
-                    "scrub",
-                    "chunk-file-unreadable",
-                    format!("camera={camera} name={name}"),
-                );
-                return None;
-            };
-            span_bytes = span_bytes.saturating_add(metadata.len());
-            pieces.push(PicturePiece {
-                path: hour_dir.join(name),
-                start_ms: piece.0,
-                name: name.to_string(),
-            });
+    let last_minute = end_ms.div_euclid(MINUTE_MS);
+    let mut minute = start_ms.div_euclid(MINUTE_MS);
+    while minute <= last_minute {
+        let minute_wall = minute.checked_mul(MINUTE_MS)?;
+        match std::fs::metadata(strip_store::minute_path(root, camera, minute_wall)) {
+            Ok(metadata) => span_bytes = span_bytes.saturating_add(metadata.len()),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return None,
         }
+        minute += 1;
     }
-    Some((pieces, span_bytes))
+    Some(span_bytes)
 }
 
 fn build_chunk(root: &Path, camera: &str, start_ms: i64, end_ms: i64) -> Built {
-    let camera_dir = root.join(TREE_DIR).join(camera);
-    let Some((pieces, span_bytes)) = overlapping_pieces(&camera_dir, camera, start_ms, end_ms)
-    else {
+    let Some(span_bytes) = overlapped_span_bytes(root, camera, start_ms, end_ms) else {
+        log_event(
+            "scrub",
+            "chunk-unreadable",
+            format!("camera={camera} minute files unreadable"),
+        );
         return Built::TreeUnreadable;
     };
     if span_bytes > SPAN_BYTES_CAP {
@@ -310,68 +218,34 @@ fn build_chunk(root: &Path, camera: &str, start_ms: i64, end_ms: i64) -> Built {
         );
         return Built::TreeUnreadable;
     }
-    let mut pictures: Vec<ChosenPicture> = Vec::new();
-    for piece in &pieces {
-        let bytes = match std::fs::read(&piece.path) {
-            Ok(bytes) => bytes,
-            // Expiry can remove a file between the listing and the read.
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(_) => {
-                log_event(
-                    "scrub",
-                    "chunk-file-unreadable",
-                    format!("camera={camera} name={}", piece.name),
-                );
-                return Built::TreeUnreadable;
-            }
-        };
-        match scrub::parse(&bytes) {
-            Err(err) => {
-                log_event(
-                    "scrub",
-                    "chunk-file-skipped",
-                    format!("camera={camera} name={}: {err}", piece.name),
-                );
-            }
-            Ok(file) => match chosen(&file, piece, start_ms, end_ms) {
-                Some(picked) => pictures.extend(picked),
-                None => {
-                    log_event(
-                        "scrub",
-                        "chunk-file-skipped",
-                        format!(
-                            "camera={camera} name={}: too wide for the header",
-                            piece.name
-                        ),
-                    );
-                }
-            },
-        }
-    }
-    if pictures.is_empty() {
+    let Ok(records) = strip_store::read_range(root, camera, start_ms, end_ms) else {
+        log_event(
+            "scrub",
+            "chunk-unreadable",
+            format!("camera={camera} span unreadable"),
+        );
+        return Built::TreeUnreadable;
+    };
+    if records.is_empty() {
         return Built::NoPictures;
     }
-    // Directory listings have no defined order; this sort alone orders the answer.
-    pictures.sort_by(|a, b| {
-        (a.at, a.piece_start, a.name.as_str()).cmp(&(b.at, b.piece_start, b.name.as_str()))
-    });
     log_event(
         "scrub",
         "chunk-built",
-        format!("camera={camera} pictures={}", pictures.len()),
+        format!("camera={camera} pictures={}", records.len()),
     );
-    chunk_body(start_ms, &pictures).map_or(Built::TreeUnreadable, Built::Chunk)
+    chunk_body(start_ms, &records).map_or(Built::TreeUnreadable, Built::Chunk)
 }
 
-fn chunk_body(start_ms: i64, pictures: &[ChosenPicture]) -> Option<Vec<u8>> {
+fn chunk_body(start_ms: i64, pictures: &[StripRecord]) -> Option<Vec<u8>> {
     let count = u32::try_from(pictures.len()).ok()?;
     let mut out = Vec::new();
     out.extend_from_slice(&CHUNK_MAGIC);
     out.extend_from_slice(&CHUNK_VERSION.to_be_bytes());
     out.extend_from_slice(&count.to_be_bytes());
     for picture in pictures {
-        out.extend_from_slice(&(picture.at - start_ms).to_be_bytes());
-        out.extend_from_slice(&picture.len.to_be_bytes());
+        out.extend_from_slice(&picture.wall_ms.checked_sub(start_ms)?.to_be_bytes());
+        out.extend_from_slice(&u32::try_from(picture.jpeg.len()).ok()?.to_be_bytes());
     }
     for picture in pictures {
         out.extend_from_slice(&picture.jpeg);
@@ -441,34 +315,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn named_span_reads_declared_milliseconds_and_refuses_other_names() {
-        assert_eq!(named_span("1000-1300.scrub"), Some((1_000, 1_300)));
-        for name in [
-            "a-b.scrub",
-            "1000.scrub",
-            "1000-1300",
-            "-1300.scrub",
-            "1000-.scrub",
-            "1000-1300.txt",
-        ] {
-            assert_eq!(named_span(name), None, "name {name:?}");
-        }
-    }
-
-    fn picture(at: i64, jpeg: &[u8]) -> ChosenPicture {
-        ChosenPicture {
-            at,
-            piece_start: at,
-            name: String::new(),
-            len: u32::try_from(jpeg.len()).expect("fixture length fits the header"),
+    fn record(at: i64, jpeg: &[u8]) -> StripRecord {
+        StripRecord {
+            wall_ms: at,
             jpeg: jpeg.to_vec(),
         }
     }
 
     #[test]
     fn chunk_body_lists_every_entry_then_concatenates_the_pictures() {
-        let body = chunk_body(5_000, &[picture(5_000, b"ab"), picture(6_500, b"cde")])
+        let body = chunk_body(5_000, &[record(5_000, b"ab"), record(6_500, b"cde")])
             .expect("two pictures encode");
         assert_eq!(
             body.get(..12).expect("header"),
@@ -506,10 +362,10 @@ mod tests {
             .expect("the test marker exists");
         assert!(
             !sources_start_processes(body),
-            "the chunk route must read listings and files only"
+            "the chunk route must read store files only"
         );
         assert!(
-            body.contains("read_dir"),
+            body.contains("strip_store::read_range"),
             "the rule must be able to see a real body"
         );
     }
@@ -567,57 +423,23 @@ mod tests {
         );
     }
 
-    fn write_piece(hour: &Path, start_ms: i64, end_ms: i64, pictures: &[(u64, &[u8])]) {
-        let owned: Vec<scrub::Picture<'_>> = pictures
-            .iter()
-            .map(|(offset_ms, jpeg)| scrub::Picture {
-                offset_ms: *offset_ms,
-                jpeg,
-            })
-            .collect();
-        let bytes = scrub::encode(&owned).expect("fixture file encodes");
-        std::fs::write(hour.join(format!("{start_ms}-{end_ms}.scrub")), bytes).expect("write");
-    }
-
     #[test]
-    fn pictures_merge_across_files_in_time_order_with_ties_ordered_by_their_file() {
+    fn records_answer_in_time_order_across_minute_files_with_the_span_ends_inclusive() {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "corvette-scrub-order-{}-{}",
+            "corvette-scrub-store-order-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let hour = dir
-            .join("scrub")
-            .join("front")
-            .join("1970-01-01")
-            .join("00");
-        std::fs::create_dir_all(&hour).expect("picture directory");
-        // Written newest picture first, and named so a lexicographic listing is
-        // the reverse of time order too; the premise assert below checks the real listing.
-        write_piece(&hour, 1_002_000, 1_004_000, &[(500, b"late")]);
-        write_piece(&hour, 1_000_000, 1_004_000, &[(1_000, b"tie-b")]);
-        write_piece(&hour, 999_500, 1_004_000, &[(1_500, b"tie-a")]);
-        write_piece(&hour, 999_999, 1_004_000, &[(1, b"first")]);
-        let listed: Vec<String> = std::fs::read_dir(&hour)
-            .expect("listing")
-            .map(|entry| {
-                entry
-                    .expect("entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        assert_ne!(
-            listed.join(","),
-            "999999-1004000.scrub,999500-1004000.scrub,1000000-1004000.scrub,1002000-1004000.scrub",
-            "this filesystem lists in answer order; the sort stays unpinned here"
-        );
-        let built = build_chunk(&dir, "front", 1_000_000, 1_004_000);
+        // Appended out of time order across two minute files: only record times order the answer.
+        strip_store::append(&dir, "front", 1_025_000, b"late").expect("later minute first");
+        strip_store::append(&dir, "front", 999_500, b"before-start").expect("just before span");
+        strip_store::append(&dir, "front", 1_000_000, b"first").expect("at the span start");
+        strip_store::append(&dir, "front", 1_001_000, b"second").expect("inside the span");
+        let built = build_chunk(&dir, "front", 1_000_000, 1_025_000);
         std::fs::remove_dir_all(&dir).expect("fixture cleanup");
         let Built::Chunk(body) = built else {
-            panic!("the four pictures build a chunk");
+            panic!("the three in-span records build a chunk");
         };
         let count = u32::from_be_bytes(body[8..12].try_into().expect("count")) as usize;
         let offsets: Vec<i64> = (0..count)
@@ -629,15 +451,11 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(
-            offsets,
-            [0, 1_000, 1_000, 2_500],
-            "answer offsets in time order"
-        );
+        assert_eq!(offsets, [0, 1_000, 25_000], "answer offsets in time order");
         assert_eq!(
             body.get(12 + count * 12..).expect("pictures"),
-            b"firsttie-atie-blate",
-            "equal times answer earlier-started file first, then by name"
+            b"firstsecondlate",
+            "each record in the span answers exactly once"
         );
     }
 }
