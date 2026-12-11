@@ -20,7 +20,6 @@ const CAMERAS_PATH: &str = "/corvette/api/v1/cameras";
 const CAMERA_STATUS_PATH: &str = "/corvette/api/v1/cameras/status";
 const ACTIVITY_PATH: &str = "/corvette/api/v1/activity";
 const CLIP_LINK_PATH: &str = "/corvette/api/v1/clip-link";
-const MEDIA_PATH: &str = "/corvette/api/v1/media";
 const EVENTS_PATH: &str = "/corvette/api/v1/events";
 const RECORDINGS_PATH: &str = "/corvette/api/v1/recordings";
 const SCRUB_PATH: &str = "/corvette/api/v1/scrub";
@@ -233,8 +232,6 @@ fn event_detail_path(id: i64) -> String {
 // The events route names its own window size; the main page asks for it whole.
 const EVENTS_WINDOW_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 
-/// The recent list's reviews: those with footage, alerts ahead, newest first
-/// inside each group, capped at the shown count.
 pub(crate) fn recent_reviews(mut reviews: Vec<EventReview>) -> Vec<EventReview> {
     reviews.retain(|review| review.media.clip.is_some());
     reviews.sort_by(|left, right| {
@@ -278,32 +275,13 @@ fn activity_camera_request(camera: &str, after: f64, before: f64, include: &str)
     (path, params)
 }
 
-fn clip_link_request(camera: &str, start: f64, end: f64, height: u32) -> RequestQuery {
+fn clip_link_request(camera: &str, start: f64, end: f64) -> RequestQuery {
     let params = vec![
         ("camera", camera.to_string()),
         ("start", start.to_string()),
         ("end", end.to_string()),
-        ("height", height.to_string()),
     ];
     (CLIP_LINK_PATH.to_string(), params)
-}
-
-fn range_still_request(camera: &str, start: f64, end: f64, height: u32) -> RequestQuery {
-    let camera = js_sys::encode_uri_component(camera);
-    (
-        format!("{MEDIA_PATH}/{camera}/start/{start}/end/{end}/still.jpg"),
-        vec![("height", height.to_string())],
-    )
-}
-
-/// A gap tile's frame: the range-still route's issued address; the route answers the window's midpoint frame.
-pub(crate) fn range_still_url(camera: &str, start: f64, end: f64, height: u32) -> String {
-    let (path, params) = range_still_request(camera, start, end, height);
-    let pairs: Vec<String> = params
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect();
-    format!("{path}?{}", pairs.join("&"))
 }
 
 /// The window a media address names in its `start`/`end` segments, padding
@@ -515,16 +493,12 @@ pub(super) async fn fetch_clip_link(
     camera: &str,
     start: f64,
     end: f64,
-    height: u32,
 ) -> Result<Option<ClipLinkAnswer>, String> {
-    let (request, path) = get_with_query(clip_link_request(camera, start, end, height));
+    let (request, path) = get_with_query(clip_link_request(camera, start, end));
     fetch_json_or_absent(request, &path).await
 }
 
-pub(crate) const MOTION_STILL_HEIGHT: u32 = 360;
-
 thread_local! {
-    /// Answers already fetched this session, keyed by window.
     static MOTION_THUMB_CACHE: RefCell<HashMap<String, MotionThumb>> =
         RefCell::new(HashMap::new());
 }
@@ -564,7 +538,6 @@ fn thumb_plan(
     }
 }
 
-/// Writes one remembered answer into the cache and this render; `AskAgain` writes neither.
 fn remember_thumb(key: String, plan: ThumbPlan, answers: &mut HashMap<String, MotionThumb>) {
     let ThumbPlan::Remember(answer) = plan else {
         return;
@@ -590,13 +563,7 @@ pub(crate) async fn fetch_motion_thumbs(
             answers.insert(key, cached);
             continue;
         }
-        let fetched = fetch_clip_link(
-            &window.camera,
-            window.start,
-            window.end,
-            MOTION_STILL_HEIGHT,
-        )
-        .await;
+        let fetched = fetch_clip_link(&window.camera, window.start, window.end).await;
         remember_thumb(key, thumb_plan(&fetched, window.end, now), &mut answers);
     }
     answers
@@ -654,7 +621,6 @@ mod tests {
     use corvette_api::{ClipLinkAnswer, MediaLink, ReviewSeverity};
     use std::collections::HashMap;
 
-    // The url the browser issues from a builder: `?` then `&`-joined pairs.
     fn issued(query: &RequestQuery) -> String {
         let (path, params) = query;
         let query: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -666,7 +632,7 @@ mod tests {
         let mut requests = vec![
             activity_request(1000.0, 2000.0, "reviews"),
             activity_camera_request("front yard", 1000.0, 2000.0, "reviews"),
-            clip_link_request("front yard", 100.0, 130.0, 360),
+            clip_link_request("front yard", 100.0, 130.0),
             events_request(1000.0, 87400.0),
             recordings_camera_request("front", 1000.0, 2000.0),
         ];
@@ -704,10 +670,10 @@ mod tests {
     }
 
     #[test]
-    fn clip_link_url_names_the_window_and_still_height() {
+    fn clip_link_url_names_the_window_and_nothing_else() {
         assert_eq!(
-            issued(&clip_link_request("front yard", 100.0, 130.0, 360)),
-            "/corvette/api/v1/clip-link?camera=front yard&start=100&end=130&height=360"
+            issued(&clip_link_request("front yard", 100.0, 130.0)),
+            "/corvette/api/v1/clip-link?camera=front yard&start=100&end=130"
         );
     }
 

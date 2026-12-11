@@ -38,6 +38,8 @@ pub(crate) struct ActivityCard {
     pub severity: ReviewSeverity,
     pub labels: Vec<String>,
     pub picture: CardPicture,
+    /// A review overlapping this card's motion window wins the card's picture.
+    pub review_picture: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,16 +62,18 @@ impl ActivityCard {
                 review_id: review.id,
                 url: review.media.snapshot.map(|snapshot| snapshot.url),
             },
+            review_picture: None,
         }
     }
 
-    fn from_motion_range(range: RecordingRange) -> Self {
+    fn from_motion_range(range: RecordingRange, review_picture: Option<String>) -> Self {
         Self {
             camera: range.camera.clone(),
             start: range.start_time,
             end: Some(range.end_time),
             severity: ReviewSeverity::SignificantMotion,
             labels: Vec::new(),
+            review_picture,
             picture: CardPicture::MotionThumb(MotionWindow {
                 camera: range.camera,
                 start: range.start_time,
@@ -212,13 +216,7 @@ fn ReviewPlayback(
         async move {
             match picture {
                 CardPicture::MotionThumb(window) => motion_outcome(
-                    &crate::api::fetch_clip_link(
-                        &window.camera,
-                        window.start,
-                        window.end,
-                        crate::api::MOTION_STILL_HEIGHT,
-                    )
-                    .await,
+                    &crate::api::fetch_clip_link(&window.camera, window.start, window.end).await,
                 ),
                 CardPicture::Snapshot { review_id, .. } => {
                     let (after, before) = clip_query_range(start_time, end_time);
@@ -413,26 +411,56 @@ fn card_picture(
 ) -> Option<String> {
     match &card.picture {
         CardPicture::Snapshot { url, .. } => url.clone(),
-        CardPicture::MotionThumb(window) => match answers.get(&window.key()) {
-            Some(MotionThumb::Linked { still }) => still.clone(),
-            Some(MotionThumb::Absent) | None => None,
-        },
+        CardPicture::MotionThumb(window) => {
+            card.review_picture
+                .clone()
+                .or_else(|| match answers.get(&window.key()) {
+                    Some(MotionThumb::Linked { still }) => still.clone(),
+                    Some(MotionThumb::Absent) | None => None,
+                })
+        }
     }
+}
+
+/// The picture of the earliest same-camera review overlapping the window.
+fn overlapping_review_picture(
+    reviews: &[ActivityReview],
+    window: &RecordingRange,
+) -> Option<String> {
+    reviews
+        .iter()
+        .filter(|review| {
+            review.camera == window.camera
+                && review.start.max(window.start_time)
+                    < review.end.unwrap_or(window.end_time).min(window.end_time)
+        })
+        .filter_map(|review| {
+            review
+                .media
+                .snapshot
+                .as_ref()
+                .map(|snapshot| (review.start, snapshot.url.clone()))
+        })
+        .min_by(|left, right| left.0.total_cmp(&right.0))
+        .map(|(_, url)| url)
 }
 
 pub(crate) fn review_and_motion_events(
     reviews: Vec<ActivityReview>,
     motion: &[ActivityMotion],
 ) -> Vec<ActivityCard> {
+    let motion_cards = consolidated_motion_ranges(motion)
+        .into_iter()
+        .map(|range| {
+            let review_picture = overlapping_review_picture(&reviews, &range);
+            ActivityCard::from_motion_range(range, review_picture)
+        })
+        .collect::<Vec<_>>();
     let mut cards = reviews
         .into_iter()
         .map(ActivityCard::from_review)
+        .chain(motion_cards)
         .collect::<Vec<_>>();
-    cards.extend(
-        consolidated_motion_ranges(motion)
-            .into_iter()
-            .map(ActivityCard::from_motion_range),
-    );
     cards.sort_by(|left, right| right.start.total_cmp(&left.start));
     cards
 }
@@ -596,6 +624,7 @@ mod tests {
             end: Some(110.0),
             severity,
             labels: Vec::new(),
+            review_picture: None,
             picture: CardPicture::Snapshot {
                 review_id: 1,
                 url: None,
@@ -688,6 +717,7 @@ mod tests {
             end: Some(130.0),
             severity: ReviewSeverity::SignificantMotion,
             labels: Vec::new(),
+            review_picture: None,
             picture: CardPicture::MotionThumb(window.clone()),
         };
         let planned = motion_thumb_plan(&[motion.clone(), motion, card(ReviewSeverity::Alert)]);
@@ -701,12 +731,29 @@ mod tests {
             end: Some(end),
             severity: ReviewSeverity::SignificantMotion,
             labels: Vec::new(),
+            review_picture: None,
             picture: CardPicture::MotionThumb(MotionWindow {
                 camera: camera.to_owned(),
                 start,
                 end,
             }),
         }
+    }
+
+    fn review_with_picture(
+        id: i64,
+        camera: &str,
+        start: f64,
+        end: f64,
+        picture: &str,
+    ) -> ActivityReview {
+        let mut review = activity_review(id, Some(end), None);
+        review.camera = camera.to_owned();
+        review.start = start;
+        review.media.snapshot = Some(MediaLink {
+            url: picture.to_owned(),
+        });
+        review
     }
 
     fn thumb_answers(
@@ -772,6 +819,96 @@ mod tests {
         assert_eq!(
             card_picture(&linked, &with_still),
             Some("/m.jpg".to_owned())
+        );
+    }
+
+    fn motion_windowed_card(cards: &[ActivityCard]) -> &ActivityCard {
+        cards
+            .iter()
+            .find(|card| matches!(card.picture, CardPicture::MotionThumb(_)))
+            .expect("the motion window keeps its card beside the review")
+    }
+
+    #[test]
+    fn an_overlapped_motion_card_shows_the_review_picture_not_its_still() {
+        let reviews = vec![review_with_picture(7, "front", 95.0, 135.0, "/boxed.jpg")];
+        let motion = [ActivityMotion {
+            start: 100.0,
+            level: 2,
+            cameras: vec!["front".to_owned()],
+        }];
+        let cards = review_and_motion_events(reviews, &motion);
+        assert_eq!(
+            cards.len(),
+            2,
+            "no motion card leaves because a review exists"
+        );
+        let windowed = motion_windowed_card(&cards);
+        let answers = thumb_answers(
+            &[windowed],
+            &MotionThumb::Linked {
+                still: Some("/strip.jpg".to_owned()),
+            },
+        );
+        assert_eq!(
+            card_picture(windowed, &answers),
+            Some("/boxed.jpg".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_uncovered_motion_card_shows_its_strip_still() {
+        let reviews = vec![
+            review_with_picture(8, "back", 100.0, 130.0, "/other.jpg"),
+            {
+                let mut bare = activity_review(9, Some(130.0), None);
+                bare.start = 120.0;
+                bare
+            },
+        ];
+        let motion = [ActivityMotion {
+            start: 100.0,
+            level: 2,
+            cameras: vec!["front".to_owned()],
+        }];
+        let cards = review_and_motion_events(reviews, &motion);
+        let windowed = motion_windowed_card(&cards);
+        let answers = thumb_answers(
+            &[windowed],
+            &MotionThumb::Linked {
+                still: Some("/strip.jpg".to_owned()),
+            },
+        );
+        assert_eq!(
+            card_picture(windowed, &answers),
+            Some("/strip.jpg".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_motion_card_without_either_picture_keeps_the_placeholder() {
+        let card = motion_card("front", 100.0, 130.0);
+        assert_eq!(card_picture(&card, &std::collections::HashMap::new()), None);
+        let answered = thumb_answers(&[&card], &MotionThumb::Linked { still: None });
+        assert_eq!(card_picture(&card, &answered), None);
+    }
+
+    #[test]
+    fn the_earliest_overlapping_review_picture_wins_the_window() {
+        let reviews = vec![
+            review_with_picture(2, "front", 120.0, 130.0, "/late.jpg"),
+            review_with_picture(1, "front", 90.0, 105.0, "/early.jpg"),
+        ];
+        let motion = [ActivityMotion {
+            start: 100.0,
+            level: 2,
+            cameras: vec!["front".to_owned()],
+        }];
+        let cards = review_and_motion_events(reviews, &motion);
+        let windowed = motion_windowed_card(&cards);
+        assert_eq!(
+            card_picture(windowed, &std::collections::HashMap::new()),
+            Some("/early.jpg".to_owned())
         );
     }
 

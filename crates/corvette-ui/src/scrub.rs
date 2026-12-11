@@ -261,7 +261,6 @@ impl ScrubStore {
         }
     }
 
-    /// The held picture just past (forward) or before `time`, if one is held.
     pub(crate) fn step_picture(&self, camera: usize, time: f64, forward: bool) -> Option<f64> {
         let mut best: Option<f64> = None;
         for (key, state) in &self.entries {
@@ -290,6 +289,15 @@ impl ScrubStore {
             }
         }
         best
+    }
+
+    /// Whether any held picture of this camera falls inside the span.
+    pub(crate) fn has_pictures_between(&self, camera: usize, start: f64, end: f64) -> bool {
+        self.entries.iter().any(|(key, state)| {
+            key.camera == camera
+                && matches!(state, ChunkState::Pictures(pictures)
+                    if pictures.iter().any(|(time, _)| *time >= start && *time < end))
+        })
     }
 
     pub(crate) fn drain_pictures(&mut self) -> Vec<String> {
@@ -429,13 +437,24 @@ impl ScrubDrive {
         self.intents.set(Some(ScrubIntent { seq, time, kind }));
     }
 
-    /// The stored picture just past `time` (forward) or just before it.
     pub(crate) fn step_picture(self, camera: &str, time: f64, forward: bool) -> Option<f64> {
         let index = self
             .inner
             .with_value(|inner| inner.cameras.iter().position(|name| name == camera))?;
         self.inner
             .with_value(move |inner| inner.store.borrow().step_picture(index, time, forward))
+    }
+
+    /// Whether the strip store answered pictures of this camera inside the span.
+    pub(crate) fn has_pictures_between(self, camera: &str, start: f64, end: f64) -> bool {
+        let index = self
+            .inner
+            .with_value(|inner| inner.cameras.iter().position(|name| name == camera));
+        let Some(index) = index else {
+            return false;
+        };
+        self.inner
+            .with_value(move |inner| inner.store.borrow().has_pictures_between(index, start, end))
     }
 
     /// Feed a moved cursor to the store and act on its reports.

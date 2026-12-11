@@ -5,12 +5,14 @@ use crate::api::ActivityReview;
 use corvette_api::Camera;
 use leptos::html;
 use leptos::prelude::*;
-use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
+use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{Element, ResizeObserver, ResizeObserverEntry};
 
-use crate::local_time::format_event_time;
-use crate::media::{RecordingMedia, RecordingRange, merge_recording_media, recording_media};
+use crate::local_time::{format_event_time, local_day_start, next_local_day};
+use crate::media::{
+    RecordingClip, RecordingMedia, RecordingRange, merge_recording_media, recording_media,
+};
 use crate::monitor_layout::{TileRect, pack_tiles};
 use crate::scrub::{ScrubDrive, ScrubShown};
 use crate::shell::{Status, StatusGlyph};
@@ -186,6 +188,7 @@ fn AllCamerasGrid(
                         index=index
                         layout=layout
                         media
+                        motion
                         selected_time
                         scrub
                     />
@@ -242,6 +245,7 @@ fn AllCameraTile(
     index: usize,
     layout: RwSignal<Vec<TileRect>>,
     media: LocalResource<Result<RecordingMedia, String>>,
+    motion: LocalResource<Result<Vec<RecordingRange>, String>>,
     selected_time: RwSignal<f64>,
     scrub: ScrubDrive,
 ) -> impl IntoView {
@@ -272,6 +276,7 @@ fn AllCameraTile(
                     Some(Ok(media)) => view! {
                         <AllCameraTileContent
                             media
+                            motion=motion
                             camera_name=camera_name.clone()
                             selected_time
                             scrub
@@ -289,8 +294,6 @@ fn AllCameraTile(
     }
 }
 
-/// The two shapes a tile with no clips answers with: the nearest held scrub
-/// picture, or the plain no-recordings note while no picture is held.
 enum EmptyRange {
     Still {
         blob_url: String,
@@ -318,6 +321,7 @@ fn empty_range_still(shown: &ScrubShown, selected_time: f64) -> EmptyRange {
 #[component]
 fn AllCameraTileContent(
     media: RecordingMedia,
+    motion: LocalResource<Result<Vec<RecordingRange>, String>>,
     camera_name: String,
     selected_time: RwSignal<f64>,
     scrub: ScrubDrive,
@@ -363,17 +367,20 @@ fn AllCameraTileContent(
 
     view! {
         {move || if is_gap.get() {
-            let nearest_time = playable_time(&clips, selected_time.get());
-            let offset_seconds = nearest_time - selected_time.get();
-            let poster = crate::api::range_still_url(
-                &camera_name,
-                nearest_time - 0.5,
-                nearest_time + 0.5,
-                GAP_STILL_HEIGHT,
+            let time = selected_time.get();
+            let nearest_time = playable_time(&clips, time);
+            let offset_seconds = nearest_time - time;
+            let _ = scrub.tick().get();
+            let (gap_start, gap_end) = gap_bounds(&clips, time);
+            let motion_rows = motion.get().and_then(Result::ok).unwrap_or_default();
+            let day_start = local_day_start(&js_sys::Date::new(&JsValue::from_f64(time * 1_000.0)));
+            let label = gap_picture_label(
+                gap_overlaps_motion(&motion_rows, &camera_name, gap_start, gap_end),
+                scrub.has_pictures_between(&camera_name, day_start, next_local_day(day_start)),
             );
             view! {
                 <div class="all-cameras-tile-gap">
-                    <img class="all-cameras-tile-gap-preview" src=poster alt="" />
+                    <p class="all-cameras-tile-gap-label">{label}</p>
                     <p class="all-cameras-tile-gap-offset">
                         "No recording at this exact time (nearest "
                         {format_gap_offset(offset_seconds)}
@@ -400,7 +407,42 @@ fn AllCameraTileContent(
     .into_any()
 }
 
-const GAP_STILL_HEIGHT: u32 = 270;
+/// The unrecorded span holding `time`, bounded by the clips either side.
+fn gap_bounds(clips: &[RecordingClip], time: f64) -> (f64, f64) {
+    let start = clips
+        .iter()
+        .filter(|clip| clip.range.end_time <= time)
+        .map(|clip| clip.range.end_time)
+        .fold(0.0, f64::max);
+    let end = clips
+        .iter()
+        .filter(|clip| clip.range.start_time >= time)
+        .map(|clip| clip.range.start_time)
+        .fold(f64::INFINITY, f64::min);
+    (start, end)
+}
+
+fn gap_overlaps_motion(
+    ranges: &[RecordingRange],
+    camera: &str,
+    gap_start: f64,
+    gap_end: f64,
+) -> bool {
+    ranges.iter().any(|range| {
+        range.camera == camera && range.start_time < gap_end && range.end_time > gap_start
+    })
+}
+
+const fn gap_picture_label(
+    overlaps_motion: bool,
+    store_has_pictures_that_day: bool,
+) -> &'static str {
+    if !overlaps_motion && store_has_pictures_that_day {
+        "footage was not kept (no motion)"
+    } else {
+        "no picture from this span"
+    }
+}
 
 fn format_gap_offset(offset_seconds: f64) -> String {
     format!("{offset_seconds:+.0}s")
@@ -444,5 +486,63 @@ mod tests {
             empty_range_still(&ScrubShown::KeepLast, 100.0),
             EmptyRange::NoRecordings
         ));
+    }
+
+    fn clip(camera: &str, start: f64, end: f64) -> RecordingClip {
+        RecordingClip {
+            range: RecordingRange {
+                camera: camera.to_owned(),
+                start_time: start,
+                end_time: end,
+            },
+        }
+    }
+
+    #[test]
+    fn a_gap_runs_between_the_clips_either_side_of_it() {
+        let clips = [
+            clip("front", 0.0, 100.0),
+            clip("front", 200.0, 300.0),
+            clip("back", 120.0, 180.0),
+        ];
+        assert_eq!(gap_bounds(&clips, 150.0), (100.0, 200.0));
+        assert_eq!(gap_bounds(&clips, 400.0), (300.0, f64::INFINITY));
+    }
+
+    #[test]
+    fn a_motion_row_touching_the_gap_counts_as_motion_in_it() {
+        let ranges = [RecordingRange {
+            camera: "front".to_owned(),
+            start_time: 190.0,
+            end_time: 210.0,
+        }];
+        assert!(gap_overlaps_motion(&ranges, "front", 100.0, 200.0));
+        assert!(
+            !gap_overlaps_motion(&ranges, "back", 100.0, 200.0),
+            "another camera's row cannot answer this camera's gap"
+        );
+    }
+
+    #[test]
+    fn a_quiet_gap_on_a_store_day_reads_as_not_kept() {
+        assert_eq!(
+            gap_picture_label(false, true),
+            "footage was not kept (no motion)"
+        );
+        assert_eq!(gap_picture_label(false, false), "no picture from this span");
+        assert_eq!(gap_picture_label(true, true), "no picture from this span");
+        assert_eq!(gap_picture_label(true, false), "no picture from this span");
+    }
+
+    #[test]
+    fn held_pictures_answer_their_own_span_only() {
+        let mut store = crate::scrub::ScrubStore::new(1);
+        let (fetches, _) = store.note_cursor(120.0);
+        store.finish_fetch(
+            fetches[0],
+            crate::scrub::ChunkAnswer::Pictures(vec![(121.0, "a".to_owned())]),
+        );
+        assert!(store.has_pictures_between(0, 100.0, 200.0));
+        assert!(!store.has_pictures_between(0, 200.0, 300.0));
     }
 }

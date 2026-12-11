@@ -13,9 +13,6 @@ use crate::local_time::{format_clock_time, format_event_time};
 use crate::media::{RecordingClip, RecordingRange};
 use crate::scrub::{ScrubDrive, ScrubIntent, ScrubIntentKind, ScrubShown};
 
-/// The poster height the player asks the clip-link route for.
-const CLIP_STILL_HEIGHT: u32 = 720;
-
 /// How long a failed clip-link ask blocks re-asking the same range.
 const FAILED_ASK_RETRY_MS: f64 = 10_000.0;
 
@@ -1340,10 +1337,7 @@ impl FullQualityFetch {
         );
         leptos::task::spawn_local(async move {
             let answered = if let Some(answer) =
-                fetch_clip_link(&camera, start, end, CLIP_STILL_HEIGHT)
-                    .await
-                    .ok()
-                    .flatten()
+                fetch_clip_link(&camera, start, end).await.ok().flatten()
                 && let Some((start_time, end_time)) = playlist_window(&answer.url)
                 && let Ok(playlist) = fetch_playlist(&answer.url).await
             {
