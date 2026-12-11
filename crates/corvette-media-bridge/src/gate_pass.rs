@@ -9,7 +9,6 @@ use crate::index::{
 };
 use crate::pressure::{self, PressureBudget};
 use crate::record_config::{Gating, RecordKeep};
-use crate::scrub_pictures::{RunState, ScrubLedger};
 use crate::staging_move::{self, MoveError, MoveOutcome, StagedFile};
 use crate::startup;
 use crate::supervise::log_event;
@@ -128,7 +127,6 @@ pub struct GatePass {
     gating: HashMap<String, Gating>,
     max_staged_bytes: u64,
     captured: CapturedBytes,
-    scrub_ledger: Option<ScrubLedger>,
     staging_unreadable: Mutex<HashSet<String>>,
 }
 
@@ -147,15 +145,8 @@ impl GatePass {
             gating,
             max_staged_bytes,
             captured,
-            scrub_ledger: None,
             staging_unreadable: Mutex::new(HashSet::new()),
         }
-    }
-
-    #[must_use]
-    pub fn with_scrub_ledger(mut self, ledger: ScrubLedger) -> Self {
-        self.scrub_ledger = Some(ledger);
-        self
     }
 
     #[must_use]
@@ -299,10 +290,6 @@ impl GatePass {
                         }),
             };
             let decision = gate::decide(&entry.piece, &inputs, gating);
-            if self.defer_for_picture(decision, &entry.piece, gating, now_ms) {
-                report.waiting += 1;
-                continue;
-            }
             match decision {
                 Decision::Keep(_) => {
                     self.act_move(index, &mut report, entry, None);
@@ -330,33 +317,6 @@ impl GatePass {
             .filter(|entry| entry.path.is_file())
             .collect();
         (report, remaining)
-    }
-
-    /// One ledger check or flip per piece: a piece whose decision takes it out of staging waits while its picture run is `pending`, and past the grace deadline the pass marks the entry failed and lets the piece go, so the wait can never extend staging time past settle plus grace.
-    fn defer_for_picture(
-        &self,
-        decision: Decision,
-        piece: &StagedPiece,
-        gating: &Gating,
-        now_ms: i64,
-    ) -> bool {
-        if matches!(decision, Decision::Wait) {
-            return false;
-        }
-        let Some(ledger) = &self.scrub_ledger else {
-            return false;
-        };
-        if ledger.state(&piece.camera, piece.seq) != Some(RunState::Pending) {
-            return false;
-        }
-        if now_ms < piece.grace_deadline(gating) {
-            return true;
-        }
-        if ledger.mark_failed(&piece.camera, piece.seq) {
-            let detail = format!("seq={} start={}", piece.seq, piece.start_ms);
-            log_event(&piece.camera, "scrub-picture-timeout", detail);
-        }
-        false
     }
 
     fn staged_entries(&self, camera: &str) -> Vec<StagedEntry> {
@@ -572,6 +532,8 @@ fn writer_loop(
     gate: Option<&GatePass>,
 ) -> Index {
     let mut next_pass_ms = (wiring.clock)().saturating_add(EXPIRY_PASS_INTERVAL_MS);
+    let mut next_strip_ms = (wiring.clock)();
+    let mut strip_shapes: HashSet<String> = HashSet::new();
     let mut next_pressure_ms = (wiring.clock)();
     let mut next_gate_ms = (wiring.clock)();
     let mut free_unreadable = false;
@@ -598,6 +560,17 @@ fn writer_loop(
             if let Err(error) = outcome {
                 log_event("storage", "expiry-pass-failed", error);
             }
+        }
+        if now_ms >= next_strip_ms {
+            next_strip_ms = now_ms.saturating_add(EXPIRY_PASS_INTERVAL_MS);
+            let _ = crate::strip_expiry::run_pass(
+                &wiring.root,
+                &index,
+                wiring.enforce,
+                now_ms,
+                &wiring.class_days,
+                &mut strip_shapes,
+            );
         }
         if let Some(pass) = gate
             && now_ms >= next_gate_ms
@@ -670,9 +643,10 @@ pub fn run_pressure_pass_gated(
         now_ms,
         wiring.recording_cameras.saturating_sub(events.len()),
     );
-    let picture_floor = index
-        .scrub_store()
-        .map_or(0, |store| store.last_hour_bytes(now_ms));
+    let picture_floor = crate::strip_expiry::last_hour_bytes(
+        &crate::strip_expiry::strip_hours(&wiring.root, &wiring.class_days),
+        now_ms,
+    );
     let floor = gate
         .events_floor_bytes(now_ms)
         .saturating_add(ungated_floor)

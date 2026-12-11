@@ -85,6 +85,10 @@ pub async fn run(
     let (switch_sender, switch_receiver) = corvette_media_bridge::switch_channel();
     let window_stills = Arc::clone(&components.window_stills);
     let mut api_task = tokio::spawn(components.api.serve_until(wait_flag(api_stop_rx)));
+    let picture_cameras: Option<std::collections::HashSet<String>> = components
+        .bridge_recording
+        .as_ref()
+        .map(|runtime| runtime.strip_enabled.clone());
     let media_step = startup::Step::begin("bridge", "bridge-start", startup::BRIDGE_DOING);
     let mut bridge_task = start_bridge(
         components.bridge_config,
@@ -116,6 +120,7 @@ pub async fn run(
         ));
     }
     let (mqtt, publisher, writer) = start_publishing(
+        picture_cameras.as_ref(),
         components.mqtt,
         detect_handle.as_ref(),
         components.review_transitions,
@@ -352,6 +357,7 @@ async fn stop_publishing(
 
 /// Starts the MQTT service, the review publisher and the strip writer on one update queue after detection is ready: the publisher writes every review's picture whether MQTT is configured or not, and its sender exists only while the service consumes it.
 fn start_publishing(
+    picture_cameras: Option<&std::collections::HashSet<String>>,
     mqtt_settings: Option<crate::mqtt::service::ServiceSettings>,
     handle: Option<&crate::detect_service::DetectionHandle>,
     reviews: Option<corvette_media_bridge::review_transitions::ReviewReceiver>,
@@ -385,9 +391,11 @@ fn start_publishing(
         mqtt.is_some().then_some(updates_tx),
     );
     let writer = match (strip_root, handle) {
-        (Some(root), Some(handle)) => {
-            Some(strip_writer::spawn(strip_writer::from_handle(root, handle)))
-        }
+        (Some(root), Some(handle)) => Some(strip_writer::spawn(strip_writer::from_handle(
+            root,
+            handle,
+            picture_cameras,
+        ))),
         (None, _) | (_, None) => None,
     };
     (mqtt, publisher, writer)

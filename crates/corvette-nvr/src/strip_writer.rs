@@ -60,12 +60,25 @@ impl StripWriter {
 pub(crate) fn from_handle(
     root: PathBuf,
     handle: &crate::detect_service::DetectionHandle,
+    picture_cameras: Option<&std::collections::HashSet<String>>,
 ) -> WriterSettings {
     let switch = handle.clone();
+    let mut rings = handle.frame_rings();
+    keep_picture_rings(&mut rings, picture_cameras);
     WriterSettings {
         root,
-        rings: handle.frame_rings(),
+        rings,
         enabled: Arc::new(move || switch.enabled_snapshot()),
+    }
+}
+
+/// Keeps the rings of the cameras whose `scrub.enabled` is on; no camera list means every camera keeps pictures. The list is read when the writer is built, so the switch is restart-required.
+pub(crate) fn keep_picture_rings(
+    rings: &mut HashMap<String, Arc<FrameRing>>,
+    picture_cameras: Option<&std::collections::HashSet<String>>,
+) {
+    if let Some(allowed) = picture_cameras {
+        rings.retain(|camera, _| allowed.contains(camera));
     }
 }
 
@@ -264,6 +277,26 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn a_camera_with_pictures_switched_off_keeps_no_ring() {
+        use std::collections::HashSet;
+        let all = || {
+            HashMap::from([
+                ("front".to_owned(), Arc::new(FrameRing::new())),
+                ("back".to_owned(), Arc::new(FrameRing::new())),
+            ])
+        };
+        let mut listed = all();
+        keep_picture_rings(&mut listed, Some(&HashSet::from(["front".to_owned()])));
+        assert!(
+            listed.contains_key("front") && !listed.contains_key("back"),
+            "a camera without picture settings keeps no ring, so it writes no store bytes"
+        );
+        let mut unlisted = all();
+        keep_picture_rings(&mut unlisted, None);
+        assert_eq!(unlisted.len(), 2, "no camera list leaves every camera in");
+    }
 
     fn test_frame(time_ms: i64, width: u32, height: u32) -> RingFrame {
         let len = usize::try_from(u64::from(width) * u64::from(height) * 3 / 2).expect("small");

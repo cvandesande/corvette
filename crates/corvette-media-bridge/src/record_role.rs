@@ -11,7 +11,6 @@ use crate::recovery::{self, RecoveryError};
 use crate::review_picture;
 use crate::review_transitions::{self, ReviewReceiver};
 use crate::reviews::ReviewCutoffs;
-use crate::scrub_pictures::{self, CameraPictures, ScrubSender, ScrubSettings, ScrubStore};
 use crate::startup;
 use crate::supervise::{self, Supervised, log_event};
 use corvette_rtsp_client::client::Client;
@@ -19,7 +18,7 @@ use corvette_rtsp_client::depacketize::Frame as ClientFrame;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -121,7 +120,7 @@ pub struct RecordingRuntime {
     review_transitions: Mutex<Option<ReviewReceiver>>,
     coverage: Coverage,
     captured: Option<CapturedBytes>,
-    scrub_senders: HashMap<String, crate::scrub_pictures::ScrubSender>,
+    pub strip_enabled: HashSet<String>,
 }
 
 impl RecordingRuntime {
@@ -219,9 +218,6 @@ impl RecordingRuntime {
         );
         if let Some(captured) = self.staging_dirs.get(camera).and(self.captured.as_ref()) {
             recorder = recorder.with_captured(captured.clone());
-        }
-        if let Some(scrub) = self.scrub_senders.get(camera) {
-            recorder = recorder.with_scrub(scrub.clone());
         }
         Some(recorder)
     }
@@ -430,16 +426,13 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
     let coverage = Coverage::new();
     let captured = CapturedBytes::default();
     let events_active = !staging_dirs.is_empty();
-    let (pictures, ledger) = pictures_setup(record, &root, &mut index);
-    let gate = start_up_gate(
-        record,
-        &staging_dirs,
-        &root,
-        &mut index,
-        &seqs,
-        &captured,
-        ledger,
-    );
+    let strip_enabled: HashSet<String> = record
+        .cameras
+        .iter()
+        .filter(|camera| camera.records() && camera.scrub.enabled)
+        .map(|camera| camera.name.clone())
+        .collect();
+    let gate = start_up_gate(record, &staging_dirs, &root, &mut index, &seqs, &captured);
     let (rows, writer) = gate_pass::spawn_writer_with_gating(
         index,
         PIECE_CHANNEL_CAPACITY,
@@ -455,7 +448,6 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         gate,
         WriterDeath::exit_process(),
     );
-    let scrub_senders = start_pictures(pictures);
     sweep_review_pictures(&root);
     Ok(Some(RecordingRuntime {
         seqs,
@@ -469,7 +461,7 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         review_transitions: Mutex::new(Some(review_transitions)),
         coverage,
         captured: events_active.then(|| captured.clone()),
-        scrub_senders,
+        strip_enabled,
     }))
 }
 
@@ -493,25 +485,6 @@ const fn class_days(camera: &CameraRecord) -> index::ClassDays {
     }
 }
 
-/// Sweeps the leftover temp names, starts the picture thread, and hands back one queue sender per qualifying camera; `None` wiring means no camera pictures and starts nothing.
-fn start_pictures(wiring: Option<PictureWiring>) -> HashMap<String, ScrubSender> {
-    let Some(wiring) = wiring else {
-        return HashMap::new();
-    };
-    let removed = scrub_pictures::sweep_parts(&wiring.settings.root);
-    if removed > 0 {
-        log_event("scrub", "scrub-sweep", format_args!("removed={removed}"));
-    }
-    let PictureWiring {
-        senders,
-        receiver,
-        settings,
-        ledger,
-    } = wiring;
-    std::thread::spawn(move || scrub_pictures::run(&receiver, &settings, &ledger));
-    senders
-}
-
 /// Sweeps the leftover staging names of stored review pictures at startup and logs what it removed.
 fn sweep_review_pictures(root: &Path) {
     let removed = review_picture::sweep_parts(root);
@@ -524,69 +497,6 @@ fn sweep_review_pictures(root: &Path) {
     }
 }
 
-struct PictureWiring {
-    senders: HashMap<String, ScrubSender>,
-    receiver: Receiver<scrub_pictures::ScrubJob>,
-    settings: ScrubSettings,
-    ledger: scrub_pictures::ScrubLedger,
-}
-
-/// Builds the picture wiring when any camera keeps pictures, attaches its store to the index for hour planning, and hands back the ledger the gate waits on.
-fn pictures_setup(
-    record: &RecordConfig,
-    root: &Path,
-    index: &mut Index,
-) -> (Option<PictureWiring>, Option<scrub_pictures::ScrubLedger>) {
-    let pictures = pictures_for(record, root);
-    let ledger = pictures.as_ref().map(|wiring| wiring.ledger.clone());
-    if let Some(wiring) = &pictures {
-        index.attach_scrub_store(wiring.settings.store.clone());
-    }
-    (pictures, ledger)
-}
-
-/// The queue, ledger and settings for every recording camera whose pictures are enabled, in either mode, or `None` when no camera qualifies.
-fn pictures_for(record: &RecordConfig, root: &Path) -> Option<PictureWiring> {
-    let cameras: HashMap<String, CameraPictures> = record
-        .cameras
-        .iter()
-        .filter(|camera| camera.records() && camera.scrub.enabled)
-        .map(|camera| {
-            (
-                camera.name.clone(),
-                CameraPictures {
-                    pictures_per_second: camera.scrub.pictures_per_second,
-                    class_days: class_days(camera),
-                    decode: camera.decode,
-                    render_node: camera.render_node.clone(),
-                },
-            )
-        })
-        .collect();
-    if cameras.is_empty() {
-        return None;
-    }
-    let (sender, receiver) = scrub_pictures::queue();
-    let ledger = sender.ledger().clone();
-    let senders = cameras
-        .keys()
-        .map(|name| (name.clone(), sender.clone()))
-        .collect();
-    let scrub_class_days: HashMap<String, index::ClassDays> = cameras
-        .iter()
-        .map(|(name, camera)| (name.clone(), camera.class_days))
-        .collect();
-    let mut settings = ScrubSettings::new(root.to_path_buf(), cameras);
-    settings.enforce = record.storage.retention_enforce;
-    settings.store = ScrubStore::new(scrub_class_days);
-    Some(PictureWiring {
-        senders,
-        receiver,
-        settings,
-        ledger,
-    })
-}
-
 fn start_up_gate(
     record: &RecordConfig,
     staging_dirs: &HashMap<String, PathBuf>,
@@ -594,7 +504,6 @@ fn start_up_gate(
     index: &mut Index,
     seqs: &SeqAllocator,
     captured: &CapturedBytes,
-    picture_ledger: Option<scrub_pictures::ScrubLedger>,
 ) -> Option<GatePass> {
     let gating: HashMap<String, Gating> = record
         .cameras
@@ -613,10 +522,6 @@ fn start_up_gate(
         u64::from(record.storage.staging_max_mb).saturating_mul(1_048_576),
         captured.clone(),
     );
-    let pass = match picture_ledger {
-        Some(ledger) => pass.with_scrub_ledger(ledger),
-        None => pass,
-    };
     // The leftover move is the only piece-row writer before the writer thread starts.
     pass.startup_sweep(index, seqs);
     Some(pass)

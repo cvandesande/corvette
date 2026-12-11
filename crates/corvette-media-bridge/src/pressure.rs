@@ -4,7 +4,7 @@ use crate::expiry::{
     self, ClassSeqs, ExpiryError, PassReport, StageWords, StepOutcome, delete_piece_staged,
 };
 use crate::index::{ClassDays, Index, PieceRow};
-use crate::scrub_pictures::{self, HOUR_KEEP_SEQ, PictureHour, ScrubStore};
+use crate::strip_expiry::{self, HOUR_KEEP_SEQ, PictureHour};
 use crate::supervise::log_event;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::BuildHasher;
@@ -143,7 +143,6 @@ pub fn plan_pressure<S: BuildHasher, T: BuildHasher>(
     plan_impl(&PlanParts {
         rows,
         pictures: &[],
-        picture_class_days: &HashMap::new(),
         now_ms,
         class_days,
         class_seq,
@@ -152,26 +151,24 @@ pub fn plan_pressure<S: BuildHasher, T: BuildHasher>(
     })
 }
 
-/// Plans the pieces and the hours tallied in `store`, one pressure pass taken at `now_ms`.
+/// Plans the pieces and the strip hours walked by the caller, one pressure pass taken at `now_ms`.
 ///
 /// Picture hours join the pieces' two stages under the same keep-until rule over the hour's span: an hour released by every class touching it joins the expired stage, any other hour joins the within-retention stage but never one inside its camera's newest picture hour, and inside each stage pieces and hours go oldest first by end time, each freeing its own bytes toward the same estimate. The floor is the pieces' last-hour floor plus the picture bytes of hours ending within the last hour.
 #[must_use]
 pub fn plan_pressure_with_pictures<S: BuildHasher, T: BuildHasher>(
     rows: &[PieceRow],
-    store: &ScrubStore,
+    pictures: &[PictureHour],
     now_ms: i64,
     class_days: &HashMap<String, ClassDays, S>,
     class_seq: &HashMap<String, ClassSeqs, T>,
     recording_cameras: usize,
     free_bytes: u64,
 ) -> PressurePlan {
-    let pictures = store.hours_snapshot();
-    let floor_bytes =
-        floor_bytes(rows, now_ms, recording_cameras).saturating_add(store.last_hour_bytes(now_ms));
+    let floor_bytes = floor_bytes(rows, now_ms, recording_cameras)
+        .saturating_add(strip_expiry::last_hour_bytes(pictures, now_ms));
     plan_impl(&PlanParts {
         rows,
-        pictures: &pictures,
-        picture_class_days: store.class_days(),
+        pictures,
         now_ms,
         class_days,
         class_seq,
@@ -183,7 +180,6 @@ pub fn plan_pressure_with_pictures<S: BuildHasher, T: BuildHasher>(
 struct PlanParts<'a, S: BuildHasher, T: BuildHasher> {
     rows: &'a [PieceRow],
     pictures: &'a [PictureHour],
-    picture_class_days: &'a HashMap<String, ClassDays>,
     now_ms: i64,
     class_days: &'a HashMap<String, ClassDays, S>,
     class_seq: &'a HashMap<String, ClassSeqs, T>,
@@ -227,13 +223,13 @@ fn piece_is_expired<S: BuildHasher, T: BuildHasher>(
 }
 
 /// The same keep-until decision over an hour's span, its touching classes read from `keeps`.
-fn picture_is_expired(
-    picture_class_days: &HashMap<String, ClassDays>,
+fn picture_is_expired<S: BuildHasher>(
+    class_days: &HashMap<String, ClassDays, S>,
     keeps: &HashMap<String, BTreeMap<i64, ClassSeqs>>,
     hour: &PictureHour,
     now_ms: i64,
 ) -> bool {
-    let Some(days) = picture_class_days.get(&hour.camera) else {
+    let Some(days) = class_days.get(&hour.camera) else {
         return false;
     };
     let no_keeps = ClassSeqs::default();
@@ -263,7 +259,7 @@ fn expired_queue<'a, S: BuildHasher, T: BuildHasher>(
                 .pictures
                 .iter()
                 .filter(|hour| {
-                    picture_is_expired(parts.picture_class_days, picture_keeps, hour, parts.now_ms)
+                    picture_is_expired(parts.class_days, picture_keeps, hour, parts.now_ms)
                 })
                 .map(PlannedItem::Picture),
         )
@@ -293,7 +289,7 @@ fn within_retention_queue<'a, S: BuildHasher, T: BuildHasher>(
                 .pictures
                 .iter()
                 .filter(|hour| {
-                    !picture_is_expired(parts.picture_class_days, picture_keeps, hour, parts.now_ms)
+                    !picture_is_expired(parts.class_days, picture_keeps, hour, parts.now_ms)
                 })
                 .filter(|hour| {
                     newest_picture_end
@@ -339,7 +335,7 @@ fn plan_impl<S: BuildHasher, T: BuildHasher>(parts: &PlanParts<'_, S, T>) -> Pre
     let hard_floor_bytes = parts.floor_bytes / 4;
     let mut estimate = parts.free_bytes;
     let picture_keeps = if parts.free_bytes < parts.floor_bytes && !parts.pictures.is_empty() {
-        scrub_pictures::hour_keeps_by_class(parts.picture_class_days, parts.class_seq, parts.rows)
+        strip_expiry::hour_keeps_by_class(parts.class_days, parts.class_seq, parts.rows)
     } else {
         HashMap::new()
     };
@@ -384,7 +380,7 @@ pub struct PressureBudget {
 
 /// Runs one pressure pass at `now_ms` over `index`'s rows rooted at `root`, deciding with [`plan_pressure`].
 ///
-/// Class membership is read from the index only once the free-space estimate sits below the floor; a pass above it reads nothing and takes nothing. Dry run logs `pressure-would-delete` for pieces and picture hours and touches nothing; enforce deletes pieces through `crate::expiry::delete_piece_staged` with deletion-log reason `pressure`, hands planned picture hours to the [`crate::scrub_pictures::ScrubStore`] attached to `index` for the picture thread to remove, and logs one `pressure-alert` per camera that actually lost within-retention pieces. The delete-everything guard does not apply here; the newest-hour rules bound the pass.
+/// Class membership is read from the index only once the free-space estimate sits below the floor; a pass above it reads nothing and takes nothing. Dry run logs `pressure-would-delete` for pieces and picture hours and touches nothing; enforce deletes pieces through `crate::expiry::delete_piece_staged` with deletion-log reason `pressure`, removes planned strip hours through [`crate::strip_expiry::remove_hours`], and logs one `pressure-alert` per camera that actually lost within-retention pieces. The delete-everything guard does not apply here; the newest-hour rules bound the pass.
 ///
 /// # Errors
 /// [`ExpiryError::ReadRows`] when the rows or the class membership cannot be read; per-piece failures are counted in the report.
@@ -451,20 +447,10 @@ pub(crate) fn run_pass_with_floor<S: BuildHasher>(
         .map_err(|source| ExpiryError::ReadRows { source })?;
     let enforce = controls.enforce;
     let plain_floor = floor_bytes(&rows, now_ms, budget.recording_cameras);
-    let (pictures, picture_class_days, floor_bytes) = match (controls.floor, index.scrub_store()) {
-        (None, None) => (Vec::new(), HashMap::new(), plain_floor),
-        (None, Some(store)) => (
-            store.hours_snapshot(),
-            store.class_days().clone(),
-            plain_floor.saturating_add(store.last_hour_bytes(now_ms)),
-        ),
-        (Some(floor_bytes), store) => {
-            let pictures = store.map_or_else(Vec::new, ScrubStore::hours_snapshot);
-            let picture_class_days =
-                store.map_or_else(HashMap::new, |store| store.class_days().clone());
-            (pictures, picture_class_days, floor_bytes)
-        }
-    };
+    let pictures = strip_expiry::strip_hours(root, class_days);
+    let floor_bytes = controls.floor.unwrap_or_else(|| {
+        plain_floor.saturating_add(strip_expiry::last_hour_bytes(&pictures, now_ms))
+    });
     let class_seq = if budget.free_bytes < floor_bytes {
         expiry::class_membership(index, now_ms, class_days)?
     } else {
@@ -473,7 +459,6 @@ pub(crate) fn run_pass_with_floor<S: BuildHasher>(
     let plan = plan_impl(&PlanParts {
         rows: &rows,
         pictures: &pictures,
-        picture_class_days: &picture_class_days,
         now_ms,
         class_days,
         class_seq: &class_seq,
@@ -508,9 +493,7 @@ pub(crate) fn run_pass_with_floor<S: BuildHasher>(
                 .or_default() += 1;
         }
     }
-    if let Some(store) = index.scrub_store() {
-        store.hand_off(plan.picture_hours.iter().cloned());
-    }
+    strip_expiry::remove_hours(root, &plan.picture_hours);
     for alert in &plan.alerts {
         let Some(deleted) = within_deleted.get(alert.camera.as_str()) else {
             continue;

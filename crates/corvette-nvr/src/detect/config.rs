@@ -115,8 +115,9 @@ const RECORD_KEYS: &[&str] = &[
     "when_detection_down",
     "gate_enforce",
 ];
-const SCRUB_KEYS: &[&str] = &["enabled", "pictures_per_second"];
+const SCRUB_KEYS: &[&str] = &["enabled"];
 const RETIRED_RETENTION_RULE: &str = "replaced by record.motion_retention_days, record.detection_retention_days and record.alert_retention_days";
+const RETIRED_PACING_RULE: &str = "replaced by activity pacing: the picture rate follows detection activity and no key configures it";
 const REVIEW_KEYS: &[&str] = &[
     "alert_labels",
     "detection_labels",
@@ -1903,6 +1904,11 @@ fn retired_retention_key(base: &str, key: &str) -> bool {
         || (table == "scrub" && key == "retention_days")
 }
 
+/// True for the retired picture-rate key, whose message names activity pacing.
+fn retired_pacing_key(base: &str, key: &str) -> bool {
+    base.rsplit('.').next().unwrap_or(base) == "scrub" && key == "pictures_per_second"
+}
+
 fn reject_unknown(
     object: &Map<String, Value>,
     at: Locator<'_>,
@@ -1922,6 +1928,10 @@ fn reject_unknown(
                 at.key(key),
                 RETIRED_RETENTION_RULE.to_owned(),
             ));
+            continue;
+        }
+        if retired_pacing_key(at.base, key) {
+            out.push(Violation::new(at.key(key), RETIRED_PACING_RULE.to_owned()));
             continue;
         }
         let scalar = value.is_string() || value.is_number() || value.as_bool().is_some();

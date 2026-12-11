@@ -376,7 +376,7 @@ mod tests {
             "fn build() { std::process::Command::new(\"ffmpeg\").output(); }"
         ));
         assert!(!sources_start_processes(
-            "fn build() { std::fs::read(\"a.scrub\"); }"
+            "fn build() { std::fs::read(\"a.strip\"); }"
         ));
     }
 

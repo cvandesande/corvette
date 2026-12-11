@@ -70,7 +70,7 @@ unit from the inventory maps to one component:
 | `gate` | the recording gate's per-piece decisions | bridge `gate-*` events |
 | `staging` | the staging directory and its sweep | bridge `staging-sweep`, leftover lines |
 | `storage` | expiry and disk pressure | bridge `expiry-*`, `pressure-*` events, `pressure.rs:388` |
-| `scrub` | the scrub pass and scrub pictures | bridge `scrub-*`, `picture-sweep` |
+| `scrub` | the strip picture store and its hour expiry | strip writer and strip expiry sentences; `picture-sweep` |
 | `index` | the events index | bridge `index.rs` write failures, index-open step |
 | `events` | the track-events socket and consumer | bridge `events-*`, `track-events-*` |
 | `serve` | live serving sockets (HLS, fMP4, restream feeds) | bridge serving disconnect/fault lines |
@@ -211,7 +211,7 @@ Applying the rules to the inventory's families:
 | expiry and pressure per-piece and per-tick lines | debug |
 | expiry and pressure pass summaries | info with counts and elapsed |
 | expiry refused, alert, pass failed; pressure alerts | warn; unreadable disk error |
-| scrub picture timeout, queue refused, sweep faults | warn |
+| strip expiry refused, strip tree shape, strip hour tally failed | warn |
 | recording write failed, index write failed | error |
 | record lagged, discontinuity, watchdog, record index queue full | warn; back-pressure that clears |
 | record-camera-unknown | warn; a record request names no known camera |
@@ -261,7 +261,7 @@ startup reads:
 17:05:00 INFO  recorder  recovery: checked 34,306 files in 17 s; nothing to repair
 17:05:00 INFO  storage   expiry: 224 files deleted in 90 ms
 17:05:00 INFO  staging   staging sweep: 2 pieces moved in 40 ms
-17:05:01 INFO  scrub     scrub scan: 3 cameras in 210 ms
+17:05:01 INFO  scrub     strip writer started: 3 cameras
 17:05:01 INFO  recorder  recovery: 21 gaps repaired in 780 ms
 17:05:01 INFO  cameras   on: front, back   off: living
 17:05:01 INFO  worker    device cpu: model yolo26n loaded in 1.9 s
@@ -280,7 +280,7 @@ An operator who sets `[log] level = "error"` gets a silent startup — a stated 
 ## Readers and what they assert afterwards
 
 - **Bridge tests** — `tests/hold.rs`, `tests/pressure.rs`, `tests/pressure_monitor.rs`,
-  `tests/expiry.rs`, `tests/scrub_pictures.rs`, `tests/gate_picture_wait.rs`, and the inline
+  `tests/expiry.rs`, `tests/strip_expiry.rs`, `tests/gate_tick.rs`, and the inline
   tests behind `supervise::captured_logs()`. Each installs the crate capture and asserts
   the triple: component (`storage`, `scrub`, `gate`…), level, and sentence or sentence
   prefix; a count assertion counts captured triples with a component and prefix.
@@ -323,7 +323,7 @@ Each step compiles and passes its tests alone.
 2. `corvette-rtsp-client`, then `rtsp-restream`: the smallest writers; the grammar proves
    itself against real camera lines.
 3. `corvette-media-bridge` with the bridge's test readers (`hold.rs`, `pressure.rs`,
-   `expiry.rs`, `scrub_pictures.rs`, `gate_picture_wait.rs`, `record_role.rs`, inline
+   `expiry.rs`, `strip_expiry.rs`, `gate_tick.rs`, `record_role.rs`, inline
    captures).
 4. `corvette-nvr` with its test readers (`service.rs`, `playlist.rs`, `download.rs`,
    `recovery_command.rs`, `cameras_status.rs`, `enabled_state_persists.rs`,

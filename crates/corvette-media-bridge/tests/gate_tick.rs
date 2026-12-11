@@ -10,7 +10,8 @@ use corvette_media_bridge::record_config::{Gating, RecordKeep, RecordMode, WhenD
 use corvette_media_bridge::reviews::ReviewCutoffs;
 use corvette_rtsp_client::depacketize::{Codec, Frame};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -639,4 +640,109 @@ fn the_writer_thread_runs_the_gating_tick() {
     let finished = writer.join().expect("the writer thread ends cleanly");
     assert_eq!(finished.all_pieces().expect("rows read").len(), 1);
     let _ = fs::remove_dir_all(&root);
+}
+
+const CHILD_ENV: &str = "CORVETTE_GATE_TICK_CHILD_RUN";
+const STAGING_TEST: &str = "an_unreadable_staging_listing_is_logged_once_and_recovers";
+const CLEAN_TEST: &str = "a_readable_staging_tree_logs_no_staging_lines";
+
+fn child_stderr(test: &str) -> String {
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary path"))
+        .args(["--exact", test, "--nocapture"])
+        .env_remove(CHILD_ENV)
+        .env(CHILD_ENV, test)
+        .output()
+        .expect("the child test runs");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Grammar lines carry fixed columns: level at bytes 9..14, component padded at 15..24.
+fn grammar_triples(stderr: &str) -> Vec<(&str, &str, &str)> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            let level = line.get(9..14)?;
+            if !matches!(level, "ERROR" | "WARN " | "INFO " | "DEBUG" | "TRACE") {
+                return None;
+            }
+            if line.as_bytes().get(2) != Some(&b':')
+                || line.as_bytes().get(5) != Some(&b':')
+                || line.as_bytes().get(14) != Some(&b' ')
+                || line.as_bytes().get(24) != Some(&b' ')
+            {
+                return None;
+            }
+            Some((level, line.get(15..24)?.trim_end(), line.get(25..)?))
+        })
+        .collect()
+}
+
+#[test]
+fn an_unreadable_staging_listing_is_logged_once_and_recovers() {
+    if std::env::var(CHILD_ENV).unwrap_or_default() == STAGING_TEST {
+        let mut f = field("staging-flap-child");
+        let path = f.staged(1, START, END);
+        cover(&f.coverage, START - LEAD, SETTLED);
+        let dir = f.staging.join(CAM);
+        fs::set_permissions(&dir, Permissions::from_mode(0o0)).expect("staging dir sealed");
+        let gate = f.gate(gating(), u64::MAX);
+        let _ = gate.run(&mut f.index, &f.coverage, GRACE_END + S);
+        let _ = gate.run(&mut f.index, &f.coverage, GRACE_END + S);
+        let seqs = f.index.allocator();
+        gate.startup_sweep(&mut f.index, &seqs);
+        fs::set_permissions(&dir, Permissions::from_mode(0o755)).expect("staging dir opened");
+        let back = gate.run(&mut f.index, &f.coverage, GRACE_END + S);
+        assert_eq!(back.dropped, 1, "the recovered listing moves the piece");
+        assert!(!path.exists());
+        f.cleanup();
+        return;
+    }
+    let stderr = child_stderr(STAGING_TEST);
+    let triples = grammar_triples(&stderr);
+    assert!(
+        !triples.is_empty(),
+        "the child wrote no grammar line; the counts below would be vacuous"
+    );
+    assert_eq!(
+        triples
+            .iter()
+            .filter(|(level, component, sentence)| *level == "WARN "
+                && *component == "gate"
+                && sentence.starts_with("front: gate-staging-unreadable"))
+            .count(),
+        2,
+        "one unreadable line per streak and one for the startup\n{stderr}"
+    );
+    assert_eq!(
+        triples
+            .iter()
+            .filter(|(level, component, sentence)| *level == "INFO "
+                && *component == "gate"
+                && sentence.starts_with("front: gate-staging-readable"))
+            .count(),
+        1,
+        "the recovery is logged once\n{stderr}"
+    );
+    assert!(
+        stderr.contains("when=startup"),
+        "the startup line names its moment"
+    );
+}
+
+#[test]
+fn a_readable_staging_tree_logs_no_staging_lines() {
+    if std::env::var(CHILD_ENV).unwrap_or_default() == CLEAN_TEST {
+        let mut f = field("clean-staging-child");
+        let gate = f.gate(gating(), u64::MAX);
+        let seqs = f.index.allocator();
+        gate.startup_sweep(&mut f.index, &seqs);
+        let path = f.staged(1, START, END);
+        cover(&f.coverage, START - LEAD, SETTLED);
+        assert_eq!(gate.run(&mut f.index, &f.coverage, END).dropped, 1);
+        assert!(!path.exists());
+        f.cleanup();
+        return;
+    }
+    let stderr = child_stderr(CLEAN_TEST);
+    assert_eq!(stderr.matches("gate-staging-").count(), 0);
 }

@@ -21,10 +21,9 @@ const RETIRED_RETENTION_KEYS: [&str; 3] = [
     "scrub.retention_days",
 ];
 const RETIRED_RETENTION_RULE: &str = "replaced by record.motion_retention_days, record.detection_retention_days and record.alert_retention_days";
+const RETIRED_PACING_RULE: &str = "replaced by activity pacing: the picture rate follows detection activity and no key configures it";
 const DEFAULT_PRE_ROLL_SECONDS: u32 = 5;
 const MAX_PRE_ROLL_SECONDS: u32 = 60;
-const DEFAULT_SCRUB_PICTURES_PER_SECOND: u32 = 5;
-const MAX_SCRUB_PICTURES_PER_SECOND: u32 = 30;
 const DEFAULT_RENDER_NODE: &str = "/dev/dri/renderD128";
 const MIN_STAGING_MAX_MB: u32 = 16;
 const MAX_STAGING_MAX_MB: u32 = 65536;
@@ -152,15 +151,11 @@ impl Review {
 #[derive(Debug, Clone)]
 pub struct Scrub {
     pub enabled: bool,
-    pub pictures_per_second: u32,
 }
 
 impl Default for Scrub {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            pictures_per_second: DEFAULT_SCRUB_PICTURES_PER_SECOND,
-        }
+        Self { enabled: true }
     }
 }
 
@@ -562,25 +557,16 @@ fn days_at(
 }
 
 fn scrub_at(table: &Table, name: &str) -> Result<Scrub, RecordConfigError> {
+    if lookup(table, "scrub.pictures_per_second", name)?.is_some() {
+        return Err(field(
+            name,
+            "scrub.pictures_per_second",
+            RETIRED_PACING_RULE,
+        ));
+    }
     let defaults = Scrub::default();
     let enabled = bool_at(table, "scrub.enabled", defaults.enabled, name)?;
-    let pictures_per_second = match int_at(table, "scrub.pictures_per_second", name)? {
-        None => defaults.pictures_per_second,
-        Some(value) => u32::try_from(value)
-            .ok()
-            .filter(|rate| *rate >= 1 && *rate <= MAX_SCRUB_PICTURES_PER_SECOND)
-            .ok_or_else(|| {
-                field(
-                    name,
-                    "scrub.pictures_per_second",
-                    "expected an integer in 1 to 30",
-                )
-            })?,
-    };
-    Ok(Scrub {
-        enabled,
-        pictures_per_second,
-    })
+    Ok(Scrub { enabled })
 }
 
 fn lookup<'a>(

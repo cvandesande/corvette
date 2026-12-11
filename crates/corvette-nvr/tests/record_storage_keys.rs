@@ -198,7 +198,6 @@ alert_retention_days = 45
 
 [cameras.scrub]
 enabled = true
-pictures_per_second = 2
 
 [storage]
 retention_enforce = true
@@ -223,7 +222,6 @@ fn a_camera_file_with_the_class_keys_parses_in_both_parsers() {
         Some(std::path::PathBuf::from("/media/corvette"))
     );
     assert!(front.scrub.enabled);
-    assert_eq!(front.scrub.pictures_per_second, 2);
     assert!(record.cameras[0].scrub.enabled);
     Config::from_toml(&text).expect("the detection parser accepts the class keys");
     assert_eq!(served_bytes(&text), SERVED_BEFORE.as_bytes());
@@ -262,7 +260,7 @@ fn each_retired_retention_key_is_refused_by_both_parsers_naming_the_class_keys()
             "45",
         ),
         (
-            "pictures_per_second = 2",
+            "[cameras.scrub]\nenabled = true",
             "retention_days = 21",
             "scrub.retention_days",
             "cameras[1].scrub.retention_days",
@@ -300,10 +298,31 @@ fn each_retired_retention_key_is_refused_by_both_parsers_naming_the_class_keys()
 }
 
 #[test]
+fn both_parsers_refuse_the_picture_rate_key_naming_activity_pacing() {
+    let text = format!("{TWO_CAMERAS}{CLASS_TABLES}").replace(
+        "[cameras.scrub]\nenabled = true",
+        "[cameras.scrub]\nenabled = true\npictures_per_second = 2",
+    );
+    let record_error = record_config::parse(&text)
+        .expect_err("the record parser refuses the retired key")
+        .to_string();
+    assert!(
+        record_error.contains("pictures_per_second") && record_error.contains("activity pacing"),
+        "{record_error} must name the key and activity pacing"
+    );
+    let detect_error = Config::from_toml(&text)
+        .expect_err("the detection parser refuses the retired key")
+        .to_string();
+    assert!(
+        detect_error.contains("pictures_per_second") && detect_error.contains("activity pacing"),
+        "{detect_error} must name the key and activity pacing"
+    );
+}
+#[test]
 fn detection_refuses_an_unknown_key_under_scrub() {
     let text = format!("{TWO_CAMERAS}{CLASS_TABLES}").replace(
-        "pictures_per_second = 2",
-        "pictures_per_second = 2\nbogus = 1",
+        "[cameras.scrub]\nenabled = true",
+        "[cameras.scrub]\nenabled = true\nbogus = 1",
     );
     let error = Config::from_toml(&text).expect_err("scrub takes only its own keys");
     assert!(
@@ -314,8 +333,10 @@ fn detection_refuses_an_unknown_key_under_scrub() {
 
 #[test]
 fn detection_refuses_the_replaced_scrub_density_key() {
-    let text = format!("{TWO_CAMERAS}{CLASS_TABLES}")
-        .replace("pictures_per_second = 2", "interval_seconds = 2");
+    let text = format!("{TWO_CAMERAS}{CLASS_TABLES}").replace(
+        "[cameras.scrub]\nenabled = true",
+        "[cameras.scrub]\nenabled = true\ninterval_seconds = 2",
+    );
     let error = Config::from_toml(&text)
         .err()
         .unwrap_or_else(|| panic!("the replaced key must be refused, got Ok"))

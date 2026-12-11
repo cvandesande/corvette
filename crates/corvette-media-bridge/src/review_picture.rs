@@ -327,16 +327,16 @@ mod tests {
     }
 
     #[test]
-    fn the_sweep_removes_part_files_and_leaves_pictures_and_scrub_alone() {
+    fn the_sweep_removes_part_files_and_leaves_pictures_and_strip_alone() {
         let root = temp_root("sweep");
         let part_dir = root.join("reviews").join(".part");
         fs::create_dir_all(&part_dir).expect("the staging dir is made");
         fs::write(part_dir.join("front-1.jpg.part"), b"half").expect("a part is planted");
         fs::write(part_dir.join("back-2.jpg.part"), b"half").expect("a second part is planted");
         super::write(&root, "front", 0, 9, b"whole").expect("a picture is planted");
-        fs::create_dir_all(root.join("scrub")).expect("the scrub tree is made");
-        fs::write(root.join("scrub").join("keep.scrub"), b"scrub body")
-            .expect("a scrub file is planted");
+        fs::create_dir_all(root.join("strip")).expect("the strip tree is made");
+        fs::write(root.join("strip").join("keep.strip"), b"strip body")
+            .expect("a strip file is planted");
         assert_eq!(super::sweep_parts(&root), 2);
         assert_eq!(
             fs::read_dir(&part_dir)
@@ -345,7 +345,7 @@ mod tests {
             0
         );
         assert!(super::exists(&root, "front", 0, 9));
-        assert!(root.join("scrub").join("keep.scrub").is_file());
+        assert!(root.join("strip").join("keep.strip").is_file());
         fs::remove_dir_all(&root).expect("temp root removed");
     }
 

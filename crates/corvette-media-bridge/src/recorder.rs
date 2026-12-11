@@ -3,7 +3,6 @@
 use crate::fmp4::{Fragmenter, InitSegmentTracker};
 use crate::index::{IndexWrite, PieceRow, SeqAllocator};
 use crate::rtp_clock::VIDEO_CLOCK_RATE_HZ;
-use crate::scrub_pictures::ScrubJob;
 use crate::supervise::log_event;
 use crate::utc::utc_parts;
 use corvette_rtsp_client::depacketize::Frame as ClientFrame;
@@ -47,7 +46,6 @@ pub struct PieceRecorder {
     open: Option<OpenPiece>,
     write_blocked: bool,
     captured: Option<crate::gate_pass::CapturedBytes>,
-    scrub: Option<crate::scrub_pictures::ScrubSender>,
 }
 
 impl std::fmt::Debug for PieceRecorder {
@@ -76,7 +74,6 @@ impl PieceRecorder {
             open: None,
             write_blocked: false,
             captured: None,
-            scrub: None,
         }
     }
 
@@ -84,13 +81,6 @@ impl PieceRecorder {
     #[must_use]
     pub fn with_captured(mut self, captured: crate::gate_pass::CapturedBytes) -> Self {
         self.captured = Some(captured);
-        self
-    }
-
-    /// Offers every closed piece of this camera to the picture thread, in mode `all` after its row.
-    #[must_use]
-    pub fn with_scrub(mut self, scrub: crate::scrub_pictures::ScrubSender) -> Self {
-        self.scrub = Some(scrub);
         self
     }
 
@@ -271,19 +261,6 @@ impl PieceRecorder {
                     u64::try_from(bytes_written).unwrap_or(u64::MAX),
                 );
             }
-            if let Some(scrub) = &self.scrub {
-                let job = ScrubJob {
-                    camera: camera.clone(),
-                    seq,
-                    start_ms,
-                    end_ms,
-                    staged,
-                    block: block_path,
-                };
-                if !scrub.submit(job) {
-                    log_event(camera, "scrub-queue-refused", format_args!("seq={seq}"));
-                }
-            }
             return;
         };
         let row = PieceRow {
@@ -302,18 +279,6 @@ impl PieceRecorder {
         };
         if self.rows.try_send(IndexWrite::Piece(row)).is_err() {
             log_event(camera, "record-index-queue-full", format!("seq={seq}"));
-        }
-        if let Some(scrub) = &self.scrub
-            && !scrub.submit(ScrubJob {
-                camera: camera.clone(),
-                seq,
-                start_ms,
-                end_ms,
-                staged,
-                block: block_path,
-            })
-        {
-            log_event(camera, "scrub-queue-refused", format_args!("seq={seq}"));
         }
     }
 

@@ -454,13 +454,28 @@ fn events_without_a_staging_path_is_refused_naming_both_keys() {
 }
 
 #[test]
-fn absent_scrub_keys_default_to_enabled_five_pictures_per_second() {
+fn absent_scrub_keys_default_to_enabled() {
     let text = "[[cameras]]\nname = \"front\"\n\n[cameras.source.main]\nhost = \"127.0.0.1\"\n\n[storage.block]\npath = \"/srv/corvette\"\n";
     let config = record_config::parse(text).expect("scrub defaults parse");
 
     let scrub = &config.cameras[0].scrub;
     assert!(scrub.enabled);
-    assert_eq!(scrub.pictures_per_second, 5);
+}
+
+#[test]
+fn a_picture_rate_key_is_refused_naming_activity_pacing() {
+    let text = "[[cameras]]\nname = \"front\"\n[cameras.scrub]\npictures_per_second = 5\n";
+    let error = record_config::parse(text)
+        .expect_err("the retired picture-rate key is refused")
+        .to_string();
+    assert!(
+        error.contains("activity pacing"),
+        "{error} must name activity pacing"
+    );
+    assert!(
+        error.contains("scrub.pictures_per_second"),
+        "{error} must name the key"
+    );
 }
 
 #[test]
@@ -471,7 +486,6 @@ name = "front"
 
 [cameras.scrub]
 enabled = false
-pictures_per_second = 30
 
 [storage.block]
 path = "/srv/corvette"
@@ -480,28 +494,15 @@ path = "/srv/corvette"
 
     let scrub = &config.cameras[0].scrub;
     assert!(!scrub.enabled);
-    assert_eq!(scrub.pictures_per_second, 30);
 }
 
 #[test]
 fn each_bad_scrub_setting_is_refused_naming_camera_and_key() {
-    let refusals: &[(&str, &str, &str)] = &[
-        (
-            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\nenabled = \"yes\"\n",
-            "front",
-            "scrub.enabled",
-        ),
-        (
-            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\npictures_per_second = 0\n",
-            "front",
-            "scrub.pictures_per_second",
-        ),
-        (
-            "[[cameras]]\nname = \"front\"\n[cameras.scrub]\npictures_per_second = 31\n",
-            "front",
-            "scrub.pictures_per_second",
-        ),
-    ];
+    let refusals: &[(&str, &str, &str)] = &[(
+        "[[cameras]]\nname = \"front\"\n[cameras.scrub]\nenabled = \"yes\"\n",
+        "front",
+        "scrub.enabled",
+    )];
     for (text, camera, key) in refusals {
         let error = record_config::parse(text)
             .err()

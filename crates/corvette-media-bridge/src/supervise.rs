@@ -94,11 +94,9 @@ fn classify(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Word {
             Component::Cameras,
             format!("{unit}: {event} {detail}"),
         ),
-        "recovery-begin"
-        | "index-open-begin"
-        | "expiry-begin"
-        | "staging-sweep-begin"
-        | "scrub-scan-begin" => Word::StepBeginFoldedIntoEnd,
+        "recovery-begin" | "index-open-begin" | "expiry-begin" | "staging-sweep-begin" => {
+            Word::StepBeginFoldedIntoEnd
+        }
         "recovery-end" | "recovery-progress" => Word::Sentence(
             corvette_log::Level::Info,
             Component::Recorder,
@@ -117,11 +115,6 @@ fn classify(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Word {
         "staging-sweep-end" | "staging-sweep-progress" => Word::Sentence(
             corvette_log::Level::Info,
             Component::Staging,
-            format!("{event} {detail}"),
-        ),
-        "scrub-scan-end" | "scrub-scan-progress" => Word::Sentence(
-            corvette_log::Level::Info,
-            Component::Scrub,
             format!("{event} {detail}"),
         ),
         // A word no family tabled is a call-site bug; it still has to show up in the log.
@@ -209,32 +202,13 @@ fn storage_and_gate_words(unit: &str, event: &str, detail: &dyn std::fmt::Displa
     Some(word)
 }
 
-fn scrub_words(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Option<Word> {
+fn scrub_words(_unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Option<Word> {
     use corvette_log::Component;
     let word = match event {
-        "scrub-picture-timeout"
-        | "scrub-queue-refused"
-        | "scrub-failed"
-        | "scrub-count-mismatch"
-        | "scrub-expiry-failed"
-        | "scrub-refused"
-        | "scrub-tree-shape"
-        | "scrub-tally-failed"
-        | "scrub-pressure-failed"
-        | "scrub-backfill-skip" => Word::Sentence(
-            corvette_log::Level::Warn,
-            Component::Scrub,
-            format!("{unit}: {event} {detail}"),
-        ),
-        "scrub-backfill" | "scrub-sweep" | "picture-sweep" => Word::Sentence(
+        "picture-sweep" => Word::Sentence(
             corvette_log::Level::Warn,
             Component::Scrub,
             format!("{event} {detail}"),
-        ),
-        "scrub-expired" | "scrub-pressure" => Word::Sentence(
-            corvette_log::Level::Debug,
-            Component::Scrub,
-            format!("{unit}: {event} {detail}"),
         ),
         _ => return None,
     };

@@ -5,7 +5,6 @@ use corvette_media_bridge::index::{Index, IndexWrite, PieceRow};
 use corvette_media_bridge::piece_walk;
 use corvette_media_bridge::recorder::{PieceRecorder, RecorderSettings};
 use corvette_media_bridge::recovery;
-use corvette_media_bridge::scrub_pictures::{self, RunState, ScrubJob};
 use corvette_rtsp_client::depacketize::{Codec, Frame as ClientFrame};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -819,72 +818,5 @@ fn an_unwritable_staging_directory_abandons_the_piece_and_the_recorder_continues
     assert!(drain(&rows).is_empty(), "staged pieces offer no rows");
     let resumed = staged_files(&staging, "cam-ro").len();
     assert_eq!(resumed, 1, "the next keyframe resumed staging");
-    std::fs::remove_dir_all(&base).expect("temp base removed");
-}
-
-#[test]
-fn a_staged_close_offers_the_picture_thread_its_job_and_ledger_entry() {
-    let (base, staging, recorder, rows) = staging_rig("events-ledger", "cam-ledger");
-    let (scrub, held) = scrub_pictures::queue();
-    let ledger = scrub.ledger().clone();
-    let mut recorder = recorder.with_scrub(scrub);
-    push_video(&mut recorder, 450, 150);
-    let staged = staged_files(&staging, "cam-ledger");
-    assert_eq!(staged.len(), 3);
-    assert_eq!(ledger.state("cam-ledger", 1), Some(RunState::Pending));
-    assert_eq!(ledger.state("cam-ledger", 2), Some(RunState::Pending));
-    let job = held.try_recv().expect("the first closed piece was offered");
-    assert_eq!(job.camera, "cam-ledger");
-    assert_eq!(job.seq, 1);
-    assert_eq!(job.staged.as_deref(), Some(staged[0].as_path()));
-    let stem = staged[0]
-        .file_stem()
-        .expect("a named piece")
-        .to_string_lossy()
-        .into_owned();
-    let fields: Vec<&str> = stem.split('-').collect();
-    assert_eq!(job.start_ms, fields[0].parse::<i64>().expect("start"));
-    assert_eq!(job.end_ms, fields[2].parse::<i64>().expect("end"));
-    assert_eq!(
-        job.block
-            .file_stem()
-            .expect("block name names start and sequence")
-            .to_string_lossy(),
-        format!("{}-{}", fields[0], fields[1]),
-    );
-    assert!(job.block.starts_with(base.join("block")));
-    assert_eq!(held.try_recv().ok().map(|job| job.seq), Some(2));
-    assert!(drain(&rows).is_empty(), "staged pieces offer no rows");
-    std::fs::remove_dir_all(&base).expect("temp base removed");
-}
-
-#[test]
-fn a_full_picture_queue_adds_no_ledger_entry_for_a_staged_close() {
-    let (base, staging, recorder, rows) = staging_rig("events-full", "cam-full");
-    let (scrub, receiver) = scrub_pictures::queue();
-    let ledger = scrub.ledger().clone();
-    for seq in 0..scrub_pictures::QUEUE_CAPACITY as u64 {
-        let job = ScrubJob {
-            camera: "filler".to_owned(),
-            seq,
-            start_ms: CLOCK_BASE,
-            end_ms: CLOCK_BASE + 2_000,
-            staged: None,
-            block: PathBuf::from("/unused/filler.mp4"),
-        };
-        assert!(scrub.submit(job), "queue accepts its full capacity");
-    }
-    let mut recorder = recorder.with_scrub(scrub);
-    push_video(&mut recorder, 160, 150);
-    recorder.finish();
-    assert_eq!(
-        ledger.state("cam-full", 1),
-        None,
-        "a refused piece has no entry, so the gate will never wait on it"
-    );
-    assert_eq!(staged_files(&staging, "cam-full").len(), 2);
-    assert_eq!(count_all_paths_outside_scrub(&base.join("block")), 0);
-    assert!(drain(&rows).is_empty());
-    drop(receiver);
     std::fs::remove_dir_all(&base).expect("temp base removed");
 }
