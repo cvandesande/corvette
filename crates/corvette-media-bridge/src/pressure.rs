@@ -162,12 +162,13 @@ pub fn plan_pressure_with_pictures<S: BuildHasher, T: BuildHasher>(
     free_bytes: u64,
 ) -> PressurePlan {
     let pictures = store.hours_snapshot();
+    let scrub_clock = store.scrub_clock_days();
     let floor_bytes =
         floor_bytes(rows, now_ms, recording_cameras).saturating_add(store.last_hour_bytes(now_ms));
     plan_impl(&PlanParts {
         rows,
         pictures: &pictures,
-        scrub_retention_days: store.retention_days(),
+        scrub_retention_days: &scrub_clock,
         now_ms,
         retention_days,
         held,
@@ -444,11 +445,11 @@ pub(crate) fn run_pass_with_floor<S: BuildHasher, T: BuildHasher>(
         ),
         (Some(floor_bytes), store) => {
             let pictures = store.map_or_else(Vec::new, ScrubStore::hours_snapshot);
-            let no_scrub_retention = HashMap::new();
+            let scrub_clock = store.map_or_else(HashMap::new, ScrubStore::scrub_clock_days);
             plan_impl(&PlanParts {
                 rows: &rows,
                 pictures: &pictures,
-                scrub_retention_days: store.map_or(&no_scrub_retention, ScrubStore::retention_days),
+                scrub_retention_days: &scrub_clock,
                 now_ms,
                 retention_days,
                 held: &held,

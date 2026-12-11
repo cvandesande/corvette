@@ -4,7 +4,7 @@ use bytes::Bytes;
 use corvette_media_bridge::coverage::Coverage;
 use corvette_media_bridge::fmp4::{Fragmenter, InitSegmentTracker};
 use corvette_media_bridge::gate_pass::{CapturedBytes, GatePass};
-use corvette_media_bridge::index::{Index, PieceRow, ReviewActivity};
+use corvette_media_bridge::index::{ClassDays, Index, PieceRow, ReviewActivity};
 use corvette_media_bridge::record_config::{
     Decode, Gating, RecordKeep, RecordMode, WhenDetectionDown,
 };
@@ -263,7 +263,11 @@ fn picture_settings(root: &Path, ffmpeg_program: PathBuf) -> ScrubSettings {
         CAM.to_owned(),
         CameraPictures {
             pictures_per_second: 5,
-            retention_days: 7,
+            class_days: ClassDays {
+                motion_days: 7,
+                detection_days: 7,
+                alert_days: 7,
+            },
             decode: Decode::Cpu,
             render_node: "/dev/dri/renderD128".to_owned(),
         },

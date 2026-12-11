@@ -1382,12 +1382,12 @@ fn continuous_footage_with_no_row_ages_at_the_smallest_non_zero_window() {
         &root,
         &mut index,
         NOW,
-        &class_triple(2, 30, 30),
+        &class_triple(30, 2, 30),
         true,
         &mut || 0,
     )
     .expect("pass runs");
-    assert_eq!(report.deleted, 1, "the motion window is the smallest");
+    assert_eq!(report.deleted, 1, "the detection window is the smallest");
     assert!(
         !file_present(&root, NOW - 3 * DAY, 1),
         "the older continuous piece is gone"
@@ -1397,6 +1397,55 @@ fn continuous_footage_with_no_row_ages_at_the_smallest_non_zero_window() {
         "the younger continuous piece stays"
     );
     std::fs::remove_dir_all(&root).expect("temp root removed");
+}
+
+#[test]
+fn interim_video_days_is_the_smallest_non_zero_window_and_zero_when_all_three_are_zero() {
+    let windows = [
+        (
+            ClassDays {
+                motion_days: 2,
+                detection_days: 30,
+                alert_days: 30,
+            },
+            2,
+        ),
+        (
+            ClassDays {
+                motion_days: 30,
+                detection_days: 2,
+                alert_days: 30,
+            },
+            2,
+        ),
+        (
+            ClassDays {
+                motion_days: 0,
+                detection_days: 7,
+                alert_days: 5,
+            },
+            5,
+        ),
+        (
+            ClassDays {
+                motion_days: 3650,
+                detection_days: 0,
+                alert_days: 0,
+            },
+            3650,
+        ),
+        (
+            ClassDays {
+                motion_days: 0,
+                detection_days: 0,
+                alert_days: 0,
+            },
+            0,
+        ),
+    ];
+    for (days, smallest) in windows {
+        assert_eq!(days.interim_video_days(), smallest, "{days:?}");
+    }
 }
 
 #[test]

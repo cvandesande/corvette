@@ -1,7 +1,7 @@
 //! One `ffmpeg` child at a time turns a closed piece into its scrub picture file, owns the queue and ledger of pending runs, keeps the byte tally pressure plans from, expires picture hours past retention, removes hours pressure handed off, and backfills missing pictures.
 
-use crate::expiry::{cutoff_ms, visible_piece_path};
-use crate::index::Index;
+use crate::expiry::{ClassSeqs, class_membership, is_expired, visible_piece_path};
+use crate::index::{ClassDays, Index};
 use crate::piece_walk::{self, PieceSamples};
 use crate::record_config::Decode;
 use crate::recorder::PieceRecorder;
@@ -40,6 +40,8 @@ const MAX_CHILD_DETAIL_BYTES: usize = 4096;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 const MILLIS_PER_SECOND: u64 = 1_000;
 const HOUR_MS: i64 = 3_600_000;
+/// The marker an hour carries in each class it touches, so [`crate::expiry::is_expired`] decides it by the piece rule.
+const HOUR_KEEP_SEQ: u64 = u64::MAX;
 const INDEX_NAME: &str = "index.sqlite";
 const EXPIRY_PERIOD: Duration = Duration::from_hours(1);
 const BACKFILL_REFILL_PERIOD: Duration = Duration::from_mins(5);
@@ -153,7 +155,7 @@ pub fn queue() -> (ScrubSender, Receiver<ScrubJob>) {
 #[derive(Clone, Debug)]
 pub struct CameraPictures {
     pub pictures_per_second: u32,
-    pub retention_days: u32,
+    pub class_days: ClassDays,
     pub decode: Decode,
     pub render_node: String,
 }
@@ -200,7 +202,7 @@ pub struct PictureHour {
 pub struct ScrubStore {
     hours: Arc<Mutex<HashMap<String, BTreeMap<i64, u64>>>>,
     planned: Arc<Mutex<BTreeSet<(String, i64)>>>,
-    retention_days: HashMap<String, u32>,
+    class_days: HashMap<String, ClassDays>,
     mismatch_lines: Arc<Mutex<HashMap<String, (i64, u64)>>>,
 }
 
@@ -209,11 +211,11 @@ pub const MISMATCH_INTERVAL_MS: i64 = 300_000;
 
 impl ScrubStore {
     #[must_use]
-    pub fn new(retention_days: HashMap<String, u32>) -> Self {
+    pub fn new(class_days: HashMap<String, ClassDays>) -> Self {
         Self {
             hours: Arc::new(Mutex::new(HashMap::new())),
             planned: Arc::new(Mutex::new(BTreeSet::new())),
-            retention_days,
+            class_days,
             mismatch_lines: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -289,9 +291,13 @@ impl ScrubStore {
         hours
     }
 
+    /// Each camera's smallest non-zero class window: the hours clock pressure plans by until its own class rewrite.
     #[must_use]
-    pub const fn retention_days(&self) -> &HashMap<String, u32> {
-        &self.retention_days
+    pub fn scrub_clock_days(&self) -> HashMap<String, u32> {
+        self.class_days
+            .iter()
+            .map(|(camera, days)| (camera.clone(), days.interim_video_days()))
+            .collect()
     }
 
     pub fn hand_off(&self, hours: impl IntoIterator<Item = PictureHour>) {
@@ -373,7 +379,67 @@ pub struct ExpiryReport {
     pub refused_cameras: usize,
 }
 
-/// Removes whole hour directories under `scrub/` whose hour ended more than the camera's `retention_days` ago, keeping forever at `0` and touching nothing while `enforce` is off, and a pass removing more than 90 percent of a camera's hours is refused and logged so a clock jump cannot wipe the tree; cameras without picture settings and names that do not parse as the layout are left alone, and every removal is forgotten from `store`.
+/// The classes touching each hour: every class whose flagged pieces overlap an hour, collected through
+/// [`crate::expiry::class_membership`] and the index's pieces, so [`crate::expiry::is_expired`] decides
+/// the hour by the same rule as a piece. `None` when either read fails.
+fn hour_class_keeps<'a, S: BuildHasher>(
+    index: &Index,
+    now_ms: i64,
+    cameras: &'a HashMap<String, CameraPictures, S>,
+) -> Option<HashMap<&'a str, BTreeMap<i64, ClassSeqs>>> {
+    let class_days: HashMap<String, ClassDays> = cameras
+        .iter()
+        .map(|(name, settings)| (name.clone(), settings.class_days))
+        .collect();
+    let (class_seq, rows) = class_membership(index, now_ms, &class_days)
+        .ok()
+        .zip(index.all_pieces().ok())?;
+    let mut hour_keeps: HashMap<&str, BTreeMap<i64, ClassSeqs>> = HashMap::new();
+    for row in &rows {
+        let Some(camera) = cameras
+            .get_key_value(row.camera.as_str())
+            .map(|(name, _)| name.as_str())
+        else {
+            continue;
+        };
+        let Some(seqs) = class_seq.get(camera) else {
+            continue;
+        };
+        let last_hour_end = hour_end_ms(row.end_ms.saturating_sub(1));
+        let mut hour_end = hour_end_ms(row.start_ms);
+        while hour_end <= last_hour_end {
+            let keeps = hour_keeps.entry(camera).or_default();
+            if seqs.detection.contains(&row.seq) {
+                keeps
+                    .entry(hour_end)
+                    .or_default()
+                    .detection
+                    .insert(HOUR_KEEP_SEQ);
+            }
+            if seqs.alert.contains(&row.seq) {
+                keeps
+                    .entry(hour_end)
+                    .or_default()
+                    .alert
+                    .insert(HOUR_KEEP_SEQ);
+            }
+            if seqs.motion.contains(&row.seq) {
+                keeps
+                    .entry(hour_end)
+                    .or_default()
+                    .motion
+                    .insert(HOUR_KEEP_SEQ);
+            }
+            let Some(next_hour) = hour_end.checked_add(HOUR_MS) else {
+                break;
+            };
+            hour_end = next_hour;
+        }
+    }
+    Some(hour_keeps)
+}
+
+/// Removes whole hour directories under `scrub/` that no class still keeps over the hour's span — the shared keep-until rule through [`crate::expiry::is_expired`], with the hour touched by a class when one of its pieces is flagged by that class — keeping forever when every window is `0` and touching nothing while `enforce` is off; a pass removing more than 90 percent of a camera's hours is refused and logged so a clock jump cannot wipe the tree; cameras without picture settings and names that do not parse as the layout are left alone, and every removal is forgotten from `store`. An unreadable index ends the pass touching nothing: membership cannot be decided without it.
 #[must_use]
 pub fn run_expiry_pass<S: BuildHasher>(
     root: &Path,
@@ -422,18 +488,38 @@ pub fn run_expiry_pass<S: BuildHasher>(
         }
     }
     names.sort();
+    let unreadable = || {
+        log_event(
+            "scrub",
+            "scrub-expiry-failed",
+            "the recording index could not be read",
+        );
+    };
+    let Ok(index) = Index::open(&root.join(INDEX_NAME), &[]) else {
+        unreadable();
+        return report;
+    };
+    let Some(hour_keeps) = hour_class_keeps(&index, now_ms, cameras) else {
+        unreadable();
+        return report;
+    };
+    let no_touch = ClassSeqs::default();
     for camera in names {
         let Some(camera_settings) = cameras.get(&camera) else {
             continue;
         };
-        let Some(cutoff) = cutoff_ms(now_ms, Some(camera_settings.retention_days)) else {
-            continue;
-        };
+        let days = camera_settings.class_days;
         let hours = picture_hours(&tree.join(&camera), &camera, tree_shapes);
         let total = hours.len();
         let expired: Vec<(&PathBuf, i64)> = hours
             .iter()
-            .filter(|(_, hour_end)| *hour_end < cutoff)
+            .filter(|(_, hour_end)| {
+                let keeps = hour_keeps
+                    .get(camera.as_str())
+                    .and_then(|hours| hours.get(hour_end))
+                    .unwrap_or(&no_touch);
+                is_expired(HOUR_KEEP_SEQ, *hour_end, now_ms, &days, keeps)
+            })
             .map(|(dir, hour_end)| (dir, *hour_end))
             .collect();
         let would_delete = expired.len();
@@ -937,7 +1023,7 @@ fn take_backfill(jobs: &mut VecDeque<ScrubJob>, queue: &Receiver<ScrubJob>) -> O
     }
 }
 
-/// Pieces with a row, a camera that has picture settings, a start inside that camera's retention window and no picture file of the same start, newest first; a gate-dropped piece has no row.
+/// Pieces with a row, a camera that has picture settings, a piece no class has released at `now` under [`crate::expiry::is_expired`] — one the expiry pass would take, guard or budget aside, is never re-pictured — and no picture file of the same start, newest first; a gate-dropped piece has no row.
 fn backfill_candidates(
     index: &Index,
     settings: &ScrubSettings,
@@ -952,15 +1038,28 @@ fn backfill_candidates(
         );
         return VecDeque::new();
     };
+    let class_days: HashMap<String, ClassDays> = settings
+        .cameras
+        .iter()
+        .map(|(name, camera)| (name.clone(), camera.class_days))
+        .collect();
+    let Ok(class_seq) = class_membership(index, now_ms, &class_days) else {
+        log_event(
+            "scrub",
+            "scrub-backfill",
+            "the recording index could not be read",
+        );
+        return VecDeque::new();
+    };
     let mut listed: HashMap<PathBuf, HashSet<i64>> = HashMap::new();
     let mut jobs: Vec<ScrubJob> = Vec::new();
+    let no_keeps = ClassSeqs::default();
     for row in rows {
         let Some(camera) = settings.cameras.get(&row.camera) else {
             continue;
         };
-        let in_window = cutoff_ms(now_ms, Some(camera.retention_days))
-            .is_none_or(|cutoff| row.start_ms >= cutoff);
-        if !in_window {
+        let keeps = class_seq.get(&row.camera).unwrap_or(&no_keeps);
+        if is_expired(row.seq, row.end_ms, now_ms, &camera.class_days, keeps) {
             continue;
         }
         let Some(block) = visible_piece_path(&settings.root, &row.path) else {

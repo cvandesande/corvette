@@ -5,8 +5,9 @@
 
 use bytes::Bytes;
 use corvette_api::scrub;
+use corvette_media_bridge::expiry;
 use corvette_media_bridge::fmp4::{Fragmenter, InitSegmentTracker};
-use corvette_media_bridge::index::{Index, IndexWrite, PieceRow};
+use corvette_media_bridge::index::{ClassDays, Index, IndexWrite, PieceRow};
 use corvette_media_bridge::piece_walk::{self, PieceSamples};
 use corvette_media_bridge::pressure::{self, PressureBudget};
 use corvette_media_bridge::record_config::Decode;
@@ -18,6 +19,7 @@ use corvette_media_bridge::scrub_pictures::{
 };
 use corvette_media_bridge::utc::utc_parts;
 use corvette_rtsp_client::depacketize::{Codec, Frame};
+use rusqlite::{Connection, params};
 use std::collections::HashSet;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
@@ -327,7 +329,7 @@ impl Rig {
                     (*name).to_owned(),
                     CameraPictures {
                         pictures_per_second: *rate,
-                        retention_days: 7,
+                        class_days: uniform_days(7),
                         decode: *decode,
                         render_node: "/dev/dri/renderD128".to_owned(),
                     },
@@ -1219,7 +1221,7 @@ fn a_missing_picture_program_never_stops_the_recorder() {
                 name.to_owned(),
                 CameraPictures {
                     pictures_per_second: rate,
-                    retention_days: 7,
+                    class_days: uniform_days(7),
                     decode: Decode::Cpu,
                     render_node: "/dev/dri/renderD128".to_owned(),
                 },
@@ -1555,6 +1557,46 @@ fn stored_row(camera: &str, seq: u64, start_ms: i64) -> PieceRow {
     }
 }
 
+const fn uniform_days(days: u32) -> ClassDays {
+    ClassDays {
+        motion_days: days,
+        detection_days: days,
+        alert_days: days,
+    }
+}
+
+fn class_map(
+    cameras: &[(&str, u32, u32, u32)],
+) -> std::collections::HashMap<String, CameraPictures> {
+    cameras
+        .iter()
+        .map(|(name, motion, detection, alert)| {
+            (
+                (*name).to_owned(),
+                CameraPictures {
+                    pictures_per_second: 5,
+                    class_days: ClassDays {
+                        motion_days: *motion,
+                        detection_days: *detection,
+                        alert_days: *alert,
+                    },
+                    decode: Decode::Cpu,
+                    render_node: "/dev/dri/renderD128".to_owned(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn class_days_map(
+    cameras: &[(&str, u32, u32, u32)],
+) -> std::collections::HashMap<String, ClassDays> {
+    class_map(cameras)
+        .into_iter()
+        .map(|(name, camera)| (name, camera.class_days))
+        .collect()
+}
+
 fn retention_map(cameras: &[(&str, u32)]) -> std::collections::HashMap<String, CameraPictures> {
     cameras
         .iter()
@@ -1563,13 +1605,30 @@ fn retention_map(cameras: &[(&str, u32)]) -> std::collections::HashMap<String, C
                 (*name).to_owned(),
                 CameraPictures {
                     pictures_per_second: 5,
-                    retention_days: *days,
+                    class_days: uniform_days(*days),
                     decode: Decode::Cpu,
                     render_node: "/dev/dri/renderD128".to_owned(),
                 },
             )
         })
         .collect()
+}
+
+fn seed_review(
+    root: &Path,
+    camera: &str,
+    severity: &str,
+    start_ms: i64,
+    end_ms: Option<i64>,
+    last_activity_ms: i64,
+) {
+    let conn = Connection::open(root.join("index.sqlite")).expect("raw connection opens");
+    conn.execute(
+        "INSERT INTO reviews (camera, severity, start_ts, end_ts, last_activity_ts)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![camera, severity, start_ms, end_ms, last_activity_ms],
+    )
+    .expect("review row inserted");
 }
 
 /// Creates the picture hour directory that `{hour_start_ms}-...` falls in.
@@ -1702,6 +1761,88 @@ fn the_picture_thread_expires_old_hours_when_it_starts() {
 }
 
 #[test]
+fn an_hour_under_an_open_review_never_ages_and_a_plain_hour_ends_at_the_fallback() {
+    let rig = Rig::new("expiry-open-review");
+    let old_start = CLOCK_BASE - 70 * A_DAY;
+    let reviewed = write_picture_hour(&rig, "front", old_start);
+    let plain = write_picture_hour(&rig, "front", CLOCK_BASE - 10 * A_DAY);
+    insert_rows(&rig.root, &[stored_row("front", 1, old_start)]);
+    seed_review(
+        &rig.root,
+        "front",
+        "alert",
+        old_start,
+        None,
+        CLOCK_BASE - 1_000,
+    );
+    let report = scrub_pictures::run_expiry_pass(
+        &rig.root,
+        &class_map(&[("front", 7, 30, 30)]),
+        &ScrubStore::default(),
+        true,
+        CLOCK_BASE,
+        &mut HashSet::new(),
+    );
+    assert_eq!((report.removed_hours, report.refused_cameras), (1, 0));
+    assert!(reviewed.exists(), "an open review never ages its hour");
+    assert!(
+        !plain.exists(),
+        "an hour touching no class ages at its end plus the smallest non-zero window"
+    );
+}
+
+#[test]
+fn an_hour_whose_alert_closed_inside_its_window_ages_from_the_review_end() {
+    let rig = Rig::new("expiry-closed-alert");
+    let kept_start = CLOCK_BASE - 70 * A_DAY;
+    let lapsed_start = CLOCK_BASE - 75 * A_DAY;
+    let kept = write_picture_hour(&rig, "front", kept_start);
+    let lapsed = write_picture_hour(&rig, "front", lapsed_start);
+    let plain = write_picture_hour(&rig, "front", CLOCK_BASE - 10 * A_DAY);
+    insert_rows(
+        &rig.root,
+        &[
+            stored_row("front", 1, kept_start),
+            stored_row("front", 2, lapsed_start),
+        ],
+    );
+    seed_review(
+        &rig.root,
+        "front",
+        "alert",
+        kept_start,
+        Some(CLOCK_BASE - 10 * A_DAY),
+        CLOCK_BASE - 10 * A_DAY,
+    );
+    seed_review(
+        &rig.root,
+        "front",
+        "alert",
+        lapsed_start,
+        Some(CLOCK_BASE - 40 * A_DAY),
+        CLOCK_BASE - 40 * A_DAY,
+    );
+    let report = scrub_pictures::run_expiry_pass(
+        &rig.root,
+        &class_map(&[("front", 7, 30, 30)]),
+        &ScrubStore::default(),
+        true,
+        CLOCK_BASE,
+        &mut HashSet::new(),
+    );
+    assert_eq!((report.removed_hours, report.refused_cameras), (2, 0));
+    assert!(
+        kept.exists(),
+        "a closed alert keeps its hour until its own end plus the window"
+    );
+    assert!(
+        !lapsed.exists(),
+        "an alert past its window keeps nothing its hour overlaps"
+    );
+    assert!(!plain.exists(), "the plain hour ends at the fallback");
+}
+
+#[test]
 fn backfill_publishes_stale_pieces_newest_first() {
     let mut rig = Rig::new("backfill-order");
     rig.settings.ffmpeg_program = rig.picture_stub("backfill-stub");
@@ -1786,6 +1927,107 @@ fn only_a_windowed_piece_without_a_picture_of_its_start_is_backfilled() {
         lines[0].contains(&wanted.to_string()),
         "the legal piece is the one that ran"
     );
+    rig.close_queue();
+    thread.join().expect("the thread ended");
+}
+
+#[test]
+fn backfill_skips_pieces_the_expiry_rule_would_take_even_while_the_guard_refuses_the_pass() {
+    let mut rig = Rig::new("backfill-guard");
+    rig.settings.ffmpeg_program = rig.picture_stub("guard-stub");
+    rig.settings.clock = thread_now;
+    let piece = fixture_piece();
+    let wanted = CLOCK_BASE - 2 * A_DAY;
+    rig.write_block("front", wanted, wanted + 2_000, &piece);
+    let mut rows = vec![stored_row("front", 11, wanted)];
+    for seq in 1..=10_u64 {
+        let old = CLOCK_BASE - 30 * A_DAY + i64::try_from(seq).expect("test seq fits") * AN_HOUR;
+        rig.write_block("front", old, old + 2_000, &piece);
+        rows.push(stored_row("front", seq, old));
+    }
+    insert_rows(&rig.root, &rows);
+    let mut index = Index::open(&rig.root.join("index.sqlite"), &[]).expect("the index opens");
+    let expiry_report = expiry::run_pass(
+        &rig.root,
+        &mut index,
+        CLOCK_BASE,
+        &class_days_map(&[("front", 7, 7, 7)]),
+        true,
+        &mut || 0,
+    )
+    .expect("the expiry pass runs");
+    assert_eq!(
+        expiry_report.refused_cameras, 1,
+        "ten of eleven is past ninety percent"
+    );
+    assert_eq!(expiry_report.deleted, 0, "the guard holds the deletions");
+    drop(index);
+    let thread = rig.spawn_thread();
+    let wanted_file = rig.final_path("front", wanted, wanted + 2_000);
+    wait_until("the windowed piece backfilled", || wanted_file.exists());
+    std::thread::sleep(Duration::from_millis(1_500));
+    let lines = rig.argv_lines();
+    assert_eq!(
+        lines.len(),
+        1,
+        "a piece the expiry rule would take is never re-pictured, guard or no guard: {lines:?}"
+    );
+    rig.close_queue();
+    thread.join().expect("the thread ended");
+}
+
+#[test]
+fn backfill_repictures_a_piece_its_class_window_keeps_and_never_one_the_expiry_rule_would_take() {
+    let mut rig = Rig::new("backfill-class-kept");
+    rig.settings.ffmpeg_program = rig.picture_stub("kept-stub");
+    rig.settings.clock = thread_now;
+    let front = rig
+        .settings
+        .cameras
+        .get_mut("front")
+        .expect("the rig carries front");
+    front.class_days = ClassDays {
+        motion_days: 7,
+        detection_days: 30,
+        alert_days: 30,
+    };
+    let piece = fixture_piece();
+    let wanted = CLOCK_BASE - 2 * A_DAY;
+    let kept = CLOCK_BASE - 20 * A_DAY;
+    let gone = CLOCK_BASE - 45 * A_DAY;
+    for start in [wanted, kept, gone] {
+        rig.write_block("front", start, start + 2_000, &piece);
+    }
+    insert_rows(
+        &rig.root,
+        &[
+            stored_row("front", 10, wanted),
+            stored_row("front", 20, kept),
+            stored_row("front", 30, gone),
+        ],
+    );
+    seed_review(
+        &rig.root,
+        "front",
+        "alert",
+        kept,
+        Some(CLOCK_BASE - 10 * A_DAY),
+        CLOCK_BASE - 10 * A_DAY,
+    );
+    let thread = rig.spawn_thread();
+    let wanted_file = rig.final_path("front", wanted, wanted + 2_000);
+    let kept_file = rig.final_path("front", kept, kept + 2_000);
+    wait_until("both kept pieces backfilled", || {
+        wanted_file.exists() && kept_file.exists()
+    });
+    std::thread::sleep(Duration::from_millis(1_500));
+    let lines = rig.argv_lines();
+    assert_eq!(
+        lines.len(),
+        2,
+        "the alert keeps only the piece it overlaps: {lines:?}"
+    );
+    assert!(!rig.final_path("front", gone, gone + 2_000).exists());
     rig.close_queue();
     thread.join().expect("the thread ended");
 }
@@ -1926,6 +2168,13 @@ fn picture_hour(camera: &str, hour_end_ms: i64, bytes: u64) -> PictureHour {
     }
 }
 
+fn class_store_map(cameras: &[(&str, u32)]) -> std::collections::HashMap<String, ClassDays> {
+    cameras
+        .iter()
+        .map(|(name, days)| ((*name).to_owned(), uniform_days(*days)))
+        .collect()
+}
+
 fn day_map(cameras: &[(&str, u32)]) -> std::collections::HashMap<String, u32> {
     cameras
         .iter()
@@ -1937,7 +2186,12 @@ fn picture_store(
     pictures: &[PictureHour],
     retention: &std::collections::HashMap<String, u32>,
 ) -> ScrubStore {
-    let store = ScrubStore::new(retention.clone());
+    let store = ScrubStore::new(
+        retention
+            .iter()
+            .map(|(camera, days)| (camera.clone(), uniform_days(*days)))
+            .collect(),
+    );
     store.replace(
         pictures
             .iter()
@@ -2012,7 +2266,7 @@ fn a_missing_picture_tree_tallies_zero_bytes() {
 #[test]
 fn a_written_picture_and_a_pressure_removal_update_the_tally() {
     let mut rig = Rig::new("tally-write-remove");
-    rig.settings.store = ScrubStore::new(day_map(&[("front", 7)]));
+    rig.settings.store = ScrubStore::new(class_store_map(&[("front", 7)]));
     rig.settings.ffmpeg_program = rig.picture_stub("tally-stub");
     let old_end = CLOCK_BASE - 8 * A_DAY;
     let old = hour_planted(&rig, "front", old_end - AN_HOUR, &[400]);
@@ -2073,7 +2327,7 @@ fn a_planned_hour_waits_for_the_run_in_flight_to_finish() {
             print = PICTURE_PRINTER,
         ),
     );
-    rig.settings.store = ScrubStore::new(day_map(&[("front", 7)]));
+    rig.settings.store = ScrubStore::new(class_store_map(&[("front", 7)]));
     let old_end = CLOCK_BASE - 8 * A_DAY;
     let old = hour_planted(&rig, "front", old_end - AN_HOUR, &[400]);
     let recent = hour_planted(&rig, "front", CLOCK_BASE - AN_HOUR, &[300]);
@@ -2276,7 +2530,7 @@ fn pressure_never_plans_the_newest_picture_hour() {
 #[test]
 fn a_pressure_plan_with_enforce_off_touches_no_picture_hour() {
     let rig = Rig::new("pressure-enforce-off");
-    let store = ScrubStore::new(day_map(&[("front", 7)]));
+    let store = ScrubStore::new(class_store_map(&[("front", 7)]));
     store.replace(vec![
         ("front".to_owned(), CLOCK_BASE - 8 * A_DAY, 400),
         ("front".to_owned(), CLOCK_BASE, 300),
@@ -2325,7 +2579,7 @@ fn a_camera_without_picture_settings_is_tallied_never() {
         vec![("front".to_owned(), CLOCK_BASE, 111)],
         "a camera without picture settings is never walked"
     );
-    let store = ScrubStore::new(day_map(&[("front", 7)]));
+    let store = ScrubStore::new(class_store_map(&[("front", 7)]));
     store.replace(walked);
     let mut index = open_pressure_index(&rig, &store);
     let _ = pressure::run_pressure_pass(
@@ -2351,7 +2605,7 @@ fn a_camera_without_picture_settings_is_tallied_never() {
 #[test]
 fn a_symlinked_camera_directory_tallies_and_removes_nothing_behind_the_link() {
     let mut rig = Rig::new("pressure-camera-link");
-    rig.settings.store = ScrubStore::new(day_map(&[("front", 7)]));
+    rig.settings.store = ScrubStore::new(class_store_map(&[("front", 7)]));
     let outside = rig.root.join("outside-camera-tree");
     let old_end = CLOCK_BASE - 8 * A_DAY;
     let new_end = CLOCK_BASE - 2 * A_DAY;

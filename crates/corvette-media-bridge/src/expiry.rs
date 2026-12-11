@@ -56,7 +56,7 @@ pub(crate) fn is_expired(
 }
 
 /// Reads each camera's class sets for one pass, each review set sought at its class floor; a `0` window reads with no floor, so every closed row of that class flags its pieces.
-fn class_membership<T: BuildHasher>(
+pub(crate) fn class_membership<T: BuildHasher>(
     index: &Index,
     now_ms: i64,
     class_days: &HashMap<String, ClassDays, T>,
