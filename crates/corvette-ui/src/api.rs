@@ -525,43 +525,81 @@ pub(crate) const MOTION_STILL_HEIGHT: u32 = 360;
 
 thread_local! {
     /// Answers already fetched this session, keyed by window.
-    static MOTION_THUMB_CACHE: RefCell<HashMap<String, Option<String>>> =
+    static MOTION_THUMB_CACHE: RefCell<HashMap<String, MotionThumb>> =
         RefCell::new(HashMap::new());
 }
 
 const MOTION_THUMB_CACHE_LIMIT: usize = 64;
 
+/// One motion window's standing answer, from `fetch_clip_link`'s three outcomes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MotionThumb {
+    Linked { still: Option<String> },
+    Absent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ThumbPlan {
+    Remember(MotionThumb),
+    AskAgain,
+}
+
+// A window ending within this of now can be legitimately unanswerable while its piece
+// stages: the bridge's GRACE_MS (gate.rs) plus MAX_PIECE_SPAN_MS (record_config.rs).
+const MOTION_ABSENCE_MARGIN_SECONDS: f64 = 60.0 + 120.0;
+
+fn thumb_plan(
+    fetched: &Result<Option<ClipLinkAnswer>, String>,
+    window_end: f64,
+    now: f64,
+) -> ThumbPlan {
+    match fetched {
+        Ok(Some(answer)) => ThumbPlan::Remember(MotionThumb::Linked {
+            still: answer.still.clone(),
+        }),
+        Ok(None) if window_end + MOTION_ABSENCE_MARGIN_SECONDS < now => {
+            ThumbPlan::Remember(MotionThumb::Absent)
+        }
+        Ok(None) | Err(_) => ThumbPlan::AskAgain,
+    }
+}
+
+/// Writes one remembered answer into the cache and this render; `AskAgain` writes neither.
+fn remember_thumb(key: String, plan: ThumbPlan, answers: &mut HashMap<String, MotionThumb>) {
+    let ThumbPlan::Remember(answer) = plan else {
+        return;
+    };
+    MOTION_THUMB_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MOTION_THUMB_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(key.clone(), answer.clone());
+    });
+    answers.insert(key, answer);
+}
+
 pub(crate) async fn fetch_motion_thumbs(
     windows: Vec<MotionWindow>,
-) -> HashMap<String, Option<String>> {
-    let mut stills = HashMap::new();
+) -> HashMap<String, MotionThumb> {
+    let now = js_sys::Date::now() / 1_000.0;
+    let mut answers = HashMap::new();
     for window in windows {
         let key = window.key();
-        // A remembered absence answers too: an absent frame must not be re-asked.
         if let Some(cached) = MOTION_THUMB_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
-            stills.insert(key, cached);
+            answers.insert(key, cached);
             continue;
         }
-        let still = fetch_clip_link(
+        let fetched = fetch_clip_link(
             &window.camera,
             window.start,
             window.end,
             MOTION_STILL_HEIGHT,
         )
-        .await
-        .ok()
-        .flatten()
-        .and_then(|link| link.still);
-        MOTION_THUMB_CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if cache.len() >= MOTION_THUMB_CACHE_LIMIT {
-                cache.clear();
-            }
-            cache.insert(key.clone(), still.clone());
-        });
-        stills.insert(key, still);
+        .await;
+        remember_thumb(key, thumb_plan(&fetched, window.end, now), &mut answers);
     }
-    stills
+    answers
 }
 
 pub(crate) async fn fetch_recording_days(
@@ -605,14 +643,16 @@ pub(super) async fn fetch_recording_segments(
 #[cfg(test)]
 mod tests {
     use super::{
-        EVENTS_WINDOW_SECONDS, EventReview, EventReviewList, RecordedRange, RecordedRanges,
-        RequestQuery, activity_camera_request, activity_request, clip_link_request,
-        event_detail_path, events_request, index_playlist_url, media_time, parse_utc_millis,
-        playlist_window, recent_reviews, recordings_calendar_requests, recordings_camera_request,
-        review_title,
+        EVENTS_WINDOW_SECONDS, EventReview, EventReviewList, MOTION_THUMB_CACHE, MotionThumb,
+        RecordedRange, RecordedRanges, RequestQuery, ThumbPlan, activity_camera_request,
+        activity_request, clip_link_request, event_detail_path, events_request, index_playlist_url,
+        media_time, parse_utc_millis, playlist_window, recent_reviews,
+        recordings_calendar_requests, recordings_camera_request, remember_thumb, review_title,
+        thumb_plan,
     };
     use crate::api::ActivityReviewMedia;
-    use corvette_api::{MediaLink, ReviewSeverity};
+    use corvette_api::{ClipLinkAnswer, MediaLink, ReviewSeverity};
+    use std::collections::HashMap;
 
     // The url the browser issues from a builder: `?` then `&`-joined pairs.
     fn issued(query: &RequestQuery) -> String {
@@ -1029,5 +1069,80 @@ mod tests {
             playlist_window("/corvette/api/v1/media/start/1/end/2/start/96/end/204/master.m3u8"),
             Some((96.0, 204.0))
         );
+    }
+
+    #[test]
+    fn a_link_is_remembered_whether_or_not_it_carries_a_still() {
+        let linked = Ok(Some(ClipLinkAnswer {
+            url: "/m.m3u8".to_owned(),
+            still: Some("/m.jpg".to_owned()),
+        }));
+        assert_eq!(
+            thumb_plan(&linked, 100.0, 1_000.0),
+            ThumbPlan::Remember(MotionThumb::Linked {
+                still: Some("/m.jpg".to_owned())
+            })
+        );
+        let without_still = Ok(Some(ClipLinkAnswer {
+            url: "/m.m3u8".to_owned(),
+            still: None,
+        }));
+        assert_eq!(
+            thumb_plan(&without_still, 100.0, 1_000.0),
+            ThumbPlan::Remember(MotionThumb::Linked { still: None })
+        );
+    }
+
+    #[test]
+    fn a_not_found_for_a_finished_window_is_remembered_as_absent() {
+        let absent: Result<Option<ClipLinkAnswer>, String> = Ok(None);
+        assert_eq!(
+            thumb_plan(&absent, 1_000.0, 10_000.0),
+            ThumbPlan::Remember(MotionThumb::Absent)
+        );
+    }
+
+    #[test]
+    fn a_recent_windows_not_found_neither_drops_nor_remembers() {
+        let absent: Result<Option<ClipLinkAnswer>, String> = Ok(None);
+        assert_eq!(
+            thumb_plan(&absent, 1_000.0, 1_100.0),
+            ThumbPlan::AskAgain,
+            "ten seconds past the window end is inside the margin"
+        );
+        assert_eq!(
+            thumb_plan(&absent, 1_000.0, 1_181.0),
+            ThumbPlan::Remember(MotionThumb::Absent),
+            "past the 60 s + 120 s margin the absence stands"
+        );
+    }
+
+    #[test]
+    fn a_failed_request_never_enters_the_thumb_cache() {
+        let failed: Result<Option<ClipLinkAnswer>, String> =
+            Err("request /corvette/api/v1/clip-link: server returned HTTP 503".to_owned());
+        assert_eq!(thumb_plan(&failed, 100.0, 10_000.0), ThumbPlan::AskAgain);
+        let mut answers = HashMap::new();
+        remember_thumb(
+            "front|100|130".to_owned(),
+            thumb_plan(&failed, 100.0, 10_000.0),
+            &mut answers,
+        );
+        assert!(answers.is_empty(), "a failed window stays unanswered");
+        let cached = MOTION_THUMB_CACHE.with(|cache| cache.borrow().contains_key("front|100|130"));
+        assert!(!cached, "a failure must not become a remembered answer");
+    }
+
+    #[test]
+    fn a_remembered_answer_enters_the_cache_and_the_render() {
+        let mut answers = HashMap::new();
+        remember_thumb(
+            "back|50|80".to_owned(),
+            ThumbPlan::Remember(MotionThumb::Absent),
+            &mut answers,
+        );
+        assert_eq!(answers.get("back|50|80"), Some(&MotionThumb::Absent));
+        let cached = MOTION_THUMB_CACHE.with(|cache| cache.borrow().get("back|50|80").cloned());
+        assert_eq!(cached, Some(MotionThumb::Absent));
     }
 }

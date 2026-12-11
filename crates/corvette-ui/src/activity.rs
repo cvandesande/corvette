@@ -3,7 +3,7 @@
 use corvette_api::{ClipLinkAnswer, ReviewSeverity};
 use leptos::prelude::*;
 
-use crate::api::{ActivityMotion, ActivityReview};
+use crate::api::{ActivityMotion, ActivityReview, MotionThumb};
 use crate::clip_ladder::ClipVideo;
 use crate::local_time::format_event_time;
 use crate::media::RecordingRange;
@@ -120,8 +120,9 @@ pub(crate) fn ReviewEventList(
         async move { crate::api::fetch_motion_thumbs(windows).await }
     });
     move || {
-        let events = review_events_for_filter(events.clone(), filter.get());
-        if events.is_empty() {
+        let answers = thumbs.get().unwrap_or_default();
+        let plan = event_list_plan(events.clone(), filter.get(), layout, &answers);
+        if plan.shown.is_empty() {
             return view! { <Status
                 heading=empty_heading.clone()
                 detail="No matching review activity during this period."
@@ -129,21 +130,11 @@ pub(crate) fn ReviewEventList(
             /> }
             .into_any();
         }
-        let hidden_event_count = match layout {
-            EventListLayout::Compact => events.len().saturating_sub(COMPACT_EVENT_LIMIT),
-            EventListLayout::Complete => 0,
-        };
-        let stills = thumbs.get().unwrap_or_default();
+        let hidden_event_count = plan.hidden_count;
         view! {
             <div class="event-grid" aria-label="Events">
-                {events.into_iter().enumerate().map(|(index, event)| {
-                    let picture = match &event.picture {
-                        CardPicture::Snapshot { url, .. } => url.clone(),
-                        CardPicture::MotionThumb(window) => stills
-                            .get(&window.key())
-                            .cloned()
-                            .flatten(),
-                    };
+                {plan.shown.into_iter().enumerate().map(|(index, event)| {
+                    let picture = card_picture(&event, &answers);
                     let detail = activity_card_title(&event);
                     let picture_alt = format!("{detail} activity from {}", event.camera);
                     let event_for_selection = event.clone();
@@ -382,6 +373,51 @@ fn review_events_for_filter(
         .into_iter()
         .filter(|event| filter.keeps(event.severity))
         .collect()
+}
+
+/// The cards one render shows, and how many of them the compact layout folds away.
+#[derive(Clone, Debug)]
+struct EventListPlan {
+    shown: Vec<ActivityCard>,
+    hidden_count: usize,
+}
+
+/// The motion cards the clip-link answers keep are decided first, so the compact
+/// fold and the empty heading can only ever speak of the cards that will render.
+fn event_list_plan(
+    events: Vec<ActivityCard>,
+    filter: ActivityFilter,
+    layout: EventListLayout,
+    answers: &std::collections::HashMap<String, MotionThumb>,
+) -> EventListPlan {
+    let mut shown = review_events_for_filter(events, filter);
+    shown.retain(|card| match &card.picture {
+        CardPicture::MotionThumb(window) => {
+            !matches!(answers.get(&window.key()), Some(MotionThumb::Absent))
+        }
+        CardPicture::Snapshot { .. } => true,
+    });
+    let hidden_count = match layout {
+        EventListLayout::Compact => shown.len().saturating_sub(COMPACT_EVENT_LIMIT),
+        EventListLayout::Complete => 0,
+    };
+    EventListPlan {
+        shown,
+        hidden_count,
+    }
+}
+
+fn card_picture(
+    card: &ActivityCard,
+    answers: &std::collections::HashMap<String, MotionThumb>,
+) -> Option<String> {
+    match &card.picture {
+        CardPicture::Snapshot { url, .. } => url.clone(),
+        CardPicture::MotionThumb(window) => match answers.get(&window.key()) {
+            Some(MotionThumb::Linked { still }) => still.clone(),
+            Some(MotionThumb::Absent) | None => None,
+        },
+    }
 }
 
 pub(crate) fn review_and_motion_events(
@@ -656,6 +692,129 @@ mod tests {
         };
         let planned = motion_thumb_plan(&[motion.clone(), motion, card(ReviewSeverity::Alert)]);
         assert_eq!(planned, [window]);
+    }
+
+    fn motion_card(camera: &str, start: f64, end: f64) -> ActivityCard {
+        ActivityCard {
+            camera: camera.to_owned(),
+            start,
+            end: Some(end),
+            severity: ReviewSeverity::SignificantMotion,
+            labels: Vec::new(),
+            picture: CardPicture::MotionThumb(MotionWindow {
+                camera: camera.to_owned(),
+                start,
+                end,
+            }),
+        }
+    }
+
+    fn thumb_answers(
+        cards: &[&ActivityCard],
+        answer: &MotionThumb,
+    ) -> std::collections::HashMap<String, MotionThumb> {
+        let mut answers = std::collections::HashMap::new();
+        for card in cards {
+            let CardPicture::MotionThumb(window) = &card.picture else {
+                panic!("a thumb answer belongs to a motion card");
+            };
+            answers.insert(window.key(), answer.clone());
+        }
+        answers
+    }
+
+    #[test]
+    fn a_motion_card_whose_window_answered_absent_leaves_the_list() {
+        let dropped = motion_card("front", 100.0, 130.0);
+        let kept = card(ReviewSeverity::Alert);
+        let plan = event_list_plan(
+            vec![dropped.clone(), kept],
+            ActivityFilter::All,
+            EventListLayout::Complete,
+            &thumb_answers(&[&dropped], &MotionThumb::Absent),
+        );
+        assert_eq!(kept_severities(&plan.shown), [ReviewSeverity::Alert]);
+    }
+
+    #[test]
+    fn a_motion_card_without_an_answer_yet_keeps_its_card() {
+        let open = motion_card("front", 100.0, 130.0);
+        let plan = event_list_plan(
+            vec![open],
+            ActivityFilter::All,
+            EventListLayout::Complete,
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(
+            kept_severities(&plan.shown),
+            [ReviewSeverity::SignificantMotion]
+        );
+    }
+
+    #[test]
+    fn a_link_without_a_still_keeps_its_card_and_its_placeholder() {
+        let linked = motion_card("front", 100.0, 130.0);
+        let answers = thumb_answers(&[&linked], &MotionThumb::Linked { still: None });
+        let plan = event_list_plan(
+            vec![linked.clone()],
+            ActivityFilter::All,
+            EventListLayout::Complete,
+            &answers,
+        );
+        assert_eq!(plan.shown.len(), 1);
+        assert_eq!(card_picture(&plan.shown[0], &answers), None);
+        let with_still = thumb_answers(
+            &[&linked],
+            &MotionThumb::Linked {
+                still: Some("/m.jpg".to_owned()),
+            },
+        );
+        assert_eq!(
+            card_picture(&linked, &with_still),
+            Some("/m.jpg".to_owned())
+        );
+    }
+
+    #[test]
+    fn absent_motion_cards_leave_before_the_compact_fold_counts() {
+        let cards: Vec<ActivityCard> = (0..6)
+            .map(|step| {
+                motion_card(
+                    "front",
+                    f64::from(step).mul_add(30.0, 100.0),
+                    f64::from(step).mul_add(30.0, 130.0),
+                )
+            })
+            .collect();
+        let answers = thumb_answers(&[&cards[4], &cards[5]], &MotionThumb::Absent);
+        let plan = event_list_plan(
+            cards,
+            ActivityFilter::All,
+            EventListLayout::Compact,
+            &answers,
+        );
+        assert_eq!(plan.shown.len(), 4, "the two absent windows left the list");
+        assert_eq!(
+            plan.hidden_count, 0,
+            "the fold counts the four shown cards, not the six asked about"
+        );
+    }
+
+    #[test]
+    fn a_list_whose_motion_cards_all_answered_absent_shows_the_empty_list() {
+        let first = motion_card("front", 100.0, 130.0);
+        let second = motion_card("back", 100.0, 130.0);
+        let plan = event_list_plan(
+            vec![first.clone(), second.clone()],
+            ActivityFilter::All,
+            EventListLayout::Complete,
+            &thumb_answers(&[&first, &second], &MotionThumb::Absent),
+        );
+        assert!(
+            plan.shown.is_empty(),
+            "the empty heading reads the shown list"
+        );
+        assert_eq!(plan.hidden_count, 0);
     }
 
     #[test]
