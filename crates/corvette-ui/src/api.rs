@@ -14,7 +14,7 @@ use gloo_net::http::{Request, RequestBuilder};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 const CAMERAS_PATH: &str = "/corvette/api/v1/cameras";
 const CAMERA_STATUS_PATH: &str = "/corvette/api/v1/cameras/status";
@@ -499,11 +499,67 @@ pub(super) async fn fetch_clip_link(
 }
 
 thread_local! {
-    static MOTION_THUMB_CACHE: RefCell<HashMap<String, MotionThumb>> =
-        RefCell::new(HashMap::new());
+    static MOTION_THUMB_STATE: RefCell<ThumbState> = RefCell::new(ThumbState::default());
 }
 
-const MOTION_THUMB_CACHE_LIMIT: usize = 64;
+const MOTION_THUMB_CACHE_LIMIT: usize = 4096;
+
+/// Kept answers with arrival order, plus which windows are mid-ask and when each
+/// window was last asked. A deque entry exists for every cached key exactly once,
+/// so a full store always has its oldest key at the front to evict.
+#[derive(Default)]
+struct ThumbState {
+    answers: HashMap<String, MotionThumb>,
+    arrival: VecDeque<String>,
+    in_flight: HashSet<String>,
+    last_ask: HashMap<String, f64>,
+}
+
+impl ThumbState {
+    fn remembered(&self, key: &str) -> Option<MotionThumb> {
+        self.answers.get(key).cloned()
+    }
+
+    /// Takes the window for this instance to fetch, false when another instance
+    /// holds it or this one asked it less than `MOTION_RETRY_SECONDS` ago.
+    fn begin_ask(&mut self, key: &str, now: f64) -> bool {
+        let recently_asked = self
+            .last_ask
+            .get(key)
+            .is_some_and(|asked| now - *asked < MOTION_RETRY_SECONDS);
+        if recently_asked || !self.in_flight.insert(key.to_owned()) {
+            return false;
+        }
+        self.last_ask.insert(key.to_owned(), now);
+        true
+    }
+
+    fn end_ask(&mut self, key: &str) {
+        self.in_flight.remove(key);
+    }
+
+    fn remember(&mut self, key: String, answer: MotionThumb) {
+        if !self.answers.contains_key(&key) {
+            if self.answers.len() >= MOTION_THUMB_CACHE_LIMIT
+                && let Some(oldest) = self.arrival.pop_front()
+            {
+                self.answers.remove(&oldest);
+            }
+            self.arrival.push_back(key.clone());
+        }
+        self.last_ask.remove(&key);
+        self.answers.insert(key, answer);
+    }
+}
+
+/// A claimed window, released even if the asking future is dropped mid-fetch.
+struct WindowClaim(String);
+
+impl Drop for WindowClaim {
+    fn drop(&mut self) {
+        MOTION_THUMB_STATE.with(|state| state.borrow_mut().end_ask(&self.0));
+    }
+}
 
 /// One motion window's standing answer, from `fetch_clip_link`'s three outcomes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -522,19 +578,30 @@ enum ThumbPlan {
 // stages: the bridge's GRACE_MS (gate.rs) plus MAX_PIECE_SPAN_MS (record_config.rs).
 const MOTION_ABSENCE_MARGIN_SECONDS: f64 = 60.0 + 120.0;
 
+// A linked window this recent can still gain its still, so a null still is provisional.
+const MOTION_STILL_WAIT_SECONDS: f64 = 90.0;
+
+// One window whose answer still needs re-asking is re-asked at most this often, so a
+// view that re-runs its thumbs cannot turn a stalled answer into a request storm.
+const MOTION_RETRY_SECONDS: f64 = 30.0;
+
 fn thumb_plan(
     fetched: &Result<Option<ClipLinkAnswer>, String>,
     window_end: f64,
     now: f64,
 ) -> ThumbPlan {
     match fetched {
-        Ok(Some(answer)) => ThumbPlan::Remember(MotionThumb::Linked {
-            still: answer.still.clone(),
-        }),
+        Ok(Some(answer))
+            if answer.still.is_some() || window_end + MOTION_STILL_WAIT_SECONDS < now =>
+        {
+            ThumbPlan::Remember(MotionThumb::Linked {
+                still: answer.still.clone(),
+            })
+        }
         Ok(None) if window_end + MOTION_ABSENCE_MARGIN_SECONDS < now => {
             ThumbPlan::Remember(MotionThumb::Absent)
         }
-        Ok(None) | Err(_) => ThumbPlan::AskAgain,
+        Ok(_) | Err(_) => ThumbPlan::AskAgain,
     }
 }
 
@@ -542,13 +609,7 @@ fn remember_thumb(key: String, plan: ThumbPlan, answers: &mut HashMap<String, Mo
     let ThumbPlan::Remember(answer) = plan else {
         return;
     };
-    MOTION_THUMB_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= MOTION_THUMB_CACHE_LIMIT {
-            cache.clear();
-        }
-        cache.insert(key.clone(), answer.clone());
-    });
+    MOTION_THUMB_STATE.with(|state| state.borrow_mut().remember(key.clone(), answer.clone()));
     answers.insert(key, answer);
 }
 
@@ -559,10 +620,16 @@ pub(crate) async fn fetch_motion_thumbs(
     let mut answers = HashMap::new();
     for window in windows {
         let key = window.key();
-        if let Some(cached) = MOTION_THUMB_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        let cached = MOTION_THUMB_STATE.with(|state| state.borrow().remembered(&key));
+        if let Some(cached) = cached {
             answers.insert(key, cached);
             continue;
         }
+        let claimed = MOTION_THUMB_STATE.with(|state| state.borrow_mut().begin_ask(&key, now));
+        if !claimed {
+            continue;
+        }
+        let _claim = WindowClaim(key.clone());
         let fetched = fetch_clip_link(&window.camera, window.start, window.end).await;
         remember_thumb(key, thumb_plan(&fetched, window.end, now), &mut answers);
     }
@@ -610,12 +677,12 @@ pub(super) async fn fetch_recording_segments(
 #[cfg(test)]
 mod tests {
     use super::{
-        EVENTS_WINDOW_SECONDS, EventReview, EventReviewList, MOTION_THUMB_CACHE, MotionThumb,
-        RecordedRange, RecordedRanges, RequestQuery, ThumbPlan, activity_camera_request,
-        activity_request, clip_link_request, event_detail_path, events_request, index_playlist_url,
-        media_time, parse_utc_millis, playlist_window, recent_reviews,
-        recordings_calendar_requests, recordings_camera_request, remember_thumb, review_title,
-        thumb_plan,
+        EVENTS_WINDOW_SECONDS, EventReview, EventReviewList, MOTION_THUMB_STATE, MotionThumb,
+        RecordedRange, RecordedRanges, RequestQuery, ThumbPlan, ThumbState,
+        activity_camera_request, activity_request, clip_link_request, event_detail_path,
+        events_request, index_playlist_url, media_time, parse_utc_millis, playlist_window,
+        recent_reviews, recordings_calendar_requests, recordings_camera_request, remember_thumb,
+        review_title, thumb_plan,
     };
     use crate::api::ActivityReviewMedia;
     use corvette_api::{ClipLinkAnswer, MediaLink, ReviewSeverity};
@@ -1095,8 +1162,11 @@ mod tests {
             &mut answers,
         );
         assert!(answers.is_empty(), "a failed window stays unanswered");
-        let cached = MOTION_THUMB_CACHE.with(|cache| cache.borrow().contains_key("front|100|130"));
-        assert!(!cached, "a failure must not become a remembered answer");
+        let cached = MOTION_THUMB_STATE.with(|state| state.borrow().remembered("front|100|130"));
+        assert!(
+            cached.is_none(),
+            "a failure must not become a remembered answer"
+        );
     }
 
     #[test]
@@ -1108,7 +1178,132 @@ mod tests {
             &mut answers,
         );
         assert_eq!(answers.get("back|50|80"), Some(&MotionThumb::Absent));
-        let cached = MOTION_THUMB_CACHE.with(|cache| cache.borrow().get("back|50|80").cloned());
+        let cached = MOTION_THUMB_STATE.with(|state| state.borrow().remembered("back|50|80"));
         assert_eq!(cached, Some(MotionThumb::Absent));
+    }
+
+    fn thumb_key(number: usize) -> String {
+        format!("front|{number}|{}", number + 30)
+    }
+
+    fn clear_thumb_state() {
+        MOTION_THUMB_STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.answers.clear();
+            state.arrival.clear();
+            state.last_ask.clear();
+        });
+    }
+
+    #[test]
+    fn a_65th_answer_does_not_evict_the_first() {
+        clear_thumb_state();
+        let mut answers = HashMap::new();
+        for number in 0..65 {
+            remember_thumb(
+                thumb_key(number),
+                ThumbPlan::Remember(MotionThumb::Absent),
+                &mut answers,
+            );
+        }
+        let first = MOTION_THUMB_STATE.with(|state| state.borrow().remembered(&thumb_key(0)));
+        assert_eq!(first, Some(MotionThumb::Absent), "65 answers fit the store");
+    }
+
+    #[test]
+    fn eviction_replaces_only_the_oldest_answer() {
+        clear_thumb_state();
+        let mut answers = HashMap::new();
+        for number in 0..=4096 {
+            remember_thumb(
+                thumb_key(number),
+                ThumbPlan::Remember(MotionThumb::Absent),
+                &mut answers,
+            );
+        }
+        MOTION_THUMB_STATE.with(|state| {
+            let state = state.borrow();
+            assert_eq!(
+                state.remembered(&thumb_key(0)),
+                None,
+                "the oldest answer left"
+            );
+            assert!(
+                state.remembered(&thumb_key(1)).is_some(),
+                "the next-oldest stands"
+            );
+            assert!(
+                state.remembered(&thumb_key(4096)).is_some(),
+                "the newest stands"
+            );
+            assert_eq!(state.answers.len(), 4096, "the store holds the limit");
+            assert_eq!(
+                state.arrival.len(),
+                state.answers.len(),
+                "order tracks answers"
+            );
+        });
+    }
+
+    #[test]
+    fn a_fresh_null_still_asks_again_and_an_old_one_stands() {
+        let without_still = Ok(Some(ClipLinkAnswer {
+            url: "/m.m3u8".to_owned(),
+            still: None,
+        }));
+        assert_eq!(
+            thumb_plan(&without_still, 1_000.0, 1_080.0),
+            ThumbPlan::AskAgain,
+            "eighty seconds past the end more pictures can still arrive"
+        );
+        assert_eq!(
+            thumb_plan(&without_still, 1_000.0, 1_091.0),
+            ThumbPlan::Remember(MotionThumb::Linked { still: None }),
+            "past the ninety-second wait the null still stands"
+        );
+        let with_still = Ok(Some(ClipLinkAnswer {
+            url: "/m.m3u8".to_owned(),
+            still: Some("/m.jpg".to_owned()),
+        }));
+        assert_eq!(
+            thumb_plan(&with_still, 1_000.0, 1_080.0),
+            ThumbPlan::Remember(MotionThumb::Linked {
+                still: Some("/m.jpg".to_owned())
+            }),
+            "an issued still stands at once"
+        );
+    }
+
+    #[test]
+    fn an_unanswered_window_waits_the_retry_span_before_asking_again() {
+        let mut state = ThumbState::default();
+        assert!(
+            state.begin_ask("front|100|130", 1_000.0),
+            "the first ask is taken"
+        );
+        state.end_ask("front|100|130");
+        assert!(
+            !state.begin_ask("front|100|130", 1_029.0),
+            "inside the span the window waits"
+        );
+        assert!(
+            state.begin_ask("front|100|130", 1_030.0),
+            "once the span passed the window asks"
+        );
+    }
+
+    #[test]
+    fn a_window_being_asked_is_not_asked_twice() {
+        let mut state = ThumbState::default();
+        assert!(state.begin_ask("front|100|130", 1_000.0));
+        assert!(
+            !state.begin_ask("front|100|130", 1_000.0),
+            "a second instance skips the window mid-ask"
+        );
+        state.end_ask("front|100|130");
+        assert!(
+            state.begin_ask("front|100|130", 1_031.0),
+            "after release and the span the window can be asked again"
+        );
     }
 }

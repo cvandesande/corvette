@@ -723,12 +723,12 @@ async fn clip_link_still_answers_real_picture_bytes_when_fetched() {
 }
 
 #[tokio::test]
-async fn a_motion_window_reaches_one_second_back_and_five_seconds_ahead() {
+async fn a_motion_window_reaches_one_second_back_and_a_quiet_one_starts_at_its_start() {
     let env = TestEnv::start("motion-window").await;
     env.seed(&[("front", 3_000_000, 4_000_000)]);
     env.seed_motion(&[("front", 3_600)]);
     env.store("front", 3_599_500, b"back");
-    env.store("front", 3_605_001, b"past-the-edge");
+    env.store("front", 3_605_001, b"past-the-old-edge");
 
     assert_clip_link(
         &env.clip_link("admin", "camera=front&start=3600&end=3700")
@@ -736,13 +736,146 @@ async fn a_motion_window_reaches_one_second_back_and_five_seconds_ahead() {
         "/corvette/api/v1/media/front/start/3596/end/3704/master.m3u8",
         Some("/corvette/api/v1/pictures/front/3599500"),
     );
-    // Without a motion second in the range the window starts at the range start:
-    // the earlier back record is out and only the ahead record qualifies.
+    // Without a motion second in the range the reach starts at the range start,
+    // so the earlier back record is out and the later record stands alone.
     assert_clip_link(
         &env.clip_link("admin", "camera=front&start=3601&end=3700")
             .await,
         "/corvette/api/v1/media/front/start/3597/end/3704/master.m3u8",
         Some("/corvette/api/v1/pictures/front/3605001"),
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn a_window_answers_a_record_eight_seconds_after_its_start() {
+    for tag in ["quiet", "motion"] {
+        let env = TestEnv::start(tag).await;
+        env.seed(&[("front", 1_000_000, 1_500_000)]);
+        if tag == "motion" {
+            env.seed_motion(&[("front", 1_000)]);
+        }
+        env.store("front", 1_008_000, b"j");
+
+        assert_clip_link(
+            &env.clip_link("admin", "camera=front&start=1000&end=1030")
+                .await,
+            "/corvette/api/v1/media/front/start/996/end/1034/master.m3u8",
+            Some("/corvette/api/v1/pictures/front/1008000"),
+        );
+        env.finish();
+    }
+}
+
+#[tokio::test]
+async fn a_window_answers_the_middle_record_and_the_earlier_of_two() {
+    let env = TestEnv::start("median").await;
+    env.seed(&[
+        ("front", 1_000_000, 1_500_000),
+        ("back", 1_000_000, 1_500_000),
+    ]);
+    env.seed_motion(&[("front", 1_000), ("back", 1_000)]);
+    for offset in [500, 5_000, 10_000, 15_000, 20_000] {
+        env.store("front", 1_000_000 + offset, b"j");
+    }
+    env.store("back", 1_005_000, b"j");
+    env.store("back", 1_020_000, b"j");
+
+    assert_clip_link(
+        &env.clip_link("admin", "camera=front&start=1000&end=1030")
+            .await,
+        "/corvette/api/v1/media/front/start/996/end/1034/master.m3u8",
+        Some("/corvette/api/v1/pictures/front/1010000"),
+    );
+    assert_clip_link(
+        &env.clip_link("admin", "camera=back&start=1000&end=1030")
+            .await,
+        "/corvette/api/v1/media/back/start/996/end/1034/master.m3u8",
+        Some("/corvette/api/v1/pictures/back/1005000"),
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn a_window_reaches_from_one_second_back_to_its_end_inclusive() {
+    let env = TestEnv::start("reach-bounds").await;
+    env.seed(&[
+        ("front", 1_000_000, 1_500_000),
+        ("back", 1_000_000, 1_500_000),
+        ("back yard", 1_000_000, 1_500_000),
+    ]);
+    env.seed_motion(&[("front", 1_000)]);
+    env.store("front", 998_999, b"too-early");
+    env.store("front", 1_030_001, b"too-late");
+    env.store("back", 1_030_000, b"at-the-end");
+    env.store("back yard", 1_029_500, b"half-a-second-early");
+
+    assert_clip_link(
+        &env.clip_link("admin", "camera=front&start=1000&end=1030")
+            .await,
+        "/corvette/api/v1/media/front/start/996/end/1034/master.m3u8",
+        None,
+    );
+    assert_clip_link(
+        &env.clip_link("admin", "camera=back&start=1000&end=1030")
+            .await,
+        "/corvette/api/v1/media/back/start/996/end/1034/master.m3u8",
+        Some("/corvette/api/v1/pictures/back/1030000"),
+    );
+    assert_clip_link(
+        &env.clip_link("admin", "camera=back%20yard&start=1000&end=1030")
+            .await,
+        "/corvette/api/v1/media/back%20yard/start/996/end/1034/master.m3u8",
+        Some("/corvette/api/v1/pictures/back%20yard/1029500"),
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn a_window_longer_than_two_minutes_reads_and_answers_only_its_first_two() {
+    let env = TestEnv::start("two-minute-cap").await;
+    env.seed(&[
+        ("front", 1_000_000, 3_000_000_000),
+        ("back", 1_000_000, 3_000_000_000),
+        ("back yard", 1_000_000, 3_000_000_000),
+    ]);
+    env.store("front", 1_010_000, b"ten-seconds-in");
+    env.store("front", 260_200_000, b"three-days-in");
+    env.store("back", 1_120_000, b"at-the-capped-end");
+    env.store("back yard", 1_120_001, b"past-the-capped-end");
+
+    assert_clip_link(
+        &env.clip_link("admin", "camera=front&start=1000&end=2679400")
+            .await,
+        "/corvette/api/v1/media/front/start/996/end/2679404/master.m3u8",
+        Some("/corvette/api/v1/pictures/front/1010000"),
+    );
+    assert_clip_link(
+        &env.clip_link("admin", "camera=back&start=1000&end=2679400")
+            .await,
+        "/corvette/api/v1/media/back/start/996/end/2679404/master.m3u8",
+        Some("/corvette/api/v1/pictures/back/1120000"),
+    );
+    assert_clip_link(
+        &env.clip_link("admin", "camera=back%20yard&start=1000&end=2679400")
+            .await,
+        "/corvette/api/v1/media/back%20yard/start/996/end/2679404/master.m3u8",
+        None,
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn an_unreadable_store_answers_no_still_and_the_link_still_plays() {
+    let env = TestEnv::start("unreadable-store").await;
+    env.seed(&[("front", 1_000_000, 1_500_000)]);
+    std::fs::write(env.root.join("strip"), b"not-a-directory").expect("occupy the strip path");
+
+    assert_clip_link(
+        &env.clip_link("admin", "camera=front&start=1000&end=1030")
+            .await,
+        "/corvette/api/v1/media/front/start/996/end/1034/master.m3u8",
+        None,
     );
     env.finish();
 }

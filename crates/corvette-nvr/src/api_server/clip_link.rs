@@ -46,7 +46,7 @@ impl ClipLinkQuery {
 }
 
 const WINDOW_LOOKBACK_MS: i64 = 1_000;
-const WINDOW_AHEAD_MS: i64 = 5_000;
+const WINDOW_READ_SPAN_MS: i64 = 120_000;
 
 /// Whether stored pieces overlap `[start, end)`; the query binds `end` to the first placeholder.
 pub(crate) fn has_recorded_footage(
@@ -91,16 +91,15 @@ pub(crate) fn window_still(
     } else {
         0
     };
-    let start_ms = to_millis(start);
     let window = strip_store::read_range(
         store_root,
         camera,
-        start_ms - lookback,
-        start_ms + WINDOW_AHEAD_MS,
+        to_millis(start) - lookback,
+        to_millis(end).min(to_millis(start) + WINDOW_READ_SPAN_MS),
     );
     Ok(window.ok().and_then(|records| {
         records
-            .first()
+            .get(records.len().saturating_sub(1) / 2)
             .map(|record| picture_address(camera, record.wall_ms))
     }))
 }

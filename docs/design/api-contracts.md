@@ -1420,10 +1420,13 @@ camera percent-encoded and the requested range padded as that section states, an
 same shape as the `url` of a review's `media.clip`.
 
 `still` is an address "One strip picture answers at an instant" defines, naming the
-window picture found by a strip store read alone: the store's first picture no
-earlier than one second before `start` — that look-back opens only where a motion
-row touches the range — and no later than five seconds after `start`. Its key is
-always present: it is `null` when the store holds no picture in that window, and
+window picture found by a strip store read alone: the middle record — the median by
+position, the earlier of the two middle records when their count is even — among the
+pictures the store holds from `start` through the earlier of `end` and 120 seconds
+after `start`, both instants included, so a range longer than 120 seconds takes its
+picture from its first 120 seconds; the read reaches one second before `start` only
+where a motion row touches the range. Its key is
+always present: it is `null` when that reach holds no picture, and
 an unreadable store reads as an empty one so the link still plays. A `null`
 `still` beside a `url` says the range plays and has no frame to open it with.
 
@@ -2259,8 +2262,8 @@ Corvette recomputes on every expiry pass which classes touch each piece and each
 The Events page asks the `clip-link` route for each motion card. A `not_found` answer removes the
 card and the page remembers the absence, except for a window that ended within the last 180 s
 (the 60 s gate grace plus the 120 s piece bound), whose footage may still be staging: that card
-stays and the page asks again on the next refresh of the event list. A failed request keeps the
-card and is asked again on the next refresh. A motion card whose window overlaps a same-camera
+stays and the page re-asks its link, at most once every 30 s for that window. A failed request
+keeps the card, and the page re-asks it at most once every 30 s for that window. A motion card whose window overlaps a same-camera
 review with a stored picture shows that review's boxed picture, that of the earliest such review
 when several overlap; otherwise the card shows the link's `still`, and where the link carries
 none it keeps its placeholder. The filter runs before the empty heading and the
