@@ -1526,7 +1526,7 @@ pictures Corvette keeps for a camera between `start` and `end`, Unix seconds wit
 `application/octet-stream` body: a header listing each picture's offset in
 milliseconds from `start` and its length in bytes, then the JPEG pictures in time
 order. Corvette makes pictures for every recorded piece, including footage the
-recording gate did not keep, while the camera's `scrub.retention_days` window holds
+recording gate did not keep, while the camera's class windows hold
 them and `scrub.enabled` is set; a failed run, a full queue or a pressure removal
 leaves a span with no pictures, so a span may hold pictures and no playable
 footage, or neither. A camera whose privacy switch is off answers `404 no_picture`
@@ -1724,7 +1724,8 @@ one producer keeping that order, and every replace lands atomically, so
 each reader sees one whole file or the other. The picture lives on the
 storage root beside the recordings and scrub trees —
 `reviews/<camera>/<date>/<hour>/<review id>.jpg`, named by the review id —
-and expires as its camera's `record.event_retention_days` works: pruning
+and expires with its review row, at the camera's `record.detection_retention_days`
+or `record.alert_retention_days` window by the review's severity: pruning
 runs only while `storage.retention_enforce` is `true`, only a closed
 review expires, and `0` means never. This section is the contract for the
 build that follows.
@@ -1747,10 +1748,10 @@ and belongs to that family.
   see. A review whose stored picture is missing or expired answers `404`
   `not_found` "The review has no picture.".
 - Expiry removes a review's picture in the same pass that removes its row,
-  only when `storage.retention_enforce` is true and `record.event_retention_days`
-  is above 0. When the unlink fails the row is still removed, the failure is
-  logged once with the review id, and the file stays on disk: no later pass
-  names it again.
+  only when `storage.retention_enforce` is true and the review's class window
+  (`record.detection_retention_days` or `record.alert_retention_days`) is above 0.
+  When the unlink fails the row is still removed, the failure is logged once
+  with the review id, and the file stays on disk: no later pass names it again.
 - A request with no accepted identity gets `401` `unauthorized` under the
   identity rule "Corvette's own API lives under `/corvette/api/v1/`" states
   for every route. An unreadable index, or a stored picture that exists but cannot be read, answers `503`
@@ -2125,13 +2126,13 @@ writer's tick in `crates/corvette-media-bridge/src/gate_pass.rs`.
 | `record.pre_roll_seconds` | `5` | the lead-in in seconds, 0-60 |
 | `record.when_detection_down` | `"keep"` | both values wait the same grace window; after it `"keep"` moves the unproved piece to disk and `"drop"` drops it |
 | `record.gate_enforce` | `false` | `false` is a dry run: every piece moves to disk and nothing is dropped |
-| `record.retention_days` | `7` | days of recording pieces the camera keeps, integer 0-3650; `0` never expires, deleting needs `storage.retention_enforce`, and enforced pressure deletion can remove pieces inside their window when the disk runs low |
-| `record.event_retention_days` | `30` | days the index keeps review, event and motion rows, integer 0-3650; a review or event row ages out once closed, `0` never expires; footage under a review inside this window is held past `record.retention_days`; any deleting needs `storage.retention_enforce` |
-| `storage.retention_enforce` | `false` | while `true`, deletion runs: pieces age out on `record.retention_days`, index rows on `record.event_retention_days`, scrub pictures on `scrub.retention_days`, and low-disk pressure deletion can remove the oldest footage early; while `false`, all of these record intent only — the dry run logs what it would delete and touches nothing |
+| `record.motion_retention_days` | `7` | days the camera keeps footage, rows and scrub pictures of the motion class, integer 0-3650; `0` never expires; deleting needs `storage.retention_enforce`, and enforced pressure deletion can remove footage inside its window when the disk runs low |
+| `record.detection_retention_days` | `30` | the same for the detection class, the reviews of severity `detection`: a closed review keeps its footage, row and picture until its end plus this window; an open review keeps all of them |
+| `record.alert_retention_days` | `30` | the same for the alert class, the reviews of severity `alert` |
+| `storage.retention_enforce` | `false` | while `true`, deletion runs: footage, index rows, review pictures and scrub pictures age out on the class windows, and low-disk pressure deletion can remove the oldest footage early; while `false`, footage and rows record intent only: the dry run logs what it would delete and touches nothing; scrub picture hours are neither deleted nor logged, and the backfill still makes no picture for a piece past its class windows |
 | `storage.staging.path` | — | required when any camera uses events mode; startup refuses unless the path is a tmpfs mount |
 | `storage.staging.max_mb` | `640` | staging cap in MiB, 16-65536 |
 | `scrub.enabled` | `true` | the camera keeps low-quality scrub pictures of its recorded pieces |
-| `scrub.retention_days` | the camera's `record.retention_days` | how long scrub pictures are kept, 0-3650; `0` keeps pictures forever, deleting needs `storage.retention_enforce` |
 | `scrub.pictures_per_second` | `5` | pictures kept per second of footage, 1-30 |
 | `review.alert_labels` | `["person","car"]` | the labels whose events make a review an `alert` |
 | `review.detection_labels` | every label | when present, only these labels' events create rows |
@@ -2176,6 +2177,54 @@ moved to disk, `gate-leftover-present` a leftover whose row is already there,
 `gate-leftover-unreadable` and `gate-leftover-failed` leftovers the sweep could not read or
 could not move, and `gate-part-removed` and `gate-part-failed` the open `.mp4.part` capture
 the sweep deletes and a failed such delete.
+
+### Footage, rows and pictures age on three class windows
+
+Each camera declares `record.motion_retention_days`, `record.detection_retention_days` and
+`record.alert_retention_days`, and a `0` window never expires. A camera file carrying
+`record.retention_days`, `record.event_retention_days` or `scrub.retention_days` is refused with a
+message naming the three class keys.
+
+Corvette recomputes on every expiry pass which classes touch each piece and each scrub hour:
+
+- A motion row touches the pieces that contain its second. A review row of severity `detection`
+  or `alert` touches the pieces and hours it overlaps, and an open review reaches as far as its
+  last activity.
+- An open review of a class keeps what it touches. A closed review keeps it until its end plus
+  its class window. Motion keeps a piece until the piece end plus the motion window.
+- Footage no class keeps, whether no class touches it or only closed reviews past their window do,
+  ages at its end plus the camera's smallest non-zero class window and never expires when all three
+  are `0`; a released piece therefore goes within 120 s of its review's release.
+- A piece or scrub hour ages out once every class that touches it has stopped keeping it. A
+  detection review raised to `alert` moves its footage, pictures and row to the alert window.
+- Index rows age on their own class: a closed `detection` review at the detection window, an
+  `alert` review at the alert window, a motion row at the motion window from its second, and an
+  event row from its own end at the longer of the detection and alert windows, never when either is
+  `0`. An open review or an open event never ages.
+- Disk pressure uses the same rule. The free-space floor is the bytes recorded in the last hour, or a
+  fixed allowance per recording camera before an hour exists, plus the last hour of scrub pictures;
+  the hard floor is a quarter of it. Below the floor pressure takes expired footage and scrub hours,
+  oldest end first, until free space reaches the floor; below the hard floor it takes the oldest
+  remaining footage and scrub hours, open reviews included, never inside a camera's newest hour.
+  Class membership is read only once free space is below the floor.
+- A scrub hour follows the same rule over the hour's span, and the backfill makes no picture for a
+  piece the expiry rule would take now. A class touches an hour only through a live piece row it
+  touches in that hour, so an hour whose pieces pressure already took, or a gap, ages at the
+  fallback window. A piece that crosses an hour edge can outlast its hour by up to 120 s, so its
+  picture can be deleted and made once more before the piece goes. A scrub pass that cannot read the
+  recording index deletes nothing.
+- The expiry pass refuses a camera whose pass would remove more than 90 percent of its pieces, the
+  scrub pass one that would remove more than 90 percent of its hours, and an expiry pass stops at
+  its 5 s budget, leaving the row prune to the next pass.
+- A camera that is not recording is not aged.
+
+The Events page asks the `clip-link` route for each motion card. A `not_found` answer removes the
+card and the page remembers the absence, except for a window that ended within the last 180 s
+(the 60 s gate grace plus the 120 s piece bound), whose footage may still be staging: that card
+stays and the page asks again on the next refresh of the event list. A failed request keeps the
+card and is asked again on the next refresh. A link without a midpoint picture keeps its card and a
+placeholder. The filter runs before the empty heading and the compact count, so both match the
+cards shown.
 
 ## The detection configuration is read, validated and applied through the API
 
