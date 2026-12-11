@@ -267,7 +267,7 @@ impl<'a, E: Infer> CameraRunner<'a, E> {
         let _ = self.health_tx.send_replace(self.health);
     }
 
-    /// Keeps the frame in the ring when at least one object is confirmed and seen in it, moving the buffer in rather than copying it; the age bound is pruned with the frame's own time on every call, so an idle stretch empties the ring. An unseen tracked object keeps its older `last_seen`, so `last_seen` matching this frame's time means "seen now".
+    /// Keeps every frame as the newest, moving the buffer in rather than copying it, so a fresh frame is always one beat away; the age bound is pruned with the frame's own time on every call, so an idle stretch keeps only the newest. Motion in the frame or a confirmed object seen in it marks the camera's activity second for the strip cadence. An unseen tracked object keeps its older `last_seen`, so `last_seen` matching this frame's time means "seen now".
     fn retain_frame(&self, frame: Frame, time_ms: i64, observed: &FrameObjects) {
         self.frames.prune(time_ms);
         let mut confirmed: Vec<RingObject> = Vec::new();
@@ -280,8 +280,8 @@ impl<'a, E: Infer> CameraRunner<'a, E> {
                 });
             }
         }
-        if confirmed.is_empty() {
-            return;
+        if observed.motion_triggered || !confirmed.is_empty() {
+            self.frames.mark_active(time_ms.div_euclid(1_000));
         }
         let shape = self.pipeline.frame_shape();
         self.frames.push(RingFrame {
@@ -660,26 +660,52 @@ mod tests {
     }
 
     #[test]
-    fn frames_without_a_confirmed_seen_object_are_not_stored() {
+    fn the_newest_plain_frame_stays_in_the_ring_and_marks_nothing() {
         let person = Rc::new(Cell::new(false));
         let (sender, mut runner, channels) = person_runner(&person);
         for index in 0..3 {
-            sender.put(flat_frame(index));
-            assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
-        }
-        assert!(channels.frames().since(i64::MIN).is_empty());
-        person.set(true);
-        sender.put(flat_frame(3));
-        assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
-        assert_eq!(channels.frames().since(i64::MIN).len(), 1);
-        person.set(false);
-        for index in 4..6 {
-            sender.put(flat_frame(index));
+            sender.put(black_frame(index));
             assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
         }
         let kept = channels.frames().since(i64::MIN);
-        assert_eq!(kept.len(), 1, "the kept frame is the confirmed one");
-        assert_eq!(kept[0].time_ms, 400);
+        assert_eq!(
+            kept.len(),
+            3,
+            "plain frames stay until the age bound takes them"
+        );
+        assert!(kept.iter().all(|frame| frame.objects.is_empty()));
+        assert_eq!(
+            channels.frames().last_active_seconds(),
+            i64::MIN,
+            "plain frames mark no activity"
+        );
+        person.set(true);
+        sender.put(flat_frame(3));
+        assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+        let kept = channels.frames().since(i64::MIN);
+        assert_eq!(kept.len(), 4);
+        assert_eq!(kept[3].time_ms, 400);
+        assert_eq!(kept[3].objects.len(), 1, "the confirmed object is kept");
+        assert_eq!(channels.frames().last_active_seconds(), 0);
+    }
+
+    #[test]
+    fn a_motion_only_frame_is_kept_and_marks_activity() {
+        let person = Rc::new(Cell::new(false));
+        let (sender, mut runner, channels) = person_runner(&person);
+        sender.put(black_frame(0));
+        assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+        sender.put(flat_frame(1));
+        assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
+        let kept = channels.frames().since(i64::MIN);
+        assert_eq!(
+            kept.len(),
+            2,
+            "the motion-flagged frame is kept with no confirmed object"
+        );
+        assert_eq!(kept[1].time_ms, 200);
+        assert!(kept.iter().all(|frame| frame.objects.is_empty()));
+        assert_eq!(channels.frames().last_active_seconds(), 0);
     }
 
     #[test]
@@ -694,7 +720,7 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_stretch_prunes_the_old_entry_from_the_ring() {
+    fn an_idle_stretch_keeps_only_frames_inside_the_age_bound() {
         let person = Rc::new(Cell::new(true));
         let (sender, mut runner, channels) = person_runner(&person);
         sender.put(flat_frame(0));
@@ -705,9 +731,40 @@ mod tests {
             sender.put(flat_frame(index));
             assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
         }
+        let kept = channels.frames().since(i64::MIN);
+        assert_eq!(kept.first().map(|frame| frame.time_ms), Some(2_000));
+        assert_eq!(kept.last().map(|frame| frame.time_ms), Some(17_000));
+        assert_eq!(kept.len(), 151);
+    }
+    #[test]
+    fn the_frame_at_the_review_start_is_chosen_over_a_later_confirmed_frame() {
+        let ring = FrameRing::new();
+        let start_ms = 1_765_459_200_000i64;
+        ring.push(RingFrame {
+            time_ms: start_ms,
+            width: 160,
+            height: 120,
+            data: Arc::new(Vec::new()),
+            objects: Vec::new(),
+        });
+        ring.push(RingFrame {
+            time_ms: start_ms + 800,
+            width: 160,
+            height: 120,
+            data: Arc::new(Vec::new()),
+            objects: vec![RingObject {
+                label: "person".to_owned(),
+                score: 0.9,
+                edges: [10, 20, 60, 120],
+            }],
+        });
+        let chosen = ring
+            .nearest(start_ms, 2_000)
+            .expect("a frame at the review start");
+        assert_eq!(chosen.time_ms, start_ms);
         assert!(
-            channels.frames().since(i64::MIN).is_empty(),
-            "the 15 s age bound prunes the confirmed frame while the camera keeps running without objects"
+            chosen.objects.is_empty(),
+            "widened retention lets the start frame win the picture"
         );
     }
 }

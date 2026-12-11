@@ -12,6 +12,8 @@ pub mod mqtt_source;
 pub mod review_picture;
 pub mod review_publisher;
 pub mod startup;
+pub mod strip_store;
+pub mod strip_writer;
 pub mod track;
 
 use std::collections::HashMap;
@@ -113,7 +115,7 @@ pub async fn run(
             switch_sender,
         ));
     }
-    let (mqtt, publisher) = start_publishing(
+    let (mqtt, publisher, writer) = start_publishing(
         components.mqtt,
         detect_handle.as_ref(),
         components.review_transitions,
@@ -145,7 +147,7 @@ pub async fn run(
             clean = false;
         }
     }
-    stop_publishing(publisher, mqtt).await;
+    stop_publishing(publisher, writer, mqtt).await;
     if !drain_detection(done_rx, detect_stop, ended_first).await {
         clean = false;
     }
@@ -331,20 +333,24 @@ fn spawn_detection(
     (done_rx, detect_ready_rx)
 }
 
-/// Ends the publishing pair on the drain's order: the review publisher is joined first, then the MQTT service publishes offline and ends its feeds.
+/// Ends the publishing trio on the drain's order: the review publisher is joined first, then the strip writer, then the MQTT service publishes offline and ends its feeds.
 async fn stop_publishing(
     publisher: Option<review_publisher::ReviewPublisher>,
+    writer: Option<strip_writer::StripWriter>,
     mqtt: Option<MqttRun>,
 ) {
     if let Some(publisher) = publisher {
         publisher.stop().await;
+    }
+    if let Some(writer) = writer {
+        writer.stop().await;
     }
     if let Some(mqtt) = mqtt {
         mqtt.stop().await;
     }
 }
 
-/// Starts the MQTT service and the review publisher on one update queue after detection is ready: the publisher writes every review's picture whether MQTT is configured or not, and its sender exists only while the service consumes it.
+/// Starts the MQTT service, the review publisher and the strip writer on one update queue after detection is ready: the publisher writes every review's picture whether MQTT is configured or not, and its sender exists only while the service consumes it.
 fn start_publishing(
     mqtt_settings: Option<crate::mqtt::service::ServiceSettings>,
     handle: Option<&crate::detect_service::DetectionHandle>,
@@ -352,7 +358,11 @@ fn start_publishing(
     review_store: Option<ReviewStore>,
     public_url: Option<String>,
     window_stills: &Arc<api_server::window_still::WindowStills>,
-) -> (Option<MqttRun>, Option<review_publisher::ReviewPublisher>) {
+) -> (
+    Option<MqttRun>,
+    Option<review_publisher::ReviewPublisher>,
+    Option<strip_writer::StripWriter>,
+) {
     let (updates_tx, updates_rx) =
         tokio::sync::mpsc::channel::<crate::mqtt::service::StateUpdate>(STATE_UPDATES_QUEUE);
     let snapshot_bounds = mqtt_settings
@@ -365,6 +375,7 @@ fn start_publishing(
         updates_tx.clone(),
         updates_rx,
     );
+    let strip_root = review_store.as_ref().map(|(root, _)| root.clone());
     let publisher = start_publisher(
         reviews,
         review_store,
@@ -373,7 +384,13 @@ fn start_publishing(
         snapshot_bounds,
         mqtt.is_some().then_some(updates_tx),
     );
-    (mqtt, publisher)
+    let writer = match (strip_root, handle) {
+        (Some(root), Some(handle)) => {
+            Some(strip_writer::spawn(strip_writer::from_handle(root, handle)))
+        }
+        (None, _) | (_, None) => None,
+    };
+    (mqtt, publisher, writer)
 }
 
 struct MqttRun {

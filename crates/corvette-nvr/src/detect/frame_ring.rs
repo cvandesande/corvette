@@ -1,6 +1,7 @@
 //! The recent detector frames of one camera, kept while objects are confirmed so a later thread can fetch a frame by time; the runner writes and the review publisher reads.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const MAX_AGE_MS: i64 = 15_000;
@@ -35,10 +36,17 @@ struct RingContents {
     bytes: usize,
 }
 
-/// The recent frames of one camera, alive for the process: bounded to [`MAX_AGE_MS`] and [`MAX_BYTES`], oldest dropped first; no method holds the lock beyond its own body and every return shares buffers.
-#[derive(Debug, Default)]
+/// The recent frames of one camera, alive for the process: bounded to [`MAX_AGE_MS`] and [`MAX_BYTES`], oldest dropped first; no method holds the lock beyond its own body and every return shares buffers. The activity stamp is the camera's last motion-or-object second, the strip writer's cadence input.
+#[derive(Debug)]
 pub struct FrameRing {
     contents: Mutex<RingContents>,
+    last_active_s: AtomicI64,
+}
+
+impl Default for FrameRing {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FrameRing {
@@ -46,6 +54,7 @@ impl FrameRing {
     pub fn new() -> Self {
         Self {
             contents: Mutex::new(RingContents::default()),
+            last_active_s: AtomicI64::new(i64::MIN),
         }
     }
 
@@ -109,6 +118,21 @@ impl FrameRing {
             .filter(|frame| frame.time_ms > after_ms)
             .cloned()
             .collect()
+    }
+
+    pub fn mark_active(&self, epoch_seconds: i64) {
+        self.last_active_s.store(epoch_seconds, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn active_within(&self, now_seconds: i64, window_seconds: i64) -> bool {
+        let last = self.last_active_s.load(Ordering::Relaxed);
+        last != i64::MIN && now_seconds.saturating_sub(last) <= window_seconds
+    }
+
+    #[must_use]
+    pub fn last_active_seconds(&self) -> i64 {
+        self.last_active_s.load(Ordering::Relaxed)
     }
 }
 
