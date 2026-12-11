@@ -23,13 +23,6 @@ fn open_index(root: &Path) -> Index {
     Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4)]).expect("index opens")
 }
 
-fn retention(entries: &[(&str, u32)]) -> HashMap<String, u32> {
-    entries
-        .iter()
-        .map(|(camera, days)| ((*camera).to_owned(), *days))
-        .collect()
-}
-
 fn classes(entries: &[(&str, u32)]) -> HashMap<String, ClassDays> {
     entries
         .iter()
@@ -186,7 +179,6 @@ fn enforce_deletes_exactly_the_expired_pieces_and_writes_one_log_line_each() {
         PassReport {
             enforce: true,
             would_delete: 2,
-            held: 0,
             deleted: 2,
             refused_cameras: 0,
             step_failures: [0; 4],
@@ -626,8 +618,6 @@ fn the_writer_thread_runs_the_expiry_pass_when_the_clock_passes_the_hour() {
     let clock_for_wiring = Arc::clone(&clock);
     let wiring = corvette_media_bridge::index::ExpiryWiring {
         root: root.clone(),
-        retention_days: retention(&[("front", 7)]),
-        event_retention_days: HashMap::new(),
         class_days: classes(&[("front", 7)]),
         enforce: true,
         clock: Box::new(move || clock_for_wiring.load(Ordering::SeqCst)),

@@ -41,13 +41,6 @@ fn classes(entries: &[(&str, u32)]) -> HashMap<String, ClassDays> {
         .collect()
 }
 
-fn retention(entries: &[(&str, u32)]) -> HashMap<String, u32> {
-    entries
-        .iter()
-        .map(|(camera, days)| ((*camera).to_owned(), *days))
-        .collect()
-}
-
 fn piece_relative_path(camera: &str, start_ms: i64, seq: u64) -> String {
     let parts = utc_parts(start_ms);
     format!(
@@ -223,9 +216,7 @@ fn free_above_the_floor_keeps_everything_across_pressure_ticks() {
     let clock_for_clock = Arc::clone(&clock);
     let wiring = ExpiryWiring {
         root: root.clone(),
-        retention_days: retention(&[("front", 7)]),
-        event_retention_days: HashMap::new(),
-        class_days: HashMap::new(),
+        class_days: classes(&[("front", 7)]),
         enforce: true,
         clock: Box::new(move || clock_for_clock.load(Ordering::SeqCst)),
         recording_cameras: 1,
@@ -295,9 +286,7 @@ fn below_the_floor_the_first_pressure_tick_deletes_expired_pieces_oldest_first_a
     let calls_for_free = Arc::clone(&free_calls);
     let wiring = ExpiryWiring {
         root: root.clone(),
-        retention_days: retention(&[("front", 7)]),
-        event_retention_days: HashMap::new(),
-        class_days: HashMap::new(),
+        class_days: classes(&[("front", 7)]),
         enforce: true,
         clock: Box::new(move || clock_for_clock.load(Ordering::SeqCst)),
         recording_cameras: 1,
@@ -382,9 +371,7 @@ fn a_dry_run_monitor_tick_deletes_nothing_and_logs_each_would_delete_line() {
         let calls_for_free = Arc::clone(&free_calls);
         let wiring = ExpiryWiring {
             root: root.clone(),
-            retention_days: retention(&[("front", 7)]),
-            event_retention_days: HashMap::new(),
-            class_days: HashMap::new(),
+            class_days: classes(&[("front", 7)]),
             enforce: false,
             clock: Box::new(move || clock_for_clock.load(Ordering::SeqCst)),
             recording_cameras: 1,
@@ -472,9 +459,7 @@ fn an_unreadable_free_figure_is_logged_once_per_failure_streak_and_recovers_once
         let calls_for_free = Arc::clone(&free_calls);
         let wiring = ExpiryWiring {
             root: root.clone(),
-            retention_days: retention(&[("front", 7)]),
-            event_retention_days: HashMap::new(),
-            class_days: HashMap::new(),
+            class_days: classes(&[("front", 7)]),
             enforce: true,
             clock: Box::new(move || clock_for_clock.load(Ordering::SeqCst)),
             recording_cameras: 1,
@@ -571,8 +556,6 @@ fn pressure_ticks_do_not_run_the_expiry_pass_early_and_the_hourly_expiry_still_f
     let clock_for_clock = Arc::clone(&clock);
     let wiring = ExpiryWiring {
         root: root.clone(),
-        retention_days: retention(&[("front", 7)]),
-        event_retention_days: HashMap::new(),
         class_days: classes(&[("front", 7)]),
         enforce: true,
         clock: Box::new(move || clock_for_clock.load(Ordering::SeqCst)),
@@ -644,9 +627,7 @@ fn dropping_the_sender_returns_the_index_after_pressure_wiring() {
     seed_piece(&root, &mut index, 9, START - 1000, START - 1, 1000);
     let wiring = ExpiryWiring {
         root: root.clone(),
-        retention_days: retention(&[("front", 7)]),
-        event_retention_days: HashMap::new(),
-        class_days: HashMap::new(),
+        class_days: classes(&[("front", 7)]),
         enforce: true,
         clock: Box::new(move || START),
         recording_cameras: 1,

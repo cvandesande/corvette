@@ -2175,23 +2175,18 @@ fn class_store_map(cameras: &[(&str, u32)]) -> std::collections::HashMap<String,
         .collect()
 }
 
-fn day_map(cameras: &[(&str, u32)]) -> std::collections::HashMap<String, u32> {
+fn day_map(cameras: &[(&str, u32)]) -> std::collections::HashMap<String, ClassDays> {
     cameras
         .iter()
-        .map(|(name, days)| ((*name).to_owned(), *days))
+        .map(|(name, days)| ((*name).to_owned(), uniform_days(*days)))
         .collect()
 }
 
 fn picture_store(
     pictures: &[PictureHour],
-    retention: &std::collections::HashMap<String, u32>,
+    class_days: &std::collections::HashMap<String, ClassDays>,
 ) -> ScrubStore {
-    let store = ScrubStore::new(
-        retention
-            .iter()
-            .map(|(camera, days)| (camera.clone(), uniform_days(*days)))
-            .collect(),
-    );
+    let store = ScrubStore::new(class_days.clone());
     store.replace(
         pictures
             .iter()
@@ -2291,7 +2286,6 @@ fn a_written_picture_and_a_pressure_removal_update_the_tally() {
         &mut index,
         CLOCK_BASE,
         &day_map(&[]),
-        &day_map(&[]),
         PressureBudget {
             recording_cameras: 0,
             free_bytes: 0,
@@ -2343,7 +2337,6 @@ fn a_planned_hour_waits_for_the_run_in_flight_to_finish() {
         &rig.root,
         &mut index,
         CLOCK_BASE,
-        &day_map(&[]),
         &day_map(&[]),
         PressureBudget {
             recording_cameras: 0,
@@ -2398,7 +2391,7 @@ fn the_pressure_reserve_includes_the_last_picture_hour() {
         &store,
         CLOCK_BASE,
         &day_map(&[("front", 7)]),
-        &HashSet::new(),
+        &std::collections::HashMap::new(),
         1,
         0,
     );
@@ -2413,7 +2406,7 @@ fn the_pressure_reserve_includes_the_last_picture_hour() {
             &rows,
             CLOCK_BASE,
             &day_map(&[("front", 7)]),
-            &HashSet::new(),
+            &std::collections::HashMap::new(),
             1,
             0,
         )
@@ -2445,7 +2438,7 @@ fn picture_hours_and_pieces_go_oldest_first_together_in_each_stage() {
         &picture_store(&pictures, &day_map(&[("front", 7)])),
         CLOCK_BASE,
         &day_map(&[("front", 7)]),
-        &HashSet::new(),
+        &std::collections::HashMap::new(),
         1,
         1200,
     );
@@ -2477,7 +2470,7 @@ fn picture_hours_and_pieces_go_oldest_first_together_in_each_stage() {
         &picture_store(&pictures, &day_map(&[("front", 7)])),
         CLOCK_BASE,
         &day_map(&[("front", 7)]),
-        &HashSet::new(),
+        &std::collections::HashMap::new(),
         1,
         0,
     );
@@ -2509,7 +2502,7 @@ fn pressure_never_plans_the_newest_picture_hour() {
         &picture_store(&pictures, &day_map(&[("front", 7)])),
         CLOCK_BASE,
         &day_map(&[("front", 7)]),
-        &HashSet::new(),
+        &std::collections::HashMap::new(),
         1,
         0,
     );
@@ -2542,7 +2535,6 @@ fn a_pressure_plan_with_enforce_off_touches_no_picture_hour() {
         &rig.root,
         &mut index,
         CLOCK_BASE,
-        &day_map(&[]),
         &day_map(&[]),
         PressureBudget {
             recording_cameras: 0,
@@ -2587,7 +2579,6 @@ fn a_camera_without_picture_settings_is_tallied_never() {
         &mut index,
         CLOCK_BASE,
         &day_map(&[]),
-        &day_map(&[]),
         PressureBudget {
             recording_cameras: 0,
             free_bytes: 0,
@@ -2628,7 +2619,6 @@ fn a_symlinked_camera_directory_tallies_and_removes_nothing_behind_the_link() {
         &rig.root,
         &mut index,
         CLOCK_BASE,
-        &day_map(&[]),
         &day_map(&[]),
         PressureBudget {
             recording_cameras: 0,

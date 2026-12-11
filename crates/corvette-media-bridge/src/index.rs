@@ -64,20 +64,7 @@ CREATE TABLE IF NOT EXISTS motion (
 );
 ";
 
-/// Camera pieces a review item holds: `?1` camera, `?2` the newest age base that still holds, `?3` the longest a piece can run. Each review within the age window seeks pieces by a `(camera, start_ts)` range, `end_ts` checked exactly; the same half-open overlap and age base `COALESCE(end_ts, last_activity_ts)` as before.
-pub const REVIEWS_HOLD_SQL: &str = "
-SELECT DISTINCT p.seq
-FROM reviews r
-JOIN pieces p
-  ON p.camera = r.camera
- AND p.start_ts > r.start_ts - ?3
- AND p.start_ts < COALESCE(r.end_ts, r.last_activity_ts)
- AND p.end_ts > r.start_ts
-WHERE r.camera = ?1
-  AND NOT (?2 > COALESCE(r.end_ts, r.last_activity_ts))
-";
-
-/// Pieces that touch one review class: `?1` camera, `?2` severity, `?3` the longest a piece can run, `?4` the class floor or `NULL` for no floor. The overlap and piece-side seek bound are the hold query's without its age condition; open rows always touch, closed rows touch while their `end_ts` sits at or after the floor.
+/// Pieces that touch one review class: `?1` camera, `?2` severity, `?3` the longest a piece can run, `?4` the class floor or `NULL` for no floor. Open rows always touch, closed rows touch while their `end_ts` sits at or after the floor.
 pub const REVIEW_CLASS_SQL: &str = "
 SELECT DISTINCT p.seq
 FROM reviews r
@@ -798,17 +785,6 @@ impl Index {
         Ok(pieces)
     }
 
-    /// # Errors
-    pub fn held_seqs(&self, camera: &str, age_floor_ms: i64) -> Result<Vec<u64>, IndexError> {
-        let span = MAX_PIECE_SPAN_MS;
-        self.seqs(
-            camera,
-            "reviews hold",
-            REVIEWS_HOLD_SQL,
-            &[&camera, &age_floor_ms, &span],
-        )
-    }
-
     /// Piece sequences that touch one review class at `floor_ms`: open rows plus closed rows ending at or after the floor, `None` meaning every closed row touches.
     /// # Errors
     pub fn review_class_seqs(
@@ -1523,31 +1499,11 @@ impl ClassDays {
         }
         smallest
     }
-
-    /// The interim row clock: the longest window, `0` when any window is `0`.
-    #[must_use]
-    pub const fn interim_event_days(&self) -> u32 {
-        if self.motion_days == 0 || self.detection_days == 0 || self.alert_days == 0 {
-            return 0;
-        }
-        let longest = if self.motion_days > self.detection_days {
-            self.motion_days
-        } else {
-            self.detection_days
-        };
-        if self.alert_days > longest {
-            self.alert_days
-        } else {
-            longest
-        }
-    }
 }
 
-/// Storage root, per-camera class-days windows, the interim `retention_days` and `event_retention_days` maps until the hold code retires, dry-run switch, injected clock and injected free-space reader for the hourly expiry pass and the pressure pass.
+/// Storage root, per-camera class-days windows, dry-run switch, injected clock and injected free-space reader for the hourly expiry pass and the pressure pass.
 pub struct ExpiryWiring {
     pub root: PathBuf,
-    pub retention_days: HashMap<String, u32>,
-    pub event_retention_days: HashMap<String, u32>,
     pub class_days: HashMap<String, ClassDays>,
     pub enforce: bool,
     pub clock: Box<dyn Fn() -> i64 + Send>,
@@ -1559,8 +1515,6 @@ impl std::fmt::Debug for ExpiryWiring {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExpiryWiring")
             .field("root", &self.root)
-            .field("retention_days", &self.retention_days)
-            .field("event_retention_days", &self.event_retention_days)
             .field("class_days", &self.class_days)
             .field("enforce", &self.enforce)
             .field("clock", &"injected")

@@ -1,7 +1,7 @@
 //! One `ffmpeg` child at a time turns a closed piece into its scrub picture file, owns the queue and ledger of pending runs, keeps the byte tally pressure plans from, expires picture hours past retention, removes hours pressure handed off, and backfills missing pictures.
 
 use crate::expiry::{ClassSeqs, class_membership, is_expired, visible_piece_path};
-use crate::index::{ClassDays, Index};
+use crate::index::{ClassDays, Index, PieceRow};
 use crate::piece_walk::{self, PieceSamples};
 use crate::record_config::Decode;
 use crate::recorder::PieceRecorder;
@@ -41,7 +41,7 @@ const READ_CHUNK_BYTES: usize = 64 * 1024;
 const MILLIS_PER_SECOND: u64 = 1_000;
 const HOUR_MS: i64 = 3_600_000;
 /// The marker an hour carries in each class it touches, so [`crate::expiry::is_expired`] decides it by the piece rule.
-const HOUR_KEEP_SEQ: u64 = u64::MAX;
+pub(crate) const HOUR_KEEP_SEQ: u64 = u64::MAX;
 const INDEX_NAME: &str = "index.sqlite";
 const EXPIRY_PERIOD: Duration = Duration::from_hours(1);
 const BACKFILL_REFILL_PERIOD: Duration = Duration::from_mins(5);
@@ -291,13 +291,10 @@ impl ScrubStore {
         hours
     }
 
-    /// Each camera's smallest non-zero class window: the hours clock pressure plans by until its own class rewrite.
+    /// The per-camera class windows the hour rule is decided by.
     #[must_use]
-    pub fn scrub_clock_days(&self) -> HashMap<String, u32> {
-        self.class_days
-            .iter()
-            .map(|(camera, days)| (camera.clone(), days.interim_video_days()))
-            .collect()
+    pub const fn class_days(&self) -> &HashMap<String, ClassDays> {
+        &self.class_days
     }
 
     pub fn hand_off(&self, hours: impl IntoIterator<Item = PictureHour>) {
@@ -379,36 +376,28 @@ pub struct ExpiryReport {
     pub refused_cameras: usize,
 }
 
-/// The classes touching each hour: every class whose flagged pieces overlap an hour, collected through
-/// [`crate::expiry::class_membership`] and the index's pieces, so [`crate::expiry::is_expired`] decides
-/// the hour by the same rule as a piece. `None` when either read fails.
-fn hour_class_keeps<'a, S: BuildHasher>(
-    index: &Index,
-    now_ms: i64,
-    cameras: &'a HashMap<String, CameraPictures, S>,
-) -> Option<HashMap<&'a str, BTreeMap<i64, ClassSeqs>>> {
-    let class_days: HashMap<String, ClassDays> = cameras
-        .iter()
-        .map(|(name, settings)| (name.clone(), settings.class_days))
-        .collect();
-    let (class_seq, rows) = class_membership(index, now_ms, &class_days)
-        .ok()
-        .zip(index.all_pieces().ok())?;
-    let mut hour_keeps: HashMap<&str, BTreeMap<i64, ClassSeqs>> = HashMap::new();
-    for row in &rows {
-        let Some(camera) = cameras
-            .get_key_value(row.camera.as_str())
-            .map(|(name, _)| name.as_str())
-        else {
+/// The classes touching each hour of the picture tree: a class touches every hour a piece it flags overlaps, so [`crate::expiry::is_expired`] decides the hour by the same rule as a piece; rows of cameras missing from `class_days` are skipped.
+pub(crate) fn hour_keeps_by_class<S: BuildHasher, T: BuildHasher>(
+    class_days: &HashMap<String, ClassDays, S>,
+    class_seq: &HashMap<String, ClassSeqs, T>,
+    rows: &[PieceRow],
+) -> HashMap<String, BTreeMap<i64, ClassSeqs>> {
+    let mut hour_keeps: HashMap<String, BTreeMap<i64, ClassSeqs>> = HashMap::new();
+    for row in rows {
+        let Some(seqs) = class_seq.get(row.camera.as_str()) else {
             continue;
         };
-        let Some(seqs) = class_seq.get(camera) else {
+        if !(seqs.detection.contains(&row.seq)
+            || seqs.alert.contains(&row.seq)
+            || seqs.motion.contains(&row.seq))
+            || !class_days.contains_key(row.camera.as_str())
+        {
             continue;
-        };
+        }
+        let keeps = hour_keeps.entry(row.camera.clone()).or_default();
         let last_hour_end = hour_end_ms(row.end_ms.saturating_sub(1));
         let mut hour_end = hour_end_ms(row.start_ms);
         while hour_end <= last_hour_end {
-            let keeps = hour_keeps.entry(camera).or_default();
             if seqs.detection.contains(&row.seq) {
                 keeps
                     .entry(hour_end)
@@ -436,7 +425,23 @@ fn hour_class_keeps<'a, S: BuildHasher>(
             hour_end = next_hour;
         }
     }
-    Some(hour_keeps)
+    hour_keeps
+}
+
+/// The hour keeps for the picture thread's cameras, read through [`crate::expiry::class_membership`] and the index's pieces. `None` when either read fails.
+fn hour_class_keeps<S: BuildHasher>(
+    index: &Index,
+    now_ms: i64,
+    cameras: &HashMap<String, CameraPictures, S>,
+) -> Option<HashMap<String, BTreeMap<i64, ClassSeqs>>> {
+    let class_days: HashMap<String, ClassDays> = cameras
+        .iter()
+        .map(|(name, settings)| (name.clone(), settings.class_days))
+        .collect();
+    let (class_seq, rows) = class_membership(index, now_ms, &class_days)
+        .ok()
+        .zip(index.all_pieces().ok())?;
+    Some(hour_keeps_by_class(&class_days, &class_seq, &rows))
 }
 
 /// Removes whole hour directories under `scrub/` that no class still keeps over the hour's span — the shared keep-until rule through [`crate::expiry::is_expired`], with the hour touched by a class when one of its pieces is flagged by that class — keeping forever when every window is `0` and touching nothing while `enforce` is off; a pass removing more than 90 percent of a camera's hours is refused and logged so a clock jump cannot wipe the tree; cameras without picture settings and names that do not parse as the layout are left alone, and every removal is forgotten from `store`. An unreadable index ends the pass touching nothing: membership cannot be decided without it.

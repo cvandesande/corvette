@@ -131,43 +131,6 @@ pub(crate) fn cutoff_ms(now_ms: i64, days: Option<u32>) -> Option<i64> {
     Some(now_ms.saturating_sub(window_ms))
 }
 
-/// Newest review age base that still holds footage at `now_ms`; zero means an age never passes, so nothing is ever released or pruned.
-pub(crate) fn age_floor_ms(now_ms: i64, event_retention_days: u32) -> i64 {
-    if event_retention_days == 0 {
-        return i64::MIN;
-    }
-    now_ms.saturating_sub(i64::from(event_retention_days).saturating_mul(DAY_MS))
-}
-
-/// Per-camera age floors for cameras that own expiring footage; a camera that never expires needs no hold.
-pub(crate) fn camera_floors<S: BuildHasher, T: BuildHasher>(
-    now_ms: i64,
-    retention_days: &HashMap<String, u32, S>,
-    event_retention_days: &HashMap<String, u32, T>,
-) -> HashMap<String, i64> {
-    event_retention_days
-        .iter()
-        .filter(|(camera, _)| {
-            cutoff_ms(now_ms, retention_days.get(camera.as_str()).copied()).is_some()
-        })
-        .map(|(camera, days)| (camera.clone(), age_floor_ms(now_ms, *days)))
-        .collect()
-}
-
-/// The `(camera, seq)` pairs of pieces an in-window review holds, read with the one hold query for every camera in `floors`.
-pub(crate) fn held_from_floors(
-    index: &Index,
-    floors: &HashMap<String, i64>,
-) -> Result<HashSet<(String, u64)>, IndexError> {
-    let mut held = HashSet::new();
-    for (camera, floor_ms) in floors {
-        for seq in index.held_seqs(camera, *floor_ms)? {
-            held.insert((camera.clone(), seq));
-        }
-    }
-    Ok(held)
-}
-
 /// One pass's counts; `step_failures[k]` tallies staged step k+1 failures.
 ///
 /// Each failure leaves the piece in a state `crate::recovery::scan` repairs: trash copy, dangling row, orphan, or missing log line.
@@ -175,7 +138,6 @@ pub(crate) fn held_from_floors(
 pub struct PassReport {
     pub enforce: bool,
     pub would_delete: usize,
-    pub held: usize,
     pub deleted: usize,
     pub refused_cameras: usize,
     pub step_failures: [usize; 4],

@@ -402,8 +402,6 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         .map_err(|source| RecordSetupError::Index { source })?;
     index_step.end("");
     run_startup_recovery(&root, &mut index)?;
-    let retention_days = per_recording_camera(record, video_days);
-    let event_retention_days = per_recording_camera(record, event_days);
     let class_days = per_recording_camera(record, class_days);
     let enforce = record.storage.retention_enforce;
     let expiry_step = startup::Step::begin("storage", "expiry");
@@ -447,8 +445,6 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         PIECE_CHANNEL_CAPACITY,
         index::ExpiryWiring {
             root: root.clone(),
-            retention_days,
-            event_retention_days,
             class_days,
             enforce,
             clock: Box::new(PieceRecorder::wall_clock_ms),
@@ -495,16 +491,6 @@ const fn class_days(camera: &CameraRecord) -> index::ClassDays {
         detection_days: camera.detection_retention_days,
         alert_days: camera.alert_retention_days,
     }
-}
-
-/// The class triple's smallest non-zero window, `0` when all three are `0`: the interim video and scrub clock.
-const fn video_days(camera: &CameraRecord) -> u32 {
-    class_days(camera).interim_video_days()
-}
-
-/// The class triple's longest window, `0` when any is `0`: the interim row clock.
-const fn event_days(camera: &CameraRecord) -> u32 {
-    class_days(camera).interim_event_days()
 }
 
 /// Sweeps the leftover temp names, starts the picture thread, and hands back one queue sender per qualifying camera; `None` wiring means no camera pictures and starts nothing.
@@ -708,37 +694,4 @@ pub async fn run_record(
         }
     }
     std::future::pending::<()>().await;
-}
-
-#[cfg(test)]
-mod days_tests {
-    use super::{event_days, video_days};
-    use crate::record_config;
-
-    fn triple(motion: u32, detection: u32, alert: u32) -> record_config::CameraRecord {
-        let text = format!(
-            "[[cameras]]\nname = \"front\"\n[cameras.record]\nmotion_retention_days = {motion}\ndetection_retention_days = {detection}\nalert_retention_days = {alert}\n"
-        );
-        record_config::parse(&text)
-            .expect("the class keys parse")
-            .cameras
-            .into_iter()
-            .next()
-            .expect("one camera")
-    }
-
-    #[test]
-    fn the_interim_clocks_follow_the_class_triple() {
-        let cases = [
-            ((1, 30, 30), (1, 30)),
-            ((7, 30, 30), (7, 30)),
-            ((0, 30, 30), (30, 0)),
-            ((0, 0, 0), (0, 0)),
-        ];
-        for ((motion, detection, alert), (video, event)) in cases {
-            let camera = triple(motion, detection, alert);
-            assert_eq!(video_days(&camera), video, "{motion}/{detection}/{alert}");
-            assert_eq!(event_days(&camera), event, "{motion}/{detection}/{alert}");
-        }
-    }
 }

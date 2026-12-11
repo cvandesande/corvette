@@ -627,8 +627,7 @@ fn writer_loop(
                             &wiring.root,
                             &mut index,
                             now_ms,
-                            &wiring.retention_days,
-                            &wiring.event_retention_days,
+                            &wiring.class_days,
                             PressureBudget {
                                 recording_cameras: wiring.recording_cameras,
                                 free_bytes,
@@ -682,8 +681,7 @@ pub fn run_pressure_pass_gated(
         &wiring.root,
         index,
         now_ms,
-        &wiring.retention_days,
-        &wiring.event_retention_days,
+        &wiring.class_days,
         PressureBudget {
             recording_cameras: wiring.recording_cameras,
             free_bytes,

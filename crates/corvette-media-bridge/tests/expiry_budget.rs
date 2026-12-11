@@ -28,13 +28,6 @@ fn open_index(root: &Path) -> Index {
     Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4)]).expect("index opens")
 }
 
-fn retention(entries: &[(&str, u32)]) -> HashMap<String, u32> {
-    entries
-        .iter()
-        .map(|(camera, days)| ((*camera).to_owned(), *days))
-        .collect()
-}
-
 fn class_uniform(
     entries: &[(&str, u32)],
 ) -> HashMap<String, corvette_media_bridge::index::ClassDays> {
@@ -412,8 +405,6 @@ fn the_writer_thread_lands_an_insert_within_the_budget_while_the_backlog_drains(
     let clock_cell = std::cell::Cell::new(t0);
     let wiring = index::ExpiryWiring {
         root: root.clone(),
-        retention_days: retention(&[("front", 7)]),
-        event_retention_days: HashMap::new(),
         class_days: class_uniform(&[("front", 7)]),
         enforce: true,
         clock: Box::new(move || {
@@ -560,7 +551,6 @@ fn the_startup_summary_carries_the_budget_marker_only_after_a_budget_stop() {
     let mut report = PassReport {
         deleted: 12,
         would_delete: 40,
-        held: 2,
         ..PassReport::default()
     };
     assert_eq!(report.startup_counts(), "deleted=12 would-delete=40");

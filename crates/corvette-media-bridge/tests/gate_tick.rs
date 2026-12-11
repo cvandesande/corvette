@@ -446,29 +446,26 @@ fn expired_row_field(name: &str, now_ms: i64) -> (Field, PathBuf) {
     (f, file)
 }
 
+fn one_day_classes() -> HashMap<String, index::ClassDays> {
+    let mut class_days = HashMap::new();
+    class_days.insert(
+        CAM.to_owned(),
+        index::ClassDays {
+            motion_days: 1,
+            detection_days: 1,
+            alert_days: 1,
+        },
+    );
+    class_days
+}
+
 fn gated_wiring(
     root: PathBuf,
-    retention_days: HashMap<String, u32>,
-    event_retention_days: HashMap<String, u32>,
+    class_days: HashMap<String, index::ClassDays>,
     now_ms: i64,
 ) -> index::ExpiryWiring {
-    let class_days = event_retention_days
-        .iter()
-        .map(|(camera, days)| {
-            (
-                camera.clone(),
-                index::ClassDays {
-                    motion_days: *days,
-                    detection_days: *days,
-                    alert_days: *days,
-                },
-            )
-        })
-        .collect();
     index::ExpiryWiring {
         root,
-        retention_days,
-        event_retention_days,
         class_days,
         enforce: true,
         clock: Box::new(move || now_ms),
@@ -481,16 +478,13 @@ fn gated_wiring(
 fn the_pressure_reserve_sizes_from_captured_bytes() {
     let now_ms = 5_000_000_000i64;
     let (mut f, file) = expired_row_field("pressure-gated", now_ms);
-    let mut retention = HashMap::new();
-    retention.insert(CAM.to_owned(), 1u32);
-    let empty: HashMap<String, u32> = HashMap::new();
+    let class_days = one_day_classes();
     let budget_free = 4_000_000u64;
     let plain = corvette_media_bridge::pressure::run_pressure_pass(
         &f.block,
         &mut f.index,
         now_ms,
-        &retention,
-        &empty,
+        &class_days,
         PressureBudget {
             recording_cameras: 1,
             free_bytes: budget_free,
@@ -518,7 +512,7 @@ fn the_pressure_reserve_sizes_from_captured_bytes() {
     let gated = gate_pass::run_pressure_pass_gated(
         &mut f.index,
         now_ms,
-        &gated_wiring(f.block.clone(), retention, empty, now_ms),
+        &gated_wiring(f.block.clone(), class_days, now_ms),
         &gate,
         budget_free,
     )
@@ -532,9 +526,7 @@ fn the_pressure_reserve_sizes_from_captured_bytes() {
 fn captured_bytes_below_an_hour_fall_back_to_the_fallback_rate() {
     let now_ms = 5_000_000_000i64;
     let (mut f, file) = expired_row_field("pressure-fallback", now_ms);
-    let mut retention = HashMap::new();
-    retention.insert(CAM.to_owned(), 1u32);
-    let empty: HashMap<String, u32> = HashMap::new();
+    let class_days = one_day_classes();
     let captured = CapturedBytes::default();
     captured.record(CAM, now_ms, 20_000_000);
     assert!(captured.hour_bytes(CAM, now_ms).is_none());
@@ -550,7 +542,7 @@ fn captured_bytes_below_an_hour_fall_back_to_the_fallback_rate() {
     let gated = gate_pass::run_pressure_pass_gated(
         &mut f.index,
         now_ms,
-        &gated_wiring(f.block.clone(), retention, empty, now_ms),
+        &gated_wiring(f.block.clone(), class_days, now_ms),
         &gate,
         1_000_000_000,
     )
@@ -623,8 +615,6 @@ fn the_writer_thread_runs_the_gating_tick() {
         16,
         index::ExpiryWiring {
             root: block,
-            retention_days: HashMap::new(),
-            event_retention_days: HashMap::new(),
             class_days: HashMap::new(),
             enforce: true,
             clock: Box::new(move || clock_reader.load(Ordering::SeqCst)),

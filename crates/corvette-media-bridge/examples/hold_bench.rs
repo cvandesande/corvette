@@ -1,4 +1,4 @@
-use corvette_media_bridge::index::{Index, MOTION_CLASS_SQL, REVIEW_CLASS_SQL, REVIEWS_HOLD_SQL};
+use corvette_media_bridge::index::{Index, MOTION_CLASS_SQL, REVIEW_CLASS_SQL};
 use rusqlite::{Connection, params};
 use std::time::Instant;
 
@@ -80,12 +80,6 @@ fn main() {
         seed(&conn, pieces, reviews, motion_seconds, window_ms);
         conn.execute_batch("COMMIT").expect("transaction commits");
         let camera = "front".to_owned();
-        print_plan(
-            &conn,
-            "hold",
-            REVIEWS_HOLD_SQL,
-            &[&camera, &0i64, &4_000i64],
-        );
         let severity = "alert".to_owned();
         print_plan(
             &conn,
@@ -96,15 +90,6 @@ fn main() {
         print_plan(&conn, "motion-class", MOTION_CLASS_SQL, &[&camera]);
     }
     let floor = NOW - 30 * DAY_MS;
-    let started = Instant::now();
-    let held = index.held_seqs("front", floor).expect("hold query runs");
-    println!(
-        "pieces={} reviews={} held={} hold_millis={}",
-        pieces,
-        reviews,
-        held.len(),
-        started.elapsed().as_millis()
-    );
     let membership_start = Instant::now();
     let detection = index
         .review_class_seqs("front", "detection", Some(floor))
