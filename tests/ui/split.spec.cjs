@@ -1053,20 +1053,22 @@ test("events route browses a selected day and filters severity", async ({ page }
     }
     const after = Number(params.get("after"));
     const before = Number(params.get("before"));
-    if (params.get("include") === "reviews") {
+    const buckets = [{ start: after + 180, level: 25, cameras: ["front"] }];
+    if (params.get("include") !== "motion") {
       const rangeDuration = before - after;
       if (rangeDuration < 2 * 24 * 60 * 60) {
         expect(rangeDuration).toBeGreaterThanOrEqual(23 * 60 * 60);
         expect(rangeDuration).toBeLessThanOrEqual(25 * 60 * 60);
       }
       alertBounds = { start: after + 60, end: after + 70 };
-      return route.fulfill({
-        json: activityAnswer(params, [alertReview(alertBounds), catReview(after)], []),
-      });
+      const reviews = [alertReview(alertBounds), catReview(after)];
+      // The calendar strip asks without `include`, and the route answers both kinds.
+      if (params.get("include") === null) {
+        return route.fulfill({ json: activityAnswer(params, reviews, buckets) });
+      }
+      return route.fulfill({ json: activityAnswer(params, reviews, []) });
     }
-    return route.fulfill({
-      json: activityAnswer(params, [], [{ start: after + 180, level: 25, cameras: ["front"] }]),
-    });
+    return route.fulfill({ json: activityAnswer(params, [], buckets) });
   });
   await page.route("**/corvette/api/v1/clip-link?*", (route) => {
     const params = new URL(route.request().url()).searchParams;

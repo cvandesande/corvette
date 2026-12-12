@@ -528,6 +528,23 @@ pub(crate) fn review_event_day_severity(
     )
 }
 
+// A motion bucket belongs to the day whose window holds its start.
+pub(crate) fn review_and_motion_day_severity(
+    reviews: &[ActivityReview],
+    motion: &[ActivityMotion],
+    day_start: f64,
+    day_end: f64,
+) -> Option<ReviewSeverity> {
+    let review_ranges = reviews
+        .iter()
+        .map(|review| (review.start, review.end, review.severity));
+    let motion_ranges = motion
+        .iter()
+        .filter(|bucket| bucket.level > 0 && bucket.start >= day_start && bucket.start < day_end)
+        .map(|bucket| (bucket.start, None, ReviewSeverity::SignificantMotion));
+    day_severity_from_ranges(review_ranges.chain(motion_ranges), day_start, day_end)
+}
+
 pub(crate) fn recent_activity_empty_heading() -> String {
     format!("No events in the last {RECENT_ACTIVITY_HOURS} hours")
 }
@@ -702,6 +719,52 @@ mod tests {
             Some(ReviewSeverity::Alert)
         );
         assert_eq!(review_event_day_severity(&reviews, 220.0, 230.0), None);
+    }
+
+    fn motion_bucket(start: f64, level: i64) -> ActivityMotion {
+        ActivityMotion {
+            start,
+            level,
+            cameras: vec!["front".to_owned()],
+        }
+    }
+
+    #[test]
+    fn day_severity_takes_the_highest_of_reviews_and_motion() {
+        let motion = [motion_bucket(105.0, 30)];
+        assert_eq!(
+            review_and_motion_day_severity(&[], &motion, 90.0, 120.0),
+            Some(ReviewSeverity::SignificantMotion)
+        );
+        let mut detection = activity_review(2, Some(110.0), None);
+        detection.severity = ReviewSeverity::Detection;
+        assert_eq!(
+            review_and_motion_day_severity(&[detection], &motion, 90.0, 120.0),
+            Some(ReviewSeverity::Detection)
+        );
+        let alert = activity_review(3, Some(110.0), None);
+        assert_eq!(
+            review_and_motion_day_severity(&[alert], &motion, 90.0, 120.0),
+            Some(ReviewSeverity::Alert)
+        );
+    }
+
+    #[test]
+    fn day_without_rows_has_no_severity() {
+        assert_eq!(review_and_motion_day_severity(&[], &[], 90.0, 120.0), None);
+    }
+
+    #[test]
+    fn motion_bucket_before_midnight_belongs_to_the_earlier_day() {
+        let motion = [motion_bucket(99.5, 30)];
+        assert_eq!(
+            review_and_motion_day_severity(&[], &motion, 90.0, 100.0),
+            Some(ReviewSeverity::SignificantMotion)
+        );
+        assert_eq!(
+            review_and_motion_day_severity(&[], &motion, 100.0, 110.0),
+            None
+        );
     }
 
     #[test]

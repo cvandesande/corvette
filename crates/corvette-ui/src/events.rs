@@ -1,12 +1,12 @@
 //! The `/events` page: a date-ranged review feed over the retention window.
 
-use crate::api::ActivityReview;
+use crate::api::ActivityAnswer;
 use leptos::prelude::*;
 use std::collections::BTreeMap;
 
 use crate::activity::{
-    ActivityFilter, ActivityFilters, EventListLayout, ReviewEventList, review_and_motion_events,
-    review_event_day_severity, severity_class,
+    ActivityFilter, ActivityFilters, EventListLayout, ReviewEventList,
+    review_and_motion_day_severity, review_and_motion_events, severity_class,
 };
 use crate::calendar::{
     ActivityLegend, CalendarRecordingStatus, calendar_day_label, recording_day_available,
@@ -30,7 +30,7 @@ pub(crate) fn EventBrowser() -> impl IntoView {
         async move { crate::api::fetch_recording_days(&[], &days).await }
     });
     let calendar_activity = LocalResource::new(move || {
-        crate::api::fetch_reviews(calendar_after, js_sys::Date::now() / 1_000.0)
+        crate::api::fetch_calendar_activity(calendar_after, js_sys::Date::now() / 1_000.0)
     });
     let events = LocalResource::new(move || {
         let selection = calendar_selection
@@ -99,13 +99,13 @@ pub(crate) fn EventBrowser() -> impl IntoView {
 }
 
 /// Renders the day strip, dimming days with no retained recordings and marking
-/// each remaining day with its highest review severity.
+/// each remaining day with its highest activity severity.
 #[component]
 fn EventCalendarDays(
     calendar_days: Vec<CalendarDay>,
     default_day: f64,
     calendar_selection: RwSignal<Option<CalendarSelection>>,
-    calendar_activity: LocalResource<Result<Vec<ActivityReview>, String>>,
+    calendar_activity: LocalResource<Result<ActivityAnswer, String>>,
     recording_days: LocalResource<Result<BTreeMap<String, bool>, String>>,
 ) -> impl IntoView {
     let selection_of = move || {
@@ -138,7 +138,9 @@ fn EventCalendarDays(
                 <strong>{day.day_number}</strong>
                 <small>{day.month}</small>
                 <i class=move || calendar_activity.get().and_then(Result::ok)
-                    .and_then(|reviews| review_event_day_severity(&reviews, start_time, end_time))
+                    .and_then(|answer| {
+                        review_and_motion_day_severity(&answer.reviews, &answer.motion, start_time, end_time)
+                    })
                     .map_or("activity-none", severity_class)
                     aria-hidden="true"
                 ></i>

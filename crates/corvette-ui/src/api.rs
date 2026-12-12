@@ -275,6 +275,11 @@ fn activity_camera_request(camera: &str, after: f64, before: f64, include: &str)
     (path, params)
 }
 
+fn calendar_activity_request(after: f64, before: f64) -> RequestQuery {
+    let params = vec![("after", after.to_string()), ("before", before.to_string())];
+    (ACTIVITY_PATH.to_string(), params)
+}
+
 fn clip_link_request(camera: &str, start: f64, end: f64) -> RequestQuery {
     let params = vec![
         ("camera", camera.to_string()),
@@ -448,6 +453,14 @@ pub(super) async fn fetch_reviews(after: f64, before: f64) -> Result<Vec<Activit
     let (request, path) = get_with_query(activity_request(after, before, "reviews"));
     let answer: ActivityAnswer = fetch_json(request, &path).await?;
     Ok(answer.reviews)
+}
+
+pub(super) async fn fetch_calendar_activity(
+    after: f64,
+    before: f64,
+) -> Result<ActivityAnswer, String> {
+    let (request, path) = get_with_query(calendar_activity_request(after, before));
+    fetch_json(request, &path).await
 }
 
 pub(super) async fn fetch_motion_activity(
@@ -679,10 +692,10 @@ mod tests {
     use super::{
         EVENTS_WINDOW_SECONDS, EventReview, EventReviewList, MOTION_THUMB_STATE, MotionThumb,
         RecordedRange, RecordedRanges, RequestQuery, ThumbPlan, ThumbState,
-        activity_camera_request, activity_request, clip_link_request, event_detail_path,
-        events_request, index_playlist_url, media_time, parse_utc_millis, playlist_window,
-        recent_reviews, recordings_calendar_requests, recordings_camera_request, remember_thumb,
-        review_title, thumb_plan,
+        activity_camera_request, activity_request, calendar_activity_request, clip_link_request,
+        event_detail_path, events_request, index_playlist_url, media_time, parse_utc_millis,
+        playlist_window, recent_reviews, recordings_calendar_requests, recordings_camera_request,
+        remember_thumb, review_title, thumb_plan,
     };
     use crate::api::ActivityReviewMedia;
     use corvette_api::{ClipLinkAnswer, MediaLink, ReviewSeverity};
@@ -733,6 +746,14 @@ mod tests {
         assert_eq!(
             issued(&activity_request(1000.5, 2000.0, "motion")),
             "/corvette/api/v1/activity?after=1000.5&before=2000&include=motion"
+        );
+    }
+
+    #[test]
+    fn calendar_activity_url_omits_include_so_the_answer_carries_both_kinds() {
+        assert_eq!(
+            issued(&calendar_activity_request(1000.0, 2000.0)),
+            "/corvette/api/v1/activity?after=1000&before=2000"
         );
     }
 
