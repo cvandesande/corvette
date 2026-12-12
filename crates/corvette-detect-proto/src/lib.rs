@@ -1,7 +1,7 @@
 //! Byte layout, types and codecs for the frames exchanged with the Corvette inference worker.
 #![forbid(unsafe_code)]
 
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 pub const HEADER_LEN: usize = 6;
 pub const ID_LEN: usize = 8;
 pub const DEADLINE_LEN: usize = 4;

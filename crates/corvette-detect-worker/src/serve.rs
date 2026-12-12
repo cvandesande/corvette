@@ -26,7 +26,8 @@ pub enum ServeEnd {
 }
 
 /// Serves one connection at a time until the stop flag ends it or an engine failure is fatal; no request runs longer than `max_deadline`.
-/// Health replies name the loaded model, taken from `model`.
+///
+/// Health replies name the loaded model and the device, taken from `model` and `device`.
 /// # Errors
 /// Returns the I/O error of setting the listener non-blocking, of starting the watchdog thread or of a failed accept.
 pub fn serve<E: Engine>(
@@ -36,6 +37,7 @@ pub fn serve<E: Engine>(
     stop: &AtomicBool,
     max_deadline: Duration,
     model: &str,
+    device: &str,
 ) -> Result<ServeEnd, io::Error> {
     listener.set_nonblocking(true)?;
     let watchdog = Watchdog::new(max_deadline);
@@ -44,7 +46,7 @@ pub fn serve<E: Engine>(
             .name("corvette-detect-watchdog".to_string())
             .spawn_scoped(scope, || watchdog.run(terminator))?;
         let _quit = QuitOnDrop(&watchdog);
-        accept_loop(listener, engine, terminator, stop, &watchdog, model)
+        accept_loop(listener, engine, terminator, stop, &watchdog, model, device)
     })
 }
 
@@ -55,6 +57,7 @@ fn accept_loop<E: Engine>(
     stop: &AtomicBool,
     watchdog: &Watchdog,
     model: &str,
+    device: &str,
 ) -> Result<ServeEnd, io::Error> {
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -64,7 +67,7 @@ fn accept_loop<E: Engine>(
             Ok((stream, _addr)) => {
                 if stream.set_nonblocking(false).is_ok()
                     && let ConnectionEnd::Fatal(reason) =
-                        serve_connection(stream, engine, terminator, watchdog, model)
+                        serve_connection(stream, engine, terminator, watchdog, model, device)
                 {
                     break Ok(ServeEnd::Fatal(reason));
                 }
@@ -88,6 +91,7 @@ fn serve_connection<E: Engine>(
     terminator: &dyn Terminator,
     watchdog: &Watchdog,
     model: &str,
+    device: &str,
 ) -> ConnectionEnd {
     loop {
         let mut header_bytes = [0u8; HEADER_LEN];
@@ -140,6 +144,7 @@ fn serve_connection<E: Engine>(
                     mem_current: usage.mem_current,
                     mem_max: usage.mem_max,
                     model: model.to_owned(),
+                    device: device.to_owned(),
                 }
             }
             Request::InferRequest {

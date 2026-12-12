@@ -66,7 +66,8 @@ sends every request there, health included, and the worker takes one
 connection at a time and one request at a time, so a health request queues
 behind the inference in flight. A health reply carries the worker's own
 figures: cpu time in microseconds, current working-set memory, the memory
-limit, and the model name. A figure the machine does not provide travels as
+limit, the model name and the device name. A figure the machine does not
+provide travels as
 `u64::MAX`, and the reader treats it as missing.
 
 The bytes on the socket are defined once, in `corvette-detect-proto`: a

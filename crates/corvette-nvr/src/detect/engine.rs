@@ -146,6 +146,7 @@ pub struct WorkerHealth {
     pub mem_current: u64,
     pub mem_max: u64,
     pub model: String,
+    pub device: String,
 }
 
 #[derive(Debug)]
@@ -248,12 +249,14 @@ impl WorkerClient {
                 mem_current,
                 mem_max,
                 model,
+                device,
                 ..
             } => Ok(WorkerHealth {
                 cpu_usec,
                 mem_current,
                 mem_max,
                 model,
+                device,
             }),
             Reply::Error { code, .. } => Err(EngineError::Worker(format!("{code:?}"))),
             Reply::Rows { .. } | Reply::Raw { .. } => Err(EngineError::UnexpectedReply),

@@ -2120,7 +2120,9 @@ stored history, and `/api/metrics`, a Prometheus feed; the design reuses none of
 The reply has three parts:
 
 - `now`: `model` is the worker's model name from its health reply, absent until known;
-  `sample` is the newest ring sample and is absent while the ring is empty. Its
+  `now.device` names the device the detector runs on (for example the GPU's own name, or
+  `CPU`), and is absent while `now.model` is; `sample` is the newest ring sample and is
+  absent while the ring is empty. Its
   `worker_load_tenths` is tenths of a percent of the interval the worker spent inside
   requests (1000 is full); `request_mean_us` and `request_max_us` are whole microseconds
   and are absent when no request ran in the interval; `frames_dropped` counts frames a

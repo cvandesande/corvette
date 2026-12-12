@@ -222,6 +222,7 @@ fn the_worker_answers_infer_and_infer_raw_with_the_real_engine_over_a_socket() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });

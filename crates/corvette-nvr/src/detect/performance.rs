@@ -83,6 +83,7 @@ pub struct PerformanceSnapshot {
     pub latest: Option<Sample>,
     pub sources: Sources,
     pub model: Option<String>,
+    pub device: Option<String>,
     pub cpu_limit_cores_permille: Option<u32>,
     pub mem_limit: Option<MemLimit>,
     pub worker_mem_limit: Option<MemLimit>,
@@ -92,6 +93,7 @@ struct SampleRecord {
     sample: Sample,
     sources: Sources,
     model: Option<String>,
+    device: Option<String>,
     cpu_limit_cores_permille: Option<u32>,
     mem_limit: Option<MemLimit>,
     worker_mem_limit: Option<MemLimit>,
@@ -102,6 +104,7 @@ struct RingState {
     samples: std::collections::VecDeque<Sample>,
     sources: Sources,
     model: Option<String>,
+    device: Option<String>,
     cpu_limit_cores_permille: Option<u32>,
     mem_limit: Option<MemLimit>,
     worker_mem_limit: Option<MemLimit>,
@@ -131,6 +134,9 @@ impl Performance {
         if record.model.is_some() {
             state.model = record.model;
         }
+        if record.device.is_some() {
+            state.device = record.device;
+        }
         state.cpu_limit_cores_permille = record
             .cpu_limit_cores_permille
             .or(state.cpu_limit_cores_permille);
@@ -150,6 +156,7 @@ impl Performance {
             latest: state.samples.back().cloned(),
             sources: state.sources,
             model: state.model.clone(),
+            device: state.device.clone(),
             cpu_limit_cores_permille: state.cpu_limit_cores_permille,
             mem_limit: state.mem_limit,
             worker_mem_limit: state.worker_mem_limit,
@@ -165,7 +172,13 @@ pub(super) fn reply_body(snapshot: &PerformanceSnapshot) -> String {
             let model = snapshot.model.as_ref().map_or_else(String::new, |model| {
                 format!("\"model\":{},", json_string(model))
             });
-            format!("{{{model}\"sample\":{}}}", sample_body(sample, snapshot))
+            let device = snapshot.device.as_ref().map_or_else(String::new, |device| {
+                format!("\"device\":{},", json_string(device))
+            });
+            format!(
+                "{{{model}{device}\"sample\":{}}}",
+                sample_body(sample, snapshot)
+            )
         },
     );
     let sources = snapshot.sources;
@@ -371,7 +384,8 @@ impl Sampler {
         self.cpu_usec = host.cpu_usec;
         let nvr_mem_mib = host.working_set_bytes.map(bytes_to_mib);
 
-        let (worker_cpu_usec, worker_mem_mib, model, worker_mem_limit) = match link.health() {
+        let (worker_cpu_usec, worker_mem_mib, model, device, worker_mem_limit) = match link.health()
+        {
             Ok(health) => {
                 let worker_cpu_usec = if health.cpu_usec == ABSENT_FIGURE {
                     None
@@ -391,10 +405,11 @@ impl Sampler {
                     worker_cpu_usec,
                     worker_mem_mib,
                     Some(health.model),
+                    (!health.device.is_empty()).then_some(health.device),
                     worker_mem_limit,
                 )
             }
-            Err(_) => (None, None, None, None),
+            Err(_) => (None, None, None, None, None),
         };
 
         let mut source_bits = 0_u8;
@@ -425,6 +440,7 @@ impl Sampler {
             },
             sources,
             model,
+            device,
             cpu_limit_cores_permille: host.cpu_limit_cores_permille,
             mem_limit: host.mem_limit,
             worker_mem_limit,
@@ -630,6 +646,7 @@ mod tests {
                                         mem_current: 2 << 20,
                                         mem_max: u64::MAX,
                                         model: "yolov9t-640".to_owned(),
+                                        device: "AMD Radeon RX 560 Series".to_owned(),
                                     },
                                 );
                             }
@@ -680,6 +697,7 @@ mod tests {
             },
             sources: Sources::default(),
             model: None,
+            device: None,
             cpu_limit_cores_permille: None,
             mem_limit: None,
             worker_mem_limit: None,
@@ -787,6 +805,7 @@ mod tests {
                 mem_current: 2 << 20,
                 mem_max: u64::MAX,
                 model: "yolov9t-640".to_owned(),
+                device: "AMD Radeon RX 560 Series".to_owned(),
             }
         );
     }
@@ -905,7 +924,8 @@ mod tests {
                       mem_mib: u32,
                       worker_mem: u32,
                       camera: CameraSample,
-                      model: Option<&str>| {
+                      model: Option<&str>,
+                      device: Option<&str>| {
             SampleRecord {
                 sample: Sample {
                     worker_load_permille: load,
@@ -920,6 +940,7 @@ mod tests {
                 },
                 sources: Sources(0b1011),
                 model: model.map(str::to_owned),
+                device: device.map(str::to_owned),
                 cpu_limit_cores_permille: Some(2000),
                 mem_limit: Some(MemLimit::Mib(2048)),
                 worker_mem_limit: Some(MemLimit::Mib(1024)),
@@ -934,8 +955,18 @@ mod tests {
                 512,
                 live_camera(0, 300),
                 None,
+                None,
             ),
-            record(40, (0, 0, 0), 2_950_000, 241, 513, live_camera(1, 40), None),
+            record(
+                40,
+                (0, 0, 0),
+                2_950_000,
+                241,
+                513,
+                live_camera(1, 40),
+                None,
+                None,
+            ),
             record(
                 250,
                 (720, 3, 400),
@@ -943,6 +974,7 @@ mod tests {
                 242,
                 512,
                 live_camera(0, 250),
+                None,
                 None,
             ),
             record(
@@ -953,6 +985,7 @@ mod tests {
                 511,
                 live_camera(2, 380),
                 Some("yolov9t-640"),
+                Some("AMD Radeon RX 560 Series"),
             ),
         ]
     }
@@ -996,6 +1029,53 @@ mod tests {
             value["now"]["sample"]["containers"][1]
                 .get("cpu_usec")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn a_health_reply_with_an_empty_device_leaves_the_device_absent() {
+        let dir = temp_dir("emptydevice");
+        let socket = dir.join("worker.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("accept");
+                while let Some(frame) = read_frame(&mut stream) {
+                    if let Request::HealthRequest { id, .. } =
+                        Request::decode(&frame).expect("request decodes")
+                    {
+                        answer(
+                            &mut stream,
+                            &Reply::Health {
+                                id,
+                                cpu_usec: 500,
+                                mem_current: 2 << 20,
+                                mem_max: u64::MAX,
+                                model: "yolov9t-640".to_owned(),
+                                device: String::new(),
+                            },
+                        );
+                    }
+                }
+            }
+        });
+        let shared = SharedLink::new(WorkerLink::new(
+            socket,
+            Duration::from_secs(5),
+            DEFAULT_POLICY,
+        ));
+        let mut sampler = Sampler::default();
+        let record = sampler.sample(&shared, &[], &missing_files(), SAMPLE_INTERVAL);
+        assert_eq!(record.model.as_deref(), Some("yolov9t-640"));
+        assert_eq!(record.device, None, "an empty device is treated as absent");
+        let performance = Performance::new();
+        performance.record(record);
+        let state = ServiceState::new(Vec::new()).with_performance(performance);
+        let value = reply_value(&state);
+        assert_eq!(value["now"]["model"], "yolov9t-640");
+        assert!(
+            value["now"].get("device").is_none(),
+            "the key is emitted only with a non-empty device"
         );
     }
 

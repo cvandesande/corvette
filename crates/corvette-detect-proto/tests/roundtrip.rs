@@ -32,7 +32,7 @@ fn an_infer_request_encodes_to_the_documented_bytes_and_decodes_back() {
     };
     let frame = request.encode();
     assert_eq!(frame.len(), 1_228_818);
-    assert_eq!(&frame[..6], [2, 0x01, 0x0C, 0xC0, 0x12, 0x00]);
+    assert_eq!(&frame[..6], [3, 0x01, 0x0C, 0xC0, 0x12, 0x00]);
     assert_eq!(&frame[6..14], 0x0102_0304_0506_0708_u64.to_le_bytes());
     assert_eq!(&frame[14..18], 1_500_u32.to_le_bytes());
     assert_eq!(&frame[18..], tensor_bytes);
@@ -73,7 +73,7 @@ fn a_health_request_is_eighteen_bytes() {
     assert_eq!(frame.len(), 18);
     assert_eq!(
         frame,
-        [2, 3, 12, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0xDC, 5, 0, 0]
+        [3, 3, 12, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0xDC, 5, 0, 0]
     );
     assert_eq!(Request::decode(&frame).unwrap(), request);
 }
@@ -88,7 +88,7 @@ fn rows_replies_round_trip_with_zero_one_and_max_rows() {
     let zero_frame = zero.encode().unwrap();
     assert_eq!(
         zero_frame,
-        [2, 0x81, 13, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        [3, 0x81, 13, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     );
     assert_eq!(Reply::decode(&zero_frame).unwrap(), zero);
 
@@ -106,7 +106,7 @@ fn rows_replies_round_trip_with_zero_one_and_max_rows() {
         rows: vec![row.clone()],
     };
     let one_frame = one.encode().unwrap();
-    let mut expected: Vec<u8> = vec![2, 0x81, 37, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    let mut expected: Vec<u8> = vec![3, 0x81, 37, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
     expected.extend_from_slice(&2_u32.to_le_bytes());
     for value in [0.75_f32, 0.25, 0.5, 0.875, 0.125] {
         expected.extend_from_slice(&value.to_le_bytes());
@@ -168,7 +168,7 @@ fn rows_reply_round_trips_request_microseconds() {
         rows: vec![row],
     };
     let frame = reply.encode().unwrap();
-    assert_eq!(&frame[..6], [2, 0x81, 37, 0, 0, 0]);
+    assert_eq!(&frame[..6], [3, 0x81, 37, 0, 0, 0]);
     assert_eq!(&frame[6..14], 7_u64.to_le_bytes());
     assert_eq!(frame[14], 1);
     assert_eq!(&frame[15..19], 1_234_567_u32.to_le_bytes());
@@ -227,7 +227,7 @@ fn a_raw_reply_keeps_every_bit_pattern() {
     };
     let frame = reply.encode().unwrap();
     assert_eq!(frame.len(), 6 + 8 + 1_680_000);
-    assert_eq!(&frame[..6], [2, 0x82, 0x88, 0xA2, 0x19, 0x00]);
+    assert_eq!(&frame[..6], [3, 0x82, 0x88, 0xA2, 0x19, 0x00]);
     let decoded = Reply::decode(&frame).unwrap();
     let Reply::Raw {
         id,
@@ -251,14 +251,18 @@ fn health_reply_round_trips_all_worker_figures() {
         mem_current: 123_456_789,
         mem_max: u64::MAX,
         model: "yolov9t-640".to_string(),
+        device: "AMD Radeon RX 560 Series".to_string(),
     };
     let mut frame = health.encode().unwrap();
-    assert_eq!(&frame[..6], [2, 0x83, 8 + 24 + 11, 0, 0, 0]);
+    assert_eq!(&frame[..6], [3, 0x83, 8 + 24 + 4 + 11 + 4 + 24, 0, 0, 0]);
     assert_eq!(&frame[6..14], 300_u64.to_le_bytes());
     assert_eq!(&frame[14..22], 0x0102_0304_0506_0708_u64.to_le_bytes());
     assert_eq!(&frame[22..30], 123_456_789_u64.to_le_bytes());
     assert_eq!(&frame[30..38], u64::MAX.to_le_bytes());
-    assert_eq!(&frame[38..], b"yolov9t-640");
+    assert_eq!(&frame[38..42], 11_u32.to_le_bytes());
+    assert_eq!(&frame[42..53], b"yolov9t-640");
+    assert_eq!(&frame[53..57], 24_u32.to_le_bytes());
+    assert_eq!(&frame[57..], b"AMD Radeon RX 560 Series");
     assert_eq!(Reply::decode(&frame).unwrap(), health);
 
     frame.truncate(6 + 31);
@@ -273,6 +277,55 @@ fn health_reply_round_trips_all_worker_figures() {
 }
 
 #[test]
+fn health_devices_with_a_multi_byte_and_an_empty_name_round_trip() {
+    for device in ["AMD Radeon RX 560 Série", ""] {
+        let health = Reply::Health {
+            id: 5,
+            cpu_usec: 1,
+            mem_current: 2,
+            mem_max: 3,
+            model: "m".to_string(),
+            device: device.to_string(),
+        };
+        let frame = health.encode().unwrap();
+        assert_eq!(Reply::decode(&frame).unwrap(), health);
+    }
+}
+
+#[test]
+fn a_truncated_health_device_fails_to_decode() {
+    let health = Reply::Health {
+        id: 5,
+        cpu_usec: 1,
+        mem_current: 2,
+        mem_max: 3,
+        model: "m".to_string(),
+        device: "AMD RX".to_string(),
+    };
+    let mut frame = health.encode().unwrap();
+    let kept = frame.len() - 3;
+    frame.truncate(kept);
+    frame[2..6].copy_from_slice(&u32::try_from(kept - 6).expect("body length").to_le_bytes());
+    assert_eq!(Reply::decode(&frame), Err(DecodeError::Truncated));
+}
+
+#[test]
+fn a_health_device_that_is_not_utf8_fails_to_decode() {
+    let health = Reply::Health {
+        id: 5,
+        cpu_usec: 1,
+        mem_current: 2,
+        mem_max: 3,
+        model: "m".to_string(),
+        device: "ok".to_string(),
+    };
+    let mut frame = health.encode().unwrap();
+    let device_start = frame.len() - 2;
+    frame[device_start] = 0xFF;
+    assert_eq!(Reply::decode(&frame), Err(DecodeError::DeviceUtf8));
+}
+
+#[test]
 fn health_and_error_replies_round_trip() {
     let cases = [
         (ErrorCode::DeviceLost, 1_u8),
@@ -284,7 +337,7 @@ fn health_and_error_replies_round_trip() {
         let frame = error.encode().unwrap();
         assert_eq!(frame.len(), 15);
         assert_eq!(*frame.last().unwrap(), byte);
-        assert_eq!(frame, [2, 0x8F, 9, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, byte]);
+        assert_eq!(frame, [3, 0x8F, 9, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, byte]);
         assert_eq!(Reply::decode(&frame).unwrap(), error);
         assert_eq!(code.byte(), byte);
         assert_eq!(ErrorCode::from_byte(byte), Some(code));

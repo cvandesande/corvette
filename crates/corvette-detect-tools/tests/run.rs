@@ -319,6 +319,7 @@ fn the_chain_tensors_run_compare_works_against_the_worker_engine() {
             &stop,
             Duration::from_mins(1),
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.expect("the serve loop ends"), ServeEnd::Stopped);
     });

@@ -233,9 +233,10 @@ fn run_serve(config: &ServeConfig) -> ExitCode {
     let device_label = match device {
         Device::Cpu => "cpu".to_owned(),
         Device::Vulkan { index } => {
-            format!("{index} {}", name.unwrap_or_else(|| "unknown".to_owned()))
+            format!("{index} {}", name.as_deref().unwrap_or("unknown"))
         }
     };
+    let device_text = name.unwrap_or_else(|| "CPU".to_owned());
     corvette_log::info(
         Component::Worker,
         model_load_line(&config.param, &config.bin, &device_label, started.elapsed()),
@@ -267,6 +268,7 @@ fn run_serve(config: &ServeConfig) -> ExitCode {
         &stop,
         Duration::from_millis(u64::from(config.max_deadline_ms)),
         &model_name(&config.param),
+        &device_text,
     );
     match outcome {
         Ok(ServeEnd::Fatal(reason)) => exit_from_i32(reason.exit_code()),

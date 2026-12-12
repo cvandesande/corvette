@@ -210,6 +210,7 @@ fn a_request_that_outlives_its_deadline_ends_the_server_with_the_deadline_code()
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Fatal(FatalReason::DeadlineOverrun));
     });
@@ -259,6 +260,7 @@ fn a_cap_shorter_than_the_request_deadline_ends_the_server_at_the_cap() {
             &stop,
             Duration::from_millis(50),
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Fatal(FatalReason::DeadlineOverrun));
     });
@@ -308,6 +310,7 @@ fn an_infer_raw_request_that_outlives_its_deadline_does_the_same() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Fatal(FatalReason::DeadlineOverrun));
     });
@@ -374,6 +377,7 @@ fn requests_within_their_deadline_are_served_and_the_watchdog_stays_quiet() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
@@ -427,6 +431,7 @@ fn a_finished_request_is_not_cut_off_by_its_old_deadline() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
@@ -500,6 +505,7 @@ fn a_zero_deadline_infer_or_infer_raw_request_answers_bad_request_without_reachi
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
@@ -521,6 +527,7 @@ fn a_panic_in_the_engine_ends_serve_instead_of_hanging_it() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         )
     });
     let mut stream = connect(&path);

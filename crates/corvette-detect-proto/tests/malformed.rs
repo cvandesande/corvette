@@ -3,7 +3,7 @@ use corvette_detect_proto::{
 };
 
 fn frame(kind_byte: u8, declared: u32, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![2, kind_byte];
+    let mut out = vec![3, kind_byte];
     out.extend_from_slice(&declared.to_le_bytes());
     out.extend_from_slice(body);
     out
@@ -11,7 +11,7 @@ fn frame(kind_byte: u8, declared: u32, body: &[u8]) -> Vec<u8> {
 
 #[test]
 fn short_input_is_truncated() {
-    let full = [2u8, 3, 12, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0xDC, 5, 0, 0];
+    let full = [3u8, 3, 12, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0xDC, 5, 0, 0];
     for len in 0..6 {
         assert_eq!(Request::decode(&full[..len]), Err(DecodeError::Truncated));
         assert_eq!(Reply::decode(&full[..len]), Err(DecodeError::Truncated));
@@ -20,7 +20,7 @@ fn short_input_is_truncated() {
 
 #[test]
 fn header_decode_rejects_a_foreign_version() {
-    for version in [0_u8, 3] {
+    for version in [0_u8, 2] {
         let head = [version, 3, 12, 0, 0, 0];
         assert_eq!(parse_header(&head), Err(HeaderError::Version(version)));
         let mut full = vec![0_u8; 18];
@@ -39,7 +39,7 @@ fn header_decode_rejects_a_foreign_version() {
 #[test]
 fn an_unknown_kind_is_refused() {
     for byte in [0x00_u8, 0x04, 0x80, 0x84, 0xFF] {
-        let head = [2, byte, 0, 0, 0, 0];
+        let head = [3, byte, 0, 0, 0, 0];
         assert_eq!(parse_header(&head), Err(HeaderError::Kind(byte)));
         assert_eq!(
             Request::decode(&head),
@@ -55,14 +55,14 @@ fn an_unknown_kind_is_refused() {
 #[test]
 fn an_oversize_declared_length_is_refused_before_any_body_exists() {
     for declared in [1_680_009_u32, u32::MAX] {
-        let mut head = [2_u8, 3, 0, 0, 0, 0];
+        let mut head = [3_u8, 3, 0, 0, 0, 0];
         head[2..].copy_from_slice(&declared.to_le_bytes());
         assert_eq!(
             parse_header(&head),
             Err(HeaderError::BodyTooLarge(declared))
         );
     }
-    let mut head = [2_u8, 3, 0, 0, 0, 0];
+    let mut head = [3_u8, 3, 0, 0, 0, 0];
     head[2..].copy_from_slice(&1_680_008_u32.to_le_bytes());
     assert_eq!(
         parse_header(&head),
@@ -113,7 +113,7 @@ fn a_frame_one_byte_short_or_long_is_refused() {
 #[test]
 fn a_reply_kind_is_refused_by_the_request_decoder_and_the_other_way_round() {
     assert_eq!(
-        Request::decode(&[2u8, 0x81, 9, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0]),
+        Request::decode(&[3u8, 0x81, 9, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0]),
         Err(DecodeError::UnexpectedKind(Kind::RowsReply))
     );
     assert_eq!(
@@ -121,11 +121,11 @@ fn a_reply_kind_is_refused_by_the_request_decoder_and_the_other_way_round() {
         Err(DecodeError::UnexpectedKind(Kind::RawReply))
     );
     assert_eq!(
-        Request::decode(&[2u8, 0x83, 8, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]),
+        Request::decode(&[3u8, 0x83, 8, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]),
         Err(DecodeError::UnexpectedKind(Kind::HealthReply))
     );
     assert_eq!(
-        Request::decode(&[2u8, 0x8F, 9, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1]),
+        Request::decode(&[3u8, 0x8F, 9, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1]),
         Err(DecodeError::UnexpectedKind(Kind::ErrorReply))
     );
     assert_eq!(
@@ -137,7 +137,7 @@ fn a_reply_kind_is_refused_by_the_request_decoder_and_the_other_way_round() {
         Err(DecodeError::UnexpectedKind(Kind::InferRawRequest))
     );
     assert_eq!(
-        Reply::decode(&[2u8, 3, 12, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0xDC, 5, 0, 0]),
+        Reply::decode(&[3u8, 3, 12, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0xDC, 5, 0, 0]),
         Err(DecodeError::UnexpectedKind(Kind::HealthRequest))
     );
 }
@@ -197,20 +197,20 @@ fn a_raw_reply_one_value_short_is_refused() {
 
 #[test]
 fn every_prefix_of_a_valid_frame_is_refused() {
-    let health_request = [2u8, 3, 12, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0xDC, 5, 0, 0];
+    let health_request = [3u8, 3, 12, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0xDC, 5, 0, 0];
     for len in 0..health_request.len() {
         assert!(Request::decode(&health_request[..len]).is_err());
     }
 
     let mut rows = vec![
-        2_u8, 0x81, 61, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0,
+        3_u8, 0x81, 61, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0,
     ];
     rows.extend_from_slice(&[0_u8; 48]);
     for len in 0..rows.len() {
         assert!(Reply::decode(&rows[..len]).is_err());
     }
 
-    let error = [2u8, 0x8F, 9, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 2];
+    let error = [3u8, 0x8F, 9, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 2];
     for len in 0..error.len() {
         assert!(Reply::decode(&error[..len]).is_err());
     }
@@ -251,13 +251,13 @@ fn encode_refuses_what_it_cannot_describe() {
 #[test]
 fn an_unknown_version_wins_over_an_oversize_length_and_an_unknown_kind() {
     let oversize = 1_680_009_u32.to_le_bytes();
-    let mut head = [3_u8, 0x42, 0, 0, 0, 0];
-    head[2..].copy_from_slice(&oversize);
-    assert_eq!(parse_header(&head), Err(HeaderError::Version(3)));
     let mut head = [2_u8, 0x42, 0, 0, 0, 0];
     head[2..].copy_from_slice(&oversize);
+    assert_eq!(parse_header(&head), Err(HeaderError::Version(2)));
+    let mut head = [3_u8, 0x42, 0, 0, 0, 0];
+    head[2..].copy_from_slice(&oversize);
     assert_eq!(parse_header(&head), Err(HeaderError::Kind(0x42)));
-    let mut head = [2_u8, 3, 0, 0, 0, 0];
+    let mut head = [3_u8, 3, 0, 0, 0, 0];
     head[2..].copy_from_slice(&oversize);
     assert_eq!(
         parse_header(&head),

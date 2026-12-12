@@ -207,6 +207,7 @@ const fn health_reply(id: u64) -> Reply {
         mem_current: 0,
         mem_max: 0,
         model: String::new(),
+        device: String::new(),
     }
 }
 

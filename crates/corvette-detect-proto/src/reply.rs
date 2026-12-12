@@ -59,6 +59,7 @@ impl fmt::Display for EncodeError {
 impl std::error::Error for EncodeError {}
 
 const WORKER_US_LEN: usize = 4;
+const NAME_LEN: usize = 4;
 const HEALTH_HEAD_LEN: usize = ID_LEN + 3 * 8;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +80,7 @@ pub enum Reply {
         mem_current: u64,
         mem_max: u64,
         model: String,
+        device: String,
     },
     Error {
         id: u64,
@@ -133,16 +135,23 @@ impl Reply {
                 mem_current,
                 mem_max,
                 model,
+                device,
             } => {
                 let name = model.as_bytes();
-                let body_len = HEALTH_HEAD_LEN + name.len();
+                let device_name = device.as_bytes();
+                let body_len = HEALTH_HEAD_LEN + 2 * NAME_LEN + name.len() + device_name.len();
                 let mut out = Vec::with_capacity(HEADER_LEN + body_len);
                 Kind::HealthReply.push_header(body_len, &mut out);
                 out.extend_from_slice(&id.to_le_bytes());
                 out.extend_from_slice(&cpu_usec.to_le_bytes());
                 out.extend_from_slice(&mem_current.to_le_bytes());
                 out.extend_from_slice(&mem_max.to_le_bytes());
+                let name_len = u32::try_from(name.len()).unwrap_or(u32::MAX);
+                out.extend_from_slice(&name_len.to_le_bytes());
                 out.extend_from_slice(name);
+                let device_len = u32::try_from(device_name.len()).unwrap_or(u32::MAX);
+                out.extend_from_slice(&device_len.to_le_bytes());
+                out.extend_from_slice(device_name);
                 Ok(out)
             }
             Self::Error { id, code } => {
@@ -266,7 +275,7 @@ fn decode_health(body: &[u8]) -> Result<Reply, DecodeError> {
             found: body.len(),
         });
     }
-    let (head, name) = body
+    let (head, tail) = body
         .split_at_checked(HEALTH_HEAD_LEN)
         .ok_or(DecodeError::Truncated)?;
     let mut figures = head
@@ -283,14 +292,33 @@ fn decode_health(body: &[u8]) -> Result<Reply, DecodeError> {
     let cpu_usec = take_figure(&mut figures)?;
     let mem_current = take_figure(&mut figures)?;
     let mem_max = take_figure(&mut figures)?;
-    let model = std::str::from_utf8(name).map_err(|_| DecodeError::ModelUtf8)?;
+    let (model_bytes, rest) = decode_sized_name(tail)?;
+    let model = std::str::from_utf8(model_bytes).map_err(|_| DecodeError::ModelUtf8)?;
+    let (device_bytes, _) = decode_sized_name(rest)?;
+    let device = std::str::from_utf8(device_bytes).map_err(|_| DecodeError::DeviceUtf8)?;
     Ok(Reply::Health {
         id: Header::read_id(body).ok_or(DecodeError::Truncated)?,
         cpu_usec,
         mem_current,
         mem_max,
         model: model.to_string(),
+        device: device.to_string(),
     })
+}
+
+fn decode_sized_name(rest: &[u8]) -> Result<(&[u8], &[u8]), DecodeError> {
+    let (length_bytes, names) = rest
+        .split_at_checked(NAME_LEN)
+        .ok_or(DecodeError::Truncated)?;
+    let declared = u32::from_le_bytes(
+        *length_bytes
+            .first_chunk::<NAME_LEN>()
+            .ok_or(DecodeError::Truncated)?,
+    );
+    let name_len = usize::try_from(declared).unwrap_or(usize::MAX);
+    names
+        .split_at_checked(name_len)
+        .ok_or(DecodeError::Truncated)
 }
 
 fn decode_raw(body: &[u8]) -> Result<Reply, DecodeError> {

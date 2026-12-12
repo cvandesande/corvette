@@ -175,6 +175,7 @@ fn a_health_request_is_answered_with_its_id_and_never_reaches_the_engine() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
@@ -205,6 +206,7 @@ fn worker_answers_health_with_its_own_figures() {
                 mem_current,
                 mem_max: _,
                 model,
+                device: _,
             } = reply
             else {
                 panic!("expected a health reply, got {reply:?}");
@@ -242,10 +244,50 @@ fn worker_answers_health_with_its_own_figures() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
     assert_eq!(engine.calls(), 0);
+    assert_eq!(recorder.codes(), Vec::<i32>::new());
+}
+
+#[test]
+fn a_health_reply_names_the_device_it_serves_on() {
+    let path = socket_path("healthdevice");
+    let listener = UnixListener::bind(&path).unwrap();
+    let stop = AtomicBool::new(false);
+    let recorder = Recorder::new();
+    let mut engine = Scripted::new(Vec::new());
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let _guard = StopGuard(&stop);
+            let mut stream = connect(&path);
+            let frame = request_frame(&Request::HealthRequest {
+                id: 71,
+                deadline_ms: 0,
+            });
+            stream.write_all(&frame).unwrap();
+            let reply = read_reply(&mut stream).unwrap();
+            let Reply::Health { device, .. } = reply else {
+                panic!("expected a health reply, got {reply:?}");
+            };
+            assert_eq!(
+                device, "CPU",
+                "the CPU path names its device CPU, the text main.rs gives serve"
+            );
+        });
+        let end = serve(
+            &listener,
+            &mut engine,
+            &recorder,
+            &stop,
+            MAX_DEADLINE,
+            "stub-model",
+            "CPU",
+        );
+        assert_eq!(end.unwrap(), ServeEnd::Stopped);
+    });
     assert_eq!(recorder.codes(), Vec::<i32>::new());
 }
 
@@ -298,6 +340,7 @@ fn an_infer_request_returns_the_decoded_rows() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
@@ -352,6 +395,7 @@ fn worker_rows_reply_reports_microseconds_not_milliseconds() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
@@ -396,6 +440,7 @@ fn an_infer_raw_request_returns_the_exact_values() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
@@ -445,6 +490,7 @@ fn an_engine_failure_answers_device_lost_and_ends_the_server() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Fatal(FatalReason::DeviceLost));
         assert_eq!(recorder.codes(), vec![EXIT_DEVICE_LOST]);
@@ -464,7 +510,7 @@ fn a_decode_failure_answers_bad_request_and_the_connection_survives() {
         scope.spawn(|| {
             let _guard = StopGuard(&stop);
             let mut stream = connect(&path);
-            let mut frame = vec![2u8, 0x83];
+            let mut frame = vec![3u8, 0x83];
             frame.extend_from_slice(&8u32.to_le_bytes());
             frame.extend_from_slice(&5u64.to_le_bytes());
             stream.write_all(&frame).unwrap();
@@ -492,6 +538,7 @@ fn a_decode_failure_answers_bad_request_and_the_connection_survives() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
@@ -510,7 +557,7 @@ fn a_bad_header_answers_bad_request_and_closes_the_connection() {
         scope.spawn(|| {
             let _guard = StopGuard(&stop);
             let mut stream = connect(&path);
-            stream.write_all(&[3u8, 0x01, 0u8, 0u8, 0u8, 0u8]).unwrap();
+            stream.write_all(&[9u8, 0x01, 0u8, 0u8, 0u8, 0u8]).unwrap();
             assert_eq!(
                 read_reply(&mut stream),
                 Some(Reply::Error {
@@ -524,7 +571,7 @@ fn a_bad_header_answers_bad_request_and_closes_the_connection() {
             let oversize = u32::try_from(MAX_BODY + 1).unwrap().to_le_bytes();
             stream
                 .write_all(&[
-                    2u8,
+                    3u8,
                     0x01,
                     oversize[0],
                     oversize[1],
@@ -559,6 +606,7 @@ fn a_bad_header_answers_bad_request_and_closes_the_connection() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
@@ -592,6 +640,7 @@ fn connections_are_served_one_after_another() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
@@ -612,6 +661,7 @@ fn a_stop_request_ends_an_idle_server() {
         &stop,
         MAX_DEADLINE,
         "stub-model",
+        "stub-device",
     );
     assert_eq!(end.unwrap(), ServeEnd::Stopped);
     assert_eq!(recorder.codes(), Vec::<i32>::new());
@@ -659,6 +709,7 @@ fn a_client_that_sends_no_body_does_not_block_the_next_client() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
@@ -704,6 +755,7 @@ fn a_request_after_a_long_idle_gap_is_answered_on_the_same_connection() {
             &stop,
             MAX_DEADLINE,
             "stub-model",
+            "stub-device",
         );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
