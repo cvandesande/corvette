@@ -33,7 +33,7 @@ pub struct CameraStatus {
     pub runner_restarts: u32,
     pub fps_in_tenths: u32,
     pub fps_processed_tenths: u32,
-    pub worker_ms: u32,
+    pub worker_us: u32,
     pub roundtrip_ms: u32,
     pub lock_wait_ms: u32,
 }
@@ -131,7 +131,7 @@ impl<'a, E: Infer> CameraRunner<'a, E> {
             runner_restarts: 0,
             fps_in_tenths: 0,
             fps_processed_tenths: 0,
-            worker_ms: 0,
+            worker_us: 0,
             roundtrip_ms: 0,
             lock_wait_ms: 0,
         };
@@ -305,10 +305,10 @@ impl<'a, E: Infer> CameraRunner<'a, E> {
         self.window
             .observe(Instant::now(), counters.frames_in, self.slot.arrived());
         let rates = self.window.rates();
-        let (worker_ms, roundtrip_ms, lock_wait_ms) =
+        let (worker_us, roundtrip_ms, lock_wait_ms) =
             self.timings.as_ref().map_or((0, 0, 0), |timings| {
                 (
-                    timings.worker_ms(),
+                    timings.worker_us(),
                     timings.roundtrip_ms(),
                     timings.lock_wait_ms(),
                 )
@@ -321,7 +321,7 @@ impl<'a, E: Infer> CameraRunner<'a, E> {
             runner_restarts: self.runner_restarts,
             fps_in_tenths: rates.fps_in_tenths,
             fps_processed_tenths: rates.fps_processed_tenths,
-            worker_ms,
+            worker_us,
             roundtrip_ms,
             lock_wait_ms,
         });

@@ -12,8 +12,8 @@ use corvette_detect_proto::{
     ErrorCode, HEADER_LEN, MAX_BODY, RAW_VALUES, Reply, Request, Row, TENSOR_BYTES,
 };
 use corvette_detect_worker::{
-    EXIT_DEADLINE_OVERRUN, EXIT_DEVICE_LOST, Engine, EngineError, FatalReason, ServeEnd,
-    Terminator, fatal, serve,
+    EXIT_DEADLINE_OVERRUN, EXIT_DEVICE_LOST, Engine, EngineError, FIGURE_ABSENT, FatalReason,
+    ServeEnd, Terminator, WorkerUsage, fatal, serve,
 };
 
 struct Recorder(Mutex<Vec<i32>>);
@@ -163,9 +163,86 @@ fn a_health_request_is_answered_with_its_id_and_never_reaches_the_engine() {
                 deadline_ms: 0,
             });
             stream.write_all(&frame).unwrap();
-            assert_eq!(read_reply(&mut stream), Some(Reply::Health { id: 7 }));
+            assert!(matches!(
+                read_reply(&mut stream),
+                Some(Reply::Health { id: 7, .. })
+            ));
         });
-        let end = serve(&listener, &mut engine, &recorder, &stop, MAX_DEADLINE);
+        let end = serve(
+            &listener,
+            &mut engine,
+            &recorder,
+            &stop,
+            MAX_DEADLINE,
+            "stub-model",
+        );
+        assert_eq!(end.unwrap(), ServeEnd::Stopped);
+    });
+    assert_eq!(engine.calls(), 0);
+    assert_eq!(recorder.codes(), Vec::<i32>::new());
+}
+
+#[test]
+fn worker_answers_health_with_its_own_figures() {
+    let path = socket_path("healthfigures");
+    let listener = UnixListener::bind(&path).unwrap();
+    let stop = AtomicBool::new(false);
+    let recorder = Recorder::new();
+    let mut engine = Scripted::new(Vec::new());
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let _guard = StopGuard(&stop);
+            let mut stream = connect(&path);
+            let frame = request_frame(&Request::HealthRequest {
+                id: 70,
+                deadline_ms: 0,
+            });
+            stream.write_all(&frame).unwrap();
+            let reply = read_reply(&mut stream).unwrap();
+            let Reply::Health {
+                id,
+                cpu_usec,
+                mem_current,
+                mem_max: _,
+                model,
+            } = reply
+            else {
+                panic!("expected a health reply, got {reply:?}");
+            };
+            assert_eq!(id, 70);
+            assert_eq!(
+                model, "stub-model",
+                "the reply names the model serve was given"
+            );
+            assert_ne!(cpu_usec, FIGURE_ABSENT, "the worker reads its own cpu time");
+            assert!(
+                WorkerUsage::read().cpu_usec >= cpu_usec,
+                "process cpu time never moves back"
+            );
+            let cgroup = fs::read_to_string("/proc/self/cgroup")
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("0::"))
+                .unwrap_or_default()
+                .to_owned();
+            let current = Path::new("/sys/fs/cgroup")
+                .join(cgroup.trim_start_matches('/'))
+                .join("memory.current");
+            if current.exists() {
+                assert_ne!(
+                    mem_current, FIGURE_ABSENT,
+                    "{current:?} exists on this machine"
+                );
+            }
+        });
+        let end = serve(
+            &listener,
+            &mut engine,
+            &recorder,
+            &stop,
+            MAX_DEADLINE,
+            "stub-model",
+        );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
     assert_eq!(engine.calls(), 0);
@@ -214,7 +291,14 @@ fn an_infer_request_returns_the_decoded_rows() {
             assert_eq!(row.x_max.to_bits(), 0.625f32.to_bits());
             assert_eq!(rows, expected_rows);
         });
-        let end = serve(&listener, &mut engine, &recorder, &stop, MAX_DEADLINE);
+        let end = serve(
+            &listener,
+            &mut engine,
+            &recorder,
+            &stop,
+            MAX_DEADLINE,
+            "stub-model",
+        );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
     assert_eq!(recorder.codes(), Vec::<i32>::new());
@@ -232,7 +316,7 @@ impl Engine for Sleeping {
 }
 
 #[test]
-fn a_rows_reply_reports_the_elapsed_milliseconds_of_the_engine_call() {
+fn worker_rows_reply_reports_microseconds_not_milliseconds() {
     let path = socket_path("elapsed");
     let listener = UnixListener::bind(&path).unwrap();
     let stop = AtomicBool::new(false);
@@ -252,16 +336,23 @@ fn a_rows_reply_reports_the_elapsed_milliseconds_of_the_engine_call() {
             });
             stream.write_all(&frame).unwrap();
             let reply = read_reply(&mut stream).unwrap();
-            let Reply::Rows { id, worker_ms, .. } = reply else {
+            let Reply::Rows { id, worker_us, .. } = reply else {
                 panic!("expected a Rows reply, got {reply:?}");
             };
             assert_eq!(id, 40);
             assert!(
-                worker_ms >= 20,
-                "worker_ms {worker_ms} missed the 30 ms sleep"
+                worker_us >= 30_000,
+                "worker_us {worker_us} missed the 30 ms sleep"
             );
         });
-        let end = serve(&listener, &mut engine, &recorder, &stop, MAX_DEADLINE);
+        let end = serve(
+            &listener,
+            &mut engine,
+            &recorder,
+            &stop,
+            MAX_DEADLINE,
+            "stub-model",
+        );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
     assert_eq!(recorder.codes(), Vec::<i32>::new());
@@ -298,7 +389,14 @@ fn an_infer_raw_request_returns_the_exact_values() {
                 assert_eq!(got.to_bits(), want.to_bits(), "value {i} differs");
             }
         });
-        let end = serve(&listener, &mut engine, &recorder, &stop, MAX_DEADLINE);
+        let end = serve(
+            &listener,
+            &mut engine,
+            &recorder,
+            &stop,
+            MAX_DEADLINE,
+            "stub-model",
+        );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
     assert_eq!(recorder.codes(), Vec::<i32>::new());
@@ -340,7 +438,14 @@ fn an_engine_failure_answers_device_lost_and_ends_the_server() {
             );
             assert!(is_closed(&mut stream));
         });
-        let end = serve(&listener, &mut engine, &recorder, &stop, MAX_DEADLINE);
+        let end = serve(
+            &listener,
+            &mut engine,
+            &recorder,
+            &stop,
+            MAX_DEADLINE,
+            "stub-model",
+        );
         assert_eq!(end.unwrap(), ServeEnd::Fatal(FatalReason::DeviceLost));
         assert_eq!(recorder.codes(), vec![EXIT_DEVICE_LOST]);
     });
@@ -359,7 +464,7 @@ fn a_decode_failure_answers_bad_request_and_the_connection_survives() {
         scope.spawn(|| {
             let _guard = StopGuard(&stop);
             let mut stream = connect(&path);
-            let mut frame = vec![1u8, 0x83];
+            let mut frame = vec![2u8, 0x83];
             frame.extend_from_slice(&8u32.to_le_bytes());
             frame.extend_from_slice(&5u64.to_le_bytes());
             stream.write_all(&frame).unwrap();
@@ -375,9 +480,19 @@ fn a_decode_failure_answers_bad_request_and_the_connection_survives() {
                 deadline_ms: 0,
             });
             stream.write_all(&health).unwrap();
-            assert_eq!(read_reply(&mut stream), Some(Reply::Health { id: 6 }));
+            assert!(matches!(
+                read_reply(&mut stream),
+                Some(Reply::Health { id: 6, .. })
+            ));
         });
-        let end = serve(&listener, &mut engine, &recorder, &stop, MAX_DEADLINE);
+        let end = serve(
+            &listener,
+            &mut engine,
+            &recorder,
+            &stop,
+            MAX_DEADLINE,
+            "stub-model",
+        );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
     assert_eq!(engine.calls(), 0);
@@ -395,7 +510,7 @@ fn a_bad_header_answers_bad_request_and_closes_the_connection() {
         scope.spawn(|| {
             let _guard = StopGuard(&stop);
             let mut stream = connect(&path);
-            stream.write_all(&[2u8, 0x01, 0u8, 0u8, 0u8, 0u8]).unwrap();
+            stream.write_all(&[3u8, 0x01, 0u8, 0u8, 0u8, 0u8]).unwrap();
             assert_eq!(
                 read_reply(&mut stream),
                 Some(Reply::Error {
@@ -409,7 +524,7 @@ fn a_bad_header_answers_bad_request_and_closes_the_connection() {
             let oversize = u32::try_from(MAX_BODY + 1).unwrap().to_le_bytes();
             stream
                 .write_all(&[
-                    1u8,
+                    2u8,
                     0x01,
                     oversize[0],
                     oversize[1],
@@ -432,9 +547,19 @@ fn a_bad_header_answers_bad_request_and_closes_the_connection() {
                 deadline_ms: 0,
             });
             stream.write_all(&health).unwrap();
-            assert_eq!(read_reply(&mut stream), Some(Reply::Health { id: 8 }));
+            assert!(matches!(
+                read_reply(&mut stream),
+                Some(Reply::Health { id: 8, .. })
+            ));
         });
-        let end = serve(&listener, &mut engine, &recorder, &stop, MAX_DEADLINE);
+        let end = serve(
+            &listener,
+            &mut engine,
+            &recorder,
+            &stop,
+            MAX_DEADLINE,
+            "stub-model",
+        );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
     assert_eq!(recorder.codes(), Vec::<i32>::new());
@@ -454,10 +579,20 @@ fn connections_are_served_one_after_another() {
                 let mut stream = connect(&path);
                 let health = request_frame(&Request::HealthRequest { id, deadline_ms: 0 });
                 stream.write_all(&health).unwrap();
-                assert_eq!(read_reply(&mut stream), Some(Reply::Health { id }));
+                assert!(matches!(
+                    read_reply(&mut stream),
+                    Some(Reply::Health { id: answered, .. }) if answered == id
+                ));
             }
         });
-        let end = serve(&listener, &mut engine, &recorder, &stop, MAX_DEADLINE);
+        let end = serve(
+            &listener,
+            &mut engine,
+            &recorder,
+            &stop,
+            MAX_DEADLINE,
+            "stub-model",
+        );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
     assert_eq!(recorder.codes(), Vec::<i32>::new());
@@ -470,7 +605,14 @@ fn a_stop_request_ends_an_idle_server() {
     let stop = AtomicBool::new(true);
     let recorder = Recorder::new();
     let mut engine = Scripted::new(Vec::new());
-    let end = serve(&listener, &mut engine, &recorder, &stop, MAX_DEADLINE);
+    let end = serve(
+        &listener,
+        &mut engine,
+        &recorder,
+        &stop,
+        MAX_DEADLINE,
+        "stub-model",
+    );
     assert_eq!(end.unwrap(), ServeEnd::Stopped);
     assert_eq!(recorder.codes(), Vec::<i32>::new());
     assert_eq!(engine.calls(), 0);
@@ -500,14 +642,24 @@ fn a_client_that_sends_no_body_does_not_block_the_next_client() {
                 deadline_ms: 0,
             });
             stream.write_all(&health).unwrap();
-            assert_eq!(read_reply(&mut stream), Some(Reply::Health { id: 32 }));
+            assert!(matches!(
+                read_reply(&mut stream),
+                Some(Reply::Health { id: 32, .. })
+            ));
             assert!(
                 started.elapsed() < Duration::from_secs(10),
                 "the stalled client held the worker past its guard: {:?}",
                 started.elapsed()
             );
         });
-        let end = serve(&listener, &mut engine, &recorder, &stop, MAX_DEADLINE);
+        let end = serve(
+            &listener,
+            &mut engine,
+            &recorder,
+            &stop,
+            MAX_DEADLINE,
+            "stub-model",
+        );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
     assert_eq!(engine.calls(), 0);
@@ -530,16 +682,29 @@ fn a_request_after_a_long_idle_gap_is_answered_on_the_same_connection() {
                 deadline_ms: 0,
             });
             stream.write_all(&first).unwrap();
-            assert_eq!(read_reply(&mut stream), Some(Reply::Health { id: 33 }));
+            assert!(matches!(
+                read_reply(&mut stream),
+                Some(Reply::Health { id: 33, .. })
+            ));
             thread::sleep(Duration::from_secs(7));
             let second = request_frame(&Request::HealthRequest {
                 id: 34,
                 deadline_ms: 0,
             });
             stream.write_all(&second).unwrap();
-            assert_eq!(read_reply(&mut stream), Some(Reply::Health { id: 34 }));
+            assert!(matches!(
+                read_reply(&mut stream),
+                Some(Reply::Health { id: 34, .. })
+            ));
         });
-        let end = serve(&listener, &mut engine, &recorder, &stop, MAX_DEADLINE);
+        let end = serve(
+            &listener,
+            &mut engine,
+            &recorder,
+            &stop,
+            MAX_DEADLINE,
+            "stub-model",
+        );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
     assert_eq!(engine.calls(), 0);

@@ -360,7 +360,7 @@ fn initial_status() -> CameraStatus {
         runner_restarts: 0,
         fps_in_tenths: 0,
         fps_processed_tenths: 0,
-        worker_ms: 0,
+        worker_us: 0,
         roundtrip_ms: 0,
         lock_wait_ms: 0,
     }
@@ -561,7 +561,7 @@ mod tests {
     }
 
     // Answers every infer request on every connection with the given worker time, until the socket dies.
-    fn answer_infer_requests(listener: UnixListener, worker_ms: u32) {
+    fn answer_infer_requests(listener: UnixListener, worker_us: u32) {
         std::thread::spawn(move || {
             while let Ok((mut stream, _)) = listener.accept() {
                 loop {
@@ -582,7 +582,7 @@ mod tests {
                     };
                     let reply = Reply::Rows {
                         id,
-                        worker_ms,
+                        worker_us,
                         rows: Vec::new(),
                     };
                     if stream
@@ -631,10 +631,10 @@ mod tests {
         });
         sender.put(flat_frame(0));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while status_rx.borrow_and_update().worker_ms != 41 {
+        while status_rx.borrow_and_update().worker_us != 41 {
             assert!(
                 Instant::now() < deadline,
-                "worker_ms never reached 41 in the published status"
+                "worker_us never reached 41 in the published status"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -644,7 +644,7 @@ mod tests {
             "the runner thread ends on the closed slot"
         );
         assert_eq!(
-            status_rx.borrow().worker_ms,
+            status_rx.borrow().worker_us,
             41,
             "the published status carries the worker's own time"
         );

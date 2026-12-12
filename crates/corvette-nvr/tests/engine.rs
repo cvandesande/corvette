@@ -139,7 +139,7 @@ fn infer_returns_the_rows_a_worker_replies() {
     let rows = vec![row(3, 0.75), row(17, 0.5)];
     let reply = Reply::Rows {
         id: 0,
-        worker_ms: 0,
+        worker_us: 0,
         rows: rows.clone(),
     };
     serve_replies(listener, vec![reply]);
@@ -159,7 +159,7 @@ fn a_rows_reply_sets_the_last_worker_time_and_an_error_reply_keeps_it() {
         vec![
             Reply::Rows {
                 id: 0,
-                worker_ms: 37,
+                worker_us: 37,
                 rows: vec![row(1, 0.9)],
             },
             Reply::Error {
@@ -169,15 +169,15 @@ fn a_rows_reply_sets_the_last_worker_time_and_an_error_reply_keeps_it() {
         ],
     );
     let mut client = WorkerClient::connect(&socket, Duration::from_secs(5)).expect("connect");
-    assert_eq!(client.last_worker_ms(), 0);
+    assert_eq!(client.last_worker_us(), 0);
     client.infer(&sample_tensor()).expect("rows reply");
-    assert_eq!(client.last_worker_ms(), 37);
+    assert_eq!(client.last_worker_us(), 37);
     let outcome = client.infer(&sample_tensor());
     assert!(
         matches!(outcome, Err(EngineError::Worker(_))),
         "{outcome:?}"
     );
-    assert_eq!(client.last_worker_ms(), 37);
+    assert_eq!(client.last_worker_us(), 37);
     fs::remove_dir_all(&dir).expect("remove temp dir");
 }
 
@@ -200,6 +200,16 @@ fn an_error_reply_becomes_worker_with_the_code_message() {
     fs::remove_dir_all(&dir).expect("remove temp dir");
 }
 
+const fn health_reply(id: u64) -> Reply {
+    Reply::Health {
+        id,
+        cpu_usec: 0,
+        mem_current: 0,
+        mem_max: 0,
+        model: String::new(),
+    }
+}
+
 #[test]
 fn health_and_raw_replies_to_an_infer_are_unexpected() {
     let dir = temp_dir("kinds");
@@ -208,7 +218,7 @@ fn health_and_raw_replies_to_an_infer_are_unexpected() {
     let health_listener = UnixListener::bind(&health_socket).expect("bind");
     let raw_listener = UnixListener::bind(&raw_socket).expect("bind");
     let raw_values = vec![0.5; RAW_VALUES];
-    serve_replies(health_listener, vec![Reply::Health { id: 0 }]);
+    serve_replies(health_listener, vec![health_reply(0)]);
     serve_replies(
         raw_listener,
         vec![Reply::Raw {
@@ -300,12 +310,12 @@ fn two_consecutive_infers_each_get_their_own_reply_on_one_connection() {
     let second = vec![row(2, 0.8)];
     let first_reply = Reply::Rows {
         id: 0,
-        worker_ms: 0,
+        worker_us: 0,
         rows: first.clone(),
     };
     let second_reply = Reply::Rows {
         id: 1,
-        worker_ms: 0,
+        worker_us: 0,
         rows: second.clone(),
     };
     serve_replies(listener, vec![first_reply, second_reply]);
@@ -322,7 +332,7 @@ fn a_reply_with_the_wrong_id_is_an_id_mismatch() {
     let dir = temp_dir("idmismatch");
     let socket = dir.join("worker.sock");
     let listener = UnixListener::bind(&socket).expect("bind");
-    serve_replies(listener, vec![Reply::Health { id: 99 }]);
+    serve_replies(listener, vec![health_reply(99)]);
     let mut client = WorkerClient::connect(&socket, Duration::from_secs(5)).expect("connect");
     let Err(EngineError::IdMismatch { sent, received }) = client.infer(&sample_tensor()) else {
         panic!("expected an id mismatch");
@@ -338,14 +348,14 @@ fn a_stale_second_reply_is_an_id_mismatch_and_not_fresh_rows() {
     let listener = UnixListener::bind(&socket).expect("bind");
     let fresh_reply = Reply::Rows {
         id: 0,
-        worker_ms: 0,
+        worker_us: 0,
         rows: vec![row(1, 0.9)],
     };
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
         read_request_frame(&mut stream);
         write_reply(&mut stream, &fresh_reply);
-        write_reply(&mut stream, &Reply::Health { id: 0 });
+        write_reply(&mut stream, &health_reply(0));
         read_request_frame(&mut stream);
     });
     let mut client = WorkerClient::connect(&socket, Duration::from_secs(5)).expect("connect");
@@ -373,7 +383,7 @@ fn consecutive_infer_requests_advance_the_request_id_by_one() {
                 panic!("the client must send an infer request");
             };
             tx.send(id).expect("id sent");
-            write_reply(&mut stream, &Reply::Health { id });
+            write_reply(&mut stream, &health_reply(id));
         }
     });
     let mut client = WorkerClient::connect(&socket, Duration::from_secs(5)).expect("connect");
@@ -420,7 +430,7 @@ fn the_request_the_worker_reads_carries_exactly_the_tensor_sent() {
         let (mut stream, _) = listener.accept().expect("accept");
         let frame = read_request_frame(&mut stream);
         tx.send(frame).expect("frame sent");
-        let bytes = Reply::Health { id: 0 }.encode().expect("reply encodes");
+        let bytes = health_reply(0).encode().expect("reply encodes");
         stream.write_all(&bytes).expect("reply written");
     });
     let tensor = sample_tensor();

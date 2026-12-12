@@ -45,7 +45,7 @@ fn read_request_id(stream: &mut UnixStream) -> Option<u64> {
 fn serve_one_connection(
     listener: UnixListener,
     delay: Duration,
-    worker_ms: u32,
+    worker_us: u32,
     accepts: Arc<AtomicU32>,
 ) {
     thread::spawn(move || {
@@ -57,7 +57,7 @@ fn serve_one_connection(
             }
             let reply = Reply::Rows {
                 id,
-                worker_ms,
+                worker_us,
                 rows: vec![row(3, 0.75)],
             };
             let bytes = reply.encode().expect("reply encodes");
@@ -246,14 +246,14 @@ fn a_handle_records_the_worker_time_the_last_request_carried() {
     ));
     let mut first = shared.infer_handle();
     let first_timings = first.timings();
-    assert_eq!(first_timings.worker_ms(), 0);
+    assert_eq!(first_timings.worker_us(), 0);
     first.infer(&sample_tensor()).expect("first rows");
-    assert_eq!(first_timings.worker_ms(), 41);
+    assert_eq!(first_timings.worker_us(), 41);
     let mut second = shared.infer_handle();
     let second_timings = second.timings();
     second.infer(&sample_tensor()).expect("second rows");
-    assert_eq!(second_timings.worker_ms(), 41);
-    assert_eq!(first_timings.worker_ms(), 41);
+    assert_eq!(second_timings.worker_us(), 41);
+    assert_eq!(first_timings.worker_us(), 41);
     fs::remove_dir_all(&dir).expect("remove temp dir");
 }
 

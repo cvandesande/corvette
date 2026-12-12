@@ -3,6 +3,12 @@
 use std::path::Path;
 use std::time::Duration;
 
+/// The model name used in logs and health replies: the param file's stem without its format suffix.
+#[must_use]
+pub fn model_name(param: &Path) -> String {
+    Path::file_stem(param).map_or(String::new(), |stem| stem.to_string_lossy().into_owned())
+}
+
 /// One line naming the loaded model: its name, both files with byte counts, the input geometry, the device used and the load time.
 #[must_use]
 pub fn model_load_line(param: &Path, bin: &Path, device: &str, elapsed: Duration) -> String {
@@ -11,8 +17,7 @@ pub fn model_load_line(param: &Path, bin: &Path, device: &str, elapsed: Duration
             .map_or(String::new(), |name| name.to_string_lossy().into_owned())
     };
     let bytes = |path: &Path| std::fs::metadata(path).map_or(0, |meta| meta.len());
-    let model =
-        Path::file_stem(param).map_or(String::new(), |stem| stem.to_string_lossy().into_owned());
+    let model = model_name(param);
     format!(
         "model={model} loaded device={device} param={} param_bytes={} bin={} bin_bytes={} input={}x{} classes={} load_ms={}",
         file_name(param),

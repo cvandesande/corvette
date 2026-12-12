@@ -144,7 +144,7 @@ pub struct WorkerClient {
     stream: UnixStream,
     request_deadline_ms: u32,
     next_id: u64,
-    last_worker_ms: u32,
+    last_worker_us: u32,
 }
 
 impl WorkerClient {
@@ -167,7 +167,7 @@ impl WorkerClient {
             stream,
             request_deadline_ms,
             next_id: 0,
-            last_worker_ms: 0,
+            last_worker_us: 0,
         })
     }
 
@@ -189,7 +189,7 @@ impl WorkerClient {
         let received = match reply {
             Reply::Rows { id, .. }
             | Reply::Raw { id, .. }
-            | Reply::Health { id }
+            | Reply::Health { id, .. }
             | Reply::Error { id, .. } => id,
         };
         if received != id {
@@ -197,9 +197,9 @@ impl WorkerClient {
         }
         match reply {
             Reply::Rows {
-                rows, worker_ms, ..
+                rows, worker_us, ..
             } => {
-                self.last_worker_ms = worker_ms;
+                self.last_worker_us = worker_us;
                 Ok(rows)
             }
             Reply::Error { code, .. } => Err(EngineError::Worker(format!("{code:?}"))),
@@ -208,8 +208,8 @@ impl WorkerClient {
     }
 
     #[must_use]
-    pub const fn last_worker_ms(&self) -> u32 {
-        self.last_worker_ms
+    pub const fn last_worker_us(&self) -> u32 {
+        self.last_worker_us
     }
 }
 

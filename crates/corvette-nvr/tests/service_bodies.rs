@@ -147,7 +147,7 @@ const fn status(state: CameraState) -> CameraStatus {
         runner_restarts: 0,
         fps_in_tenths: 0,
         fps_processed_tenths: 0,
-        worker_ms: 0,
+        worker_us: 0,
         roundtrip_ms: 0,
         lock_wait_ms: 0,
     }
@@ -244,7 +244,7 @@ const fn rates_status(fps_in_tenths: u32, fps_processed_tenths: u32) -> CameraSt
         runner_restarts: 0,
         fps_in_tenths,
         fps_processed_tenths,
-        worker_ms: 12,
+        worker_us: 12_000,
         roundtrip_ms: 34,
         lock_wait_ms: 5,
     }
@@ -392,4 +392,13 @@ fn from_status_maps_starts_to_restarts_and_carries_running_through() {
         assert_eq!(report.restarts, want_restarts, "starts {starts}");
         assert_eq!(report.running, running, "starts {starts}");
     }
+}
+
+#[test]
+fn status_entry_publishes_milliseconds_from_microseconds() {
+    let mut status = status(CameraState::Running);
+    status.worker_us = 2_500;
+    let parsed: Value =
+        serde_json::from_str(&status_entry("yard", &status, None)).expect("status parses");
+    assert_eq!(parsed["worker_ms"].as_u64().expect("worker_ms number"), 2);
 }

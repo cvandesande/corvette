@@ -32,7 +32,7 @@ fn an_infer_request_encodes_to_the_documented_bytes_and_decodes_back() {
     };
     let frame = request.encode();
     assert_eq!(frame.len(), 1_228_818);
-    assert_eq!(&frame[..6], [1, 0x01, 0x0C, 0xC0, 0x12, 0x00]);
+    assert_eq!(&frame[..6], [2, 0x01, 0x0C, 0xC0, 0x12, 0x00]);
     assert_eq!(&frame[6..14], 0x0102_0304_0506_0708_u64.to_le_bytes());
     assert_eq!(&frame[14..18], 1_500_u32.to_le_bytes());
     assert_eq!(&frame[18..], tensor_bytes);
@@ -73,7 +73,7 @@ fn a_health_request_is_eighteen_bytes() {
     assert_eq!(frame.len(), 18);
     assert_eq!(
         frame,
-        [1, 3, 12, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0xDC, 5, 0, 0]
+        [2, 3, 12, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0xDC, 5, 0, 0]
     );
     assert_eq!(Request::decode(&frame).unwrap(), request);
 }
@@ -82,13 +82,13 @@ fn a_health_request_is_eighteen_bytes() {
 fn rows_replies_round_trip_with_zero_one_and_max_rows() {
     let zero = Reply::Rows {
         id: 5,
-        worker_ms: 0,
+        worker_us: 0,
         rows: vec![],
     };
     let zero_frame = zero.encode().unwrap();
     assert_eq!(
         zero_frame,
-        [1, 0x81, 13, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        [2, 0x81, 13, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     );
     assert_eq!(Reply::decode(&zero_frame).unwrap(), zero);
 
@@ -102,11 +102,11 @@ fn rows_replies_round_trip_with_zero_one_and_max_rows() {
     };
     let one = Reply::Rows {
         id: 5,
-        worker_ms: 0,
+        worker_us: 0,
         rows: vec![row.clone()],
     };
     let one_frame = one.encode().unwrap();
-    let mut expected: Vec<u8> = vec![1, 0x81, 37, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    let mut expected: Vec<u8> = vec![2, 0x81, 37, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
     expected.extend_from_slice(&2_u32.to_le_bytes());
     for value in [0.75_f32, 0.25, 0.5, 0.875, 0.125] {
         expected.extend_from_slice(&value.to_le_bytes());
@@ -135,7 +135,7 @@ fn rows_replies_round_trip_with_zero_one_and_max_rows() {
         .collect();
     let many = Reply::Rows {
         id: 9,
-        worker_ms: 0,
+        worker_us: 0,
         rows: rows.clone(),
     };
     let many_frame = many.encode().unwrap();
@@ -153,7 +153,7 @@ fn rows_replies_round_trip_with_zero_one_and_max_rows() {
 }
 
 #[test]
-fn a_rows_reply_carries_the_worker_elapsed_milliseconds() {
+fn rows_reply_round_trips_request_microseconds() {
     let row = Row {
         class_id: 2,
         score: 0.75,
@@ -164,14 +164,14 @@ fn a_rows_reply_carries_the_worker_elapsed_milliseconds() {
     };
     let reply = Reply::Rows {
         id: 7,
-        worker_ms: 1234,
+        worker_us: 1_234_567,
         rows: vec![row],
     };
     let frame = reply.encode().unwrap();
-    assert_eq!(&frame[..6], [1, 0x81, 37, 0, 0, 0]);
+    assert_eq!(&frame[..6], [2, 0x81, 37, 0, 0, 0]);
     assert_eq!(&frame[6..14], 7_u64.to_le_bytes());
     assert_eq!(frame[14], 1);
-    assert_eq!(&frame[15..19], 1234_u32.to_le_bytes());
+    assert_eq!(&frame[15..19], 1_234_567_u32.to_le_bytes());
     assert_eq!(Reply::decode(&frame).unwrap(), reply);
     let mut short_frame = frame;
     short_frame.pop();
@@ -186,10 +186,10 @@ fn a_rows_reply_carries_the_worker_elapsed_milliseconds() {
 }
 
 #[test]
-fn a_rows_reply_encodes_every_worker_ms_byte() {
+fn a_rows_reply_encodes_every_worker_us_byte() {
     let reply = Reply::Rows {
         id: 7,
-        worker_ms: 0x0102_0304,
+        worker_us: 0x0102_0304,
         rows: vec![],
     };
     let frame = reply.encode().unwrap();
@@ -198,7 +198,7 @@ fn a_rows_reply_encodes_every_worker_ms_byte() {
 
     let max = Reply::Rows {
         id: 7,
-        worker_ms: u32::MAX,
+        worker_us: u32::MAX,
         rows: vec![],
     };
     assert_eq!(Reply::decode(&max.encode().unwrap()).unwrap(), max);
@@ -227,7 +227,7 @@ fn a_raw_reply_keeps_every_bit_pattern() {
     };
     let frame = reply.encode().unwrap();
     assert_eq!(frame.len(), 6 + 8 + 1_680_000);
-    assert_eq!(&frame[..6], [1, 0x82, 0x88, 0xA2, 0x19, 0x00]);
+    assert_eq!(&frame[..6], [2, 0x82, 0x88, 0xA2, 0x19, 0x00]);
     let decoded = Reply::decode(&frame).unwrap();
     let Reply::Raw {
         id,
@@ -244,15 +244,36 @@ fn a_raw_reply_keeps_every_bit_pattern() {
 }
 
 #[test]
-fn health_and_error_replies_round_trip() {
-    let health = Reply::Health { id: 300 };
-    let health_frame = health.encode().unwrap();
-    assert_eq!(
-        health_frame,
-        [1, 0x83, 8, 0, 0, 0, 0x2C, 1, 0, 0, 0, 0, 0, 0]
-    );
-    assert_eq!(Reply::decode(&health_frame).unwrap(), health);
+fn health_reply_round_trips_all_worker_figures() {
+    let health = Reply::Health {
+        id: 300,
+        cpu_usec: 0x0102_0304_0506_0708,
+        mem_current: 123_456_789,
+        mem_max: u64::MAX,
+        model: "yolov9t-640".to_string(),
+    };
+    let mut frame = health.encode().unwrap();
+    assert_eq!(&frame[..6], [2, 0x83, 8 + 24 + 11, 0, 0, 0]);
+    assert_eq!(&frame[6..14], 300_u64.to_le_bytes());
+    assert_eq!(&frame[14..22], 0x0102_0304_0506_0708_u64.to_le_bytes());
+    assert_eq!(&frame[22..30], 123_456_789_u64.to_le_bytes());
+    assert_eq!(&frame[30..38], u64::MAX.to_le_bytes());
+    assert_eq!(&frame[38..], b"yolov9t-640");
+    assert_eq!(Reply::decode(&frame).unwrap(), health);
 
+    frame.truncate(6 + 31);
+    frame[2..6].copy_from_slice(&31_u32.to_le_bytes());
+    assert_eq!(
+        Reply::decode(&frame),
+        Err(DecodeError::BodyLength {
+            expected: 32,
+            found: 31,
+        })
+    );
+}
+
+#[test]
+fn health_and_error_replies_round_trip() {
     let cases = [
         (ErrorCode::DeviceLost, 1_u8),
         (ErrorCode::DeadlineOverrun, 2),
@@ -263,7 +284,7 @@ fn health_and_error_replies_round_trip() {
         let frame = error.encode().unwrap();
         assert_eq!(frame.len(), 15);
         assert_eq!(*frame.last().unwrap(), byte);
-        assert_eq!(frame, [1, 0x8F, 9, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, byte]);
+        assert_eq!(frame, [2, 0x8F, 9, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, byte]);
         assert_eq!(Reply::decode(&frame).unwrap(), error);
         assert_eq!(code.byte(), byte);
         assert_eq!(ErrorCode::from_byte(byte), Some(code));

@@ -126,7 +126,7 @@ fn infer_returns_rows_and_reports_connected() {
         listener,
         vec![Reply::Rows {
             id: 0,
-            worker_ms: 0,
+            worker_us: 0,
             rows: rows.clone(),
         }],
     );
@@ -148,7 +148,7 @@ fn the_link_reports_the_last_worker_time_and_an_error_reply_keeps_it() {
         vec![
             Reply::Rows {
                 id: 0,
-                worker_ms: 37,
+                worker_us: 37,
                 rows: vec![row(1, 0.9)],
             },
             Reply::Error {
@@ -159,15 +159,15 @@ fn the_link_reports_the_last_worker_time_and_an_error_reply_keeps_it() {
     );
     let mut link = WorkerLink::new(socket, Duration::from_secs(5), DEFAULT_POLICY);
     let tensor = sample_tensor();
-    assert_eq!(link.last_worker_ms(), 0);
+    assert_eq!(link.last_worker_us(), 0);
     link.infer(&tensor).expect("rows reply");
-    assert_eq!(link.last_worker_ms(), 37);
+    assert_eq!(link.last_worker_us(), 37);
     let outcome = link.infer(&tensor);
     assert!(
         matches!(outcome, Err(EngineError::Worker(_))),
         "{outcome:?}"
     );
-    assert_eq!(link.last_worker_ms(), 37);
+    assert_eq!(link.last_worker_us(), 37);
     fs::remove_dir_all(&dir).expect("remove temp dir");
 }
 
@@ -210,7 +210,7 @@ fn a_worker_returning_on_the_same_path_serves_again_after_the_delay() {
         listener,
         vec![Reply::Rows {
             id: 0,
-            worker_ms: 0,
+            worker_us: 0,
             rows: rows.clone(),
         }],
     );
@@ -300,7 +300,7 @@ fn a_failure_after_a_healthy_run_waits_only_the_initial_delay() {
         listener,
         vec![Reply::Rows {
             id: 0,
-            worker_ms: 0,
+            worker_us: 0,
             rows: rows.clone(),
         }],
     );

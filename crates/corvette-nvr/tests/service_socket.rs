@@ -122,7 +122,7 @@ const fn running(frames_in: u64) -> CameraStatus {
         runner_restarts: 0,
         fps_in_tenths: 0,
         fps_processed_tenths: 0,
-        worker_ms: 0,
+        worker_us: 0,
         roundtrip_ms: 0,
         lock_wait_ms: 0,
     }
@@ -383,7 +383,7 @@ async fn status_lists_cameras_in_registered_order_and_tracks_the_published_statu
         runner_restarts: 0,
         fps_in_tenths: 0,
         fps_processed_tenths: 0,
-        worker_ms: 0,
+        worker_us: 0,
         roundtrip_ms: 0,
         lock_wait_ms: 0,
     };
@@ -436,7 +436,7 @@ async fn status_lists_cameras_in_registered_order_and_tracks_the_published_statu
         runner_restarts: 0,
         fps_in_tenths: 0,
         fps_processed_tenths: 0,
-        worker_ms: 0,
+        worker_us: 0,
         roundtrip_ms: 0,
         lock_wait_ms: 0,
     };

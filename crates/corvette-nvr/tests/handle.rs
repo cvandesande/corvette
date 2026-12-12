@@ -76,7 +76,7 @@ fn answer_worker(dir: &Path) {
                     };
                     let reply = Reply::Rows {
                         id,
-                        worker_ms: 0,
+                        worker_us: 0,
                         rows: vec![Row {
                             class_id: 0,
                             score: 0.9,

@@ -108,7 +108,7 @@ fn worker_holding(dir: &Path) {
                     }
                     let reply = Reply::Rows {
                         id,
-                        worker_ms: 5,
+                        worker_us: 5,
                         rows: Vec::new(),
                     };
                     if stream

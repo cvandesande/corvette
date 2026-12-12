@@ -66,17 +66,17 @@ impl SharedInfer {
 impl Infer for SharedInfer {
     fn infer(&mut self, tensor: &[u8; TENSOR_BYTES]) -> Result<Vec<Row>, EngineError> {
         let waited_at = Instant::now();
-        let (lock_wait, roundtrip, worker_ms, outcome) = {
+        let (lock_wait, roundtrip, worker_us, outcome) = {
             let mut link = lock_link(&self.link);
             let lock_wait = waited_at.elapsed();
             let started = Instant::now();
             let outcome = link.infer(tensor);
             let roundtrip = started.elapsed();
-            let worker_ms = outcome.is_ok().then_some(link.last_worker_ms());
+            let worker_us = outcome.is_ok().then_some(link.last_worker_us());
             drop(link);
-            (lock_wait, roundtrip, worker_ms, outcome)
+            (lock_wait, roundtrip, worker_us, outcome)
         };
-        self.timings.record(lock_wait, roundtrip, worker_ms);
+        self.timings.record(lock_wait, roundtrip, worker_us);
         outcome
     }
 }
@@ -95,15 +95,15 @@ struct LinkCounters {
 }
 
 impl LinkTimings {
-    fn record(&self, lock_wait: Duration, roundtrip: Duration, worker_ms: Option<u32>) {
+    fn record(&self, lock_wait: Duration, roundtrip: Duration, worker_us: Option<u32>) {
         self.counters
             .lock_wait
             .store(saturating_ms(lock_wait), Ordering::Relaxed);
         self.counters
             .roundtrip
             .store(saturating_ms(roundtrip), Ordering::Relaxed);
-        if let Some(worker_ms) = worker_ms {
-            self.counters.worker.store(worker_ms, Ordering::Relaxed);
+        if let Some(worker_us) = worker_us {
+            self.counters.worker.store(worker_us, Ordering::Relaxed);
         }
     }
 
@@ -118,7 +118,7 @@ impl LinkTimings {
     }
 
     #[must_use]
-    pub fn worker_ms(&self) -> u32 {
+    pub fn worker_us(&self) -> u32 {
         self.counters.worker.load(Ordering::Relaxed)
     }
 }

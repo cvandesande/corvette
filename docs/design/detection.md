@@ -28,7 +28,6 @@ flowchart TB
     end
 
     subgraph wrk["Inference worker"]
-        health["Health socket"]
         serve["Serving socket<br/>one request at a time"]
         engine["ncnn engine, decode, NMS<br/>holds the GPU"]
         serve --> engine
@@ -62,15 +61,15 @@ specified.
 
 ## The socket boundary
 
-The worker serves two local sockets.
+The worker serves one local socket, the serving socket. The detection service
+sends every request there, health included, and the worker takes one
+connection at a time and one request at a time, so a health request queues
+behind the inference in flight. A health reply carries the worker's own
+figures: cpu time in microseconds, current working-set memory, the memory
+limit, and the model name. A figure the machine does not provide travels as
+`u64::MAX`, and the reader treats it as missing.
 
-- **Serving socket.** The detection service sends requests here. The worker
-  takes one connection at a time and one request at a time.
-- **Health socket.** A separate listener on its own thread answers health
-  requests, so health answers arrive promptly whatever the serving connection
-  is doing.
-
-The bytes on both sockets are defined once, in `corvette-detect-proto`: a
+The bytes on the socket are defined once, in `corvette-detect-proto`: a
 versioned header, then a body. Requests ask for decoded rows (production), the
 raw network output (parity measurement) or health, and each carries its caller's
 deadline. A failure travels as a typed error reply. The crate holds pure encode

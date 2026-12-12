@@ -78,7 +78,7 @@ pub fn status_entry(camera: &str, status: &CameraStatus, worker: Option<WorkerRe
         runner_restarts = status.runner_restarts,
         fps_in = fps_text(status.fps_in_tenths),
         fps_processed = fps_text(status.fps_processed_tenths),
-        worker_ms = status.worker_ms,
+        worker_ms = status.worker_us / 1_000,
         roundtrip_ms = status.roundtrip_ms,
         lock_wait_ms = status.lock_wait_ms,
     )

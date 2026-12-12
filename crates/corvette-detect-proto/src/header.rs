@@ -82,6 +82,7 @@ pub enum DecodeError {
     BodyLength { expected: usize, found: usize },
     RowCount(usize),
     ErrorCode(u8),
+    ModelUtf8,
 }
 
 impl fmt::Display for DecodeError {
@@ -100,6 +101,7 @@ impl fmt::Display for DecodeError {
             }
             Self::RowCount(count) => write!(f, "row count {count} exceeds {MAX_ROWS}"),
             Self::ErrorCode(byte) => write!(f, "unknown error code byte {byte}"),
+            Self::ModelUtf8 => write!(f, "health reply model name is not valid UTF-8"),
         }
     }
 }

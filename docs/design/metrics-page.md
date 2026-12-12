@@ -114,8 +114,7 @@ worker's CPU and memory readings and its model name. The NVR gains a health
 request that the sampler sends through the shared link's lock, so it queues behind
 inference; its own time is excluded from worker load. The worker serves one connection at
 a time, and sending health over that link removes the need for a second socket. The same
-change corrects the socket section of `detection.md`, which today describes a separate
-health socket.
+change corrects the socket section of `detection.md` to a single serving socket.
 
 ## What is kept
 

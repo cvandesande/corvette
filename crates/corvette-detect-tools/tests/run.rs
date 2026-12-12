@@ -318,6 +318,7 @@ fn the_chain_tensors_run_compare_works_against_the_worker_engine() {
             &recorder,
             &stop,
             Duration::from_mins(1),
+            "stub-model",
         );
         assert_eq!(end.expect("the serve loop ends"), ServeEnd::Stopped);
     });
@@ -399,7 +400,7 @@ fn script_second_reply(stream: &mut UnixStream, case: &str) {
                 stream,
                 &Reply::Rows {
                     id: 1,
-                    worker_ms: 0,
+                    worker_us: 0,
                     rows: Vec::new(),
                 },
             );

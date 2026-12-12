@@ -23,7 +23,7 @@ pub struct WorkerLink {
     client: Option<WorkerClient>,
     connected_at: Option<Instant>,
     retry_at: Instant,
-    last_worker_ms: u32,
+    last_worker_us: u32,
 }
 
 impl WorkerLink {
@@ -36,7 +36,7 @@ impl WorkerLink {
             client: None,
             connected_at: None,
             retry_at: Instant::now(),
-            last_worker_ms: 0,
+            last_worker_us: 0,
         }
     }
 
@@ -75,7 +75,7 @@ impl WorkerLink {
         };
         let outcome = client.infer(tensor);
         if outcome.is_ok() {
-            self.last_worker_ms = client.last_worker_ms();
+            self.last_worker_us = client.last_worker_us();
         }
         if matches!(&outcome, Ok(_) | Err(EngineError::Worker(_))) {
             self.client = Some(client);
@@ -91,8 +91,8 @@ impl WorkerLink {
     }
 
     #[must_use]
-    pub const fn last_worker_ms(&self) -> u32 {
-        self.last_worker_ms
+    pub const fn last_worker_us(&self) -> u32 {
+        self.last_worker_us
     }
 }
 

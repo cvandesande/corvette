@@ -11,7 +11,9 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use corvette_detect_worker::{NcnnEngine, ProcessExit, ServeEnd, model_load_line, serve};
+use corvette_detect_worker::{
+    NcnnEngine, ProcessExit, ServeEnd, model_load_line, model_name, serve,
+};
 use corvette_log::{Component, Level};
 use corvette_ncnn::Device;
 
@@ -264,6 +266,7 @@ fn run_serve(config: &ServeConfig) -> ExitCode {
         &ProcessExit,
         &stop,
         Duration::from_millis(u64::from(config.max_deadline_ms)),
+        &model_name(&config.param),
     );
     match outcome {
         Ok(ServeEnd::Fatal(reason)) => exit_from_i32(reason.exit_code()),

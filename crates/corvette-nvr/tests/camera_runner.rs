@@ -410,7 +410,7 @@ fn sample_tensor() -> Box<[u8; TENSOR_BYTES]> {
     <Box<[u8; TENSOR_BYTES]>>::try_from(bytes.into_boxed_slice()).expect("tensor length")
 }
 
-fn answer_one_infer(listener: UnixListener, worker_ms: u32, delay: Duration) {
+fn answer_one_infer(listener: UnixListener, worker_us: u32, delay: Duration) {
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
         let mut header_bytes = [0u8; HEADER_LEN];
@@ -431,7 +431,7 @@ fn answer_one_infer(listener: UnixListener, worker_ms: u32, delay: Duration) {
         std::thread::sleep(delay);
         let reply = Reply::Rows {
             id,
-            worker_ms,
+            worker_us,
             rows: vec![person_row()],
         };
         let _ = stream.write_all(&reply.encode().expect("reply encodes"));
@@ -451,7 +451,7 @@ fn a_runner_with_link_timings_publishes_the_values_recorded_on_that_link() {
     let mut infer = shared.infer_handle();
     let timings = infer.timings();
     infer.infer(&sample_tensor()).expect("one answered request");
-    assert_eq!(timings.worker_ms(), 41, "the fake worker carried its time");
+    assert_eq!(timings.worker_us(), 41, "the fake worker carried its time");
     assert!(timings.roundtrip_ms() > 0, "the exchange was timed");
     let (pipeline, _cells) = pipeline_with(false);
     let (sender, receiver) = frame_slot();
@@ -460,7 +460,7 @@ fn a_runner_with_link_timings_publishes_the_values_recorded_on_that_link() {
     sender.put(black_frame(0));
     assert!(matches!(runner.step_once(), Ok(StepEnd::Frame)));
     let status = *handle.status.borrow();
-    assert_eq!(status.worker_ms, timings.worker_ms());
+    assert_eq!(status.worker_us, timings.worker_us());
     assert_eq!(status.roundtrip_ms, timings.roundtrip_ms());
     assert_eq!(status.lock_wait_ms, timings.lock_wait_ms());
     fs::remove_dir_all(&dir).expect("remove temp dir");

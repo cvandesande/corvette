@@ -111,7 +111,7 @@ fn serve_worker(listener: &UnixListener) {
         let rows = vec![person_row()];
         let bytes = Reply::Rows {
             id,
-            worker_ms: 0,
+            worker_us: 0,
             rows,
         }
         .encode()

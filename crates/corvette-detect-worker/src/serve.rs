@@ -12,6 +12,7 @@ use corvette_yolo::decode::{DEFAULT_NMS_THRESHOLD, DEFAULT_SCORE_THRESHOLD};
 
 use crate::engine::{Engine, EngineError};
 use crate::fatal::{FatalReason, Terminator, fatal};
+use crate::usage::WorkerUsage;
 
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
 // A stalled body would park the accept loop, so only the body wait is bounded;
@@ -25,6 +26,7 @@ pub enum ServeEnd {
 }
 
 /// Serves one connection at a time until the stop flag ends it or an engine failure is fatal; no request runs longer than `max_deadline`.
+/// Health replies name the loaded model, taken from `model`.
 /// # Errors
 /// Returns the I/O error of setting the listener non-blocking, of starting the watchdog thread or of a failed accept.
 pub fn serve<E: Engine>(
@@ -33,6 +35,7 @@ pub fn serve<E: Engine>(
     terminator: &dyn Terminator,
     stop: &AtomicBool,
     max_deadline: Duration,
+    model: &str,
 ) -> Result<ServeEnd, io::Error> {
     listener.set_nonblocking(true)?;
     let watchdog = Watchdog::new(max_deadline);
@@ -41,7 +44,7 @@ pub fn serve<E: Engine>(
             .name("corvette-detect-watchdog".to_string())
             .spawn_scoped(scope, || watchdog.run(terminator))?;
         let _quit = QuitOnDrop(&watchdog);
-        accept_loop(listener, engine, terminator, stop, &watchdog)
+        accept_loop(listener, engine, terminator, stop, &watchdog, model)
     })
 }
 
@@ -51,6 +54,7 @@ fn accept_loop<E: Engine>(
     terminator: &dyn Terminator,
     stop: &AtomicBool,
     watchdog: &Watchdog,
+    model: &str,
 ) -> Result<ServeEnd, io::Error> {
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -60,7 +64,7 @@ fn accept_loop<E: Engine>(
             Ok((stream, _addr)) => {
                 if stream.set_nonblocking(false).is_ok()
                     && let ConnectionEnd::Fatal(reason) =
-                        serve_connection(stream, engine, terminator, watchdog)
+                        serve_connection(stream, engine, terminator, watchdog, model)
                 {
                     break Ok(ServeEnd::Fatal(reason));
                 }
@@ -83,6 +87,7 @@ fn serve_connection<E: Engine>(
     engine: &mut E,
     terminator: &dyn Terminator,
     watchdog: &Watchdog,
+    model: &str,
 ) -> ConnectionEnd {
     loop {
         let mut header_bytes = [0u8; HEADER_LEN];
@@ -127,7 +132,16 @@ fn serve_connection<E: Engine>(
             continue;
         };
         let reply = match request {
-            Request::HealthRequest { id, .. } => Reply::Health { id },
+            Request::HealthRequest { id, .. } => {
+                let usage = WorkerUsage::read();
+                Reply::Health {
+                    id,
+                    cpu_usec: usage.cpu_usec,
+                    mem_current: usage.mem_current,
+                    mem_max: usage.mem_max,
+                    model: model.to_owned(),
+                }
+            }
             Request::InferRequest {
                 id,
                 deadline_ms,
@@ -137,7 +151,7 @@ fn serve_connection<E: Engine>(
                 match infer_with_deadline(engine, tensor, deadline_ms, watchdog) {
                     Ok(raw) => Reply::Rows {
                         id,
-                        worker_ms: saturating_ms(started.elapsed()),
+                        worker_us: saturating_us(started.elapsed()),
                         rows: decoded_rows(&raw),
                     },
                     Err(InferFailure::ZeroDeadline) => {
@@ -199,8 +213,8 @@ fn infer_with_deadline<E: Engine>(
     raw.map_err(InferFailure::Engine)
 }
 
-fn saturating_ms(elapsed: Duration) -> u32 {
-    u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX)
+fn saturating_us(elapsed: Duration) -> u32 {
+    u32::try_from(elapsed.as_micros()).unwrap_or(u32::MAX)
 }
 
 fn decoded_rows(raw: &[f32; RAW_VALUES]) -> Vec<Row> {
@@ -373,15 +387,15 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 
 #[cfg(test)]
 mod tests {
-    use super::saturating_ms;
+    use super::saturating_us;
     use std::time::Duration;
 
     #[test]
-    fn saturating_ms_measures_milliseconds_and_saturates_at_the_maximum() {
-        assert_eq!(saturating_ms(Duration::ZERO), 0);
-        assert_eq!(saturating_ms(Duration::from_millis(1234)), 1234);
+    fn saturating_us_measures_microseconds_and_saturates_at_the_maximum() {
+        assert_eq!(saturating_us(Duration::ZERO), 0);
+        assert_eq!(saturating_us(Duration::from_millis(1234)), 1_234_000);
         assert_eq!(
-            saturating_ms(Duration::from_secs(u64::from(u32::MAX))),
+            saturating_us(Duration::from_secs(u64::from(u32::MAX))),
             u32::MAX
         );
     }

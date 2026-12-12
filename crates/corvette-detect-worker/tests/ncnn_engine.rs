@@ -210,9 +210,19 @@ fn the_worker_answers_infer_and_infer_raw_with_the_real_engine_over_a_socket() {
             }
             .encode();
             stream.write_all(&frame).unwrap();
-            assert_eq!(read_reply(&mut stream), Some(Reply::Health { id: 31 }));
+            assert!(matches!(
+                read_reply(&mut stream),
+                Some(Reply::Health { id: 31, .. })
+            ));
         });
-        let end = serve(&listener, &mut engine, &recorder, &stop, MAX_DEADLINE);
+        let end = serve(
+            &listener,
+            &mut engine,
+            &recorder,
+            &stop,
+            MAX_DEADLINE,
+            "stub-model",
+        );
         assert_eq!(end.unwrap(), ServeEnd::Stopped);
     });
     assert_eq!(recorder.codes(), Vec::<i32>::new());

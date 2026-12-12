@@ -58,21 +58,27 @@ impl fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
-const WORKER_MS_LEN: usize = 4;
+const WORKER_US_LEN: usize = 4;
+const HEALTH_HEAD_LEN: usize = ID_LEN + 3 * 8;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reply {
     Rows {
         id: u64,
-        worker_ms: u32,
+        worker_us: u32,
         rows: Vec<Row>,
     },
     Raw {
         id: u64,
         values: Vec<f32>,
     },
+    /// The worker's own figures; `u64::MAX` marks a figure the machine does not provide.
     Health {
         id: u64,
+        cpu_usec: u64,
+        mem_current: u64,
+        mem_max: u64,
+        model: String,
     },
     Error {
         id: u64,
@@ -87,19 +93,19 @@ impl Reply {
         match self {
             Self::Rows {
                 id,
-                worker_ms,
+                worker_us,
                 rows,
             } => {
                 if rows.len() > MAX_ROWS {
                     return Err(EncodeError::RowCount(rows.len()));
                 }
                 let count = u8::try_from(rows.len()).unwrap_or(0);
-                let body_len = ID_LEN + 1 + WORKER_MS_LEN + usize::from(count) * ROW_LEN;
+                let body_len = ID_LEN + 1 + WORKER_US_LEN + usize::from(count) * ROW_LEN;
                 let mut out = Vec::with_capacity(HEADER_LEN + body_len);
                 Kind::RowsReply.push_header(body_len, &mut out);
                 out.extend_from_slice(&id.to_le_bytes());
                 out.push(count);
-                out.extend_from_slice(&worker_ms.to_le_bytes());
+                out.extend_from_slice(&worker_us.to_le_bytes());
                 for row in rows {
                     out.extend_from_slice(&row.class_id.to_le_bytes());
                     for value in [row.score, row.y_min, row.x_min, row.y_max, row.x_max] {
@@ -121,10 +127,22 @@ impl Reply {
                 }
                 Ok(out)
             }
-            Self::Health { id } => {
-                let mut out = Vec::with_capacity(HEADER_LEN + ID_LEN);
-                Kind::HealthReply.push_header(ID_LEN, &mut out);
+            Self::Health {
+                id,
+                cpu_usec,
+                mem_current,
+                mem_max,
+                model,
+            } => {
+                let name = model.as_bytes();
+                let body_len = HEALTH_HEAD_LEN + name.len();
+                let mut out = Vec::with_capacity(HEADER_LEN + body_len);
+                Kind::HealthReply.push_header(body_len, &mut out);
                 out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&cpu_usec.to_le_bytes());
+                out.extend_from_slice(&mem_current.to_le_bytes());
+                out.extend_from_slice(&mem_max.to_le_bytes());
+                out.extend_from_slice(name);
                 Ok(out)
             }
             Self::Error { id, code } => {
@@ -152,17 +170,7 @@ impl Reply {
         match header.kind {
             Kind::RowsReply => decode_rows(body),
             Kind::RawReply => decode_raw(body),
-            Kind::HealthReply => {
-                if body.len() != ID_LEN {
-                    return Err(DecodeError::BodyLength {
-                        expected: ID_LEN,
-                        found: body.len(),
-                    });
-                }
-                Ok(Self::Health {
-                    id: Header::read_id(body).ok_or(DecodeError::Truncated)?,
-                })
-            }
+            Kind::HealthReply => decode_health(body),
             Kind::ErrorReply => {
                 let required = ID_LEN + 1;
                 if body.len() != required {
@@ -196,7 +204,7 @@ fn decode_rows(body: &[u8]) -> Result<Reply, DecodeError> {
     if count > MAX_ROWS {
         return Err(DecodeError::RowCount(count));
     }
-    let head_len = ID_LEN + 1 + WORKER_MS_LEN;
+    let head_len = ID_LEN + 1 + WORKER_US_LEN;
     let required = head_len + count * ROW_LEN;
     if body.len() != required {
         return Err(DecodeError::BodyLength {
@@ -207,7 +215,7 @@ fn decode_rows(body: &[u8]) -> Result<Reply, DecodeError> {
     let elapsed_bytes = body
         .get(ID_LEN + 1..head_len)
         .ok_or(DecodeError::Truncated)?;
-    let worker_ms = u32::from_le_bytes(
+    let worker_us = u32::from_le_bytes(
         *elapsed_bytes
             .first_chunk::<4>()
             .ok_or(DecodeError::Truncated)?,
@@ -222,7 +230,7 @@ fn decode_rows(body: &[u8]) -> Result<Reply, DecodeError> {
     }
     Ok(Reply::Rows {
         id: Header::read_id(body).ok_or(DecodeError::Truncated)?,
-        worker_ms,
+        worker_us,
         rows,
     })
 }
@@ -248,6 +256,40 @@ fn row_from_bytes(chunk: &[u8]) -> Option<Row> {
         x_min,
         y_max,
         x_max,
+    })
+}
+
+fn decode_health(body: &[u8]) -> Result<Reply, DecodeError> {
+    if body.len() < HEALTH_HEAD_LEN {
+        return Err(DecodeError::BodyLength {
+            expected: HEALTH_HEAD_LEN,
+            found: body.len(),
+        });
+    }
+    let (head, name) = body
+        .split_at_checked(HEALTH_HEAD_LEN)
+        .ok_or(DecodeError::Truncated)?;
+    let mut figures = head
+        .get(ID_LEN..)
+        .ok_or(DecodeError::Truncated)?
+        .chunks_exact(8);
+    let take_figure = |figures: &mut std::slice::ChunksExact<'_, u8>| {
+        let bytes: [u8; 8] = figures
+            .next()
+            .and_then(|figure| figure.try_into().ok())
+            .ok_or(DecodeError::Truncated)?;
+        Ok(u64::from_le_bytes(bytes))
+    };
+    let cpu_usec = take_figure(&mut figures)?;
+    let mem_current = take_figure(&mut figures)?;
+    let mem_max = take_figure(&mut figures)?;
+    let model = std::str::from_utf8(name).map_err(|_| DecodeError::ModelUtf8)?;
+    Ok(Reply::Health {
+        id: Header::read_id(body).ok_or(DecodeError::Truncated)?,
+        cpu_usec,
+        mem_current,
+        mem_max,
+        model: model.to_string(),
     })
 }
 
