@@ -2181,6 +2181,7 @@ writer's tick in `crates/corvette-media-bridge/src/gate_pass.rs`.
 | `review.alert_seconds` | `40` | the alert inactivity cutoff in seconds, integer 1-3600; the contract for the in-progress build |
 | `review.detection_seconds` | `30` | the detection inactivity cutoff in seconds, integer 1-3600; the contract for the in-progress build |
 | `review.stationary_seconds` | `60` | seconds after which an object unmoved past the travel threshold stops counting as review activity, integer 1-3600; the contract for the in-progress build |
+| `objects.track` | `["person"]` | the class names the camera tracks, lower-case slugs without duplicates; an absent `objects` table tracks person; a change takes effect at the next restart |
 
 `record.keep_motion` is recommended on per camera where the investigation scenario
 applies, so a motion moment that never became an event is kept as playable video beside

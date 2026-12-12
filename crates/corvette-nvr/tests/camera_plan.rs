@@ -43,6 +43,7 @@ fn config(labels: &Path) -> Config {
 
 fn front_camera() -> CameraConfig {
     CameraConfig {
+        track: vec!["person".to_owned()],
         name: "front".to_owned(),
         display: "front".to_owned(),
         order: 0,
@@ -102,6 +103,7 @@ fn secret_stream(host: &str, path: &str, variable: &str) -> StreamSource {
 
 fn camera_with_source(main: Option<StreamSource>, sub: Option<StreamSource>) -> CameraConfig {
     CameraConfig {
+        track: vec!["person".to_owned()],
         source: Some(CameraSource { main, sub }),
         ..front_camera()
     }
@@ -249,6 +251,7 @@ fn a_malformed_labels_file_is_a_labels_error() {
 fn an_area_point_outside_the_pixel_range_is_an_area_error() {
     let dir = temp_dir("bad-area");
     let camera = CameraConfig {
+        track: vec!["person".to_owned()],
         name: "front".to_owned(),
         display: "front".to_owned(),
         order: 0,
@@ -278,6 +281,7 @@ fn a_frame_too_narrow_for_the_motion_shape_is_a_stage_error() {
     let dir = temp_dir("narrow");
     // Width 2 at height 1600: the motion frame scales the width to zero and the region stage refuses.
     let camera = CameraConfig {
+        track: vec!["person".to_owned()],
         name: "tall".to_owned(),
         display: "tall".to_owned(),
         order: 0,
@@ -326,6 +330,7 @@ fn the_decode_command_names_the_sub_stream_url_exactly_once() {
 fn a_vaapi_camera_plan_builds_the_gpu_command_on_its_render_node() {
     let dir = temp_dir("vaapi");
     let camera = CameraConfig {
+        track: vec!["person".to_owned()],
         decode: Decode::Vaapi,
         render_node: "/dev/dri/renderD129".to_owned(),
         ..front_camera()

@@ -2107,3 +2107,125 @@ fn log_refusals_name_the_key_and_echo_no_value() {
         );
     }
 }
+
+fn camera_with_objects(table: &str) -> String {
+    format!(
+        r#"worker_socket = "/s"
+labels = "l.txt"
+deadline_ms = 100
+[[cameras]]
+name = "a"
+width = 640
+height = 480
+fps = 5
+
+{table}[cameras.source.main]
+host = "cam.test"
+"#
+    )
+}
+
+#[test]
+fn objects_track_defaults_to_person_when_the_table_is_absent() {
+    let config =
+        Config::from_toml(&camera_with("width = 640\nheight = 480\nfps = 5\n")).expect("loads");
+    assert_eq!(config.cameras[0].track, ["person"]);
+}
+
+#[test]
+fn track_lists_are_parsed_per_camera() {
+    const TWO_TRACKED: &str = r#"worker_socket = "/s"
+labels = "l.txt"
+deadline_ms = 100
+
+[[cameras]]
+name = "back"
+width = 704
+height = 576
+fps = 5
+enabled = false
+
+[cameras.objects]
+track = ["person", "dog", "cat"]
+
+[[cameras]]
+name = "front"
+width = 640
+height = 480
+fps = 2
+enabled = false
+"#;
+    let config = Config::from_toml(TWO_TRACKED).expect("loads");
+    assert_eq!(config.cameras[0].track, ["person", "dog", "cat"]);
+    assert_eq!(config.cameras[1].track, ["person"]);
+    let value = config.to_value();
+    let cameras = value["cameras"].as_array().expect("cameras");
+    assert_eq!(
+        cameras[0]["objects"]["track"],
+        serde_json::json!(["person", "dog", "cat"]),
+        "the track list stays in the served view"
+    );
+    assert_eq!(
+        cameras[1]["objects"]["track"],
+        serde_json::json!(["person"]),
+        "the default stays in the served view"
+    );
+}
+
+#[test]
+fn track_refuses_a_bare_name_an_empty_list_and_a_duplicate() {
+    let cases = [
+        (
+            "[cameras.objects]\ntrack = \"person\"\n",
+            "cameras[0].objects.track: expected an array, found a string",
+        ),
+        (
+            "[cameras.objects]\ntrack = []\n",
+            "cameras[0].objects.track: expected at least 1 class name, found 0",
+        ),
+        (
+            "[cameras.objects]\ntrack = [\"person\", \"person\"]\n",
+            "cameras[0].objects.track[1]: duplicate track name \"person\"",
+        ),
+    ];
+    for (table, want) in cases {
+        let error = Config::from_toml(&camera_with_objects(table)).expect_err("refused");
+        assert_eq!(error.to_string(), want);
+    }
+}
+
+#[test]
+fn track_refuses_a_name_that_is_not_a_lowercase_slug() {
+    let want = "cameras[0].objects.track[0]: expected a slug: lower-case letters, digits, - and _, first a letter or digit, 1 to 64 characters";
+    for name in ["Person", "Big Dog", "dog!", ""] {
+        let table = format!("[cameras.objects]\ntrack = [\"{name}\"]\n");
+        let error = Config::from_toml(&camera_with_objects(&table)).expect_err("refused");
+        assert_eq!(error.to_string(), want);
+    }
+}
+
+#[test]
+fn objects_requires_track_when_present() {
+    let error =
+        Config::from_toml(&camera_with_objects("[cameras.objects]\n")).expect_err("refused");
+    assert_eq!(error.to_string(), "cameras[0].objects.track: missing");
+}
+
+#[test]
+fn unknown_key_inside_objects_is_refused() {
+    let table = "[cameras.objects]\ntrack = [\"person\"]\nextra = 1\n";
+    let error = Config::from_toml(&camera_with_objects(table)).expect_err("refused");
+    assert_eq!(error.to_string(), "cameras[0].objects.extra: unknown key");
+}
+
+#[test]
+fn an_objects_camera_survives_the_validate_all_path() {
+    let tracked = one_camera(&serde_json::json!({"objects": {"track": ["person", "dog"]}}));
+    let config = Config::validate_all(&tracked).expect("valid");
+    assert_eq!(config.cameras[0].track, ["person", "dog"]);
+    let bare = one_camera(&serde_json::json!({"objects": {"track": "person"}}));
+    let refusal = Config::validate_all(&bare).expect_err("refused");
+    assert_eq!(refusal.len(), 1);
+    assert_eq!(refusal[0].path, "cameras[0].objects.track");
+    assert_eq!(refusal[0].rule, "expected an array, found a string");
+}

@@ -101,6 +101,7 @@ pub const CAMERA_KEYS: &[&str] = &[
     "area",
     "source",
     "review",
+    "objects",
 ];
 const RECORD_KEYS: &[&str] = &[
     "enabled",
@@ -125,6 +126,7 @@ const REVIEW_KEYS: &[&str] = &[
     "detection_seconds",
     "stationary_seconds",
 ];
+const OBJECTS_KEYS: &[&str] = &["track"];
 const STORAGE_KEYS: &[&str] = &["staging", "block", "retention_enforce"];
 const STAGING_KEYS: &[&str] = &["path", "max_mb"];
 pub const REQUIRED_CAMERA_KEYS: &[&str] = &["name", "width", "height", "fps"];
@@ -149,6 +151,7 @@ pub const RESERVED_STREAM_KEYS: &[&str] = &["tls_fingerprint", "tls_ca_file", "t
 pub const CREDENTIAL_KEYS: &[&str] = &["password", "secret_env", "secret_file"];
 pub const MIN_CAMERA_NAME: usize = 1;
 pub const MAX_CAMERA_NAME: usize = 64;
+const DEFAULT_TRACK: &str = "person";
 pub const MIN_STREAM_PORT: u32 = 1;
 pub const MAX_STREAM_PORT: u32 = 65535;
 pub const DEFAULT_STREAM_PORT: u32 = 554;
@@ -296,6 +299,7 @@ pub struct CameraConfig {
     pub confirm_threshold: f64,
     pub area: Option<Area>,
     pub source: Option<CameraSource>,
+    pub track: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -654,15 +658,10 @@ fn camera_at(
     }
     // The name reaches every log line as the quoted unit name, URLs and secret file names,
     // so only a slug is accepted: typeable, link-safe, and never quote-forging.
-    if let Some(found) = name.clone().filter(|name| !camera_name_is_slug(name)) {
+    if let Some(found) = name.clone().filter(|name| !is_slug(name)) {
         out.push(Violation {
             found: Some(Value::String(found)),
-            ..Violation::new(
-                dotted(base, "name"),
-                format!(
-                    "expected a slug: lower-case letters, digits, - and _, first a letter or digit, {MIN_CAMERA_NAME} to {MAX_CAMERA_NAME} characters"
-                ),
-            )
+            ..Violation::new(dotted(base, "name"), slug_rule())
         });
         name = None;
     }
@@ -699,6 +698,10 @@ fn camera_at(
     let source = object.get("source").map_or(Some(None), |source| {
         Some(source_at(source, &source_base, out))
     });
+    let track = object.get("objects").map_or_else(
+        || Some(vec![DEFAULT_TRACK.to_owned()]),
+        |objects| objects_at(objects, &dotted(base, "objects"), out),
+    );
     if let Some(record) = object.get("record") {
         named_table_at(record, &dotted(base, "record"), RECORD_KEYS, out);
     }
@@ -732,15 +735,75 @@ fn camera_at(
         confirm_threshold: confirm_threshold?,
         area: area?,
         source: source?,
+        track: track?,
     })
 }
 
-fn camera_name_is_slug(name: &str) -> bool {
+fn is_slug(name: &str) -> bool {
     (MIN_CAMERA_NAME..=MAX_CAMERA_NAME).contains(&name.chars().count())
         && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+fn slug_rule() -> String {
+    format!(
+        "expected a slug: lower-case letters, digits, - and _, first a letter or digit, {MIN_CAMERA_NAME} to {MAX_CAMERA_NAME} characters"
+    )
+}
+
+/// Parses one camera's `objects` table: the `track` list of class names to follow,
+/// each a slug, no duplicates; an absent table means the default.
+fn objects_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<Vec<String>> {
+    let object = object_at(value, base, out)?;
+    let at = Locator { base, link: dotted };
+    reject_unknown(object, at, OBJECTS_KEYS, out);
+    require_present(object, at, OBJECTS_KEYS, out);
+    let found = object.get("track")?;
+    let path = dotted(base, "track");
+    let Value::Array(entries) = found else {
+        out.push(wrong_type_at(path, "an array", found));
+        return None;
+    };
+    if entries.is_empty() {
+        out.push(ranged(
+            path,
+            format!(
+                "expected at least {} class name, found {}",
+                1,
+                entries.len()
+            ),
+            count_value(0),
+            at_least(count_value(1)),
+        ));
+        return None;
+    }
+    let mut listed: HashSet<String> = HashSet::new();
+    let mut track: Vec<String> = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let entry_path = indexed(&path, "", index);
+        let Some(text) = entry.as_str() else {
+            out.push(wrong_type_at(entry_path, "a string", entry));
+            continue;
+        };
+        if !is_slug(text) {
+            out.push(Violation {
+                found: Some(entry.clone()),
+                ..Violation::new(entry_path, slug_rule())
+            });
+            continue;
+        }
+        if !listed.insert(text.to_owned()) {
+            out.push(Violation {
+                found: Some(entry.clone()),
+                ..Violation::new(entry_path, format!("duplicate track name \"{text}\""))
+            });
+            continue;
+        }
+        track.push(text.to_owned());
+    }
+    (track.len() == entries.len()).then_some(track)
 }
 
 fn access_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<AccessConfig> {
@@ -2009,6 +2072,10 @@ fn camera_to_value(camera: &CameraConfig) -> Value {
     if let Some(area) = &camera.area {
         object.insert("area".to_owned(), area_to_value(area));
     }
+    let track: Vec<Value> = camera.track.iter().cloned().map(Value::String).collect();
+    let mut objects = Map::new();
+    objects.insert("track".to_owned(), Value::Array(track));
+    object.insert("objects".to_owned(), Value::Object(objects));
     Value::Object(object)
 }
 

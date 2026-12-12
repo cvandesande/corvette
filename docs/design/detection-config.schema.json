@@ -359,6 +359,21 @@
                 "description": "Seconds a track may sit still and keep extending its review; movement again extends it again."
               }
             }
+          },
+          "objects": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["track"],
+            "description": "The classes this camera tracks; a change takes effect at the next restart.",
+            "properties": {
+              "track": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": { "type": "string" },
+                "description": "Class names to track: lower-case slugs (letters, digits, - and _, first a letter or digit), no duplicates; default [\"person\"] when the table is absent."
+              }
+            }
           }
         }
       }

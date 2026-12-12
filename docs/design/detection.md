@@ -199,6 +199,12 @@ delegation, except a decision that names its own date and adopter.
   `yuv420p` frames at the camera's size and rate. The runtime image ships
   `mesa-va-drivers`; the pod environment names the driver
   (`LIBVA_DRIVER_NAME=radeonsi`).
+- **The objects table in the camera file.** `[cameras.<camera>.objects] track`
+  lists the class names the camera tracks: lower-case slugs, no duplicates; an
+  absent table means `["person"]`. Like every camera key, a changed track list
+  takes effect at the next restart. The camera's Home Assistant occupancy sensor
+  follows `review.alert_labels`, so a tracked animal reaches Home Assistant on
+  the events topic while occupancy marks the alert classes.
 
 ## Open
 

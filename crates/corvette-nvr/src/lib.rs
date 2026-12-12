@@ -720,6 +720,7 @@ enabled = false
             .expect("stub ffmpeg executable");
         let startup = |name: &str| {
             let camera = crate::detect::CameraConfig {
+                track: vec!["person".to_owned()],
                 name: name.to_owned(),
                 display: name.to_owned(),
                 order: 0,

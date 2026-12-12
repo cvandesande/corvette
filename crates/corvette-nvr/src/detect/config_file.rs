@@ -9,7 +9,7 @@ use crate::detect::config::{
 };
 use crate::detect::replay_segment::Area;
 
-const SLOTS_PER_CAMERA: usize = 5;
+const SLOTS_PER_CAMERA: usize = 6;
 
 /// Renders the new text of the saved configuration file: `existing` is the saved TOML text,
 /// `None` a first write; a value equal to what the document holds keeps its formatting.
@@ -71,7 +71,7 @@ fn write_cameras(doc: &mut DocumentMut, config: &Config) {
         write_camera(&mut table, camera);
         rebuilt.push(table);
     }
-    // The encoder sorts every table on one global position; five slots per camera put each sub-table under its header.
+    // The encoder sorts every table on one global position; six slots per camera put each sub-table under its header.
     for (index, table) in rebuilt.iter_mut().enumerate() {
         let base = index.saturating_mul(SLOTS_PER_CAMERA);
         table.set_position(isize::try_from(base).ok());
@@ -86,6 +86,9 @@ fn write_cameras(doc: &mut DocumentMut, config: &Config) {
                     stream.set_position(isize::try_from(slot).ok());
                 }
             }
+        }
+        if let Some(objects) = table.get_mut("objects").and_then(Item::as_table_mut) {
+            objects.set_position(isize::try_from(base.saturating_add(5)).ok());
         }
     }
     if let Some(slot) = doc.get_mut("cameras") {

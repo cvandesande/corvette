@@ -44,7 +44,7 @@ path = \"/mnt/staging\"
 max_mb = 1024
 ";
 
-const SERVED_BEFORE: &str = "{\"cameras\":[{\"area\":{\"name\":\"Back-Detection-Area\",\"pad_pixels\":16,\"polygon\":[[0.04,0.43],[0.53,0.25],[0.85,0.38]]},\"confirm_threshold\":0.7,\"enabled\":false,\"fps\":5,\"height\":576,\"name\":\"back\",\"width\":704},{\"confirm_threshold\":0.7,\"enabled\":false,\"fps\":2,\"height\":480,\"name\":\"front\",\"width\":640}],\"deadline_ms\":10000,\"labels\":\"labels.txt\",\"worker_socket\":\"/run/detect.sock\"}";
+const SERVED_BEFORE: &str = "{\"cameras\":[{\"area\":{\"name\":\"Back-Detection-Area\",\"pad_pixels\":16,\"polygon\":[[0.04,0.43],[0.53,0.25],[0.85,0.38]]},\"confirm_threshold\":0.7,\"enabled\":false,\"fps\":5,\"height\":576,\"name\":\"back\",\"objects\":{\"track\":[\"person\"]},\"width\":704},{\"confirm_threshold\":0.7,\"enabled\":false,\"fps\":2,\"height\":480,\"name\":\"front\",\"objects\":{\"track\":[\"person\"]},\"width\":640}],\"deadline_ms\":10000,\"labels\":\"labels.txt\",\"worker_socket\":\"/run/detect.sock\"}";
 
 fn served_bytes(text: &str) -> Vec<u8> {
     let config = Config::from_toml(text).expect("the detection parser accepts the file");

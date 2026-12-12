@@ -370,6 +370,7 @@ fn defaults_omitted_by_the_file_stay_omitted() {
         "default materialised:\n{out}"
     );
     assert!(!out.contains("pad_pixels"), "default materialised:\n{out}");
+    assert!(!out.contains("track"), "default materialised:\n{out}");
 }
 
 #[test]
@@ -725,6 +726,34 @@ fn a_camera_edit_keeps_mqtt_written_between_cameras_byte_exact() {
         mqtt < cameras,
         "[mqtt] must render ahead of the cameras:\n{out}"
     );
+    let rerendered = render(Some(&out), &config).expect("renders again");
+    assert_eq!(rerendered, out, "render is not a fixed point:\n{out}");
+}
+
+const OBJECTS_FILE: &str = r#"worker_socket = "/s"
+labels = "l.txt"
+deadline_ms = 100
+
+[[cameras]]
+name = "front"
+width = 640
+height = 480
+fps = 5
+
+[cameras.source.main]
+host = "cam.test"
+
+[cameras.objects]
+# who this camera watches for
+track = ["person", "dog"]
+"#;
+
+#[test]
+fn an_objects_table_is_written_back_byte_for_byte() {
+    let config = Config::from_toml(OBJECTS_FILE).expect("loads");
+    assert_eq!(config.cameras[0].track, ["person", "dog"]);
+    let out = render(Some(OBJECTS_FILE), &config).expect("renders");
+    assert_eq!(out, OBJECTS_FILE, "the objects table was rewritten");
     let rerendered = render(Some(&out), &config).expect("renders again");
     assert_eq!(rerendered, out, "render is not a fixed point:\n{out}");
 }

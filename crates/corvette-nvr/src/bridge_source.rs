@@ -254,6 +254,7 @@ mod tests {
 
     fn camera(name: &str, source: Option<CameraSource>) -> CameraConfig {
         CameraConfig {
+            track: vec!["person".to_owned()],
             name: name.to_owned(),
             display: name.to_owned(),
             order: 0,
@@ -302,6 +303,7 @@ mod tests {
                 camera("front", None),
                 camera("living", None),
                 CameraConfig {
+                    track: vec!["person".to_owned()],
                     enabled: false,
                     ..camera("yard", None)
                 },
