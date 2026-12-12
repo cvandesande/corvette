@@ -42,22 +42,18 @@ hardware" as text in place of the meter.
 
 ## Art direction
 
-One restrained system, light and dark, tuned for a dark control room as much as for a
-phone in daylight.
+One restrained system in the UI's own dark look, for a phone held in one hand and a
+dark control room alike. The full build direction is kept with the plan.
 
-- **Surface and ink.** Light surface `#ffffff`, ink `#191919`, secondary ink
-  `#666666`; dark surface `#191919`, ink `#efefef`, secondary `#9c9c9c`. Cards sit one
-  step off the page with a 12 px radius. Gridlines are hairlines in `#e7e7e7` (light)
-  and `#303030` (dark); axes and baselines `#c2c2c2` and `#474747`.
-- **One data hue.** Lines and meter fills use the reference blue (`#257de0` light,
-  `#338ced` dark): utilisation is magnitude, so one hue carries it. Orange
-  (`#f47230`, `#e76624`) and aqua (`#00b894`, `#00a888`) tell series apart in the one
-  chart that needs it, the worker's CPU against the NVR's; the three pass the palette
-  validator in both modes, with the light-mode contrast relief met by direct labels
-  and the table view.
+- **Surface and ink.** The page uses the UI's own tokens: page `#101516`, card `#12191a`
+  with a 12 px radius, hairline `#293233`, ink `#e8eeee`, and the UI's secondary ink.
+  Gridlines are hairlines one step off the card; axes and baselines one step lighter.
+- **One data hue.** Lines, sparklines and meter fills use teal `#3cb39b`, the UI accent
+  stepped into the dark lightness band; it passes the palette validator on the card
+  surface. Each chart plots one series, so the page needs no second hue.
 - **Status colours belong to the verdict.** Good `#0aac23`, warning `#fbb315`,
   critical `#dc3c3d` appear on the verdict mark with an icon and a word beside them.
-- **Type.** The system sans-serif stack. The verdict figure is 56 px, weight 600,
+- **Type.** The UI's own sans-serif stack. The verdict figure is 56 px, weight 600,
   proportional numerals; columns of figures use tabular numerals. Section titles 15 px
   weight 600; row labels and values 14 px; axis and tooltip text 12 px. Units sit in
   secondary ink beside the number ("38 ms").
