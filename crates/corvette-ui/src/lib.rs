@@ -23,6 +23,7 @@ mod local_time;
 mod media;
 mod monitor;
 mod monitor_layout;
+mod performance;
 mod recordings;
 mod rotation;
 mod rotation_fullscreen;
@@ -41,6 +42,7 @@ use crate::camera_page::CameraPage;
 use crate::dashboard::Dashboard;
 use crate::events::EventBrowser;
 use crate::monitor::Monitor;
+use crate::performance::PerformancePage;
 use crate::recordings::RecordingBrowser;
 use crate::shell::{Status, StatusGlyph};
 use crate::users::Users;
@@ -66,6 +68,7 @@ fn AppRoutes() -> impl IntoView {
                 <Route path=path!("recordings") view=RecordingBrowser/>
                 <Route path=path!("users") view=Users/>
                 <Route path=path!("monitor") view=Monitor/>
+                <Route path=path!("performance") view=PerformancePage/>
             </Routes>
         </Router>
     }
@@ -86,6 +89,7 @@ fn AppRoutes() -> impl IntoView {
                 />
                 <Route path=path!("users") view=Users/>
                 <Route path=path!("monitor") view=Monitor/>
+                <Route path=path!("performance") view=PerformancePage/>
             </Routes>
         </Router>
     }
@@ -130,6 +134,7 @@ const CLIENT_ROUTES: &[&str] = &[
     "recordings",
     "monitor",
     "users",
+    "performance",
     "camera/:name",
 ];
 

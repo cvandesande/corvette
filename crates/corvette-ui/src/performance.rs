@@ -1,0 +1,1407 @@
+//! The performance page: the worker verdict, request times, cameras and host
+//! figures over the last half hour, read from `GET /corvette/api/v1/performance`.
+
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use leptos::prelude::*;
+use serde::Deserialize;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
+
+const POLL_SECONDS: u32 = 10;
+const TIGHT_LOAD_PERCENT: f64 = 50.0;
+const FALLS_BEHIND_LOAD_PERCENT: f64 = 85.0;
+const DROPPED_RUN: usize = 3;
+const CHART_WIDTH: f64 = 1000.0;
+const CHART_HEIGHT: f64 = 180.0;
+const SPARK_WIDTH: f64 = 100.0;
+const SPARK_HEIGHT: f64 = 24.0;
+const NO_DATA_TEXT: &str = "-";
+const COLLECTING_NOTE: &str = "Collecting readings; the chart fills as the service runs.";
+const MISSING_SOURCE_TEXT: &str = "Not available on this host";
+const OFF_CAMERA_TEXT: &str = "Off by choice";
+const X_TICK_LABELS: [&str; 4] = ["30 min ago", "20", "10", "now"];
+
+/// The whole reply of `GET /corvette/api/v1/performance`, decoded once here.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub(crate) struct PerformanceReply {
+    #[serde(default)]
+    now: NowPart,
+    #[serde(default)]
+    series: SeriesPart,
+    #[serde(default)]
+    sources: BTreeMap<String, bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+struct NowPart {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    sample: Option<Sample>,
+}
+
+/// One sample of the ring: the figures a 10-second interval measured.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct Sample {
+    #[serde(default)]
+    worker_load_tenths: Option<f64>,
+    #[serde(default)]
+    request_mean_us: Option<f64>,
+    #[serde(default)]
+    request_max_us: Option<f64>,
+    #[serde(default)]
+    frames_dropped: Option<f64>,
+    #[serde(default)]
+    containers: Vec<ContainerNow>,
+    #[serde(default)]
+    cameras: Vec<CameraNow>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct ContainerNow {
+    name: String,
+    #[serde(default)]
+    cpu_usec: Option<f64>,
+    #[serde(default)]
+    memory_mib: Option<f64>,
+    #[serde(default)]
+    cpu_limit_cores: Option<f64>,
+    #[serde(default)]
+    memory_limit_mib: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct CameraNow {
+    name: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    state: String,
+    #[serde(default)]
+    load_tenths: Option<f64>,
+    #[serde(default)]
+    frames_in_per_s: Option<f64>,
+    #[serde(default)]
+    frames_done_per_s: Option<f64>,
+    #[serde(default)]
+    frames_dropped: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+struct SeriesPart {
+    #[serde(default)]
+    interval_seconds: u32,
+    #[serde(default)]
+    worker_load_tenths: Vec<Option<f64>>,
+    #[serde(default)]
+    request_mean_us: Vec<Option<f64>>,
+    #[serde(default)]
+    request_max_us: Vec<Option<f64>>,
+    #[serde(default)]
+    frames_dropped: Vec<Option<f64>>,
+    #[serde(default)]
+    containers: Vec<ContainerSeries>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct ContainerSeries {
+    name: String,
+    #[serde(default)]
+    cpu_usec: Vec<Option<f64>>,
+    #[serde(default)]
+    memory_mib: Vec<Option<f64>>,
+}
+
+/// The verdict word the page leads with, from worker load and dropped frames.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Verdict {
+    Collecting,
+    KeepsUp,
+    Tight,
+    FallsBehind,
+}
+
+impl Verdict {
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Collecting => "Collecting",
+            Self::KeepsUp => "Keeps up",
+            Self::Tight => "Tight",
+            Self::FallsBehind => "Falls behind",
+        }
+    }
+
+    const fn status_class(self) -> &'static str {
+        match self {
+            Self::Collecting => "status-neutral",
+            Self::KeepsUp => "status-good",
+            Self::Tight => "status-warning",
+            Self::FallsBehind => "status-alarm",
+        }
+    }
+}
+
+/// Whether the machine provides the named host source; an absent key reads as available.
+fn source_available(sources: &BTreeMap<String, bool>, key: &str) -> bool {
+    sources.get(key).is_none_or(|provided| *provided)
+}
+
+/// Worker load in percent, from the latest sample and falling back to the ring.
+fn load_percent(sample: Option<&Sample>, series: &SeriesPart) -> Option<f64> {
+    let tenths = sample
+        .and_then(|sample| sample.worker_load_tenths)
+        .or_else(|| {
+            series
+                .worker_load_tenths
+                .iter()
+                .rev()
+                .find_map(|value| *value)
+        });
+    tenths.map(|tenths| tenths / 10.0)
+}
+
+/// Whether the last samples are all dropped-frame samples.
+fn last_dropped_run(drops: &[Option<f64>]) -> bool {
+    let mut tail = drops.iter().rev();
+    (0..DROPPED_RUN).all(|_| matches!(tail.next(), Some(Some(frames)) if *frames > 0.0))
+}
+
+fn verdict_of(load: Option<f64>, drops: &[Option<f64>]) -> Verdict {
+    let Some(load) = load else {
+        return Verdict::Collecting;
+    };
+    if load > FALLS_BEHIND_LOAD_PERCENT {
+        return Verdict::FallsBehind;
+    }
+    if load > TIGHT_LOAD_PERCENT && last_dropped_run(drops) {
+        return Verdict::FallsBehind;
+    }
+    if load >= TIGHT_LOAD_PERCENT {
+        Verdict::Tight
+    } else {
+        Verdict::KeepsUp
+    }
+}
+
+fn verdict_sentence(model: Option<&str>, load: f64) -> String {
+    format!(
+        "{} is busy {} % of the time",
+        model.unwrap_or("The detection model"),
+        load.round()
+    )
+}
+
+/// Clean millisecond ticks from 0 to the top of the axis, at steps of 1, 2 or 5.
+fn request_ticks(max_us: Option<f64>) -> Vec<f64> {
+    let Some(span_ms) = max_us.map(|micros| micros / 1000.0) else {
+        return Vec::new();
+    };
+    let mut step = 1.0f64;
+    loop {
+        let Some(base) = [1.0, 2.0, 5.0]
+            .into_iter()
+            .find(|b| b * step >= span_ms / 4.0)
+        else {
+            step *= 10.0;
+            continue;
+        };
+        let tick = base * step;
+        let top = ((span_ms / tick).ceil() * tick).max(tick);
+        return std::iter::successors(Some(0.0), |value| {
+            let next = value + tick;
+            (next <= top).then_some(next)
+        })
+        .collect();
+    }
+}
+
+/// A collection size as a coordinate denominator, losslessly through `u32`.
+fn count_as_f64(count: usize) -> f64 {
+    u32::try_from(count).map_or(f64::MAX, f64::from)
+}
+
+fn chart_top(ticks: &[f64]) -> f64 {
+    ticks.last().copied().unwrap_or(1.0)
+}
+
+fn point_x(index: usize, last_index: usize) -> f64 {
+    if last_index == 0 {
+        CHART_WIDTH / 2.0
+    } else {
+        f64::from(u32::try_from(index).unwrap_or(u32::MAX)) * CHART_WIDTH / count_as_f64(last_index)
+    }
+}
+
+fn point_y(value: f64, top: f64) -> f64 {
+    CHART_HEIGHT * (1.0 - (value / top).clamp(0.0, 1.0))
+}
+
+/// One SVG path per uninterrupted run; a sample without a request splits the line.
+fn line_segments(values: &[Option<f64>], top: f64) -> Vec<String> {
+    let last_index = values.len().saturating_sub(1);
+    let mut segments = Vec::new();
+    let mut run: Vec<String> = Vec::new();
+    for (index, value) in values.iter().enumerate() {
+        if let Some(value) = value {
+            run.push(format!(
+                "{} {:.1} {:.1}",
+                if run.is_empty() { "M" } else { "L" },
+                point_x(index, last_index),
+                point_y(*value, top)
+            ));
+        } else if !run.is_empty() {
+            segments.push(run.join(" "));
+            run.clear();
+        }
+    }
+    if !run.is_empty() {
+        segments.push(run.join(" "));
+    }
+    segments
+}
+
+/// The slowest-request band: area between the mean line and the slowest line.
+fn band_areas(mean: &[Option<f64>], slowest: &[Option<f64>], top: f64) -> Vec<String> {
+    let last_index = mean.len().saturating_sub(1);
+    let mut areas = Vec::new();
+    let mut upper: Vec<String> = Vec::new();
+    let mut lower: Vec<String> = Vec::new();
+    for (index, values) in mean.iter().zip(slowest).enumerate() {
+        let pair = match values {
+            (Some(mean), Some(slowest)) => Some((mean, slowest)),
+            (Some(_) | None, None) | (None, Some(_)) => None,
+        };
+        let closing = match pair {
+            Some((mean, slowest)) => {
+                upper.push(format!(
+                    "{:.1} {:.1}",
+                    point_x(index, last_index),
+                    point_y(*mean, top)
+                ));
+                lower.push(format!(
+                    "{:.1} {:.1}",
+                    point_x(index, last_index),
+                    point_y(*slowest, top)
+                ));
+                false
+            }
+            None => true,
+        };
+        if closing && upper.len() >= 2 {
+            lower.reverse();
+            areas.push(format!("M {} L {} Z", upper.join(" L "), lower.join(" L ")));
+        }
+        if closing {
+            upper.clear();
+            lower.clear();
+        }
+    }
+    if upper.len() >= 2 {
+        lower.reverse();
+        areas.push(format!("M {} L {} Z", upper.join(" L "), lower.join(" L ")));
+    }
+    areas
+}
+
+/// Sparkline paths in a flat-normalised box plus the latest value's dot position.
+fn spark_layout(values: &[Option<f64>]) -> (Vec<String>, Option<(f64, f64)>) {
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for value in values.iter().flatten() {
+        low = low.min(*value);
+        high = high.max(*value);
+    }
+    let last_index = values.len().saturating_sub(1);
+    let y = |value: f64| {
+        if high <= low {
+            SPARK_HEIGHT / 2.0
+        } else {
+            SPARK_HEIGHT * (1.0 - (value - low) / (high - low))
+        }
+    };
+    let x = |index: usize| {
+        if last_index == 0 {
+            SPARK_WIDTH
+        } else {
+            f64::from(u32::try_from(index).unwrap_or(u32::MAX)) * SPARK_WIDTH
+                / count_as_f64(last_index)
+        }
+    };
+    let mut segments = Vec::new();
+    let mut run: Vec<String> = Vec::new();
+    let mut dot = None;
+    for (index, value) in values.iter().enumerate() {
+        if let Some(value) = value {
+            run.push(format!(
+                "{} {:.1} {:.1}",
+                if run.is_empty() { "M" } else { "L" },
+                x(index),
+                y(*value)
+            ));
+            dot = Some((x(index), y(*value)));
+        } else if !run.is_empty() {
+            segments.push(run.join(" "));
+            run.clear();
+        }
+    }
+    if !run.is_empty() {
+        segments.push(run.join(" "));
+    }
+    (segments, dot)
+}
+
+/// Request time as text: whole ms above ten, one decimal below.
+fn ms_text(micros: Option<f64>) -> String {
+    let Some(micros) = micros else {
+        return NO_DATA_TEXT.to_owned();
+    };
+    let ms = micros / 1000.0;
+    if ms >= 10.0 {
+        format!("{} ms", ms.round())
+    } else {
+        format!("{ms:.1} ms")
+    }
+}
+
+/// A sample's distance from now as reader words.
+fn ago_text(seconds: f64) -> String {
+    if seconds < 45.0 {
+        return "now".to_owned();
+    }
+    let minutes = (seconds / 60.0).round();
+    if minutes < 2.0 {
+        "1 minute ago".to_owned()
+    } else {
+        format!("{minutes:.0} minutes ago")
+    }
+}
+
+fn seconds_ago(index: usize, count: usize, interval_seconds: u32) -> f64 {
+    let samples_behind = count.saturating_sub(1).saturating_sub(index);
+    f64::from(u32::try_from(samples_behind).unwrap_or(u32::MAX)) * f64::from(interval_seconds)
+}
+
+fn series_len(series: &SeriesPart) -> usize {
+    [
+        series.worker_load_tenths.len(),
+        series.request_mean_us.len(),
+        series.request_max_us.len(),
+        series.frames_dropped.len(),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0)
+}
+
+struct HoverInfo {
+    label: String,
+    values: String,
+    x_percent: f64,
+}
+
+/// What the crosshair shows for a sample column; the index clamps into the ring.
+fn hover_info(series: &SeriesPart, index: usize) -> HoverInfo {
+    let count = series_len(series);
+    let index = index.min(count.saturating_sub(1));
+    let interval = series.interval_seconds.max(1);
+    HoverInfo {
+        label: ago_text(seconds_ago(index, count, interval)),
+        values: format!(
+            "{} · {}",
+            ms_text(series.request_mean_us.get(index).copied().flatten()),
+            ms_text(series.request_max_us.get(index).copied().flatten()),
+        ),
+        x_percent: point_x(index, count.saturating_sub(1)) / CHART_WIDTH * 100.0,
+    }
+}
+
+/// A camera row as drawn: an off camera keeps its place with name and state only.
+#[derive(Debug, PartialEq)]
+enum CameraRowView {
+    On {
+        label: String,
+        meter_percent: f64,
+        rate_text: String,
+        dropped_text: String,
+    },
+    Off {
+        label: String,
+    },
+}
+
+fn camera_rows(cameras: &[CameraNow]) -> Vec<CameraRowView> {
+    cameras
+        .iter()
+        .map(|camera| {
+            let label = camera
+                .display_name
+                .clone()
+                .unwrap_or_else(|| camera.name.clone());
+            if camera.state == "off" {
+                return CameraRowView::Off { label };
+            }
+            CameraRowView::On {
+                label,
+                meter_percent: camera.load_tenths.map_or(0.0, |tenths| tenths / 10.0),
+                rate_text: format!(
+                    "in {:.1} / done {:.1} per second",
+                    camera.frames_in_per_s.unwrap_or(0.0),
+                    camera.frames_done_per_s.unwrap_or(0.0)
+                ),
+                dropped_text: format!("{:.0} dropped", camera.frames_dropped.unwrap_or(0.0)),
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq)]
+struct HostRowView {
+    label: String,
+    figure: String,
+    meter_percent: Option<f64>,
+    spark: Vec<String>,
+    spark_dot: Option<(f64, f64)>,
+    missing: bool,
+}
+
+fn missing_host_row(label: String) -> HostRowView {
+    HostRowView {
+        label,
+        figure: MISSING_SOURCE_TEXT.to_owned(),
+        meter_percent: None,
+        spark: Vec::new(),
+        spark_dot: None,
+        missing: true,
+    }
+}
+
+fn host_rows(
+    sample: Option<&Sample>,
+    series: &SeriesPart,
+    sources: &BTreeMap<String, bool>,
+) -> Vec<HostRowView> {
+    let Some(sample) = sample else {
+        return Vec::new();
+    };
+    let interval_micros = f64::from(series.interval_seconds.max(1)) * 1_000_000.0;
+    sample
+        .containers
+        .iter()
+        .flat_map(|container| {
+            let history = series
+                .containers
+                .iter()
+                .find(|entry| entry.name == container.name);
+            [
+                cpu_row(container, history, sources, interval_micros),
+                memory_row(container, history, sources),
+            ]
+        })
+        .collect()
+}
+
+fn cpu_row(
+    container: &ContainerNow,
+    history: Option<&ContainerSeries>,
+    sources: &BTreeMap<String, bool>,
+    interval_micros: f64,
+) -> HostRowView {
+    let label = format!("{} CPU", container.name);
+    if !source_available(sources, &format!("{}_cpu", container.name)) {
+        return missing_host_row(label);
+    }
+    let cores = container.cpu_usec.map(|usec| usec / interval_micros);
+    let figure = match (cores, container.cpu_limit_cores) {
+        (Some(cores), Some(limit)) => format!("{cores:.1} of {limit:.0} cores"),
+        (Some(cores), None) => format!("{cores:.1} cores"),
+        (None, _) => NO_DATA_TEXT.to_owned(),
+    };
+    let meter_percent = match (cores, container.cpu_limit_cores) {
+        (Some(cores), Some(limit)) if limit > 0.0 => {
+            Some((cores / limit * 100.0).clamp(0.0, 100.0))
+        }
+        _ => None,
+    };
+    let (spark, spark_dot) = history.map_or((Vec::new(), None), |history| {
+        spark_layout(&history.cpu_usec)
+    });
+    HostRowView {
+        label,
+        figure,
+        meter_percent,
+        spark,
+        spark_dot,
+        missing: false,
+    }
+}
+
+fn memory_row(
+    container: &ContainerNow,
+    history: Option<&ContainerSeries>,
+    sources: &BTreeMap<String, bool>,
+) -> HostRowView {
+    let label = format!("{} memory", container.name);
+    if !source_available(sources, &format!("{}_memory", container.name)) {
+        return missing_host_row(label);
+    }
+    let figure = match (container.memory_mib, container.memory_limit_mib) {
+        (Some(mib), Some(limit)) => format!("{mib:.0} of {limit:.0} MiB"),
+        (Some(mib), None) => format!("{mib:.0} MiB"),
+        (None, _) => NO_DATA_TEXT.to_owned(),
+    };
+    let meter_percent = match (container.memory_mib, container.memory_limit_mib) {
+        (Some(mib), Some(limit)) if limit > 0.0 => Some((mib / limit * 100.0).clamp(0.0, 100.0)),
+        _ => None,
+    };
+    let (spark, spark_dot) = history.map_or((Vec::new(), None), |history| {
+        spark_layout(&history.memory_mib)
+    });
+    HostRowView {
+        label,
+        figure,
+        meter_percent,
+        spark,
+        spark_dot,
+        missing: false,
+    }
+}
+
+const fn meter_width(percent: f64) -> f64 {
+    percent.clamp(0.0, 100.0)
+}
+
+#[derive(Debug, PartialEq)]
+struct HostCell {
+    cpu_text: String,
+    memory_text: String,
+}
+
+#[derive(Debug, PartialEq)]
+struct TableRowView {
+    time_text: String,
+    load_text: String,
+    mean_text: String,
+    slowest_text: String,
+    dropped_text: String,
+    hosts: Vec<HostCell>,
+}
+
+fn cell_text(value: Option<f64>, format: impl Fn(f64) -> String) -> String {
+    value.map_or_else(|| NO_DATA_TEXT.to_owned(), format)
+}
+
+/// One table row per sample, newest first: every plotted number as text.
+fn table_rows(series: &SeriesPart) -> Vec<TableRowView> {
+    let from_ring = series_len(series);
+    let from_containers = series
+        .containers
+        .iter()
+        .map(|container| container.cpu_usec.len().max(container.memory_mib.len()))
+        .max()
+        .unwrap_or(0);
+    let count = from_ring.max(from_containers);
+    let interval = series.interval_seconds.max(1);
+    let per_sample_cores = 1_000_000.0 * f64::from(interval);
+    (0..count)
+        .rev()
+        .map(|index| TableRowView {
+            time_text: ago_text(seconds_ago(index, count, interval)),
+            load_text: cell_text(
+                series.worker_load_tenths.get(index).copied().flatten(),
+                |tenths| format!("{:.1} %", tenths / 10.0),
+            ),
+            mean_text: ms_text(series.request_mean_us.get(index).copied().flatten()),
+            slowest_text: ms_text(series.request_max_us.get(index).copied().flatten()),
+            dropped_text: cell_text(
+                series.frames_dropped.get(index).copied().flatten(),
+                |frames| format!("{frames:.0}"),
+            ),
+            hosts: series
+                .containers
+                .iter()
+                .map(|container| HostCell {
+                    cpu_text: cell_text(container.cpu_usec.get(index).copied().flatten(), |usec| {
+                        format!("{:.1}", usec / per_sample_cores)
+                    }),
+                    memory_text: cell_text(
+                        container.memory_mib.get(index).copied().flatten(),
+                        |mib| format!("{mib:.0}"),
+                    ),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn retry_line(clock: Option<&str>) -> String {
+    clock.map_or_else(
+        || "No readings yet. Retrying.".to_owned(),
+        |clock| format!("Last updated {clock}. Retrying."),
+    )
+}
+
+#[derive(Clone, Default)]
+struct Reading {
+    reply: Option<PerformanceReply>,
+    updated: Option<f64>,
+    failed: bool,
+}
+
+struct PollState {
+    reading: RwSignal<Reading>,
+    timer: Option<i32>,
+    visibility_handler: Option<Closure<dyn FnMut()>>,
+}
+
+impl PollState {
+    fn stop(&mut self) {
+        if let Some(window) = web_sys::window()
+            && let Some(timer) = self.timer.take()
+        {
+            window.clear_timeout_with_handle(timer);
+        }
+        if let Some(handler) = self.visibility_handler.take()
+            && let Some(document) = web_sys::window().and_then(|window| window.document())
+        {
+            let _ = document.remove_event_listener_with_callback(
+                "visibilitychange",
+                handler.as_ref().unchecked_ref(),
+            );
+        }
+    }
+}
+
+fn page_visible() -> bool {
+    web_sys::window()
+        .and_then(|window| window.document())
+        .is_none_or(|document| document.visibility_state() == web_sys::VisibilityState::Visible)
+}
+
+fn poll_now(poller: &Rc<RefCell<PollState>>) {
+    // This poll replaces the pending tick, so exactly one chain stays scheduled.
+    if let Some(window) = web_sys::window()
+        && let Some(timer) = poller.borrow_mut().timer.take()
+    {
+        window.clear_timeout_with_handle(timer);
+    }
+    let weak = Rc::downgrade(poller);
+    leptos::task::spawn_local(async move {
+        let outcome = crate::api::fetch_performance().await;
+        let Some(alive) = weak.upgrade() else {
+            return;
+        };
+        alive.borrow().reading.update(|reading| match outcome {
+            Ok(reply) => {
+                *reading = Reading {
+                    reply: Some(reply),
+                    updated: Some(js_sys::Date::now() / 1_000.0),
+                    failed: false,
+                };
+            }
+            Err(_) => reading.failed = true,
+        });
+        schedule_next(&alive);
+    });
+}
+
+fn schedule_next(poller: &Rc<RefCell<PollState>>) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let weak = Rc::downgrade(poller);
+    let fired = Closure::once_into_js(move || {
+        if let Some(alive) = weak.upgrade() {
+            // Hidden tabs skip their fetch; the visibility handler polls on return.
+            if page_visible() {
+                poll_now(&alive);
+            } else {
+                schedule_next(&alive);
+            }
+        }
+    });
+    let delay_ms = i32::try_from(POLL_SECONDS.saturating_mul(1_000)).unwrap_or(i32::MAX);
+    if let Ok(timer) = window
+        .set_timeout_with_callback_and_timeout_and_arguments_0(fired.unchecked_ref(), delay_ms)
+    {
+        poller.borrow_mut().timer = Some(timer);
+    }
+}
+
+fn install_visibility_handler(poller: &Rc<RefCell<PollState>>) {
+    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+        return;
+    };
+    let weak = Rc::downgrade(poller);
+    let handler = Closure::wrap(Box::new(move || {
+        if page_visible()
+            && let Some(alive) = weak.upgrade()
+        {
+            poll_now(&alive);
+        }
+    }) as Box<dyn FnMut()>);
+    if document
+        .add_event_listener_with_callback("visibilitychange", handler.as_ref().unchecked_ref())
+        .is_ok()
+    {
+        poller.borrow_mut().visibility_handler = Some(handler);
+    }
+}
+
+/// The page's poll: every 10 s while visible, stopped when the route unmounts.
+fn start_performance_poll() -> RwSignal<Reading> {
+    let reading = RwSignal::new(Reading::default());
+    let poller = StoredValue::new_local(None::<Rc<RefCell<PollState>>>);
+    Effect::new(move |_| {
+        let started = Rc::new(RefCell::new(PollState {
+            reading,
+            timer: None,
+            visibility_handler: None,
+        }));
+        install_visibility_handler(&started);
+        poller.set_value(Some(Rc::clone(&started)));
+        poll_now(&started);
+    });
+    on_cleanup(move || {
+        if let Some(Some(finished)) = poller.try_update_value(Option::take) {
+            finished.borrow_mut().stop();
+        }
+    });
+    reading
+}
+
+#[component]
+pub(crate) fn PerformancePage() -> impl IntoView {
+    let reading = start_performance_poll();
+    let table_view = RwSignal::new(false);
+    view! {
+        <crate::shell::PageShell active_path="/performance">
+            <section class="page-section metrics-page">
+                <p class="eyebrow">"Performance"</p>
+                <div class="metrics-title-row">
+                    <h1>"Detection performance"</h1>
+                    <button
+                        class="metrics-table-switch"
+                        type="button"
+                        aria-pressed=move || if table_view.get() { "true" } else { "false" }
+                        on:click=move |_| table_view.update(|on| *on = !*on)
+                    >
+                        "Show as table"
+                    </button>
+                </div>
+                {move || {
+                    let state = reading.get();
+                    state.failed.then(move || {
+                        view! { <p class="metrics-retry">
+                            <span class="metrics-status-dot status-warning" aria-hidden="true"></span>
+                            {retry_line(
+                                state.updated.map(crate::local_time::format_clock_time).as_deref(),
+                            )}
+                        </p> }
+                    })
+                }}
+                <div class="metrics-content" class:metrics-dimmed=move || reading.get().failed>
+                    {move || match (reading.get().reply, table_view.get()) {
+                        (None, _) => view! { <crate::shell::Status
+                            heading="Loading performance"
+                            detail="Asking Corvette for the last half hour of readings."
+                            glyph=crate::shell::StatusGlyph::Camera
+                        /> }.into_any(),
+                        (Some(reply), true) => view! { <MetricsTable reply=reply/> }.into_any(),
+                        (Some(reply), false) => view! { <MetricsCharts reply=reply/> }.into_any(),
+                    }}
+                </div>
+            </section>
+        </crate::shell::PageShell>
+    }
+}
+
+#[component]
+fn MetricsCharts(reply: PerformanceReply) -> impl IntoView {
+    let load = load_percent(reply.now.sample.as_ref(), &reply.series);
+    let verdict = verdict_of(load, &reply.series.frames_dropped);
+    view! {
+        <div class="metrics-layout">
+            <VerdictCard verdict=verdict load=load model=reply.now.model.clone()/>
+            <InferenceCard series=reply.series.clone()/>
+            <CamerasCard sample=reply.now.sample.clone()/>
+            <HostCard
+                sample=reply.now.sample.clone()
+                series=reply.series.clone()
+                sources=reply.sources
+            />
+        </div>
+    }
+}
+
+#[component]
+fn VerdictCard(verdict: Verdict, load: Option<f64>, model: Option<String>) -> impl IntoView {
+    view! {
+        <section class="metrics-card metrics-verdict">
+            <p class="metrics-card-title">"Worker load"</p>
+            <div class="metrics-hero-row">
+                <span class="metrics-hero">
+                    {load.map_or_else(|| verdict.word().to_owned(), |load| format!("{} %", load.round()))}
+                </span>
+                <span class="metrics-status">
+                    <span
+                        class=format!("metrics-status-dot {}", verdict.status_class())
+                        aria-hidden="true"
+                    ></span>
+                    <span class="metrics-status-word">{verdict.word()}</span>
+                </span>
+            </div>
+            {load.map(|load| view! { <p class="metrics-sentence">{verdict_sentence(model.as_deref(), load)}</p> })}
+            {load.map(|load| view! {
+                <div class="metrics-meter metrics-hero-meter"
+                    role="meter"
+                    aria-valuemin="0"
+                    aria-valuemax="100"
+                    aria-valuenow=format!("{}", load.round())
+                    aria-label=format!("worker load {} percent", load.round())
+                >
+                    <span
+                        class=format!("metrics-meter-fill {}", verdict.status_class())
+                        style=format!("width: {:.1}%", meter_width(load))
+                    ></span>
+                    <span class="metrics-meter-tick" style="left: 50%"></span>
+                    <span class="metrics-meter-tick" style="left: 85%"></span>
+                </div>
+            })}
+        </section>
+    }
+}
+
+#[component]
+fn InferenceCard(series: SeriesPart) -> impl IntoView {
+    let has_data = series.request_max_us.iter().any(Option::is_some);
+    let max_us = series
+        .request_max_us
+        .iter()
+        .flatten()
+        .fold(0.0f64, |highest, value| highest.max(*value));
+    let ticks = request_ticks(if has_data { Some(max_us) } else { None });
+    let top = chart_top(&ticks);
+    let mean_ms: Vec<Option<f64>> = series
+        .request_mean_us
+        .iter()
+        .map(|value| value.map(|micros| micros / 1000.0))
+        .collect();
+    let slowest_ms: Vec<Option<f64>> = series
+        .request_max_us
+        .iter()
+        .map(|value| value.map(|micros| micros / 1000.0))
+        .collect();
+    let band = band_areas(&mean_ms, &slowest_ms, top);
+    let lines = line_segments(&mean_ms, top);
+    let count = series_len(&series);
+    let last_mean_us = series.request_mean_us.iter().rev().find_map(|value| *value);
+    let last_index = mean_ms.iter().rposition(Option::is_some).unwrap_or(0);
+    let end_x = point_x(last_index, mean_ms.len().saturating_sub(1));
+    let end_y = last_mean_us.map_or(0.0, |micros| point_y(micros / 1000.0, top));
+    let hover = RwSignal::new(None::<usize>);
+    view! {
+        <section class="metrics-card metrics-inference">
+            <p class="metrics-card-title">"Inference request time"</p>
+            <div class="metrics-chart-grid">
+                <div class="metrics-y-axis">
+                    {ticks.iter().map(|tick| view! {
+                        <span style=format!("top: {:.1}%", point_y(*tick, top) / CHART_HEIGHT * 100.0)>
+                            {format!("{:.0}", *tick)}
+                        </span>
+                    }).collect_view()}
+                </div>
+                <div class="metrics-plot">
+                    <svg
+                        class="metrics-chart"
+                        viewBox=format!("0 0 {CHART_WIDTH} {CHART_HEIGHT}")
+                        preserveAspectRatio="none"
+                        width="100%"
+                        height="180"
+                        tabindex="0"
+                        role="img"
+                        aria-label="Mean inference request time over the last 30 minutes with the slowest-request band"
+                        on:pointermove=move |event: leptos::ev::PointerEvent| {
+                            if count == 0 {
+                                return;
+                            }
+                            let Some(rect) = event
+                                .current_target()
+                                .and_then(|target| target.dyn_ref::<web_sys::Element>().cloned())
+                                .map(|element| element.get_bounding_client_rect())
+                            else {
+                                return;
+                            };
+                            if rect.width() <= 0.0 {
+                                return;
+                            }
+                            let fraction = ((f64::from(event.client_x()) - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                            let last = count.saturating_sub(1);
+                            let nearest = (0..=last).min_by(|a, b| {
+                                let distance = |index: &usize| {
+                                    (count_as_f64(*index) / count_as_f64(last) - fraction).abs()
+                                };
+                                distance(a).partial_cmp(&distance(b)).unwrap_or(Ordering::Equal)
+                            });
+                            hover.set(nearest);
+                        }
+                        on:pointerleave=move |_| hover.set(None)
+                        on:keydown=move |event: leptos::ev::KeyboardEvent| {
+                            let key = event.key();
+                            match key.as_str() {
+                                "ArrowLeft" | "ArrowRight" => {
+                                    event.prevent_default();
+                                    let last = count.saturating_sub(1);
+                                    hover.update(|current| {
+                                        let next = match *current {
+                                            Some(index) if key == "ArrowLeft" => index.saturating_sub(1),
+                                            Some(index) => (index + 1).min(last),
+                                            None if key == "ArrowLeft" => last,
+                                            None => 0,
+                                        };
+                                        *current = Some(next);
+                                    });
+                                }
+                                "Escape" => hover.set(None),
+                                _ => {}
+                            }
+                        }
+                    >
+                        {band.into_iter().map(|area| view! { <path d=area class="metrics-band"/> }).collect_view()}
+                        {ticks.iter().map(|tick| view! {
+                            <line
+                                x1="0"
+                                x2=format!("{CHART_WIDTH}")
+                                y1=format!("{:.1}", point_y(*tick, top))
+                                y2=format!("{:.1}", point_y(*tick, top))
+                                class="metrics-grid"
+                            />
+                        }).collect_view()}
+                        {lines.into_iter().map(|line| view! { <path d=line class="metrics-line"/> }).collect_view()}
+                        {last_mean_us.map(|_| view! {
+                            <circle
+                                cx=format!("{end_x:.1}")
+                                cy=format!("{end_y:.1}")
+                                r="4"
+                                class="metrics-endpoint"
+                            />
+                        })}
+                        {{
+                            let crosshair_series = series.clone();
+                            move || hover.get().map(|index| {
+                                let info = hover_info(&crosshair_series, index);
+                                view! {
+                                <line
+                                x1=format!("{:.1}", info.x_percent * CHART_WIDTH / 100.0)
+                                x2=format!("{:.1}", info.x_percent * CHART_WIDTH / 100.0)
+                                    y1="0"
+                                    y2=format!("{CHART_HEIGHT}")
+                                    class="metrics-crosshair"
+                                />
+                                }
+                            })
+                        }}
+                    </svg>
+                    <span
+                        class="metrics-end-label"
+                        hidden=last_mean_us.is_none()
+                        style=format!("top: {:.1}%", end_y / CHART_HEIGHT * 100.0)
+                    >
+                        {last_mean_us.map(|micros| ms_text(Some(micros))).unwrap_or_default()}
+                    </span>
+                    {{
+                        let tooltip_series = series;
+                        move || hover.get().map(|index| {
+                            let info = hover_info(&tooltip_series, index);
+                            view! {
+                                <span class="metrics-tooltip" aria-live="off" style=format!("left: {:.1}%", info.x_percent)>
+                                    {format!("{}: {}", info.label, info.values)}
+                                </span>
+                            }
+                        })
+                    }}
+                    {(!has_data).then(|| view! { <p class="metrics-collecting">{COLLECTING_NOTE}</p> })}
+                </div>
+            </div>
+            <div class="metrics-x-axis">
+                {X_TICK_LABELS.iter().map(|label| view! { <span>{*label}</span> }).collect_view()}
+            </div>
+        </section>
+    }
+}
+
+#[component]
+fn CamerasCard(sample: Option<Sample>) -> impl IntoView {
+    let rows = sample.map_or_else(Vec::new, |sample| camera_rows(&sample.cameras));
+    view! {
+        <section class="metrics-card metrics-cameras">
+            <p class="metrics-card-title">"Cameras"</p>
+            {rows.is_empty().then(|| view! { <p class="metrics-collecting">{COLLECTING_NOTE}</p> })}
+            <div class="metrics-camera-list">
+                {rows.into_iter().map(|row| match row {
+                    CameraRowView::Off { label } => view! {
+                        <div class="metrics-camera-row metrics-camera-off">
+                            <span class="metrics-camera-name">{label}</span>
+                            <span class="metrics-off-text">{OFF_CAMERA_TEXT}</span>
+                        </div>
+                    }.into_any(),
+                    CameraRowView::On { label, meter_percent, rate_text, dropped_text } => view! {
+                        <div class="metrics-camera-row">
+                            <span class="metrics-camera-name">{label.clone()}</span>
+                            <span class="metrics-meter"
+                                role="meter"
+                                aria-valuemin="0"
+                                aria-valuemax="100"
+                                aria-valuenow=format!("{}", meter_percent.round())
+                                aria-label=format!("{} uses {} percent of worker time", label, meter_percent.round())
+                            >
+                                <span class="metrics-meter-fill" style=format!("width: {:.1}%", meter_width(meter_percent))></span>
+                            </span>
+                            <span class="metrics-camera-figures">{format!("{rate_text} · {dropped_text}")}</span>
+                        </div>
+                    }.into_any(),
+                }).collect_view()}
+            </div>
+        </section>
+    }
+}
+
+#[component]
+fn HostCard(
+    sample: Option<Sample>,
+    series: SeriesPart,
+    sources: BTreeMap<String, bool>,
+) -> impl IntoView {
+    let rows = host_rows(sample.as_ref(), &series, &sources);
+    view! {
+        <section class="metrics-card metrics-host">
+            <p class="metrics-card-title">"Host"</p>
+            {rows.is_empty().then(|| view! { <p class="metrics-collecting">{COLLECTING_NOTE}</p> })}
+            {rows.into_iter().map(|row| view! {
+                <div class="metrics-host-row">
+                    <span class="metrics-host-label">{row.label.clone()}</span>
+                    <span class=if row.missing { "metrics-host-figure metrics-missing" } else { "metrics-host-figure" }>{row.figure.clone()}</span>
+                    {row.meter_percent.map(|percent| view! {
+                        <span class="metrics-meter"
+                            role="meter"
+                            aria-valuemin="0"
+                            aria-valuemax="100"
+                            aria-valuenow=format!("{}", percent.round())
+                            aria-label=format!("{} {}", row.label, row.figure)
+                        >
+                            <span class="metrics-meter-fill" style=format!("width: {:.1}%", meter_width(percent))></span>
+                        </span>
+                    })}
+                    {(!row.spark.is_empty()).then(|| view! {
+                        <svg class="metrics-spark"
+                            viewBox=format!("0 0 {SPARK_WIDTH} {SPARK_HEIGHT}")
+                            preserveAspectRatio="none"
+                            width="100"
+                            height="24"
+                            aria-hidden="true"
+                        >
+                            {row.spark.iter().map(|path| view! { <path d=path.clone() class="metrics-spark-line"/> }).collect_view()}
+                            {row.spark_dot.map(|(x, y)| view! {
+                                <circle cx=format!("{x:.1}") cy=format!("{y:.1}") r="1.5" class="metrics-spark-dot"/>
+                            })}
+                        </svg>
+                    })}
+                </div>
+            }).collect_view()}
+        </section>
+    }
+}
+
+#[component]
+fn MetricsTable(reply: PerformanceReply) -> impl IntoView {
+    let rows = table_rows(&reply.series);
+    let headers = reply.series.containers.iter().flat_map(|container| {
+        [
+            format!("{} CPU, cores", container.name),
+            format!("{} memory, MiB", container.name),
+        ]
+    });
+    view! {
+        <table class="metrics-table">
+            <caption>"Every plotted figure, newest sample first."</caption>
+            <thead>
+                <tr>
+                    <th>"Time"</th>
+                    <th>"Worker load"</th>
+                    <th>"Mean request"</th>
+                    <th>"Slowest request"</th>
+                    <th>"Dropped"</th>
+                    {headers.map(|header| view! { <th>{header}</th> }).collect_view()}
+                </tr>
+            </thead>
+            <tbody>
+                {rows.into_iter().map(|row| view! {
+                    <tr>
+                        <td>{row.time_text}</td>
+                        <td>{row.load_text}</td>
+                        <td>{row.mean_text}</td>
+                        <td>{row.slowest_text}</td>
+                        <td>{row.dropped_text}</td>
+                        {row.hosts.into_iter().flat_map(|cell| [cell.cpu_text, cell.memory_text])
+                            .map(|figure| view! { <td>{figure}</td> }).collect_view()}
+                    </tr>
+                }).collect_view()}
+            </tbody>
+        </table>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(json: &str) -> PerformanceReply {
+        serde_json::from_str(json).expect("fixture parses")
+    }
+
+    #[test]
+    fn verdict_words_follow_the_thresholds() {
+        let no_drops: Vec<Option<f64>> = Vec::new();
+        assert_eq!(verdict_of(Some(49.9), &no_drops), Verdict::KeepsUp);
+        assert_eq!(verdict_of(Some(50.0), &no_drops), Verdict::Tight);
+        assert_eq!(verdict_of(Some(85.0), &no_drops), Verdict::Tight);
+        assert_eq!(verdict_of(Some(85.1), &no_drops), Verdict::FallsBehind);
+        assert_eq!(Verdict::FallsBehind.word(), "Falls behind");
+    }
+
+    #[test]
+    fn dropped_samples_in_a_row_set_the_override() {
+        let a_run = vec![Some(0.0), Some(2.0), Some(1.0), Some(5.0)];
+        let broken = vec![Some(2.0), Some(0.0), Some(1.0), Some(5.0)];
+        let short = vec![Some(2.0), Some(1.0)];
+        assert_eq!(verdict_of(Some(60.0), &a_run), Verdict::FallsBehind);
+        assert_eq!(verdict_of(Some(60.0), &broken), Verdict::Tight);
+        assert_eq!(verdict_of(Some(60.0), &short), Verdict::Tight);
+        assert_eq!(verdict_of(Some(40.0), &a_run), Verdict::KeepsUp);
+        assert_eq!(verdict_of(Some(50.0), &a_run), Verdict::Tight);
+        assert_eq!(verdict_of(Some(50.1), &a_run), Verdict::FallsBehind);
+    }
+
+    #[test]
+    fn off_camera_keeps_its_place_with_name_and_state() {
+        let answer = reply(
+            r#"{"now":{"sample":{"cameras":[
+                {"name":"front","display_name":"Front","state":"live","load_tenths":250,
+                 "frames_in_per_s":5.0,"frames_done_per_s":4.8,"frames_dropped":0},
+                {"name":"living","state":"off"},
+                {"name":"back","state":"live","load_tenths":10,"frames_in_per_s":15.0,
+                 "frames_done_per_s":15.0,"frames_dropped":0}]}},
+             "series":{"interval_seconds":10}}"#,
+        );
+        let rows = camera_rows(&reply_to_sample(&answer).cameras);
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(&rows[1], CameraRowView::Off { label } if label == "living"));
+        assert!(matches!(
+            &rows[0],
+            CameraRowView::On { label, meter_percent, .. }
+                if label == "Front" && (*meter_percent - 25.0).abs() < f64::EPSILON
+        ));
+    }
+
+    fn reply_to_sample(answer: &PerformanceReply) -> &Sample {
+        answer.now.sample.as_ref().expect("fixture has a sample")
+    }
+
+    #[test]
+    fn request_ticks_choose_clean_steps() {
+        assert_eq!(
+            request_ticks(Some(40_000.0)),
+            vec![0.0, 10.0, 20.0, 30.0, 40.0]
+        );
+        assert_eq!(
+            request_ticks(Some(1_200_000.0)),
+            vec![0.0, 500.0, 1000.0, 1500.0]
+        );
+        assert!(request_ticks(None).is_empty());
+    }
+
+    #[test]
+    fn a_sample_with_no_requests_leaves_a_gap_not_a_zero() {
+        let segments = line_segments(&[Some(10.0), None, Some(20.0)], 20.0);
+        assert_eq!(segments.len(), 2);
+        assert!(segments[1].starts_with('M'));
+        assert!(
+            !segments.concat().contains(" 180.0"),
+            "a gap must not touch the zero line"
+        );
+    }
+
+    #[test]
+    fn the_band_splits_where_a_sample_has_no_request() {
+        let areas = band_areas(
+            &[Some(10.0), Some(10.0), None, Some(10.0), Some(10.0)],
+            &[Some(20.0), Some(20.0), None, Some(20.0), Some(20.0)],
+            20.0,
+        );
+        assert_eq!(areas.len(), 2);
+    }
+
+    #[test]
+    fn a_flat_sparkline_sits_in_the_middle() {
+        let (segments, dot) = spark_layout(&[Some(5.0), Some(5.0), Some(5.0)]);
+        assert_eq!(segments.len(), 1);
+        assert!(
+            segments[0].contains("12.0"),
+            "flat series rests mid-height: {}",
+            segments[0]
+        );
+        assert_eq!(dot.map(|(_, y)| y), Some(12.0));
+    }
+
+    #[test]
+    fn request_times_read_as_ms_whole_above_ten_and_one_decimal_below() {
+        assert_eq!(ms_text(Some(12_400.0)), "12 ms");
+        assert_eq!(ms_text(Some(400.0)), "0.4 ms");
+        assert_eq!(ms_text(None), NO_DATA_TEXT);
+    }
+
+    #[test]
+    fn a_sample_distance_reads_as_time_ago() {
+        assert_eq!(ago_text(30.0), "now");
+        assert_eq!(ago_text(60.0), "1 minute ago");
+        assert_eq!(ago_text(240.0), "4 minutes ago");
+    }
+
+    #[test]
+    fn table_rows_are_newest_first_with_every_plotted_number() {
+        let answer = reply(
+            r#"{"now":{"sample":{}},
+             "series":{"interval_seconds":60,
+                "worker_load_tenths":[100,200,300,400,500],
+                "request_mean_us":[12000,12000,12000,12000,12000],
+                "request_max_us":[30000,30000,30000,30000,30000],
+                "frames_dropped":[0,0,0,0,2],
+                "containers":[{"name":"nvr","cpu_usec":[1000000,1000000,1000000,1000000,1000000],
+                               "memory_mib":[240,240,240,240,240]}]},
+             "sources":{}}"#,
+        );
+        let rows = table_rows(&answer.series);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].time_text, "now");
+        assert_eq!(rows[0].load_text, "50.0 %");
+        assert_eq!(rows[0].dropped_text, "2");
+        assert_eq!(rows[0].mean_text, "12 ms");
+        assert_eq!(rows[4].time_text, "4 minutes ago");
+        assert_eq!(rows[4].hosts[0].cpu_text, "0.0");
+        assert_eq!(rows[4].hosts[0].memory_text, "240");
+    }
+
+    #[test]
+    fn a_missing_host_source_reads_unavailable_in_its_row() {
+        let answer = reply(
+            r#"{"now":{"sample":{"containers":[{"name":"nvr","cpu_usec":10000000,
+                 "memory_mib":240,"cpu_limit_cores":2,"memory_limit_mib":2048}]}},
+             "series":{"interval_seconds":10},
+             "sources":{"nvr_cpu":false}}"#,
+        );
+        let rows = host_rows(
+            reply_to_sample(&answer).into(),
+            &answer.series,
+            &answer.sources,
+        );
+        assert_eq!(rows[0].label, "nvr CPU");
+        assert_eq!(rows[0].figure, MISSING_SOURCE_TEXT);
+        assert_eq!(rows[0].meter_percent, None);
+        assert!(rows[0].spark.is_empty());
+        assert_eq!(rows[1].figure, "240 of 2048 MiB");
+        assert_eq!(rows[1].meter_percent, Some(240.0 / 2048.0 * 100.0));
+    }
+
+    #[test]
+    fn host_figures_read_as_a_share_of_their_limit() {
+        let answer = reply(
+            r#"{"now":{"sample":{"containers":[{"name":"worker","cpu_usec":12000000,
+                 "memory_mib":240,"cpu_limit_cores":2}]}},
+             "series":{"interval_seconds":10},
+             "sources":{}}"#,
+        );
+        let rows = host_rows(
+            reply_to_sample(&answer).into(),
+            &answer.series,
+            &answer.sources,
+        );
+        assert_eq!(rows[0].figure, "1.2 of 2 cores");
+        assert_eq!(rows[0].meter_percent, Some(60.0));
+        assert_eq!(rows[1].figure, "240 MiB");
+    }
+
+    #[test]
+    fn empty_after_a_restart_verdicts_collecting_and_draws_no_axis() {
+        let answer = reply(r#"{"now":{},"series":{}}"#);
+        let load = load_percent(answer.now.sample.as_ref(), &answer.series);
+        assert_eq!(
+            verdict_of(load, &answer.series.frames_dropped),
+            Verdict::Collecting
+        );
+        assert_eq!(Verdict::Collecting.word(), "Collecting");
+        assert!(request_ticks(None).is_empty());
+        assert_eq!(
+            host_rows(answer.now.sample.as_ref(), &answer.series, &answer.sources),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn a_host_row_sparks_from_its_own_series_without_its_latest_figure() {
+        let answer = reply(
+            r#"{"now":{"sample":{"containers":[{"name":"nvr","memory_limit_mib":2048}]}},
+             "series":{"interval_seconds":10,
+                "containers":[{"name":"nvr","cpu_usec":[30,10],"memory_mib":[100,200]}]},
+             "sources":{}}"#,
+        );
+        let rows = host_rows(
+            reply_to_sample(&answer).into(),
+            &answer.series,
+            &answer.sources,
+        );
+        assert_eq!(rows[0].label, "nvr CPU");
+        assert_eq!(rows[0].figure, NO_DATA_TEXT);
+        assert_eq!(rows[1].figure, NO_DATA_TEXT);
+        assert_eq!(rows[0].spark, vec!["M 0.0 0.0 L 100.0 24.0".to_owned()]);
+        assert_eq!(rows[1].spark, vec!["M 0.0 24.0 L 100.0 0.0".to_owned()]);
+    }
+
+    #[test]
+    fn a_single_sample_point_sits_at_the_chart_centre() {
+        assert!((point_x(0, 0) - CHART_WIDTH / 2.0).abs() < f64::EPSILON);
+        assert!((point_x(1, 1) - CHART_WIDTH).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn the_retry_line_names_the_last_update_or_its_absence() {
+        assert_eq!(
+            retry_line(Some("10:42:10")),
+            "Last updated 10:42:10. Retrying."
+        );
+        assert_eq!(retry_line(None), "No readings yet. Retrying.");
+    }
+
+    #[test]
+    fn the_verdict_sentence_names_the_model_and_the_busy_share() {
+        assert_eq!(
+            verdict_sentence(Some("yolov9t-640"), 38.4),
+            "yolov9t-640 is busy 38 % of the time"
+        );
+    }
+
+    #[test]
+    fn the_crosshair_names_the_sample_and_its_values() {
+        let answer = reply(
+            r#"{"now":{"sample":{}},"series":{"interval_seconds":60,
+                "request_mean_us":[null,null,12000,null,null],
+                "request_max_us":[null,null,30000,null,null]},"sources":{}}"#,
+        );
+        let info = hover_info(&answer.series, 2);
+        assert_eq!(info.label, "2 minutes ago");
+        assert_eq!(info.values, "12 ms · 30 ms");
+        let clamped = hover_info(&answer.series, 99);
+        assert_eq!(clamped.label, "now");
+    }
+}

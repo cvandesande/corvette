@@ -106,6 +106,9 @@ pub(crate) fn Dashboard() -> impl IntoView {
                     <p class="eyebrow">"Health"</p>
                     <h1 id="system-heading">"System"</h1>
                     <SystemCameras cameras=system_cameras/>
+                    <p class="system-perf-link">
+                        <a href="/performance">"Performance and load"</a>
+                    </p>
                 </section>
             </main>
         </div>

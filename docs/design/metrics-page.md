@@ -38,7 +38,7 @@ three on a desktop. Sections, top to bottom:
 
 After a restart the charts start empty and fill from the first sample, and the time
 axis begins there. A source missing on the machine shows "Not available on this
-hardware" as text in place of the meter.
+host" as text in place of the meter.
 
 ## Art direction
 

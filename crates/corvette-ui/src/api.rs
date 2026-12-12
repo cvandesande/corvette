@@ -23,6 +23,7 @@ const CLIP_LINK_PATH: &str = "/corvette/api/v1/clip-link";
 const EVENTS_PATH: &str = "/corvette/api/v1/events";
 const RECORDINGS_PATH: &str = "/corvette/api/v1/recordings";
 const SCRUB_PATH: &str = "/corvette/api/v1/scrub";
+const PERFORMANCE_PATH: &str = "/corvette/api/v1/performance";
 
 // One request's bare path and its query pairs, kept apart: the request builder appends `&`
 // to a url that already has a query, and these routes answer 400 for that empty segment.
@@ -685,6 +686,27 @@ pub(super) async fn fetch_recording_segments(
     let (request, path) = get_with_query(recordings_camera_request(camera, start, end));
     let answer: RecordedRanges = fetch_json(request, &path).await?;
     Ok(answer.ranges)
+}
+
+/// One read of the performance ring; the page module owns the reply shape.
+pub(crate) async fn fetch_performance() -> Result<crate::performance::PerformanceReply, String> {
+    let response = Request::get(PERFORMANCE_PATH)
+        .send()
+        .await
+        .map_err(|error| format!("request {PERFORMANCE_PATH}: {error}"))?;
+    if response.status() == 401 {
+        crate::auth::note_unauthorized();
+    }
+    if !response.ok() {
+        return Err(format!(
+            "request {PERFORMANCE_PATH}: server returned HTTP {}",
+            response.status()
+        ));
+    }
+    response
+        .json::<crate::performance::PerformanceReply>()
+        .await
+        .map_err(|error| format!("decode {PERFORMANCE_PATH} response: {error}"))
 }
 
 #[cfg(test)]

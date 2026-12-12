@@ -2,11 +2,12 @@
 
 use leptos::prelude::*;
 
-pub(crate) const NAVIGATION: [(&str, &str); 5] = [
+pub(crate) const NAVIGATION: [(&str, &str); 6] = [
     ("Live", "/#live"),
     ("Events", "/events"),
     ("Recordings", "/recordings"),
     ("System", "/#system"),
+    ("Performance", "/performance"),
     ("Monitor", "/monitor"),
 ];
 

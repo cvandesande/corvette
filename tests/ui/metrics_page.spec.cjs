@@ -1,0 +1,143 @@
+const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
+
+// The performance page reachable from the main page's System
+// section, reading a mocked `GET /corvette/api/v1/performance` reply: the
+// verdict hero, the inference line with its end label and keyboard crosshair,
+// camera rows in route order with the off camera in place, and the empty
+// state after a restart.
+
+const makeReply = (overrides = {}) => ({
+  now: {
+    model: "yolov9t-640",
+    sample: {
+      worker_load_tenths: 384,
+      request_mean_us: 12000,
+      request_max_us: 30000,
+      frames_dropped: 0,
+      containers: [
+        { name: "nvr", cpu_usec: 12000000, memory_mib: 240, cpu_limit_cores: 2, memory_limit_mib: 2048 },
+        { name: "worker", cpu_usec: 3800000, memory_mib: 512, cpu_limit_cores: 4, memory_limit_mib: 2048 },
+      ],
+      cameras: [
+        { name: "front", display_name: "Front", state: "live", load_tenths: 250, frames_in_per_s: 5.0, frames_done_per_s: 4.8, frames_dropped: 0 },
+        { name: "living", state: "off" },
+        { name: "back", state: "live", load_tenths: 100, frames_in_per_s: 10.0, frames_done_per_s: 10.0, frames_dropped: 0 },
+      ],
+    },
+  },
+  series: {
+    interval_seconds: 10,
+    worker_load_tenths: [300, 320, null, 360, 384],
+    request_mean_us: [11000, 11500, null, 11800, 12000],
+    request_max_us: [28000, 29000, null, 29500, 30000],
+    frames_dropped: [0, 0, 0, 0, 0],
+    containers: [
+      { name: "nvr", cpu_usec: [12000000, 12100000, 11900000, 12050000, 12000000], memory_mib: [240, 241, 241, 242, 240] },
+      { name: "worker", cpu_usec: [3000000, 3100000, 3050000, 3000000, 3800000], memory_mib: [500, 501, 501, 502, 512] },
+    ],
+  },
+  sources: { worker_load: true, request_times: true, nvr_cpu: true, nvr_memory: true, worker_cpu: true, worker_memory: true },
+  ...overrides,
+});
+
+const stubPerformance = (page, reply) =>
+  page.route("**/corvette/api/v1/performance", (route) => route.fulfill({ json: reply }));
+
+const CAMERA_LIST = {
+  cameras: [
+    { name: "front", display_name: "Front", order: 10, detect_width: 1920, detect_height: 1080 },
+  ],
+};
+
+test("the System section links to the performance page", async ({ page }) => {
+  await page.route("**/corvette/api/v1/cameras", (route) => route.fulfill({ json: CAMERA_LIST }));
+  await stubPerformance(page, makeReply());
+  await page.goto("/");
+  const link = page.locator("#system a[href='/performance']");
+  await expect(link).toBeVisible();
+  await link.click();
+  await expect(page).toHaveURL(/\/performance$/);
+  await expect(page.getByRole("heading", { name: "Detection performance" })).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "Primary navigation" }).getByText("Performance")).toHaveAttribute("aria-current", "page");
+});
+
+test("the verdict hero, status word and sentence follow the reply", async ({ page }) => {
+  await stubPerformance(page, makeReply());
+  await page.goto("/performance");
+  await expect(page.locator(".metrics-hero")).toHaveText("38 %");
+  await expect(page.locator(".metrics-status-word")).toHaveText("Keeps up");
+  await expect(page.locator(".metrics-sentence")).toHaveText("yolov9t-640 is busy 38 % of the time");
+});
+
+test("the inference chart draws the line, the band and the end label", async ({ page }) => {
+  await stubPerformance(page, makeReply());
+  await page.goto("/performance");
+  await expect(page.locator(".metrics-line").first()).toBeAttached();
+  await expect(page.locator(".metrics-band").first()).toBeAttached();
+  await expect(page.locator(".metrics-end-label")).toHaveText("12 ms");
+});
+
+test("the chart takes focus and the arrows move the crosshair tooltip", async ({ page }) => {
+  await stubPerformance(page, makeReply());
+  await page.goto("/performance");
+  await page.locator(".metrics-chart").press("ArrowRight");
+  await expect(page.locator(".metrics-tooltip")).toContainText("ms");
+  await page.locator(".metrics-chart").press("Escape");
+  await expect(page.locator(".metrics-tooltip")).toHaveCount(0);
+});
+
+test("camera rows keep configuration order with the off camera in place", async ({ page }) => {
+  await stubPerformance(page, makeReply());
+  await page.goto("/performance");
+  const rows = page.locator(".metrics-camera-row");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(1)).toContainText("living");
+  await expect(rows.nth(1)).toContainText("Off by choice");
+  await expect(rows.nth(0)).toContainText("in 5.0 / done 4.8 per second");
+  await expect(rows.nth(0).locator(".metrics-meter")).toBeVisible();
+  await expect(rows.nth(1).locator(".metrics-meter")).toHaveCount(0);
+});
+
+test("a phone host row stacks the sparkline below its own meter row", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await stubPerformance(page, makeReply());
+  await page.goto("/performance");
+  const row = page.locator(".metrics-host-row", { hasText: "nvr CPU" });
+  await expect(row.locator(".metrics-spark")).toBeVisible();
+  const meter = await row.locator(".metrics-meter").boundingBox();
+  const spark = await row.locator(".metrics-spark").boundingBox();
+  const separated =
+    meter !== null && spark !== null &&
+    (spark.y >= meter.y + meter.height || meter.y >= spark.y + spark.height);
+  expect(separated).toBe(true);
+});
+
+test("visibility changes while visible keep one poll chain", async ({ page }) => {
+  // Playwright fake timer ids start at 1e12, beyond the app's i32 timer slot,
+  // so a clear is only observable against real timers.
+  let hits = 0;
+  await page.route("**/corvette/api/v1/performance", (route) => {
+    hits += 1;
+    return route.fulfill({ json: makeReply() });
+  });
+  await page.goto("/performance");
+  await expect(page.locator(".metrics-hero")).toHaveText("38 %");
+  // Each dispatch waits for the previous poll to schedule its next tick.
+  await page.waitForTimeout(300);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect.poll(() => hits).toBe(2);
+  await page.waitForTimeout(300);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect.poll(() => hits).toBe(3);
+  await page.waitForTimeout(12_000);
+  await expect.poll(() => hits).toBe(4);
+});
+
+test("a fresh restart reads as collecting with an empty chart note", async ({ page }) => {
+  await stubPerformance(page, { now: {}, series: { interval_seconds: 10 }, sources: {} });
+  await page.goto("/performance");
+  await expect(page.locator(".metrics-hero")).toHaveText("Collecting");
+  await expect(page.locator(".metrics-collecting").first()).toHaveText(
+    "Collecting readings; the chart fills as the service runs.",
+  );
+});
