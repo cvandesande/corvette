@@ -5,8 +5,8 @@ Status: design for the human gate; unbuilt. GitHub issue 36 tracks it.
 ## The question the page answers
 
 A useful model keeps up with every camera on this hardware. The page leads with that
-verdict, right now and over the last half hour, and puts CPU, GPU and memory
-underneath as the reasons.
+verdict, right now and over the last half hour, and puts CPU and memory underneath
+as the reasons.
 
 ## What the reader sees
 
@@ -21,27 +21,24 @@ three on a desktop. Sections, top to bottom:
    least three consecutive samples while load is over 50 % also set "Falls behind". One
    worker serves every camera, so load is the sum over all cameras and shows what the
    worker has left for another camera or a larger model.
-2. **Range.** A two-position switch above the charts, "30 minutes" and "24 hours", chooses
-   the range of every chart and sparkline; the default is 30 minutes. After a restart the
-   charts start empty and fill from the first sample, and the time axis begins there.
-3. **Inference time.** A line over the chosen range of the mean time of one
+2. **Inference time.** A line over the last half hour of the mean time of one
    inference request per interval, with the slowest request of the interval as a
    light band above it. The line answers whether requests are quick; the verdict
    answers whether the worker has headroom.
-4. **Cameras.** One row per camera in configuration order: name, a thin meter of the
+3. **Cameras.** One row per camera in configuration order: name, a thin meter of the
    camera's share of worker time, frames per second in and processed, and frames
    dropped in the interval. A camera switched off shows "Off by choice" with its name
    and state, in its usual place.
-5. **Host.** Meter rows each with a figure and a sparkline over the chosen range: CPU
-   (cores in use, of the core count), memory (working set against its limit), and
-   Corvette's GPU time (busy share per engine, plus video memory). Each container has its
-   own row in the two-container layout; one row covers both when the worker is the NVR's
-   child.
-6. **Table view.** A "Show as table" switch gives every plotted number as text, for
+4. **Host.** Meter rows each with a figure and a sparkline over the last half hour:
+   CPU (cores in use, of the core count) and memory (working set against its limit).
+   Each container has its own row in the two-container layout; one row covers both
+   when the worker is the NVR's child.
+5. **Table view.** A "Show as table" switch gives every plotted number as text, for
    assistive software and for copying.
 
-A source missing on the machine shows "Not available on this hardware" as text in
-place of the meter.
+After a restart the charts start empty and fill from the first sample, and the time
+axis begins there. A source missing on the machine shows "Not available on this
+hardware" as text in place of the meter.
 
 ## Art direction
 
@@ -79,8 +76,8 @@ phone in daylight.
 | Does the worker keep up | Hero figure with a status word and icon | One headline answers the question |
 | Request time over time | Line with a slowest-request band | Change over time |
 | A camera's share of worker time | Meter row | One ratio against a whole, many rows |
-| CPU, memory, GPU now | Meter row | A ratio against a limit |
-| CPU, memory, GPU recently | Sparkline under the meter | Trend only |
+| CPU and memory now | Meter row | A ratio against a limit |
+| CPU and memory recently | Sparkline under the meter | Trend only |
 | Frames in, processed, dropped | Plain figures | Three counts read as figures |
 
 ## What is measured
@@ -93,21 +90,19 @@ phone in daylight.
 | Mean and slowest request per interval | Sum, count and maximum accumulated per camera as each request completes, read and reset by the sampler | New: needs an accumulator |
 | Frames in, processed per camera | NVR one-second rates | Exists on the detection status route |
 | Frames dropped per interval | Change in the cumulative dropped counter between samples; a counter that went back to zero (a camera switched off and on) counts from zero | Exists as a cumulative count |
-| Model name and load time | Measured and known inside the worker; the model name is the model file's stem without the format suffix | Logged only; the worker returns both in its health reply |
+| Model name | Measured and known inside the worker; the model name is the model file's stem without the format suffix | Logged only; the worker returns it in its health reply |
 | CPU, memory of each container | cgroup `cpu.stat` microsecond delta over the interval; `memory.current` less `inactive_file` from `memory.stat` (the working set: reclaimable page cache is removed and the memory-backed staging volume stays, since it counts against the limit) | New reads |
 | CPU limit | `cpu.max`; when it reads `max`, the online core count from `/proc/stat` | New reads |
-| Worker CPU, GPU time and video memory | `/proc/self/stat` and the worker's DRM `fdinfo`, with the NVR reading the `fdinfo` of the decoder processes it starts (`drm-engine-*` nanosecond deltas, each `drm-client-id` counted once, one share per engine against the interval and the engine's `drm-engine-capacity-*`, taken as 1 where the driver exports none), plus the `mem_info_vram_*` files of the card the worker uses, on drivers that provide them (amdgpu today) | New reads |
+| Worker CPU | `/proc/self/stat`, read by the worker and returned in its health reply | New read |
 
 One request is one region sent to the worker, and a frame sends zero or several, so
 the page speaks of requests and uses worker load for the verdict. Reading
-`/proc/<pid>` or `fdinfo` of another container needs a shared process namespace the
-pod does not set, so each container reads its own figures. In the two-container
-layout the worker returns its own CPU, memory and GPU readings, its model name and
-its load time in its health reply, and the NVR reads its own; when the NVR starts the
-worker as a child, the NVR container's figures include the worker and the page shows
-one row. The GPU row reads "Corvette's GPU time", the share of each engine that
-Corvette's processes use. Reads are plain file reads inside each process, once per
-sample.
+`/proc/<pid>` of another container needs a shared process namespace the pod does not
+set, so each container reads its own figures. In the two-container layout the worker
+returns its own CPU and memory readings and its model name in its health reply, and
+the NVR reads its own; when the NVR starts the worker as a child, the NVR container's
+figures include the worker and the page shows one row. Reads are plain file reads
+inside each process, once per sample.
 
 ## Wire change
 
@@ -115,7 +110,7 @@ The health reply today carries an id and nothing else, and the rows reply carrie
 `worker_ms` as whole milliseconds. This work moves the detection protocol to the next
 version: the rows reply carries the request time in microseconds (the detection status
 route keeps publishing milliseconds by converting), and the health reply carries the
-worker's CPU, memory and GPU readings, model name and load time. The NVR gains a health
+worker's CPU and memory readings and its model name. The NVR gains a health
 request that the sampler sends through the shared link's lock, so it queues behind
 inference; its own time is excluded from worker load. The worker serves one connection at
 a time, and sending health over that link removes the need for a second socket. The same
@@ -125,57 +120,47 @@ health socket.
 ## What is kept
 
 One sampler task in the NVR wakes every 10 seconds, takes the accumulated request
-figures, reads the host figures, and pushes one sample into two in-memory rings. The
-recent ring holds 180 samples of 10 seconds, which is 30 minutes. Each minute the
-sampler folds the six samples of that minute into one point of the day ring, which
-holds 1,440 points, which is 24 hours.
+figures, reads the host figures, and pushes one sample into an in-memory ring. The
+ring holds 180 samples of 10 seconds, which is 30 minutes.
 
 A sample holds, as 4-byte numbers: worker load, the sum and count of request times, the
-slowest request, the host figures of each container (CPU, memory, GPU share per engine,
-video memory), and per camera its share of worker time and its frames in, processed and
-dropped. A point of the day ring holds the same fields except each camera's frames in and
-processed, which the camera rows read from the current sample. The fold: load, CPU and GPU
-share by mean; memory and video memory by the largest value; the sum and count of request
-times by sum, so a point's mean request time is the sum of sums over the sum of counts;
-the slowest request by the largest; dropped frames by sum; a camera's share by mean. The
-recent ring takes 180 x (16 + 28 a container + 16 a camera) bytes and the day ring 1,440 x
-(16 + 28 a container + 8 a camera) bytes, with four GPU engines a container: about 230 KB
-for eight cameras and two containers, and about 14 KB more for each camera. Memory and
-video memory are stored in MiB, shares to 0.1 %, and times in whole microseconds, which
-keeps the 24-hour reply near 200 KB. A point with no requests leaves a gap in the
-inference line. A restart empties both rings; the page then shows what has been collected
-since. The verdict and its dropped-frames rule read the recent ring only.
+slowest request, the host figures of each container (CPU and memory), and per camera its
+share of worker time and its frames in, processed and dropped. The ring takes 180 x
+(16 + 8 a container + 16 a camera) bytes: about 29 KB for eight cameras and two
+containers, and about 2.9 KB more for each camera. Memory is stored in MiB, shares to
+0.1 %, and times in whole microseconds. A sample with no requests leaves a gap in the
+inference line. A restart empties the ring; the page then shows what has been collected
+since. The verdict and its dropped-frames rule read the ring.
 
 ## Contract
 
-`GET /corvette/api/v1/performance` takes an optional `range=`, `30m` or `24h`, and absent
-means `30m`. An unknown, repeated or value-less `range` answers `400` `bad_request` with a
-message naming the reason, as the other query routes do. It answers the current reading
-and the chosen ring in one reply: `now` (the verdict, the model name and the latest
-sample), `series` (the chosen ring's samples oldest first, as one array per field, with
-the interval in seconds: 10 or 60), and `sources` (for each host source, whether the
-machine provides it). A missing figure is omitted and named in `sources`. The camera list
+`GET /corvette/api/v1/performance` takes no query parameters; an unknown query parameter
+answers `400` `bad_request` naming it, like the other query routes. It answers the
+current reading and the ring in one reply: `now` (the verdict, the model name and the
+latest sample), `series` (the ring's samples oldest first, as one array per field, with
+the interval in seconds: 10), and `sources` (for each host source, whether the machine
+provides it). A missing figure is omitted and named in `sources`. The camera list
 follows the same visibility rule as the detection status route: each caller sees the
-cameras their role allows, and a switched-off camera appears with its name and state only,
-in its usual place. The reply holds figures and names. The page polls every 10 seconds
-while visible; the page always polls `range=30m`, which drives the verdict and the camera
-rows, and asks for `range=24h` when the switch moves and once a minute while it shows. The
-24-hour reply is one array per field, about 200 KB for eight cameras, and the
-whole-reply form keeps the route stateless. The
-route enters `docs/design/api-contracts.md` when the design is accepted.
+cameras their role allows, and a switched-off camera appears with its name and state
+only, in its usual place. The reply holds figures and names. The page polls every 10
+seconds while visible, and the whole-reply form keeps the route stateless. The route
+enters `docs/design/api-contracts.md` when the design is accepted.
 
 ## Decided here
 
 - The verdict is worker load, with the thresholds above and a dropped-frames override.
-- A 10-second ring over 30 minutes and a 1-minute ring over 24 hours, both in
-  memory and empty after a restart; the page has a range switch. No disk table.
+- A 10-second ring over 30 minutes, in memory and empty after a restart. No disk table.
+- A longer range can be added later as a `range=` parameter without breaking readers.
 - One data hue; status colours on the verdict.
 - Each container reports its own figures; the worker sends its figures over the
   existing socket.
-- GPU time comes from per-process engine times, which any driver can fill through the
-  DRM interface.
+- GPU figures are a later addition, once the card is shown to expose real engine
+  counters: the research saw `gpu_busy_percent` read 0 under load, and whether
+  `drm-engine-capacity-*` exists on this card is open.
 
 ## For the human gate
 
 The human answered on 2026-12-09: show the current reading with a time chart, start
-empty after a restart, no disk table.
+empty after a restart, no disk table. On 2026-12-12 the human approved the trim back to
+exactly that decision: the 24-hour tier, the range switch and the GPU breakdown were
+later additions and are removed.
