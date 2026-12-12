@@ -2126,7 +2126,15 @@ The reply has three parts:
   `worker_load_tenths` is tenths of a percent of the interval the worker spent inside
   requests (1000 is full); `request_mean_us` and `request_max_us` are whole microseconds
   and are absent when no request ran in the interval; `frames_dropped` counts frames a
-  newer one replaced before the pipeline took them. `containers` lists `nvr` (the NVR
+  newer one replaced before the pipeline took them. `gpu` carries the whole card's
+  figures: `load_percent` is the mean, in whole percent, of the card-busy readings taken
+  once a second inside the interval, `memory_mib` is the video memory in use at the
+  interval's last reading and `memory_limit_mib` the card's total; each key is present
+  only with its figure and the object is absent when none is. The card's figures cover
+  every process using it, ffmpeg included, and come from the card's own driver files
+  (`gpu_busy_percent`, `mem_info_vram_used` and `mem_info_vram_total` under
+  `/sys/class/drm/card*/device`); a host without them reports them absent, and of several
+  cards the one with the largest total answers. `containers` lists `nvr` (the NVR
   process's own figures) and `worker` (the worker reports these through its health reply),
   each with `cpu_usec` microseconds of CPU used in the interval and `memory_mib` working
   set, plus `cpu_limit_cores` in cores and `memory_limit_mib` when the container carries
@@ -2134,8 +2142,10 @@ The reply has three parts:
   with `load_tenths`, `frames_in_per_s`, `frames_done_per_s` and `frames_dropped`; a
   switched-off camera carries `name` and `state` `off` only.
 - `series`: `interval_seconds` is the sample spacing and the arrays beside it hold one value
-  per sample oldest first, all the same length, with `null` where a sample has no value.
-- `sources`: a named source (`nvr_cpu`, `nvr_memory`, `worker_cpu`, `worker_memory`) marked
+  per sample oldest first, all the same length, with `null` where a sample has no value. The
+  card's figures are the `gpu_load_percent` and `gpu_memory_mib` arrays.
+- `sources`: a named source (`nvr_cpu`, `nvr_memory`, `worker_cpu`, `worker_memory`,
+  `gpu_load`, `gpu_memory`) marked
   `false` says the host did not provide it and the figures it feeds are absent rather than
   zero; an absent key means available.
 

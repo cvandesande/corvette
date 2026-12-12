@@ -18,6 +18,7 @@ mod engine;
 mod ffmpeg;
 mod frame_ring;
 mod frame_slot;
+mod gpu_usage;
 mod host_usage;
 mod live_pipeline;
 pub mod object_events;
@@ -84,6 +85,7 @@ pub use ffmpeg::{
 };
 pub use frame_ring::{FrameRing, RingFrame, RingObject};
 pub use frame_slot::{SlotCloser, SlotEvent, SlotReceiver, SlotSender, frame_slot};
+pub use gpu_usage::GpuFiles;
 pub use host_usage::{HostFiles, HostUsage, MemLimit};
 pub use live_pipeline::{FrameOutcome, LiveError, LivePipeline, PipelineCounters};
 pub use object_stage::{CameraObjects, FrameObjects, ObjectStage, ObjectStageError, TrackedObject};

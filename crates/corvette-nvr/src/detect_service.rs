@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use crate::detect::{
     CameraChannels, CameraPlan, CameraRecipe, CameraStartup, CameraThreadSettings, Config,
-    DEFAULT_POLICY, EventFeed, HostFiles, Performance, ServiceState, SharedLink, StreamAddress,
-    Supervised, ToggleService, WorkerLink, revision, serve, serve_track_events, spawn_sampler,
-    stream_address,
+    DEFAULT_POLICY, EventFeed, GpuFiles, HostFiles, Performance, ServiceState, SharedLink,
+    StreamAddress, Supervised, ToggleService, WorkerLink, revision, serve, serve_track_events,
+    spawn_sampler, stream_address,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::process::Command;
@@ -628,6 +628,7 @@ fn start_sampler(
         link,
         Arc::clone(&state.cameras),
         HostFiles::system(),
+        GpuFiles::system(),
         performance,
         Arc::clone(stopped),
     );

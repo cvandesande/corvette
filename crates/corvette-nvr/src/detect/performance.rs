@@ -11,6 +11,7 @@ use tokio::sync::watch;
 
 use crate::detect::enabled::CameraSlot;
 use crate::detect::enabled::slot_state;
+use crate::detect::gpu_usage::GpuFiles;
 use crate::detect::host_usage::{HostFiles, MemLimit, bytes_to_mib};
 use crate::detect::record::json_string;
 use crate::detect::service_bodies::{OFF_STATE, fps_text};
@@ -21,16 +22,19 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 // 180 x 10 s is the half hour the metrics page charts.
 const RING_SAMPLES: usize = 180;
 const SLEEP_SLICE: Duration = Duration::from_millis(200);
+const GPU_READING_INTERVAL: Duration = Duration::from_secs(1);
 const ABSENT_FIGURE: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Sources(u8);
 
 impl Sources {
-    const NVR_CPU: u8 = 0b0001;
-    const NVR_MEM: u8 = 0b0010;
-    const WORKER_CPU: u8 = 0b0100;
-    const WORKER_MEM: u8 = 0b1000;
+    const NVR_CPU: u8 = 0b00_0001;
+    const NVR_MEM: u8 = 0b00_0010;
+    const WORKER_CPU: u8 = 0b00_0100;
+    const WORKER_MEM: u8 = 0b00_1000;
+    const GPU_LOAD: u8 = 0b01_0000;
+    const GPU_MEMORY: u8 = 0b10_0000;
 
     #[must_use]
     pub const fn nvr_cpu(self) -> bool {
@@ -50,6 +54,16 @@ impl Sources {
     #[must_use]
     pub const fn worker_mem(self) -> bool {
         self.0 & Self::WORKER_MEM != 0
+    }
+
+    #[must_use]
+    pub const fn gpu_load(self) -> bool {
+        self.0 & Self::GPU_LOAD != 0
+    }
+
+    #[must_use]
+    pub const fn gpu_memory(self) -> bool {
+        self.0 & Self::GPU_MEMORY != 0
     }
 }
 
@@ -73,6 +87,9 @@ pub struct Sample {
     pub nvr_mem_mib: Option<u32>,
     pub worker_cpu_usec: Option<u32>,
     pub worker_mem_mib: Option<u32>,
+    pub gpu_busy_percent: Option<u32>,
+    pub gpu_memory_mib: Option<u32>,
+    pub gpu_memory_limit_mib: Option<u32>,
     pub cameras: Vec<CameraSample>,
 }
 
@@ -183,12 +200,14 @@ pub(super) fn reply_body(snapshot: &PerformanceSnapshot) -> String {
     );
     let sources = snapshot.sources;
     format!(
-        "{{\"now\":{now},\"series\":{},\"sources\":{{\"nvr_cpu\":{},\"nvr_memory\":{},\"worker_cpu\":{},\"worker_memory\":{}}}}}",
+        "{{\"now\":{now},\"series\":{},\"sources\":{{\"nvr_cpu\":{},\"nvr_memory\":{},\"worker_cpu\":{},\"worker_memory\":{},\"gpu_load\":{},\"gpu_memory\":{}}}}}",
         series_body(snapshot),
         sources.nvr_cpu(),
         sources.nvr_mem(),
         sources.worker_cpu(),
         sources.worker_mem(),
+        sources.gpu_load(),
+        sources.gpu_memory(),
     )
 }
 
@@ -202,6 +221,26 @@ fn sample_body(sample: &Sample, snapshot: &PerformanceSnapshot) -> String {
         ),
     };
     let dropped = dropped_total(sample);
+    let gpu = match (
+        sample.gpu_busy_percent,
+        sample.gpu_memory_mib,
+        sample.gpu_memory_limit_mib,
+    ) {
+        (None, None, None) => String::new(),
+        (busy, memory, limit) => {
+            let mut fields = Vec::new();
+            if let Some(percent) = busy {
+                fields.push(format!("\"load_percent\":{percent}"));
+            }
+            if let Some(mib) = memory {
+                fields.push(format!("\"memory_mib\":{mib}"));
+            }
+            if let Some(mib) = limit {
+                fields.push(format!("\"memory_limit_mib\":{mib}"));
+            }
+            format!("\"gpu\":{{{}}},", fields.join(","))
+        }
+    };
     let containers = [
         nvr_container(sample, snapshot),
         worker_container(sample, snapshot),
@@ -209,7 +248,7 @@ fn sample_body(sample: &Sample, snapshot: &PerformanceSnapshot) -> String {
     .join(",");
     let cameras: Vec<String> = sample.cameras.iter().map(camera_body).collect();
     format!(
-        "{{\"worker_load_tenths\":{},{requests}\"frames_dropped\":{dropped},\"containers\":[{containers}],\"cameras\":[{}]}}",
+        "{{\"worker_load_tenths\":{},{requests}\"frames_dropped\":{dropped},{gpu}\"containers\":[{containers}],\"cameras\":[{}]}}",
         sample.worker_load_permille,
         cameras.join(","),
     )
@@ -301,12 +340,14 @@ fn series_body(snapshot: &PerformanceSnapshot) -> String {
     ]
     .join(",");
     format!(
-        "{{\"interval_seconds\":{},\"worker_load_tenths\":[{}],\"request_mean_us\":[{}],\"request_max_us\":[{}],\"frames_dropped\":[{}],\"containers\":[{}]}}",
+        "{{\"interval_seconds\":{},\"worker_load_tenths\":[{}],\"request_mean_us\":[{}],\"request_max_us\":[{}],\"frames_dropped\":[{}],\"gpu_load_percent\":[{}],\"gpu_memory_mib\":[{}],\"containers\":[{}]}}",
         snapshot.interval_secs,
         column(samples, |sample| Some(sample.worker_load_permille)),
         column(samples, request_mean),
         column(samples, request_max),
         column(samples, |sample| Some(dropped_total(sample))),
+        column(samples, |sample| sample.gpu_busy_percent),
+        column(samples, |sample| sample.gpu_memory_mib),
         containers,
     )
 }
@@ -322,7 +363,11 @@ fn dropped_total(sample: &Sample) -> u32 {
 }
 
 fn mean_us(sum: u32, count: u32) -> u32 {
-    saturating_u32((2_u64 * u64::from(sum) + u64::from(count)) / (2_u64 * u64::from(count)))
+    mean_rounded(u64::from(sum), u64::from(count))
+}
+
+fn mean_rounded(sum: u64, count: u64) -> u32 {
+    saturating_u32((2 * sum + count) / (2 * count))
 }
 
 fn cores_text(permille: u32) -> String {
@@ -339,6 +384,10 @@ struct Sampler {
     cpu_usec: Option<u64>,
     worker_cpu_usec: Option<u64>,
     dropped: HashMap<String, u64>,
+    gpu_busy_sum: u64,
+    gpu_busy_readings: u32,
+    gpu_mem_used_mib: Option<u32>,
+    gpu_mem_total_mib: Option<u32>,
 }
 
 impl Sampler {
@@ -348,6 +397,35 @@ impl Sampler {
             cpu_usec: files.read().cpu_usec,
             ..Self::default()
         }
+    }
+
+    /// Takes one card reading into the interval accumulator; [`sample`] reports the interval from it.
+    fn poll_gpu(&mut self, gpu: &GpuFiles) {
+        let usage = gpu.read();
+        if let Some(percent) = usage.busy_percent {
+            self.gpu_busy_sum = self.gpu_busy_sum.saturating_add(u64::from(percent));
+            self.gpu_busy_readings = self.gpu_busy_readings.saturating_add(1);
+        }
+        if let Some(mib) = usage.memory_used_mib {
+            self.gpu_mem_used_mib = Some(mib);
+        }
+        if let Some(mib) = usage.memory_total_mib {
+            self.gpu_mem_total_mib = Some(mib);
+        }
+    }
+
+    fn take_gpu_figures(&mut self) -> (Option<u32>, Option<u32>, Option<u32>) {
+        let busy = match self.gpu_busy_readings {
+            0 => None,
+            count => Some(mean_rounded(self.gpu_busy_sum, u64::from(count))),
+        };
+        self.gpu_busy_sum = 0;
+        self.gpu_busy_readings = 0;
+        (
+            busy,
+            self.gpu_mem_used_mib.take(),
+            self.gpu_mem_total_mib.take(),
+        )
     }
 
     fn sample(
@@ -412,6 +490,7 @@ impl Sampler {
             Err(_) => (None, None, None, None, None),
         };
 
+        let (gpu_busy_percent, gpu_memory_mib, gpu_memory_limit_mib) = self.take_gpu_figures();
         let mut source_bits = 0_u8;
         if nvr_cpu_usec.is_some() {
             source_bits |= Sources::NVR_CPU;
@@ -425,6 +504,12 @@ impl Sampler {
         if worker_mem_mib.is_some() {
             source_bits |= Sources::WORKER_MEM;
         }
+        if gpu_busy_percent.is_some() {
+            source_bits |= Sources::GPU_LOAD;
+        }
+        if gpu_memory_mib.is_some() || gpu_memory_limit_mib.is_some() {
+            source_bits |= Sources::GPU_MEMORY;
+        }
         let sources = Sources(source_bits);
         SampleRecord {
             sample: Sample {
@@ -436,6 +521,9 @@ impl Sampler {
                 nvr_mem_mib,
                 worker_cpu_usec,
                 worker_mem_mib,
+                gpu_busy_percent,
+                gpu_memory_mib,
+                gpu_memory_limit_mib,
                 cameras: camera_samples,
             },
             sources,
@@ -521,17 +609,25 @@ fn saturating_u32(value: u64) -> u32 {
 /// Starts the metrics sampler: one sample per [`SAMPLE_INTERVAL`] on a blocking-pool task that runs until `stop` is set or the runtime shuts down.
 ///
 /// File reads and the health request run off the runtime threads, so a health request queued behind inference cannot stall the service socket.
+/// The card's busy percent is a point reading, so the task also polls `gpu` once a second inside each interval.
 pub fn spawn_sampler(
     link: SharedLink,
     cameras: Arc<Mutex<Vec<Arc<CameraSlot>>>>,
     files: HostFiles,
+    gpu: GpuFiles,
     performance: Performance,
     stop: Arc<AtomicBool>,
 ) {
     let _task = tokio::task::spawn_blocking(move || {
         let mut sampler = Sampler::start(&files);
         let mut since_sample = Instant::now();
-        while wait_for_interval(&stop) {
+        let mut since_reading = Instant::now();
+        while wait_for_interval(&stop, &mut || {
+            if since_reading.elapsed() >= GPU_READING_INTERVAL {
+                since_reading = Instant::now();
+                sampler.poll_gpu(&gpu);
+            }
+        }) {
             let elapsed = since_sample.elapsed();
             since_sample = Instant::now();
             let record = sampler.sample(&link, &camera_sources(&cameras), &files, elapsed);
@@ -541,13 +637,14 @@ pub fn spawn_sampler(
 }
 
 // Slices keep a stop responsive within a slice instead of the whole sample gap.
-fn wait_for_interval(stop: &AtomicBool) -> bool {
+fn wait_for_interval(stop: &AtomicBool, mut on_slice: impl FnMut()) -> bool {
     let until = Instant::now() + SAMPLE_INTERVAL;
     while Instant::now() < until {
         if stop.load(Ordering::Relaxed) {
             return false;
         }
         thread::sleep(SLEEP_SLICE);
+        on_slice();
     }
     !stop.load(Ordering::Relaxed)
 }
@@ -693,6 +790,9 @@ mod tests {
                 nvr_mem_mib: None,
                 worker_cpu_usec: None,
                 worker_mem_mib: None,
+                gpu_busy_percent: None,
+                gpu_memory_mib: None,
+                gpu_memory_limit_mib: None,
                 cameras: Vec::new(),
             },
             sources: Sources::default(),
@@ -916,16 +1016,24 @@ mod tests {
         }
     }
 
-    // The cross-crate fixture ring: one sample with no requests, the worker's CPU source absent throughout, one switched-off camera.
+    // The cross-crate fixture ring: one sample with no requests, the worker's CPU source absent throughout, one switched-off camera, one sample with no card figures.
     fn fixture_ring() -> Vec<SampleRecord> {
         let record = |load: u32,
                       requests: (u32, u32, u32),
                       cpu_usec: u32,
                       mem_mib: u32,
                       worker_mem: u32,
+                      gpu: (Option<u32>, Option<u32>, Option<u32>),
                       camera: CameraSample,
                       model: Option<&str>,
                       device: Option<&str>| {
+            let mut bits = 0b1011;
+            if gpu.0.is_some() {
+                bits |= Sources::GPU_LOAD;
+            }
+            if gpu.1.is_some() || gpu.2.is_some() {
+                bits |= Sources::GPU_MEMORY;
+            }
             SampleRecord {
                 sample: Sample {
                     worker_load_permille: load,
@@ -936,9 +1044,12 @@ mod tests {
                     nvr_mem_mib: Some(mem_mib),
                     worker_cpu_usec: None,
                     worker_mem_mib: Some(worker_mem),
+                    gpu_busy_percent: gpu.0,
+                    gpu_memory_mib: gpu.1,
+                    gpu_memory_limit_mib: gpu.2,
                     cameras: vec![camera, off_camera()],
                 },
-                sources: Sources(0b1011),
+                sources: Sources(bits),
                 model: model.map(str::to_owned),
                 device: device.map(str::to_owned),
                 cpu_limit_cores_permille: Some(2000),
@@ -953,6 +1064,7 @@ mod tests {
                 3_000_000,
                 240,
                 512,
+                (Some(30), Some(140), Some(4096)),
                 live_camera(0, 300),
                 None,
                 None,
@@ -963,6 +1075,7 @@ mod tests {
                 2_950_000,
                 241,
                 513,
+                (None, None, None),
                 live_camera(1, 40),
                 None,
                 None,
@@ -973,6 +1086,7 @@ mod tests {
                 3_000_001,
                 242,
                 512,
+                (Some(35), Some(141), Some(4096)),
                 live_camera(0, 250),
                 None,
                 None,
@@ -983,6 +1097,7 @@ mod tests {
                 3_050_000,
                 243,
                 511,
+                (Some(38), Some(142), Some(4096)),
                 live_camera(2, 380),
                 Some("yolov9t-640"),
                 Some("AMD Radeon RX 560 Series"),
@@ -1076,6 +1191,50 @@ mod tests {
         assert!(
             value["now"].get("device").is_none(),
             "the key is emitted only with a non-empty device"
+        );
+    }
+
+    #[test]
+    fn the_interval_mean_of_the_card_readings_skips_unparsable_ones() {
+        let dir = temp_dir("gpu");
+        let device = dir.join("card1").join("device");
+        std::fs::create_dir_all(&device).expect("card dirs");
+        std::fs::write(device.join("mem_info_vram_total"), "4294967296\n").expect("write total");
+        std::fs::write(device.join("mem_info_vram_used"), "146800640\n").expect("write used");
+        std::fs::write(device.join("gpu_busy_percent"), "10\n").expect("write busy");
+        let gpu = GpuFiles::with_root(dir.clone());
+        let mut sampler = Sampler::default();
+        sampler.poll_gpu(&gpu);
+        std::fs::write(device.join("gpu_busy_percent"), "30\n").expect("write busy");
+        std::fs::write(device.join("mem_info_vram_used"), "314572800\n").expect("write used");
+        sampler.poll_gpu(&gpu);
+        std::fs::write(device.join("gpu_busy_percent"), "150\n").expect("write busy");
+        sampler.poll_gpu(&gpu);
+        std::fs::write(device.join("gpu_busy_percent"), "not a number\n").expect("write busy");
+        sampler.poll_gpu(&gpu);
+        let record = sampler.sample(&dead_link(), &[], &missing_files(), SAMPLE_INTERVAL);
+        assert_eq!(record.sample.gpu_busy_percent, Some(20));
+        assert_eq!(record.sample.gpu_memory_mib, Some(300));
+        assert_eq!(record.sample.gpu_memory_limit_mib, Some(4096));
+        assert!(record.sources.gpu_load());
+        assert!(record.sources.gpu_memory());
+        let next = sampler.sample(&dead_link(), &[], &missing_files(), SAMPLE_INTERVAL);
+        assert_eq!(next.sample.gpu_busy_percent, None);
+        assert_eq!(next.sample.gpu_memory_mib, None);
+        assert_eq!(next.sample.gpu_memory_limit_mib, None);
+        assert!(!next.sources.gpu_load());
+        assert!(!next.sources.gpu_memory());
+        std::fs::remove_dir_all(&dir).expect("remove fixture dir");
+    }
+
+    #[test]
+    fn a_sample_without_card_figures_replies_no_gpu_object_and_flags_sources_off() {
+        let performance = Performance::new();
+        performance.record(make_sample(0));
+        let body = reply_body(&performance.snapshot());
+        assert_eq!(
+            body,
+            "{\"now\":{\"sample\":{\"worker_load_tenths\":0,\"frames_dropped\":0,\"containers\":[{\"name\":\"nvr\"},{\"name\":\"worker\"}],\"cameras\":[]}},\"series\":{\"interval_seconds\":10,\"worker_load_tenths\":[0],\"request_mean_us\":[null],\"request_max_us\":[null],\"frames_dropped\":[0],\"gpu_load_percent\":[null],\"gpu_memory_mib\":[null],\"containers\":[{\"name\":\"nvr\",\"cpu_usec\":[null],\"memory_mib\":[null]},{\"name\":\"worker\",\"cpu_usec\":[null],\"memory_mib\":[null]}]},\"sources\":{\"nvr_cpu\":false,\"nvr_memory\":false,\"worker_cpu\":false,\"worker_memory\":false,\"gpu_load\":false,\"gpu_memory\":false}}"
         );
     }
 

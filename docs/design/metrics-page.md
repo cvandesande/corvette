@@ -33,6 +33,11 @@ three on a desktop. Sections, top to bottom:
    and state, in its usual place.
 4. **Host.** Meter rows each with a figure and a sparkline over the last half hour:
    CPU (cores in use, of the core count) and memory (working set against its limit).
+   The GPU rows are the whole card: its load, the share of the interval it spent busy
+   as the mean of readings taken once a second, and its video memory, the interval's
+   last reading of memory in use against the card's total. The figures cover every
+   process using the card, ffmpeg included; when the host has several cards, the one
+   with the largest total answers.
    Each container has its own row in the two-container layout; one row covers both
    when the worker is the NVR's child.
 5. **Table view.** A "Show as table" switch gives every plotted number as text, for
@@ -92,6 +97,8 @@ dark control room alike. The full build direction is kept with the plan.
 | CPU, memory of each container | cgroup `cpu.stat` microsecond delta over the interval; `memory.current` less `inactive_file` from `memory.stat` (the working set: reclaimable page cache is removed and the memory-backed staging volume stays, since it counts against the limit) | New reads |
 | CPU limit | `cpu.max`; when it reads `max`, the online core count from `/proc/stat` | New reads |
 | Worker CPU | `/proc/self/stat`, read by the worker and returned in its health reply | New read |
+| GPU load | `gpu_busy_percent` from the card's own driver files under `/sys/class/drm/card*/device`, read once a second; the sample reports the mean of the interval's readings that parsed | New reads |
+| GPU memory | `mem_info_vram_used` and `mem_info_vram_total` from the same files; the sample reports the interval's last reading, in MiB rounded down | New reads |
 
 One request is one region sent to the worker, and a frame sends zero or several, so
 the page speaks of requests and uses detector load for the verdict. Reading
@@ -121,9 +128,10 @@ figures, reads the host figures, and pushes one sample into an in-memory ring. T
 ring holds 180 samples of 10 seconds, which is 30 minutes.
 
 A sample holds, as 4-byte numbers: detector load, the sum and count of request times, the
-slowest request, the host figures of each container (CPU and memory), and per camera its
+slowest request, the card's load and video memory, the host figures of each container (CPU
+and memory), and per camera its
 share of worker time and its frames in, processed and dropped. The ring takes 180 x
-(16 + 8 a container + 16 a camera) bytes: about 29 KB for eight cameras and two
+(28 + 8 a container + 16 a camera) bytes: about 31 KB for eight cameras and two
 containers, and about 2.9 KB more for each camera. Memory is stored in MiB, shares to
 0.1 %, and times in whole microseconds. A sample with no requests leaves a gap in the
 inference line. A restart empties the ring; the page then shows what has been collected
@@ -152,9 +160,10 @@ figures".
 - One data hue; status colours on the verdict.
 - Each container reports its own figures; the worker sends its figures over the
   existing socket.
-- GPU figures are a later addition, once the card is shown to expose real engine
-  counters: the research saw `gpu_busy_percent` read 0 under load, and whether
-  `drm-engine-capacity-*` exists on this card is open.
+- The card is shown whole, from its own driver files: load is the mean of the
+  one-second `gpu_busy_percent` readings of the interval, video memory is the
+  interval's last reading, and when the host has several cards the one with the
+  largest total answers (human decision, 2026-12-12).
 
 ## For the human gate
 
