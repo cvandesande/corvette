@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Checks a tree's web app manifest, the icons it names, and the shell's link:
+# Checks a tree's web app manifest, the icons it names, and the shell's links:
 # the members an install needs, each named icon present at its stated pixel
-# size, and exactly one manifest link before the head's close.
+# size, exactly one manifest link before the head's close, and an icon link
+# whose file exists in the tree.
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -136,6 +137,24 @@ def check_shell(text):
         fail("manifest link does not come before the head's close")
 
 
+def check_shell_icon(text):
+    if text is None:
+        return
+    links = [match for match in re.finditer(r"<link\b[^>]*>", text, re.IGNORECASE)
+             if re.search(r'rel\s*=\s*"icon"', match.group(0), re.IGNORECASE)]
+    if not links:
+        fail(shell_file + " holds no icon link")
+        return
+    attributes = dict(re.findall(r'([A-Za-z][A-Za-z0-9-]*)\s*=\s*"([^"]*)"', links[0].group(0)))
+    href = attributes.get("href")
+    if not isinstance(href, str) or not href:
+        fail("icon link holds no href: " + links[0].group(0))
+        return
+    path = tree / href.lstrip("/")
+    if not path.is_file():
+        fail("icon link file is missing: " + str(path))
+
+
 shell_path = tree / shell_file
 shell_text = shell_path.read_text(encoding="utf-8") if shell_path.is_file() else None
 colour = None if shell_text is None else check_shell_colour(shell_text)
@@ -156,6 +175,7 @@ else:
         check_manifest(parsed, colour)
         check_icons(parsed)
 check_shell(shell_text)
+check_shell_icon(shell_text)
 
 if failures:
     for what in failures:
