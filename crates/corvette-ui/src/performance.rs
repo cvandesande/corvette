@@ -24,6 +24,7 @@ const COLLECTING_NOTE: &str = "Collecting readings; the chart fills as the servi
 const MISSING_SOURCE_TEXT: &str = "Not available on this host";
 const OFF_CAMERA_TEXT: &str = "Off by choice";
 const X_TICK_LABELS: [&str; 4] = ["30 min ago", "20", "10", "now"];
+const DETECTOR_LOAD_TITLE: &str = "Detector load";
 
 /// The whole reply of `GET /corvette/api/v1/performance`, decoded once here.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -40,6 +41,8 @@ pub(crate) struct PerformanceReply {
 struct NowPart {
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    device: Option<String>,
     #[serde(default)]
     sample: Option<Sample>,
 }
@@ -115,7 +118,7 @@ struct ContainerSeries {
     memory_mib: Vec<Option<f64>>,
 }
 
-/// The verdict word the page leads with, from worker load and dropped frames.
+/// The verdict word the page leads with, from detector load and dropped frames.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Verdict {
     Collecting,
@@ -149,7 +152,7 @@ fn source_available(sources: &BTreeMap<String, bool>, key: &str) -> bool {
     sources.get(key).is_none_or(|provided| *provided)
 }
 
-/// Worker load in percent, from the latest sample and falling back to the ring.
+/// Detector load in percent, from the latest sample and falling back to the ring.
 fn load_percent(sample: Option<&Sample>, series: &SeriesPart) -> Option<f64> {
     let tenths = sample
         .and_then(|sample| sample.worker_load_tenths)
@@ -192,6 +195,12 @@ fn verdict_sentence(model: Option<&str>, load: f64) -> String {
         model.unwrap_or("The detection model"),
         load.round()
     )
+}
+
+/// The line naming the detector under the verdict: the parts present, joined by a middle dot.
+fn detector_line(device: Option<&str>, model: Option<&str>) -> Option<String> {
+    let parts: Vec<&str> = device.into_iter().chain(model).collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// Clean millisecond ticks from 0 to the top of the axis, at steps of 1, 2 or 5.
@@ -824,7 +833,12 @@ fn MetricsCharts(reply: PerformanceReply) -> impl IntoView {
     let verdict = verdict_of(load, &reply.series.frames_dropped);
     view! {
         <div class="metrics-layout">
-            <VerdictCard verdict=verdict load=load model=reply.now.model.clone()/>
+            <VerdictCard
+                verdict=verdict
+                load=load
+                device=reply.now.device.clone()
+                model=reply.now.model.clone()
+            />
             <InferenceCard series=reply.series.clone()/>
             <CamerasCard sample=reply.now.sample.clone()/>
             <HostCard
@@ -837,10 +851,20 @@ fn MetricsCharts(reply: PerformanceReply) -> impl IntoView {
 }
 
 #[component]
-fn VerdictCard(verdict: Verdict, load: Option<f64>, model: Option<String>) -> impl IntoView {
+fn VerdictCard(
+    verdict: Verdict,
+    load: Option<f64>,
+    device: Option<String>,
+    model: Option<String>,
+) -> impl IntoView {
+    // The sentence names the model when it renders; until then the detector line carries it.
+    let detector = detector_line(
+        device.as_deref(),
+        load.is_none().then_some(model.as_deref()).flatten(),
+    );
     view! {
         <section class="metrics-card metrics-verdict">
-            <p class="metrics-card-title">"Worker load"</p>
+            <p class="metrics-card-title">{DETECTOR_LOAD_TITLE}</p>
             <div class="metrics-hero-row">
                 <span class="metrics-hero">
                     {load.map_or_else(|| verdict.word().to_owned(), |load| format!("{} %", load.round()))}
@@ -854,13 +878,14 @@ fn VerdictCard(verdict: Verdict, load: Option<f64>, model: Option<String>) -> im
                 </span>
             </div>
             {load.map(|load| view! { <p class="metrics-sentence">{verdict_sentence(model.as_deref(), load)}</p> })}
+            {detector.map(|detector| view! { <p class="metrics-sentence">{detector}</p> })}
             {load.map(|load| view! {
                 <div class="metrics-meter metrics-hero-meter"
                     role="meter"
                     aria-valuemin="0"
                     aria-valuemax="100"
                     aria-valuenow=format!("{}", load.round())
-                    aria-label=format!("worker load {} percent", load.round())
+                    aria-label=format!("detector load {} percent", load.round())
                 >
                     <span
                         class=format!("metrics-meter-fill {}", verdict.status_class())
@@ -1129,7 +1154,7 @@ fn MetricsTable(reply: PerformanceReply) -> impl IntoView {
             <thead>
                 <tr>
                     <th>"Time"</th>
-                    <th>"Worker load"</th>
+                    <th>{DETECTOR_LOAD_TITLE}</th>
                     <th>"Mean request"</th>
                     <th>"Slowest request"</th>
                     <th>"Dropped"</th>
@@ -1392,6 +1417,28 @@ mod tests {
     }
 
     #[test]
+    fn the_detector_line_names_each_part_it_has() {
+        assert_eq!(
+            detector_line(Some("AMD Radeon RX 560 Series"), Some("yolov9t-640")).as_deref(),
+            Some("AMD Radeon RX 560 Series · yolov9t-640")
+        );
+        assert_eq!(
+            detector_line(Some("AMD Radeon RX 560 Series"), None).as_deref(),
+            Some("AMD Radeon RX 560 Series")
+        );
+        assert_eq!(
+            detector_line(None, Some("yolov9t-640")).as_deref(),
+            Some("yolov9t-640")
+        );
+        assert_eq!(detector_line(None, None), None);
+    }
+
+    #[test]
+    fn the_load_figure_is_labelled_detector_load() {
+        assert_eq!(DETECTOR_LOAD_TITLE, "Detector load");
+    }
+
+    #[test]
     fn the_crosshair_names_the_sample_and_its_values() {
         let answer = reply(
             r#"{"now":{"sample":{}},"series":{"interval_seconds":60,
@@ -1412,6 +1459,10 @@ mod tests {
             "../../corvette-nvr/tests/fixtures/performance_reply.json"
         ));
         assert_eq!(answer.now.model.as_deref(), Some("yolov9t-640"));
+        assert_eq!(
+            answer.now.device.as_deref(),
+            Some("AMD Radeon RX 560 Series")
+        );
         let sample = reply_to_sample(&answer);
         assert_eq!(sample.worker_load_tenths, Some(380.0));
         assert_eq!(sample.cameras[1].name, "living");

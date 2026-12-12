@@ -14,10 +14,12 @@ The page opens from the System section of the main page and is built for a phone
 in one hand, then widened for a desktop: one column on a phone, two on a tablet,
 three on a desktop. Sections, top to bottom:
 
-1. **Verdict.** One large figure: worker load, the share of time the detection worker
+1. **Verdict.** One large figure: detector load, the share of time the detection worker
    spends busy. The words beside it carry the state with an icon: "Keeps up", "Tight",
    "Falls behind", and a line naming the model: "yolov9t-640 is busy 38 % of the time".
-   Under 50 % keeps up, 50 to 85 % is tight, over 85 % falls behind. Frames dropped in at
+   Under the sentence a line names the detector: the device it runs on, beside the
+   model name wherever the verdict sentence does not carry one. Under 50 % keeps up,
+   50 to 85 % is tight, over 85 % falls behind. Frames dropped in at
    least three consecutive samples while load is over 50 % also set "Falls behind". One
    worker serves every camera, so load is the sum over all cameras and shows what the
    worker has left for another camera or a larger model.
@@ -82,7 +84,7 @@ dark control room alike. The full build direction is kept with the plan.
 |---|---|---|
 | Time of one inference request | Worker timing around the inference call, returned in each reply | Exists in whole milliseconds, latest value only; the worker will return microseconds |
 | Round trip and lock wait per request | Measured by the NVR around each request | Exists, latest value only |
-| Worker load | Link occupancy: the sum of round-trip time over all cameras in an interval, in microseconds, divided by the interval and capped at 100 % | New: an accumulator that lives with the shared link, so a camera restart keeps it |
+| Detector load | Link occupancy: the sum of round-trip time over all cameras in an interval, in microseconds, divided by the interval and capped at 100 % | New: an accumulator that lives with the shared link, so a camera restart keeps it |
 | Mean and slowest request per interval | Sum, count and maximum accumulated per camera as each request completes, read and reset by the sampler | New: needs an accumulator |
 | Frames in, processed per camera | NVR one-second rates | Exists on the detection status route |
 | Frames dropped per interval | Change in the cumulative dropped counter between samples; a counter that went back to zero (a camera switched off and on) counts from zero | Exists as a cumulative count |
@@ -92,7 +94,7 @@ dark control room alike. The full build direction is kept with the plan.
 | Worker CPU | `/proc/self/stat`, read by the worker and returned in its health reply | New read |
 
 One request is one region sent to the worker, and a frame sends zero or several, so
-the page speaks of requests and uses worker load for the verdict. Reading
+the page speaks of requests and uses detector load for the verdict. Reading
 `/proc/<pid>` of another container needs a shared process namespace the pod does not
 set, so each container reads its own figures. In the two-container layout the worker
 returns its own CPU and memory readings and its model name in its health reply, and
@@ -108,7 +110,7 @@ version: the rows reply carries the request time in microseconds (the detection 
 route keeps publishing milliseconds by converting), and the health reply carries the
 worker's CPU and memory readings and its model name. The NVR gains a health
 request that the sampler sends through the shared link's lock, so it queues behind
-inference; its own time is excluded from worker load. The worker serves one connection at
+inference; its own time is excluded from detector load. The worker serves one connection at
 a time, and sending health over that link removes the need for a second socket. The same
 change corrects the socket section of `detection.md` to a single serving socket.
 
@@ -118,7 +120,7 @@ One sampler task in the NVR wakes every 10 seconds, takes the accumulated reques
 figures, reads the host figures, and pushes one sample into an in-memory ring. The
 ring holds 180 samples of 10 seconds, which is 30 minutes.
 
-A sample holds, as 4-byte numbers: worker load, the sum and count of request times, the
+A sample holds, as 4-byte numbers: detector load, the sum and count of request times, the
 slowest request, the host figures of each container (CPU and memory), and per camera its
 share of worker time and its frames in, processed and dropped. The ring takes 180 x
 (16 + 8 a container + 16 a camera) bytes: about 29 KB for eight cameras and two
@@ -144,7 +146,7 @@ figures".
 
 ## Decided here
 
-- The verdict is worker load, with the thresholds above and a dropped-frames override.
+- The verdict is detector load, with the thresholds above and a dropped-frames override.
 - A 10-second ring over 30 minutes, in memory and empty after a restart. No disk table.
 - A longer range can be added later as a `range=` parameter without breaking readers.
 - One data hue; status colours on the verdict.

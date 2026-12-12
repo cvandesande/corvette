@@ -9,6 +9,7 @@ const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
 const makeReply = (overrides = {}) => ({
   now: {
     model: "yolov9t-640",
+    device: "AMD Radeon RX 560 Series",
     sample: {
       worker_load_tenths: 384,
       request_mean_us: 12000,
@@ -64,9 +65,17 @@ test("the System section links to the performance page", async ({ page }) => {
 test("the verdict hero, status word and sentence follow the reply", async ({ page }) => {
   await stubPerformance(page, makeReply());
   await page.goto("/performance");
+  await expect(page.getByText("Detector load")).toBeVisible();
   await expect(page.locator(".metrics-hero")).toHaveText("38 %");
   await expect(page.locator(".metrics-status-word")).toHaveText("Keeps up");
-  await expect(page.locator(".metrics-sentence")).toHaveText("yolov9t-640 is busy 38 % of the time");
+  await expect(page.locator(".metrics-sentence").first()).toHaveText("yolov9t-640 is busy 38 % of the time");
+});
+
+test("the detector line names the device and the model once each", async ({ page }) => {
+  await stubPerformance(page, makeReply());
+  await page.goto("/performance");
+  await expect(page.getByText("AMD Radeon RX 560 Series")).toHaveCount(1);
+  await expect(page.getByText("yolov9t-640")).toHaveCount(1);
 });
 
 test("the inference chart draws the line, the band and the end label", async ({ page }) => {

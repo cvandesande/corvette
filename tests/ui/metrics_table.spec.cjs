@@ -38,6 +38,7 @@ test("the table switch replaces the charts with every plotted number as text", a
   await toggle.click();
   await expect(toggle).toHaveAttribute("aria-pressed", "true");
   await expect(page.locator(".metrics-layout")).toHaveCount(0);
+  await expect(page.locator(".metrics-table thead th").nth(1)).toHaveText("Detector load");
   const rows = page.locator(".metrics-table tbody tr");
   await expect(rows).toHaveCount(6);
   const first = rows.nth(0).locator("td");
