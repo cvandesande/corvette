@@ -12,6 +12,7 @@ fn camera(name: &str, enabled: bool) -> CameraInfo {
         name: name.to_string(),
         display_name: name.to_string(),
         enabled,
+        alert_labels: Vec::new(),
     }
 }
 
@@ -155,11 +156,13 @@ async fn discovery_payloads_match_the_golden_strings_with_commands_on() {
         name: "front_door".to_string(),
         display_name: "Front \"Hall\" Door".to_string(),
         enabled: true,
+        alert_labels: Vec::new(),
     };
     let yard = CameraInfo {
         name: "yard".to_string(),
         display_name: "Yard".to_string(),
         enabled: false,
+        alert_labels: Vec::new(),
     };
     let (handle, _control, _updates) = start(&broker, vec![front, yard], true);
     wait_until("discovery burst", || configs(&broker).len() >= 9).await;
@@ -1182,6 +1185,7 @@ fn a_quoted_display_name_escapes_into_the_camera_device_name() {
         name: "front_door".to_string(),
         display_name: "Front \"Hall\" Door".to_string(),
         enabled: true,
+        alert_labels: Vec::new(),
     };
     let built = discovery::configs(
         "corvette",

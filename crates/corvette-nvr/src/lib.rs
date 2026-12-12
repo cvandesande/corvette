@@ -493,7 +493,12 @@ fn build_mqtt(
         handle.clone(),
         tokio::runtime::Handle::current(),
     ));
-    let feed = mqtt_source::spawn_track_feed(handle, updates_tx.clone());
+    let occupancy_labels = settings
+        .cameras
+        .iter()
+        .map(|camera| (camera.name.clone(), camera.alert_labels.clone()))
+        .collect();
+    let feed = mqtt_source::spawn_track_feed(handle, updates_tx.clone(), occupancy_labels);
     let enabled = mqtt_source::spawn_enabled_feed(handle, updates_tx);
     Some(MqttRun {
         service: crate::mqtt::service::Service::start(settings, control, updates_rx),

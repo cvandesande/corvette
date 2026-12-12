@@ -85,6 +85,7 @@ pub struct CameraInfo {
     pub name: String,
     pub display_name: String,
     pub enabled: bool,
+    pub alert_labels: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

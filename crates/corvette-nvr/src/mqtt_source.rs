@@ -3,6 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use corvette_detect_proto::{TrackFrame, decode_track_line};
+
 use crate::detect::Config;
 use crate::detect::resolve_mqtt_password;
 use crate::detect_service::{DetectionHandle, EnabledOutcome, EventStream};
@@ -48,6 +50,7 @@ pub fn settings(
             name: camera.name.clone(),
             display_name: camera.display.clone(),
             enabled: camera.enabled,
+            alert_labels: camera.alert_labels.clone(),
         })
         .collect();
     Ok(Some(ServiceSettings {
@@ -92,46 +95,61 @@ impl CameraControl for DetectionToggle {
     }
 }
 
+const DEFAULT_ALERT_LABELS: [&str; 2] = ["person", "car"];
+
 #[derive(Debug, Default)]
 pub struct Occupancy {
     open: HashMap<String, HashSet<String>>,
+    alert_labels: HashMap<String, HashSet<String>>,
 }
 
 impl Occupancy {
-    /// Applies one encoded track line; `Some` when one camera's occupancy flipped.
-    ///
-    /// The camera field is read raw: the file loader only admits names of `[a-zA-Z0-9_-]`, which never carry a line escape.
+    /// Builds the sensor from each camera's alert labels; a camera absent from the list uses the default `["person", "car"]`.
+    #[must_use]
+    pub fn new(alert_labels: Vec<(String, Vec<String>)>) -> Self {
+        Self {
+            open: HashMap::new(),
+            alert_labels: alert_labels
+                .into_iter()
+                .map(|(camera, labels)| (camera, labels.into_iter().collect()))
+                .collect(),
+        }
+    }
+
+    fn occupies(&self, camera: &str, label: &str) -> bool {
+        self.alert_labels.get(camera).map_or_else(
+            || DEFAULT_ALERT_LABELS.contains(&label),
+            |labels| labels.contains(label),
+        )
+    }
+
+    /// Applies one encoded track line; `Some` when one camera's occupancy flipped. A `Start` occupies only when its label is one of that camera's alert labels; an `End` carries no label, so it releases by track id and flips off only when that removal actually removed a member.
     pub fn apply(&mut self, line: &[u8]) -> Option<StateUpdate> {
-        let mut fields = line.split(|byte| *byte == b'\t');
-        if fields.next() != Some(b"1") {
-            return None;
-        }
-        let kind = fields.next()?;
-        if kind != b"s" && kind != b"e" {
-            return None;
-        }
-        let camera = std::str::from_utf8(fields.next()?).ok()?.to_owned();
-        let raw = fields.next()?;
-        let track = if raw.ends_with(b"\n") {
-            &raw[..raw.len() - 1]
-        } else {
-            raw
-        };
-        let track = std::str::from_utf8(track).ok()?.to_owned();
-        let ids = self.open.entry(camera.clone()).or_default();
-        if kind == b"s" {
-            let first = ids.is_empty();
-            ids.insert(track);
-            first.then_some(StateUpdate::Occupancy {
-                camera,
-                occupied: true,
-            })
-        } else {
-            ids.remove(&track);
-            ids.is_empty().then_some(StateUpdate::Occupancy {
-                camera,
-                occupied: false,
-            })
+        // The feed delivers newline-terminated lines; the codec decodes them without the terminator.
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        match decode_track_line(line).ok()? {
+            TrackFrame::Start(info) => {
+                if !self.occupies(&info.camera, &info.label) {
+                    return None;
+                }
+                let camera = info.camera;
+                let ids = self.open.entry(camera.clone()).or_default();
+                let first = ids.is_empty();
+                ids.insert(info.track_id);
+                first.then_some(StateUpdate::Occupancy {
+                    camera,
+                    occupied: true,
+                })
+            }
+            TrackFrame::End { camera, track_id } => {
+                let ids = self.open.get_mut(&camera)?;
+                let last_off = ids.remove(&track_id) && ids.is_empty();
+                last_off.then_some(StateUpdate::Occupancy {
+                    camera,
+                    occupied: false,
+                })
+            }
+            TrackFrame::Update(_) | TrackFrame::Motion { .. } => None,
         }
     }
 }
@@ -140,18 +158,25 @@ impl Occupancy {
 pub fn spawn_track_feed(
     handle: &DetectionHandle,
     updates: mpsc::Sender<StateUpdate>,
+    alert_labels: Vec<(String, Vec<String>)>,
 ) -> Option<JoinHandle<()>> {
     let stream = handle.subscribe_tracks()?;
     let handle = handle.clone();
-    Some(tokio::spawn(feed_lines(stream, handle, updates)))
+    Some(tokio::spawn(feed_lines(
+        stream,
+        handle,
+        updates,
+        alert_labels,
+    )))
 }
 
 async fn feed_lines(
     stream: EventStream,
     handle: DetectionHandle,
     updates: mpsc::Sender<StateUpdate>,
+    alert_labels: Vec<(String, Vec<String>)>,
 ) {
-    let mut occupancy = Occupancy::default();
+    let mut occupancy = Occupancy::new(alert_labels);
     while let Some(line) = stream.next_line().await {
         let Some(update) = occupancy.apply(&line) else {
             continue;
@@ -303,11 +328,11 @@ mod tests {
     #[test]
     fn occupancy_flips_on_the_first_open_and_the_last_close() {
         let mut occupancy = Occupancy::default();
-        let start_a = b"1\ts\tfront\tt1\tperson\t0\t0\t1\t1\t-\t-\t1\n";
-        let start_b = b"1\ts\tfront\tt2\tperson\t0\t0\t1\t1\t-\t-\t2\n";
-        let update = b"1\tu\tfront\tt1\tperson\t0\t0\t1\t1\t-\t-\t3\n";
-        let end_a = b"1\te\tfront\tt1\n";
-        let end_b = b"1\te\tfront\tt2\n";
+        let start_a = b"1\ts\tfront\tt1\tperson\t0\t0\t1\t1\t-\t-\t1\t2\n";
+        let start_b = b"1\ts\tfront\tt2\tperson\t0\t0\t1\t1\t-\t-\t2\t3\n";
+        let update = b"1\tu\tfront\tt1\tperson\t0\t0\t1\t1\t-\t-\t3\t4\n";
+        let end_a = b"1\te\tfront\tt1\t2\n";
+        let end_b = b"1\te\tfront\tt2\t3\n";
         let motion = b"1\tm\tfront\t123\n";
         assert_eq!(
             occupancy.apply(start_a),

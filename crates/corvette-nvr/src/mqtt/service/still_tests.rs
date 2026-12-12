@@ -29,6 +29,7 @@ fn camera(name: &str, enabled: bool) -> CameraInfo {
         name: name.to_owned(),
         display_name: name.to_owned(),
         enabled,
+        alert_labels: Vec::new(),
     }
 }
 
