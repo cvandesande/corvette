@@ -840,11 +840,12 @@ pub enum Route {
     DetectionStatus,
     Events,
     Health,
+    Performance,
     Recordings,
 }
 
 impl Route {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Activity,
         Self::CameraStatus,
         Self::Cameras,
@@ -852,6 +853,7 @@ impl Route {
         Self::DetectionStatus,
         Self::Events,
         Self::Health,
+        Self::Performance,
         Self::Recordings,
     ];
 
@@ -865,6 +867,7 @@ impl Route {
             Self::DetectionStatus => format!("{API_PREFIX}detection/status"),
             Self::Events => format!("{API_PREFIX}events"),
             Self::Health => format!("{API_PREFIX}health"),
+            Self::Performance => format!("{API_PREFIX}performance"),
             Self::Recordings => format!("{API_PREFIX}recordings"),
         }
     }
@@ -1052,6 +1055,9 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
         }
         Route::Events => events_list(request, config, index, media_root, clock).await,
         Route::Health => health(config, index).await,
+        Route::Performance => {
+            detection::performance(request, config, request.camera_access(), detection).await
+        }
         Route::Recordings => recordings(request, config, index).await,
     }
 }

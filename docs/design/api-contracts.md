@@ -2108,6 +2108,46 @@ digits, _ and -`, which never echoes the name). The media bridge's own configura
 the request path it logs as a unit are not covered by this rule; that is a separate
 contract decision.
 
+## The detection service reports performance figures
+
+`GET /corvette/api/v1/performance` answers the metrics page's figures: worker load, request
+times and host use over the last half hour, in one reply. The sampler takes one sample every
+10 seconds and keeps the last 180 in memory, so a restart answers an empty ring and the ring
+refills from there; the figures are Corvette's own measurements and the route has no Frigate
+backing (the deployed Frigate has `/api/stats`, a latest snapshot, `/api/stats/history`, its
+stored history, and `/api/metrics`, a Prometheus feed; the design reuses none of them).
+
+The reply has three parts:
+
+- `now`: `model` is the worker's model name from its health reply, absent until known;
+  `sample` is the newest ring sample and is absent while the ring is empty. Its
+  `worker_load_tenths` is tenths of a percent of the interval the worker spent inside
+  requests (1000 is full); `request_mean_us` and `request_max_us` are whole microseconds
+  and are absent when no request ran in the interval; `frames_dropped` counts frames a
+  newer one replaced before the pipeline took them. `containers` lists `nvr` (the NVR
+  process's own figures) and `worker` (the worker reports these through its health reply),
+  each with `cpu_usec` microseconds of CPU used in the interval and `memory_mib` working
+  set, plus `cpu_limit_cores` in cores and `memory_limit_mib` when the container carries
+  that limit; an unlimited limit is absent. `cameras` lists each camera live in the interval
+  with `load_tenths`, `frames_in_per_s`, `frames_done_per_s` and `frames_dropped`; a
+  switched-off camera carries `name` and `state` `off` only.
+- `series`: `interval_seconds` is the sample spacing and the arrays beside it hold one value
+  per sample oldest first, all the same length, with `null` where a sample has no value.
+- `sources`: a named source (`nvr_cpu`, `nvr_memory`, `worker_cpu`, `worker_memory`) marked
+  `false` says the host did not provide it and the figures it feeds are absent rather than
+  zero; an absent key means available.
+
+The route takes no query parameters; any parameter answers `400` `bad_request` naming it. The
+camera list follows the caller's role as the detection status route states: entries in config
+order, cameras the role may not see absent, and a camera of the role that the ring does not
+carry appears with `name` and `state` `off` only. Everything outside `now.sample.cameras`
+passes through untouched. The detection service serves the route on its local socket and the
+API server relays it under the same conditions as detection status, including `503`
+`config_unavailable` and `503` `detection_unavailable`; an empty ring answers `200` with
+`now` holding no sample and empty `series` arrays, which the page reads as "collecting". The
+route accepts `GET` only, with the identity rules "Corvette's own API lives under
+`/corvette/api/v1/`" states for every route.
+
 ## The detection service streams an event feed
 
 The detection service publishes each camera's track events on a line feed served at

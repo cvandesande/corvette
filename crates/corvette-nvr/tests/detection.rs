@@ -531,3 +531,103 @@ async fn failure_bodies_leak_no_socket_path_or_marker() {
     );
     env.finish();
 }
+
+const PERFORMANCE_PATH: &str = "/corvette/api/v1/performance";
+
+#[tokio::test]
+async fn performance_rejects_an_unknown_query_parameter() {
+    let env = TestEnv::build("performance-query", true, None, None, false).await;
+    env.service()
+        .set(ServiceAnswer::Bytes(http_answer(
+            "200 OK",
+            br#"{"now":{"sample":{"cameras":[]}},"series":{"interval_seconds":10},"sources":{}}"#,
+        )))
+        .await;
+    for query in [
+        ("camera=front", "unknown query parameter `camera`"),
+        ("model", "query parameter `model` is missing its value"),
+    ] {
+        let (code, body) = fetch(&env, &format!("{PERFORMANCE_PATH}?{}", query.0), &ADMIN).await;
+        assert_eq!(code, "400", "for {:?}", query.0);
+        let parsed: Value = serde_json::from_slice(&body).expect("error body");
+        assert_eq!(parsed["code"], "bad_request");
+        assert_eq!(parsed["message"], query.1);
+    }
+    assert!(
+        env.service().request_lines().is_empty(),
+        "a refused query never reaches the service"
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn performance_camera_list_follows_the_role() {
+    let env = TestEnv::build("performance-role", true, None, None, false).await;
+    let listed = json!({
+        "now": {"model": "yolov9t-640", "sample": {
+            "worker_load_tenths": 380,
+            "containers": [{"name": "nvr", "cpu_usec": 3_050_000, "memory_mib": 243}],
+            "cameras": [
+                { "name": "back", "state": "live", "load_tenths": 40 },
+                { "name": "living", "state": "off" },
+                { "name": "front", "state": "live", "load_tenths": 380,
+                  "frames_in_per_s": 25.0 }
+            ]}},
+        "series": {"interval_seconds": 10, "worker_load_tenths": [300, 380]},
+        "sources": {"worker_cpu": false}
+    });
+    env.service()
+        .set(ServiceAnswer::Bytes(http_answer(
+            "200 OK",
+            listed.to_string().as_bytes(),
+        )))
+        .await;
+    let (code, body) = fetch(&env, PERFORMANCE_PATH, &THREE_ROLE).await;
+    assert_eq!(code, "200");
+    let answer: Value = serde_json::from_slice(&body).expect("performance answer is JSON");
+    assert_eq!(
+        answer["now"]["sample"]["cameras"],
+        json!([
+            { "name": "front", "state": "live", "load_tenths": 380, "frames_in_per_s": 25.0 },
+            { "name": "back", "state": "live", "load_tenths": 40 },
+            { "name": "back yard", "state": "off" },
+            { "name": "front+porch", "state": "off" }
+        ]),
+        "config order, hidden cameras dropped, unlisted cameras as name and off state"
+    );
+    assert_eq!(answer["series"]["worker_load_tenths"], json!([300, 380]));
+    assert_eq!(answer["sources"]["worker_cpu"], json!(false));
+    assert_eq!(answer["now"]["model"], "yolov9t-640");
+    let (code, subset) = fetch(&env, PERFORMANCE_PATH, &FRONT_ONLY).await;
+    assert_eq!(code, "200");
+    let subset: Value = serde_json::from_slice(&subset).expect("subset answer is JSON");
+    assert_eq!(
+        subset["now"]["sample"]["cameras"],
+        json!([{ "name": "front", "state": "live", "load_tenths": 380, "frames_in_per_s": 25.0 }]),
+        "a role seeing one camera gets one camera"
+    );
+    let (code, _) = fetch(&env, PERFORMANCE_PATH, &[]).await;
+    assert_eq!(code, "401");
+    let (_, expected) = http_split(&exchange(&env.socket, &post("/corvette/api/v1/health")).await);
+    let (code, body) = http_split(&exchange(&env.socket, &post(PERFORMANCE_PATH)).await);
+    assert_eq!(code, "400");
+    assert_eq!(body, expected, "same answer the existing routes give");
+    env.finish();
+}
+
+#[tokio::test]
+async fn performance_answers_an_empty_ring_unchanged() {
+    let env = TestEnv::build("performance-empty-ring", true, None, None, false).await;
+    let empty_ring: &[u8] = br#"{"now":{},"series":{"interval_seconds":10,"worker_load_tenths":[],"request_mean_us":[],"request_max_us":[],"frames_dropped":[],"containers":[{"name":"nvr","cpu_usec":[],"memory_mib":[]},{"name":"worker","cpu_usec":[],"memory_mib":[]}]},"sources":{"nvr_cpu":false,"nvr_memory":false,"worker_cpu":false,"worker_memory":false}}"#;
+    env.service()
+        .set(ServiceAnswer::Bytes(http_answer("200 OK", empty_ring)))
+        .await;
+    let (code, body) = fetch(&env, PERFORMANCE_PATH, &ADMIN).await;
+    assert_eq!(code, "200");
+    assert_eq!(
+        body.as_slice(),
+        empty_ring,
+        "the empty ring reaches the page unchanged"
+    );
+    env.finish();
+}

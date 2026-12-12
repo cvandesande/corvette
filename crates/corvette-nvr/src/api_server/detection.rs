@@ -262,6 +262,96 @@ pub(crate) async fn status(
     )
 }
 
+fn service_performance_cameras(sample: &Value) -> Option<HashMap<String, Value>> {
+    let list = sample.get("cameras")?.as_array()?;
+    let mut entries = HashMap::with_capacity(list.len());
+    for entry in list {
+        let name = entry.get("name")?.as_str()?.to_owned();
+        entries.insert(name, entry.clone());
+    }
+    Some(entries)
+}
+
+/// The metrics reply with its camera list re-listed for the role, like [`status`]; an empty ring passes through.
+pub(crate) async fn performance(
+    request: &Request,
+    config: &ConfigSource,
+    access: CameraAccess<'_>,
+    relay: &Relay,
+) -> Response {
+    if let Err(reason) = activity::parse_parameters(&request.query, &[]) {
+        return bad_request(&reason);
+    }
+    let entries = match config.camera_entries_for_role(access).await {
+        Ok(entries) => entries,
+        Err(err) => return config_unavailable(&err),
+    };
+    let Some(socket) = relay.socket.as_deref() else {
+        return unavailable_without_socket();
+    };
+    let target = format!("{API_PREFIX}performance");
+    let (status, body) = match fetch_via(relay, socket, &target).await {
+        Ok(answer) => answer,
+        Err(reason) => {
+            log_event("detection", "performance-fetch-error", reason);
+            return detection_unavailable();
+        }
+    };
+    if status != 200 {
+        log_event(
+            "detection",
+            "performance-answer",
+            format!("service answered {status}"),
+        );
+        return detection_unavailable();
+    }
+    let Ok(mut answer @ Value::Object(_)) = serde_json::from_slice::<Value>(&body) else {
+        log_event(
+            "detection",
+            "performance-shape",
+            "service answered a body that is not a reply object",
+        );
+        return detection_unavailable();
+    };
+    let Some(now) = answer.get("now").and_then(Value::as_object) else {
+        log_event(
+            "detection",
+            "performance-shape",
+            "service answered a reply whose now is no object",
+        );
+        return detection_unavailable();
+    };
+    let Some(sample) = now.get("sample") else {
+        // An empty ring names no camera, so its body passes through unchanged.
+        return Response::json("200 OK", body);
+    };
+    if sample.get("cameras").is_none() {
+        return Response::json("200 OK", body);
+    }
+    let Some(listed) = service_performance_cameras(sample) else {
+        log_event(
+            "detection",
+            "performance-shape",
+            "service answered a sample whose cameras are no list of named entries",
+        );
+        return detection_unavailable();
+    };
+    let cameras: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            listed.get(&entry.name).map_or_else(
+                || serde_json::json!({ "name": entry.name, "state": crate::detect::OFF_STATE }),
+                Clone::clone,
+            )
+        })
+        .collect();
+    answer["now"]["sample"]["cameras"] = Value::Array(cameras);
+    Response::json(
+        "200 OK",
+        serde_json::to_vec(&answer).expect("performance reply serializes"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::DETECTION_TOTAL_TIMEOUT;

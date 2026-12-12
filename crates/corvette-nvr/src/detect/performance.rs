@@ -12,6 +12,8 @@ use tokio::sync::watch;
 use crate::detect::enabled::CameraSlot;
 use crate::detect::enabled::slot_state;
 use crate::detect::host_usage::{HostFiles, MemLimit, bytes_to_mib};
+use crate::detect::record::json_string;
+use crate::detect::service_bodies::{OFF_STATE, fps_text};
 use crate::detect::service_socket::CameraEntry;
 use crate::detect::shared_link::{RequestTotals, SharedLink};
 
@@ -155,6 +157,165 @@ impl Performance {
     }
 }
 
+/// The metrics reply for one [`PerformanceSnapshot`], shaped as `docs/design/metrics-page.md` states.
+pub(super) fn reply_body(snapshot: &PerformanceSnapshot) -> String {
+    let now = snapshot.latest.as_ref().map_or_else(
+        || "{}".to_owned(),
+        |sample| {
+            let model = snapshot.model.as_ref().map_or_else(String::new, |model| {
+                format!("\"model\":{},", json_string(model))
+            });
+            format!("{{{model}\"sample\":{}}}", sample_body(sample, snapshot))
+        },
+    );
+    let sources = snapshot.sources;
+    format!(
+        "{{\"now\":{now},\"series\":{},\"sources\":{{\"nvr_cpu\":{},\"nvr_memory\":{},\"worker_cpu\":{},\"worker_memory\":{}}}}}",
+        series_body(snapshot),
+        sources.nvr_cpu(),
+        sources.nvr_mem(),
+        sources.worker_cpu(),
+        sources.worker_mem(),
+    )
+}
+
+fn sample_body(sample: &Sample, snapshot: &PerformanceSnapshot) -> String {
+    let requests = match sample.request_count {
+        0 => String::new(),
+        count => format!(
+            "\"request_mean_us\":{},\"request_max_us\":{},",
+            mean_us(sample.request_us_sum, count),
+            sample.request_us_max,
+        ),
+    };
+    let dropped = dropped_total(sample);
+    let containers = [
+        nvr_container(sample, snapshot),
+        worker_container(sample, snapshot),
+    ]
+    .join(",");
+    let cameras: Vec<String> = sample.cameras.iter().map(camera_body).collect();
+    format!(
+        "{{\"worker_load_tenths\":{},{requests}\"frames_dropped\":{dropped},\"containers\":[{containers}],\"cameras\":[{}]}}",
+        sample.worker_load_permille,
+        cameras.join(","),
+    )
+}
+
+fn container_figure(fields: &mut Vec<String>, key: &str, figure: Option<u32>) {
+    if let Some(figure) = figure {
+        fields.push(format!("\"{key}\":{figure}"));
+    }
+}
+
+fn nvr_container(sample: &Sample, snapshot: &PerformanceSnapshot) -> String {
+    let mut fields = vec![String::from("\"name\":\"nvr\"")];
+    container_figure(&mut fields, "cpu_usec", sample.nvr_cpu_usec);
+    container_figure(&mut fields, "memory_mib", sample.nvr_mem_mib);
+    if let Some(permille) = snapshot.cpu_limit_cores_permille {
+        fields.push(format!("\"cpu_limit_cores\":{}", cores_text(permille)));
+    }
+    if let Some(MemLimit::Mib(mib)) = snapshot.mem_limit {
+        fields.push(format!("\"memory_limit_mib\":{mib}"));
+    }
+    format!("{{{}}}", fields.join(","))
+}
+
+fn worker_container(sample: &Sample, snapshot: &PerformanceSnapshot) -> String {
+    let mut fields = vec![String::from("\"name\":\"worker\"")];
+    container_figure(&mut fields, "cpu_usec", sample.worker_cpu_usec);
+    container_figure(&mut fields, "memory_mib", sample.worker_mem_mib);
+    if let Some(MemLimit::Mib(mib)) = snapshot.worker_mem_limit {
+        fields.push(format!("\"memory_limit_mib\":{mib}"));
+    }
+    format!("{{{}}}", fields.join(","))
+}
+
+fn camera_body(camera: &CameraSample) -> String {
+    if !camera.is_live {
+        return format!(
+            "{{\"name\":{},\"state\":\"{OFF_STATE}\"}}",
+            json_string(&camera.name),
+        );
+    }
+    format!(
+        "{{\"name\":{},\"state\":\"live\",\"load_tenths\":{},\"frames_in_per_s\":{},\"frames_done_per_s\":{},\"frames_dropped\":{}}}",
+        json_string(&camera.name),
+        camera.share_permille,
+        fps_text(camera.fps_in_tenths),
+        fps_text(camera.fps_processed_tenths),
+        camera.frames_dropped,
+    )
+}
+
+fn column(samples: &[Sample], pick: impl Fn(&Sample) -> Option<u32>) -> String {
+    samples
+        .iter()
+        .map(|sample| pick(sample).map_or_else(|| "null".to_owned(), |figure| figure.to_string()))
+        .collect::<Vec<String>>()
+        .join(",")
+}
+
+fn request_mean(sample: &Sample) -> Option<u32> {
+    (sample.request_count > 0).then(|| mean_us(sample.request_us_sum, sample.request_count))
+}
+
+fn request_max(sample: &Sample) -> Option<u32> {
+    (sample.request_count > 0).then_some(sample.request_us_max)
+}
+
+fn series_body(snapshot: &PerformanceSnapshot) -> String {
+    let samples = &snapshot.samples;
+    let container_series =
+        |name: &str, cpu: fn(&Sample) -> Option<u32>, memory: fn(&Sample) -> Option<u32>| {
+            format!(
+                "{{\"name\":\"{name}\",\"cpu_usec\":[{}],\"memory_mib\":[{}]}}",
+                column(samples, cpu),
+                column(samples, memory),
+            )
+        };
+    let containers = [
+        container_series(
+            "nvr",
+            |sample| sample.nvr_cpu_usec,
+            |sample| sample.nvr_mem_mib,
+        ),
+        container_series(
+            "worker",
+            |sample| sample.worker_cpu_usec,
+            |sample| sample.worker_mem_mib,
+        ),
+    ]
+    .join(",");
+    format!(
+        "{{\"interval_seconds\":{},\"worker_load_tenths\":[{}],\"request_mean_us\":[{}],\"request_max_us\":[{}],\"frames_dropped\":[{}],\"containers\":[{}]}}",
+        snapshot.interval_secs,
+        column(samples, |sample| Some(sample.worker_load_permille)),
+        column(samples, request_mean),
+        column(samples, request_max),
+        column(samples, |sample| Some(dropped_total(sample))),
+        containers,
+    )
+}
+
+fn dropped_total(sample: &Sample) -> u32 {
+    saturating_u32(
+        sample
+            .cameras
+            .iter()
+            .map(|camera| u64::from(camera.frames_dropped))
+            .sum(),
+    )
+}
+
+fn mean_us(sum: u32, count: u32) -> u32 {
+    saturating_u32((2_u64 * u64::from(sum) + u64::from(count)) / (2_u64 * u64::from(count)))
+}
+
+fn cores_text(permille: u32) -> String {
+    format!("{}.{digit}", permille / 1000, digit = permille % 1000 / 100)
+}
+
 struct CameraSource {
     name: String,
     live: Option<watch::Receiver<crate::detect::camera_runner::CameraStatus>>,
@@ -168,6 +329,14 @@ struct Sampler {
 }
 
 impl Sampler {
+    /// A sampler whose CPU baseline is already read, so its first sample carries an interval delta.
+    fn start(files: &HostFiles) -> Self {
+        Self {
+            cpu_usec: files.read().cpu_usec,
+            ..Self::default()
+        }
+    }
+
     fn sample(
         &mut self,
         link: &SharedLink,
@@ -344,7 +513,7 @@ pub fn spawn_sampler(
     stop: Arc<AtomicBool>,
 ) {
     let _task = tokio::task::spawn_blocking(move || {
-        let mut sampler = Sampler::default();
+        let mut sampler = Sampler::start(&files);
         let mut since_sample = Instant::now();
         while wait_for_interval(&stop) {
             let elapsed = since_sample.elapsed();
@@ -381,6 +550,7 @@ mod tests {
     use crate::detect::candidate_stage::Infer;
     use crate::detect::engine::WorkerHealth;
     use crate::detect::live_pipeline::PipelineCounters;
+    use crate::detect::service_socket::{ServiceState, performance_answer};
     use crate::detect::worker_link::WorkerLink;
 
     use super::*;
@@ -686,5 +856,162 @@ mod tests {
         let camera = &second.sample.cameras[0];
         assert_eq!(camera.fps_in_tenths, 100);
         assert_eq!(camera.frames_dropped, 4);
+    }
+
+    #[test]
+    fn the_first_sample_after_a_start_carries_a_cpu_figure() {
+        let dir = temp_dir("seed");
+        std::fs::write(dir.join("cpu.stat"), "usage_usec 100\n").expect("write cpu.stat");
+        let files = HostFiles::with_paths(dir.clone(), dir.join("absent_proc_stat"));
+        let mut sampler = Sampler::start(&files);
+        let first = sampler.sample(&dead_link(), &[], &files, SAMPLE_INTERVAL);
+        assert_eq!(first.sample.nvr_cpu_usec, Some(0));
+        assert!(first.sources.nvr_cpu());
+
+        let absent = missing_files();
+        let mut sampler = Sampler::start(&absent);
+        let first = sampler.sample(&dead_link(), &[], &absent, SAMPLE_INTERVAL);
+        assert_eq!(first.sample.nvr_cpu_usec, None);
+        assert!(!first.sources.nvr_cpu());
+    }
+
+    fn live_camera(dropped: u32, share: u32) -> CameraSample {
+        CameraSample {
+            name: "front".to_owned(),
+            is_live: true,
+            share_permille: share,
+            fps_in_tenths: 250,
+            fps_processed_tenths: 245,
+            frames_dropped: dropped,
+        }
+    }
+
+    fn off_camera() -> CameraSample {
+        CameraSample {
+            name: "living".to_owned(),
+            is_live: false,
+            share_permille: 0,
+            fps_in_tenths: 0,
+            fps_processed_tenths: 0,
+            frames_dropped: 0,
+        }
+    }
+
+    // The cross-crate fixture ring: one sample with no requests, the worker's CPU source absent throughout, one switched-off camera.
+    fn fixture_ring() -> Vec<SampleRecord> {
+        let record = |load: u32,
+                      requests: (u32, u32, u32),
+                      cpu_usec: u32,
+                      mem_mib: u32,
+                      worker_mem: u32,
+                      camera: CameraSample,
+                      model: Option<&str>| {
+            SampleRecord {
+                sample: Sample {
+                    worker_load_permille: load,
+                    request_us_sum: requests.0,
+                    request_count: requests.1,
+                    request_us_max: requests.2,
+                    nvr_cpu_usec: Some(cpu_usec),
+                    nvr_mem_mib: Some(mem_mib),
+                    worker_cpu_usec: None,
+                    worker_mem_mib: Some(worker_mem),
+                    cameras: vec![camera, off_camera()],
+                },
+                sources: Sources(0b1011),
+                model: model.map(str::to_owned),
+                cpu_limit_cores_permille: Some(2000),
+                mem_limit: Some(MemLimit::Mib(2048)),
+                worker_mem_limit: Some(MemLimit::Mib(1024)),
+            }
+        };
+        vec![
+            record(
+                300,
+                (660, 3, 400),
+                3_000_000,
+                240,
+                512,
+                live_camera(0, 300),
+                None,
+            ),
+            record(40, (0, 0, 0), 2_950_000, 241, 513, live_camera(1, 40), None),
+            record(
+                250,
+                (720, 3, 400),
+                3_000_001,
+                242,
+                512,
+                live_camera(0, 250),
+                None,
+            ),
+            record(
+                380,
+                (1000, 4, 450),
+                3_050_000,
+                243,
+                511,
+                live_camera(2, 380),
+                Some("yolov9t-640"),
+            ),
+        ]
+    }
+
+    fn reply_value(state: &ServiceState) -> serde_json::Value {
+        let answer = performance_answer(state);
+        assert!(answer.starts_with("HTTP/1.1 200 OK"));
+        let body = answer.split_once("\r\n\r\n").expect("header terminator").1;
+        serde_json::from_str(body).expect("reply parses")
+    }
+
+    #[test]
+    fn an_empty_ring_answers_a_sampleless_reply() {
+        let state = ServiceState::new(Vec::new()).with_performance(Performance::new());
+        let value = reply_value(&state);
+        assert_eq!(value["now"], serde_json::json!({}));
+        assert_eq!(value["series"]["worker_load_tenths"], serde_json::json!([]));
+        assert_eq!(value["series"]["request_mean_us"], serde_json::json!([]));
+        assert_eq!(value["sources"]["worker_memory"], false);
+    }
+
+    #[test]
+    fn performance_series_names_its_interval_and_omits_missing_figures() {
+        let performance = Performance::new();
+        for record in fixture_ring().into_iter().take(2) {
+            performance.record(record);
+        }
+        let state = ServiceState::new(Vec::new()).with_performance(performance);
+        let value = reply_value(&state);
+        assert_eq!(value["series"]["interval_seconds"], 10);
+        assert_eq!(
+            value["series"]["request_mean_us"],
+            serde_json::json!([220, null])
+        );
+        assert!(value["now"]["sample"].get("request_mean_us").is_none());
+        assert_eq!(value["sources"]["worker_cpu"], false);
+        let worker = &value["series"]["containers"][1];
+        assert_eq!(worker["name"], "worker");
+        assert_eq!(worker["cpu_usec"], serde_json::json!([null, null]));
+        assert!(
+            value["now"]["sample"]["containers"][1]
+                .get("cpu_usec")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_reply_body_matches_the_cross_crate_fixture() {
+        // The page's own test in crates/corvette-ui/src/performance.rs decodes this same fixture.
+        let performance = Performance::new();
+        for record in fixture_ring() {
+            performance.record(record);
+        }
+        let state = ServiceState::new(Vec::new()).with_performance(performance);
+        let answer = performance_answer(&state);
+        let body = answer.split_once("\r\n\r\n").expect("header terminator").1;
+        assert_eq!(
+            format!("{body}\n"),
+            include_str!("../../tests/fixtures/performance_reply.json")
+        );
     }
 }

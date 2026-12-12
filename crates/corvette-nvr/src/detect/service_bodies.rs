@@ -35,7 +35,7 @@ pub const fn state_name(state: CameraState) -> &'static str {
     }
 }
 
-fn fps_text(tenths: u32) -> String {
+pub(super) fn fps_text(tenths: u32) -> String {
     format!("{}.{digit}", tenths / 10, digit = tenths % 10)
 }
 

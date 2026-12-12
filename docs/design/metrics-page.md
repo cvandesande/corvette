@@ -1,6 +1,6 @@
 # Metrics page
 
-Status: design for the human gate; unbuilt. GitHub issue 36 tracks it.
+Status: built; the page, the sampler and the route exist. GitHub issue 36 tracks it.
 
 ## The question the page answers
 
@@ -138,8 +138,9 @@ provides it). A missing figure is omitted and named in `sources`. The camera lis
 follows the same visibility rule as the detection status route: each caller sees the
 cameras their role allows, and a switched-off camera appears with its name and state
 only, in its usual place. The reply holds figures and names. The page polls every 10
-seconds while visible, and the whole-reply form keeps the route stateless. The route
-enters `docs/design/api-contracts.md` when the design is accepted.
+seconds while visible, and the whole-reply form keeps the route stateless. The route is
+specified in `docs/design/api-contracts.md`, in "The detection service reports performance
+figures".
 
 ## Decided here
 

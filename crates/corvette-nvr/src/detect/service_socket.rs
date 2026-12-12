@@ -14,7 +14,7 @@ use crate::detect::enabled::{
     CameraSlot, DEFAULT_TOGGLE_JOIN_TIMEOUT, EnabledOutcome, SlotState, ToggleService, slot_state,
 };
 use crate::detect::object_stage::{CameraObjects, FrameObjects};
-use crate::detect::performance::Performance;
+use crate::detect::performance::{Performance, reply_body};
 use crate::detect::service_bodies::{
     ObjectsAnswer, WorkerReport, objects_answer, off_entry, status_entry,
 };
@@ -23,6 +23,7 @@ use crate::detect::track_events::{EventFeed, EventStream};
 
 const MAX_HEAD_BYTES: usize = 8192;
 const STATUS_PATH: &str = "/corvette/api/v1/detection/status";
+const PERFORMANCE_PATH: &str = "/corvette/api/v1/performance";
 const EVENTS_PATH: &str = "/corvette/api/v1/events";
 const CONFIG_PATH: &str = "/corvette/api/v1/detection/config";
 const VALIDATE_PATH: &str = "/corvette/api/v1/detection/config/validate";
@@ -421,6 +422,12 @@ fn route(
         }
         return Done(http_response(200, "OK", &status_body(state), None));
     }
+    if target == PERFORMANCE_PATH {
+        if method != "GET" {
+            return Done(method_not_allowed("GET"));
+        }
+        return Done(performance_answer(state));
+    }
     if target == CONFIG_PATH {
         return match method {
             "GET" => Done(state.config_answer(target)),
@@ -565,6 +572,13 @@ fn status_body(state: &ServiceState) -> String {
         .collect();
     drop(cameras);
     format!("{{\"cameras\":[{}]}}", entries.join(","))
+}
+
+/// The metrics answer: the ring body for the attached sampler; a miss when no sampler is attached.
+pub(super) fn performance_answer(state: &ServiceState) -> String {
+    state.performance().map_or_else(not_found, |performance| {
+        http_response(200, "OK", &reply_body(&performance.snapshot()), None)
+    })
 }
 
 pub fn http_response(status: u16, reason: &str, body: &str, allow: Option<&str>) -> String {

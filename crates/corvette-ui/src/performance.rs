@@ -1404,4 +1404,22 @@ mod tests {
         let clamped = hover_info(&answer.series, 99);
         assert_eq!(clamped.label, "now");
     }
+
+    #[test]
+    fn the_service_fixture_decodes_into_the_page_types() {
+        // The nvr side pins these bytes in crates/corvette-nvr/src/detect/performance.rs.
+        let answer = reply(include_str!(
+            "../../corvette-nvr/tests/fixtures/performance_reply.json"
+        ));
+        assert_eq!(answer.now.model.as_deref(), Some("yolov9t-640"));
+        let sample = reply_to_sample(&answer);
+        assert_eq!(sample.worker_load_tenths, Some(380.0));
+        assert_eq!(sample.cameras[1].name, "living");
+        assert_eq!(sample.cameras[1].state, "off");
+        assert_eq!(
+            answer.series.request_mean_us,
+            vec![Some(220.0), None, Some(240.0), Some(250.0)]
+        );
+        assert_eq!(answer.sources.get("worker_cpu"), Some(&false));
+    }
 }
