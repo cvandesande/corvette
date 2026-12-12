@@ -27,6 +27,7 @@ pub struct ReplayConfig {
     pub socket: PathBuf,
     pub deadline: Duration,
     pub labels: Labels,
+    pub track: Vec<String>,
     pub confirm_threshold: f64,
     pub area: Option<Area>,
 }
@@ -124,10 +125,9 @@ pub fn replay_segment<W: Write>(
     };
     let mut ids = IdSource::default();
     let (regions, candidates, objects) = CameraPlan::build_stages(
-        config.frame_width,
-        config.frame_height,
-        config.fps,
+        spec,
         &config.labels,
+        &config.track,
         config.confirm_threshold,
         area.as_ref(),
         &mut ids,

@@ -37,6 +37,7 @@ fn stub_ffmpeg(dir: &Path) -> PathBuf {
 fn camera_config(name: &str) -> corvette_nvr::detect::CameraConfig {
     corvette_nvr::detect::CameraConfig {
         track: vec!["person".to_owned()],
+        alert_labels: vec!["person".to_owned(), "car".to_owned()],
         name: name.to_owned(),
         display: name.to_owned(),
         order: 0,

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use corvette_nvr::detect::track_filters;
 use corvette_nvr::track::{Candidate, ObjectFilter, ObjectFilters, ObjectMask, Rejection};
 
 const FIXTURE: &str = include_str!("fixtures/filter_cases.txt");
@@ -440,4 +441,25 @@ fn parse_case<'a>(fields: &[&'a str]) -> Candidate<'a> {
         area: fields[8].parse().expect("area"),
         ratio: fields[9].parse().expect("ratio"),
     }
+}
+
+#[test]
+fn a_tracked_class_without_a_filter_entry_is_still_filtered() {
+    let track = vec!["person".to_owned(), "dog".to_owned()];
+    let filters = ObjectFilters::new(track.clone(), track_filters(&track));
+    let candidate = Candidate {
+        label: "dog",
+        score: 0.4,
+        x_min: 0,
+        y_min: 0,
+        x_max: 100,
+        y_max: 100,
+        area: 10_000,
+        ratio: 1.0,
+    };
+    assert_eq!(
+        filters.first_rejection(&candidate),
+        Some(Rejection::MinScore),
+        "a tracked class below the default minimum score comes back rejected, never kept"
+    );
 }

@@ -74,6 +74,7 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode, Failure> {
         socket: PathBuf::from(socket),
         deadline: Duration::from_millis(u64::from(deadline_ms)),
         labels,
+        track: vec!["person".to_owned()],
         confirm_threshold,
         area,
     };

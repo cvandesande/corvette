@@ -1,9 +1,9 @@
 use corvette_nvr::detect::{
     Area, CameraConfig, CameraPlan, CameraSource, Config, DEFAULT_POLICY, DEFAULT_RENDER_NODE,
     Decode, FrameClock, FrameOutcome, PipelineCounters, PlanError, SharedLink, StreamSource,
-    WorkerLink, stream_address,
+    WorkerLink, stream_address, track_filters,
 };
-use corvette_nvr::track::IdSource;
+use corvette_nvr::track::{IdSource, ObjectFilter};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -44,6 +44,7 @@ fn config(labels: &Path) -> Config {
 fn front_camera() -> CameraConfig {
     CameraConfig {
         track: vec!["person".to_owned()],
+        alert_labels: vec!["person".to_owned(), "car".to_owned()],
         name: "front".to_owned(),
         display: "front".to_owned(),
         order: 0,
@@ -104,6 +105,7 @@ fn secret_stream(host: &str, path: &str, variable: &str) -> StreamSource {
 fn camera_with_source(main: Option<StreamSource>, sub: Option<StreamSource>) -> CameraConfig {
     CameraConfig {
         track: vec!["person".to_owned()],
+        alert_labels: vec!["person".to_owned(), "car".to_owned()],
         source: Some(CameraSource { main, sub }),
         ..front_camera()
     }
@@ -252,6 +254,7 @@ fn an_area_point_outside_the_pixel_range_is_an_area_error() {
     let dir = temp_dir("bad-area");
     let camera = CameraConfig {
         track: vec!["person".to_owned()],
+        alert_labels: vec!["person".to_owned(), "car".to_owned()],
         name: "front".to_owned(),
         display: "front".to_owned(),
         order: 0,
@@ -282,6 +285,7 @@ fn a_frame_too_narrow_for_the_motion_shape_is_a_stage_error() {
     // Width 2 at height 1600: the motion frame scales the width to zero and the region stage refuses.
     let camera = CameraConfig {
         track: vec!["person".to_owned()],
+        alert_labels: vec!["person".to_owned(), "car".to_owned()],
         name: "tall".to_owned(),
         display: "tall".to_owned(),
         order: 0,
@@ -331,6 +335,7 @@ fn a_vaapi_camera_plan_builds_the_gpu_command_on_its_render_node() {
     let dir = temp_dir("vaapi");
     let camera = CameraConfig {
         track: vec!["person".to_owned()],
+        alert_labels: vec!["person".to_owned(), "car".to_owned()],
         decode: Decode::Vaapi,
         render_node: "/dev/dri/renderD129".to_owned(),
         ..front_camera()
@@ -423,6 +428,56 @@ fn two_cameras_in_one_config_dial_their_own_streams() {
     for (camera, expected) in config.cameras.iter().zip(expected) {
         assert_eq!(dialed_url(&plan, camera, "", &lookup), expected);
     }
+    fs::remove_dir_all(&dir).expect("remove temp dir");
+}
+
+#[test]
+fn a_tracked_class_missing_from_the_map_is_refused_naming_the_class_and_the_map_names() {
+    let dir = temp_dir("missing-class");
+    let labels = dir.join("labels.txt");
+    fs::write(&labels, "0 person\n1 dog\n").expect("write labels");
+    let camera = CameraConfig {
+        track: vec!["person".to_owned(), "kite".to_owned()],
+        ..front_camera()
+    };
+    let error = CameraPlan::new(&config(&labels), &camera)
+        .expect_err("a class the map does not name fails the plan");
+    let message = error.to_string();
+    assert!(matches!(error, PlanError::Track(_)), "{message}");
+    assert!(message.contains("kite"), "names the class: {message}");
+    assert!(
+        message.contains("person") && message.contains("dog"),
+        "the error lists the map's names: {message}"
+    );
+    fs::remove_dir_all(&dir).expect("remove temp dir");
+}
+
+#[test]
+fn every_tracked_class_gets_exactly_one_filter_entry() {
+    let dir = temp_dir("filter-entries");
+    let labels = dir.join("labels.txt");
+    fs::write(&labels, "0 person\n1 dog\n").expect("write labels");
+    let camera = CameraConfig {
+        track: vec!["person".to_owned(), "dog".to_owned()],
+        ..front_camera()
+    };
+    CameraPlan::new(&config(&labels), &camera).expect("two tracked classes plan");
+    let filters = track_filters(&camera.track);
+    assert_eq!(
+        filters.len(),
+        camera.track.len(),
+        "one entry per tracked class"
+    );
+    assert_eq!(
+        filters.keys().collect::<Vec<_>>(),
+        ["dog", "person"],
+        "the entries are exactly the tracked classes"
+    );
+    let is_default = |filter: &ObjectFilter| *filter == ObjectFilter::default();
+    assert!(
+        filters.values().all(is_default),
+        "every entry is the default filter"
+    );
     fs::remove_dir_all(&dir).expect("remove temp dir");
 }
 

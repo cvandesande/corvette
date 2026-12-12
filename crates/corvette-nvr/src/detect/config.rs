@@ -152,6 +152,7 @@ pub const CREDENTIAL_KEYS: &[&str] = &["password", "secret_env", "secret_file"];
 pub const MIN_CAMERA_NAME: usize = 1;
 pub const MAX_CAMERA_NAME: usize = 64;
 const DEFAULT_TRACK: &str = "person";
+const DEFAULT_ALERT_LABELS: [&str; 2] = ["person", "car"];
 pub const MIN_STREAM_PORT: u32 = 1;
 pub const MAX_STREAM_PORT: u32 = 65535;
 pub const DEFAULT_STREAM_PORT: u32 = 554;
@@ -300,6 +301,7 @@ pub struct CameraConfig {
     pub area: Option<Area>,
     pub source: Option<CameraSource>,
     pub track: Vec<String>,
+    pub alert_labels: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -708,9 +710,7 @@ fn camera_at(
     if let Some(scrub) = object.get("scrub") {
         named_table_at(scrub, &dotted(base, "scrub"), SCRUB_KEYS, out);
     }
-    if let Some(review) = object.get("review") {
-        named_table_at(review, &dotted(base, "review"), REVIEW_KEYS, out);
-    }
+    let alert_labels = review_at(object.get("review"), &dotted(base, "review"), out);
     if let Some(name) = &name
         && !names.insert(name.clone())
     {
@@ -736,6 +736,7 @@ fn camera_at(
         area: area?,
         source: source?,
         track: track?,
+        alert_labels,
     })
 }
 
@@ -804,6 +805,49 @@ fn objects_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<Vec
         track.push(text.to_owned());
     }
     (track.len() == entries.len()).then_some(track)
+}
+
+fn default_alert_labels() -> Vec<String> {
+    DEFAULT_ALERT_LABELS
+        .iter()
+        .map(|label| (*label).to_owned())
+        .collect()
+}
+
+/// Parses one camera's `review` table, keeping the unknown-key refusal, and returns its `alert_labels`: an array of non-empty strings, the default when the key or table is absent.
+fn review_at(review: Option<&Value>, base: &str, out: &mut Vec<Violation>) -> Vec<String> {
+    let Some(value) = review else {
+        return default_alert_labels();
+    };
+    let Some(object) = object_at(value, base, out) else {
+        return default_alert_labels();
+    };
+    reject_unknown(object, Locator { base, link: dotted }, REVIEW_KEYS, out);
+    let Some(found) = object.get("alert_labels") else {
+        return default_alert_labels();
+    };
+    let path = dotted(base, "alert_labels");
+    let Value::Array(entries) = found else {
+        out.push(wrong_type_at(path, "an array", found));
+        return default_alert_labels();
+    };
+    let mut labels: Vec<String> = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let entry_path = indexed(&path, "", index);
+        let Some(text) = entry.as_str() else {
+            out.push(wrong_type_at(entry_path, "a string", entry));
+            continue;
+        };
+        if text.is_empty() {
+            out.push(Violation {
+                found: Some(entry.clone()),
+                ..Violation::new(entry_path, "empty".to_owned())
+            });
+            continue;
+        }
+        labels.push(text.to_owned());
+    }
+    labels
 }
 
 fn access_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<AccessConfig> {
@@ -1952,7 +1996,6 @@ fn storage_at(value: &Value, base: &str, out: &mut Vec<Violation>) {
     );
 }
 
-/// Accepts one camera's `record` or `scrub` table by name only.
 fn named_table_at(value: &Value, base: &str, keys: &[&str], out: &mut Vec<Violation>) {
     let Some(object) = object_at(value, base, out) else {
         return;

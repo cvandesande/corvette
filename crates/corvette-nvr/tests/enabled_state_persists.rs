@@ -329,6 +329,7 @@ fn an_entry_for_a_camera_not_in_the_camera_file_is_ignored_and_dropped_at_the_ne
 fn api_camera_config(enabled: bool) -> Config {
     let camera = |name: &str| CameraConfig {
         track: vec!["person".to_owned()],
+        alert_labels: vec!["person".to_owned(), "car".to_owned()],
         name: name.to_owned(),
         display: name.to_owned(),
         order: 0,

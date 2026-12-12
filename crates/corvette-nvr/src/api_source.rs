@@ -63,6 +63,7 @@ mod tests {
     fn camera(name: &str, display: &str, order: i64, enabled: bool) -> CameraConfig {
         CameraConfig {
             track: vec!["person".to_owned()],
+            alert_labels: vec!["person".to_owned(), "car".to_owned()],
             name: name.to_owned(),
             display: display.to_owned(),
             order,

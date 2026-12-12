@@ -748,6 +748,7 @@ mod tests {
     fn camera_config(name: &str) -> CameraConfig {
         CameraConfig {
             track: vec!["person".to_owned()],
+            alert_labels: vec!["person".to_owned(), "car".to_owned()],
             name: name.to_owned(),
             display: name.to_owned(),
             order: 0,

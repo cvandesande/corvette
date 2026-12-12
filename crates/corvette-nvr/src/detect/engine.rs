@@ -95,6 +95,11 @@ impl Labels {
     }
 
     #[must_use]
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    #[must_use]
     pub const fn len(&self) -> usize {
         self.names.len()
     }

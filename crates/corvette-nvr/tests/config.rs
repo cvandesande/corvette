@@ -1951,6 +1951,25 @@ fn an_unknown_key_inside_a_camera_review_table_is_refused_by_name() {
     );
 }
 
+#[test]
+fn review_alert_labels_default_and_override_parse() {
+    let defaults = Config::from_toml(&camera_with("width = 640\nheight = 480\nfps = 5\n"))
+        .expect("a camera without a review table loads");
+    assert_eq!(
+        defaults.cameras[0].alert_labels,
+        vec!["person".to_owned(), "car".to_owned()],
+        "the default is the same literal the bridge parser pins"
+    );
+    let overridden = Config::from_toml(&camera_with(
+        "width = 640\nheight = 480\nfps = 5\n\n[cameras.review]\nalert_labels = [\"person\", \"dog\"]\n",
+    ))
+    .expect("the review override loads");
+    assert_eq!(
+        overridden.cameras[0].alert_labels,
+        vec!["person".to_owned(), "dog".to_owned()]
+    );
+}
+
 const WEB_SITE_ROOT_RULE: &str = "web.public_url: expected an absolute http or https URL with a host, no path, query, fragment or trailing slash";
 
 fn web_file(table: &str) -> String {

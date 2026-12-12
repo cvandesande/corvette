@@ -144,6 +144,7 @@ fn config(socket: PathBuf) -> ReplayConfig {
         socket,
         deadline: Duration::from_secs(30),
         labels: Labels::parse("0 person\n").expect("labels parse"),
+        track: vec!["person".to_owned()],
         confirm_threshold: 0.7,
         area: None,
     }

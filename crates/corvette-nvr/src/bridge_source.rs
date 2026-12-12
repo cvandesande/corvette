@@ -255,6 +255,7 @@ mod tests {
     fn camera(name: &str, source: Option<CameraSource>) -> CameraConfig {
         CameraConfig {
             track: vec!["person".to_owned()],
+            alert_labels: vec!["person".to_owned(), "car".to_owned()],
             name: name.to_owned(),
             display: name.to_owned(),
             order: 0,
@@ -304,6 +305,7 @@ mod tests {
                 camera("living", None),
                 CameraConfig {
                     track: vec!["person".to_owned()],
+                    alert_labels: vec!["person".to_owned(), "car".to_owned()],
                     enabled: false,
                     ..camera("yard", None)
                 },

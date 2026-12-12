@@ -27,6 +27,7 @@ use crate::detect::source_url::{StreamAddressError, StreamKind, resolve_stream_u
 #[derive(Debug)]
 pub enum PlanError {
     Labels(String),
+    Track(String),
     Spec(SpecError),
     Area(String),
     Stage(&'static str),
@@ -36,6 +37,7 @@ impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Labels(detail) => write!(f, "camera plan labels: {detail}"),
+            Self::Track(detail) => write!(f, "camera plan track: {detail}"),
             Self::Spec(error) => write!(f, "camera plan frame spec: {error}"),
             Self::Area(detail) => write!(f, "camera plan area: {detail}"),
             Self::Stage(stage) => write!(f, "camera plan: the {stage} stage refused the settings"),
@@ -47,7 +49,7 @@ impl std::error::Error for PlanError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Spec(error) => Some(error),
-            Self::Labels(_) | Self::Area(_) | Self::Stage(_) => None,
+            Self::Labels(_) | Self::Track(_) | Self::Area(_) | Self::Stage(_) => None,
         }
     }
 }
@@ -89,19 +91,30 @@ pub struct CameraPlan {
     spec: FrameSpec,
     render_node: String,
     labels: Labels,
+    track: Vec<String>,
     confirm_threshold: f64,
     area: Option<(Zone, Image)>,
 }
 
 impl CameraPlan {
     /// # Errors
-    /// Unreadable or malformed labels are `Labels` naming the path, a refused frame size or rate is `Spec`, a refused area polygon or mask is `Area`, and a stage constructor refusing the settings is `Stage`; the trial build at the end of this function is what surfaces a constructor refusal here rather than on a later restart.
+    /// Unreadable or malformed labels are `Labels` naming the path, a tracked class the map does not name is `Track` naming the class and the map's names, a refused frame size or rate is `Spec`, a refused area polygon or mask is `Area`, and a stage constructor refusing the settings is `Stage`; the trial build at the end of this function is what surfaces a constructor refusal here rather than on a later restart.
     pub fn new(config: &Config, camera: &CameraConfig) -> Result<Self, PlanError> {
         let path = &config.labels;
         let text = std::fs::read_to_string(path)
             .map_err(|error| PlanError::Labels(format!("{}: {error}", path.display())))?;
         let labels = Labels::parse(&text)
             .map_err(|error| PlanError::Labels(format!("{}: {error}", path.display())))?;
+        if let Some(missing) = camera
+            .track
+            .iter()
+            .find(|class| !labels.names().iter().any(|name| name == *class))
+        {
+            return Err(PlanError::Track(format!(
+                "class {missing} is not in the label map; the map names: {}",
+                labels.names().join(", ")
+            )));
+        }
         let spec = FrameSpec::new(camera.width, camera.height, camera.fps, camera.decode)
             .map_err(PlanError::Spec)?;
         let frame = Shape::new(
@@ -119,10 +132,9 @@ impl CameraPlan {
         };
         let mut ids = IdSource::default();
         Self::build_stages(
-            camera.width,
-            camera.height,
-            camera.fps,
+            spec,
             &labels,
+            &camera.track,
             camera.confirm_threshold,
             area.as_ref(),
             &mut ids,
@@ -133,6 +145,7 @@ impl CameraPlan {
             spec,
             render_node: camera.render_node.clone(),
             labels,
+            track: camera.track.clone(),
             confirm_threshold: camera.confirm_threshold,
             area,
         })
@@ -146,10 +159,9 @@ impl CameraPlan {
         infer: SharedInfer,
     ) -> Result<LivePipeline<'a, SharedInfer>, PlanError> {
         let (regions, candidates, objects) = Self::build_stages(
-            self.spec.width(),
-            self.spec.height(),
-            self.spec.fps(),
+            self.spec,
             &self.labels,
+            &self.track,
             self.confirm_threshold,
             self.area.as_ref(),
             ids,
@@ -191,16 +203,18 @@ impl CameraPlan {
         }
     }
 
-    // Frigate defaults the deployment runs: floor 320, a 640x640 model, "person" tracked with the default filter, tracker timings from the camera rate; the failing stage names itself.
+    // Frigate defaults the deployment runs: floor 320, a 640x640 model, a default filter per tracked class, tracker timings from the camera rate; the failing stage names itself.
     pub(crate) fn build_stages<'a>(
-        width: u32,
-        height: u32,
-        fps: u32,
+        spec: FrameSpec,
         labels: &Labels,
+        track: &[String],
         confirm_threshold: f64,
         area: Option<&(Zone, Image)>,
         ids: &'a mut IdSource,
     ) -> Result<(RegionStage, CandidateStage, ObjectStage<'a>), &'static str> {
+        let width = spec.width();
+        let height = spec.height();
+        let fps = spec.fps();
         let frame = Shape::new(
             usize::try_from(width).unwrap_or(0),
             usize::try_from(height).unwrap_or(0),
@@ -219,11 +233,9 @@ impl CameraPlan {
             keep,
         )
         .ok_or("region")?;
-        let mut filters = BTreeMap::new();
-        filters.insert("person".to_owned(), ObjectFilter::default());
         let candidates = CandidateStage::new(
             labels.clone(),
-            ObjectFilters::new(vec!["person".to_owned()], filters),
+            ObjectFilters::new(track.to_vec(), track_filters(track)),
             width,
             height,
         )
@@ -291,6 +303,15 @@ impl CameraPlan {
 const AREA_INERTIA: u32 = 3;
 const POLYGON_REFUSAL: &str = "area polygon needs at least three finite points inside 0.0..=1.0";
 
+/// The candidate filters for a track list: one default entry per tracked class, because a tracked class with no entry skips every filter check.
+#[must_use]
+pub fn track_filters(track: &[String]) -> BTreeMap<String, ObjectFilter> {
+    track
+        .iter()
+        .map(|class| (class.clone(), ObjectFilter::default()))
+        .collect()
+}
+
 fn grow(keep: &mut [u8], width: usize, height: usize, pad: usize) -> Result<(), String> {
     if pad == 0 || width == 0 || height == 0 {
         return Ok(());
@@ -349,14 +370,16 @@ fn grow_axis(line: &mut [u8], pad: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::detect::Decode;
 
-    // A flat all-zero picture keeps the motion detector quiet, so the first frame shows the startup scan alone.
     #[test]
     fn first_frame_of_a_still_scene_sends_the_startup_regions() {
         let labels = Labels::parse("0 person").expect("labels");
         let mut ids = IdSource::default();
+        let spec = FrameSpec::new(1920, 1080, 30, Decode::Cpu).expect("frame spec");
+        let person = vec!["person".to_owned()];
         let (mut regions, _candidates, _objects) =
-            CameraPlan::build_stages(1920, 1080, 30, &labels, 0.5, None, &mut ids).expect("stages");
+            CameraPlan::build_stages(spec, &labels, &person, 0.5, None, &mut ids).expect("stages");
         let still = vec![0u8; 1920 * 1080 * 3 / 2];
         let first = regions.step(&still, &[]).expect("first frame");
         assert_eq!(
