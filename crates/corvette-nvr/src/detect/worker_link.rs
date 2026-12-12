@@ -7,7 +7,7 @@ use corvette_detect_proto::{Row, TENSOR_BYTES};
 
 use crate::detect::backoff::{Backoff, Policy};
 use crate::detect::candidate_stage::Infer;
-use crate::detect::engine::{EngineError, WorkerClient};
+use crate::detect::engine::{EngineError, WorkerClient, WorkerHealth};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinkState {
@@ -52,42 +52,58 @@ impl WorkerLink {
     /// # Errors
     /// `Io` when gated, connecting or exchanging fails; `Worker` on an error reply.
     pub fn infer(&mut self, tensor: &[u8; TENSOR_BYTES]) -> Result<Vec<Row>, EngineError> {
-        let mut client = if let Some(client) = self.client.take() {
-            client
-        } else {
-            let now = Instant::now();
-            if now < self.retry_at {
-                return Err(EngineError::Io(format!(
-                    "worker at {} is unavailable until its retry",
-                    self.path.display()
-                )));
-            }
-            match WorkerClient::connect(&self.path, self.deadline) {
-                Ok(client) => {
-                    self.connected_at = Some(now);
-                    client
-                }
-                Err(error) => {
-                    self.retry_at = now + self.backoff.after_run(Duration::ZERO);
-                    return Err(error);
-                }
-            }
-        };
+        let mut client = self.take_client()?;
         let outcome = client.infer(tensor);
         if outcome.is_ok() {
             self.last_worker_us = client.last_worker_us();
         }
-        if matches!(&outcome, Ok(_) | Err(EngineError::Worker(_))) {
-            self.client = Some(client);
-        } else {
-            let now = Instant::now();
-            let ran_for = self
-                .connected_at
-                .take()
-                .map_or(Duration::ZERO, |at| now - at);
-            self.retry_at = now + self.backoff.after_run(ran_for);
-        }
+        let reusable = matches!(&outcome, Ok(_) | Err(EngineError::Worker(_)));
+        self.put_client(client, reusable);
         outcome
+    }
+
+    pub(crate) fn health(&mut self) -> Result<WorkerHealth, EngineError> {
+        let mut client = self.take_client()?;
+        let outcome = client.health();
+        let reusable = matches!(&outcome, Ok(_) | Err(EngineError::Worker(_)));
+        self.put_client(client, reusable);
+        outcome
+    }
+
+    fn take_client(&mut self) -> Result<WorkerClient, EngineError> {
+        if let Some(client) = self.client.take() {
+            return Ok(client);
+        }
+        let now = Instant::now();
+        if now < self.retry_at {
+            return Err(EngineError::Io(format!(
+                "worker at {} is unavailable until its retry",
+                self.path.display()
+            )));
+        }
+        match WorkerClient::connect(&self.path, self.deadline) {
+            Ok(client) => {
+                self.connected_at = Some(now);
+                Ok(client)
+            }
+            Err(error) => {
+                self.retry_at = now + self.backoff.after_run(Duration::ZERO);
+                Err(error)
+            }
+        }
+    }
+
+    fn put_client(&mut self, client: WorkerClient, reusable: bool) {
+        if reusable {
+            self.client = Some(client);
+            return;
+        }
+        let now = Instant::now();
+        let ran_for = self
+            .connected_at
+            .take()
+            .map_or(Duration::ZERO, |at| now - at);
+        self.retry_at = now + self.backoff.after_run(ran_for);
     }
 
     #[must_use]

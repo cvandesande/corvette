@@ -442,7 +442,7 @@ fn run_runner<B, E>(
     let mut backoff = Backoff::new(settings.backoff);
     loop {
         let mut ids = IdSource::default();
-        let infer = link.infer_handle();
+        let infer = link.infer_handle(unit);
         let timings = infer.timings();
         let pipeline = match build(&mut ids, infer) {
             Ok(pipeline) => pipeline,

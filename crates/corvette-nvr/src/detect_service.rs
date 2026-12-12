@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use crate::detect::{
     CameraChannels, CameraPlan, CameraRecipe, CameraStartup, CameraThreadSettings, Config,
-    DEFAULT_POLICY, EventFeed, ServiceState, SharedLink, StreamAddress, Supervised, ToggleService,
-    WorkerLink, revision, serve, serve_track_events, stream_address,
+    DEFAULT_POLICY, EventFeed, HostFiles, Performance, ServiceState, SharedLink, StreamAddress,
+    Supervised, ToggleService, WorkerLink, revision, serve, serve_track_events, spawn_sampler,
+    stream_address,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::process::Command;
@@ -551,10 +552,12 @@ fn serve_with_stop(
         config.deadline,
         DEFAULT_POLICY,
     ));
+    let performance = Performance::new();
     let startups = camera_startups(config, options, plans, &link);
     let state = ServiceState::new(Vec::new())
         .with_cameras(startups)
         .with_config_path(options.config.clone())
+        .with_performance(performance.clone())
         .with_stop_timeout(options.stop_timeout);
     let state = match &worker {
         Some(handle) => state.with_worker(handle.subscribe()),
@@ -572,6 +575,20 @@ fn serve_with_stop(
     let feed = Arc::new(EventFeed::new());
     feed.spawn_publishers(state.camera_object_receivers());
     let stopped = Arc::new(AtomicBool::new(false));
+    start_sampler(link, &state, performance, &stopped);
+    let guard = ServeShutdownGuard {
+        toggles: toggles.clone(),
+        feed: Arc::clone(&feed),
+        stopped: Arc::clone(&stopped),
+    };
+    if let Some(ready) = ready {
+        let handle = DetectionHandle {
+            toggles: toggles.clone(),
+            feed: Arc::clone(&feed),
+            stopped: Arc::clone(&stopped),
+        };
+        let _ = ready.send(handle);
+    }
     let listener = match bind_all(&runtime, options, &state, &toggles, &feed) {
         Ok(listener) => listener,
         Err((event, reason)) => {
@@ -579,20 +596,6 @@ fn serve_with_stop(
             return ExitCode::from(EXIT_STARTUP);
         }
     };
-    let guard = ready.map(|ready| {
-        let guard = ServeShutdownGuard {
-            toggles: toggles.clone(),
-            feed: Arc::clone(&feed),
-            stopped: Arc::clone(&stopped),
-        };
-        let handle = DetectionHandle {
-            toggles: toggles.clone(),
-            feed: Arc::clone(&feed),
-            stopped: Arc::clone(&stopped),
-        };
-        let _ = ready.send(handle);
-        guard
-    });
     let ended = runtime.block_on(serve_or_stop(listener, state, watcher));
     drop(guard);
     match ended {
@@ -615,7 +618,22 @@ fn serve_with_stop(
     }
 }
 
-/// Ends the handle's view of the service on every exit from the serve block, also when a panic unwind passes through: the stopped flag first so handle calls answer `Stopping` or `None`, then the toggle closing flag so a racing toggle cannot start camera threads, then the feed so open subscriptions end.
+fn start_sampler(
+    link: SharedLink,
+    state: &Arc<ServiceState>,
+    performance: Performance,
+    stopped: &Arc<AtomicBool>,
+) {
+    spawn_sampler(
+        link,
+        Arc::clone(&state.cameras),
+        HostFiles::system(),
+        performance,
+        Arc::clone(stopped),
+    );
+}
+
+/// Ends the sampler and the handle's view of the service on every exit from startup or the serve block, also when a panic unwind passes through: the stopped flag first so handle calls answer `Stopping` or `None` and the sampler loop ends, then the toggle closing flag so a racing toggle cannot start camera threads, then the feed so open subscriptions end.
 struct ServeShutdownGuard {
     toggles: ToggleService,
     feed: Arc<EventFeed>,

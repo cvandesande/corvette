@@ -18,9 +18,11 @@ mod engine;
 mod ffmpeg;
 mod frame_ring;
 mod frame_slot;
+mod host_usage;
 mod live_pipeline;
 pub mod object_events;
 mod object_stage;
+mod performance;
 mod rate_window;
 mod reader;
 mod record;
@@ -75,15 +77,19 @@ pub use enabled::{
     RestartFailure, SlotState, ToggleError, ToggleService, slot_state,
 };
 pub use enabled_state::{ENABLED_STATE_FILE, EnabledState, read_enabled_state, state_path_in};
-pub use engine::{EngineError, LabelError, Labels, WorkerClient};
+pub use engine::{EngineError, LabelError, Labels, WorkerClient, WorkerHealth};
 pub use ffmpeg::{
     DEFAULT_RENDER_NODE, Decode, FrameSpec, Input, MAX_FRAME_BYTES, SpecError, decode_command,
     decode_command_with_render_node,
 };
 pub use frame_ring::{FrameRing, RingFrame, RingObject};
 pub use frame_slot::{SlotCloser, SlotEvent, SlotReceiver, SlotSender, frame_slot};
+pub use host_usage::{HostFiles, HostUsage, MemLimit};
 pub use live_pipeline::{FrameOutcome, LiveError, LivePipeline, PipelineCounters};
 pub use object_stage::{CameraObjects, FrameObjects, ObjectStage, ObjectStageError, TrackedObject};
+pub use performance::{
+    CameraSample, Performance, PerformanceSnapshot, SAMPLE_INTERVAL, Sample, Sources, spawn_sampler,
+};
 pub use rate_window::{RateWindow, Rates};
 pub use reader::{Frame, FrameReader, ReadError};
 pub use record::{RecordError, RecordHeader, RecordWriter, json_string, object_entries};
@@ -99,7 +105,7 @@ pub use service_socket::{
     CameraEntry, ServiceState, http_response, method_not_allowed, not_found, serve,
     serve_with_timeout,
 };
-pub use shared_link::{LinkTimings, SharedInfer, SharedLink};
+pub use shared_link::{LinkTimings, RequestTotals, SharedInfer, SharedLink};
 pub use source::{FrameSource, STREAM_QUEUE_CAPACITY, SourceError};
 pub use source_url::{
     MqttSecretError, StreamAddressError, StreamKind, mode_readable_beyond_owner,

@@ -180,11 +180,11 @@ fn a_valid_plan_builds_two_fresh_pipelines_and_steps_one_frame() {
     let link = missing_socket_link();
     let mut first_ids = IdSource::default();
     let mut first = plan
-        .pipeline(&mut first_ids, link.infer_handle())
+        .pipeline(&mut first_ids, link.infer_handle("front"))
         .expect("the first pipeline");
     let mut second_ids = IdSource::default();
     let second = plan
-        .pipeline(&mut second_ids, link.infer_handle())
+        .pipeline(&mut second_ids, link.infer_handle("front"))
         .expect("the second pipeline");
     assert_eq!(second.counters(), PipelineCounters::default());
     // The seeded grid gives the startup frame its eight regions, so that frame reaches the worker socket too.

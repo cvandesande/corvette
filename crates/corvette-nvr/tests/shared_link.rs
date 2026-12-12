@@ -99,7 +99,7 @@ fn two_handles_answer_every_request_over_one_connection() {
     ));
     let handles: Vec<_> = (0..2)
         .map(|_| {
-            let mut handle = shared.infer_handle();
+            let mut handle = shared.infer_handle("front");
             let timings = handle.timings();
             thread::spawn(move || {
                 let mut answered = 0;
@@ -152,7 +152,7 @@ fn the_waiting_handle_measures_its_lock_wait_outside_its_roundtrip() {
     let start = Arc::new(Barrier::new(2));
     let handles: Vec<_> = (0..2)
         .map(|_| {
-            let mut handle = shared.infer_handle();
+            let mut handle = shared.infer_handle("front");
             let timings = handle.timings();
             let start = Arc::clone(&start);
             thread::spawn(move || {
@@ -216,7 +216,7 @@ fn a_panicking_handle_leaves_another_handle_working() {
     ));
     let crashing = shared.clone();
     let crashed = thread::spawn(move || {
-        let mut handle = crashing.infer_handle();
+        let mut handle = crashing.infer_handle("front");
         let outcome = handle.infer(&sample_tensor());
         assert!(matches!(outcome, Err(EngineError::Io(_))), "{outcome:?}");
         panic!("the camera thread died while holding its handle");
@@ -225,7 +225,7 @@ fn a_panicking_handle_leaves_another_handle_working() {
         crashed.join().is_err(),
         "the test thread must have panicked"
     );
-    let mut other = shared.infer_handle();
+    let mut other = shared.infer_handle("front");
     let outcome = other.infer(&sample_tensor());
     assert!(matches!(outcome, Err(EngineError::Io(_))), "{outcome:?}");
     assert_eq!(shared.state(), LinkState::Unavailable);
@@ -244,12 +244,12 @@ fn a_handle_records_the_worker_time_the_last_request_carried() {
         Duration::from_secs(5),
         DEFAULT_POLICY,
     ));
-    let mut first = shared.infer_handle();
+    let mut first = shared.infer_handle("front");
     let first_timings = first.timings();
     assert_eq!(first_timings.worker_us(), 0);
     first.infer(&sample_tensor()).expect("first rows");
     assert_eq!(first_timings.worker_us(), 41);
-    let mut second = shared.infer_handle();
+    let mut second = shared.infer_handle("front");
     let second_timings = second.timings();
     second.infer(&sample_tensor()).expect("second rows");
     assert_eq!(second_timings.worker_us(), 41);
@@ -270,7 +270,7 @@ fn state_is_unavailable_before_and_connected_after_a_request() {
         DEFAULT_POLICY,
     ));
     assert_eq!(shared.state(), LinkState::Unavailable);
-    let mut handle = shared.infer_handle();
+    let mut handle = shared.infer_handle("front");
     let outcome = handle.infer(&sample_tensor()).expect("rows reply");
     assert_eq!(outcome, vec![row(3, 0.75)]);
     assert_eq!(shared.state(), LinkState::Connected);

@@ -14,6 +14,7 @@ use crate::detect::enabled::{
     CameraSlot, DEFAULT_TOGGLE_JOIN_TIMEOUT, EnabledOutcome, SlotState, ToggleService, slot_state,
 };
 use crate::detect::object_stage::{CameraObjects, FrameObjects};
+use crate::detect::performance::Performance;
 use crate::detect::service_bodies::{
     ObjectsAnswer, WorkerReport, objects_answer, off_entry, status_entry,
 };
@@ -48,6 +49,7 @@ pub struct ServiceState {
     worker: Option<watch::Receiver<Status>>,
     config_path: Option<PathBuf>,
     pub(crate) enabled_state_path: Option<PathBuf>,
+    performance: Option<Performance>,
     apply_lock: Arc<Mutex<()>>,
 }
 
@@ -79,6 +81,7 @@ impl ServiceState {
             worker: None,
             config_path: None,
             enabled_state_path: None,
+            performance: None,
             apply_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -114,8 +117,22 @@ impl ServiceState {
         }
     }
 
+    #[must_use]
+    pub fn with_performance(self, performance: Performance) -> Self {
+        Self {
+            performance: Some(performance),
+            ..self
+        }
+    }
+
     pub(crate) fn config_path(&self) -> Option<&Path> {
         self.config_path.as_deref()
+    }
+
+    /// The sampler's ring handle for the metrics route; `None` while no sampler was attached.
+    #[must_use]
+    pub const fn performance(&self) -> Option<&Performance> {
+        self.performance.as_ref()
     }
 
     /// Process-wide apply lock: held from the revision check through the file rename, so no second apply reads a stale revision underneath a write.

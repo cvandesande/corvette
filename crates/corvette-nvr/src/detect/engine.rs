@@ -139,6 +139,15 @@ impl fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
+/// The worker's own figures as its health reply carries them; `u64::MAX` marks a figure its machine does not provide, and for `mem_max` it means unlimited.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerHealth {
+    pub cpu_usec: u64,
+    pub mem_current: u64,
+    pub mem_max: u64,
+    pub model: String,
+}
+
 #[derive(Debug)]
 pub struct WorkerClient {
     stream: UnixStream,
@@ -210,6 +219,45 @@ impl WorkerClient {
     #[must_use]
     pub const fn last_worker_us(&self) -> u32 {
         self.last_worker_us
+    }
+
+    pub(crate) fn health(&mut self) -> Result<WorkerHealth, EngineError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = Request::HealthRequest {
+            id,
+            deadline_ms: self.request_deadline_ms,
+        }
+        .encode();
+        self.stream
+            .write_all(&frame)
+            .map_err(|error| io_failure("send the request", &error))?;
+        let reply = read_reply(&mut self.stream)?;
+        let received = match &reply {
+            Reply::Rows { id, .. }
+            | Reply::Raw { id, .. }
+            | Reply::Health { id, .. }
+            | Reply::Error { id, .. } => *id,
+        };
+        if received != id {
+            return Err(EngineError::IdMismatch { sent: id, received });
+        }
+        match reply {
+            Reply::Health {
+                cpu_usec,
+                mem_current,
+                mem_max,
+                model,
+                ..
+            } => Ok(WorkerHealth {
+                cpu_usec,
+                mem_current,
+                mem_max,
+                model,
+            }),
+            Reply::Error { code, .. } => Err(EngineError::Worker(format!("{code:?}"))),
+            Reply::Rows { .. } | Reply::Raw { .. } => Err(EngineError::UnexpectedReply),
+        }
     }
 }
 

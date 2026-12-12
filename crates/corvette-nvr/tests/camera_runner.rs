@@ -448,7 +448,7 @@ fn a_runner_with_link_timings_publishes_the_values_recorded_on_that_link() {
         Duration::from_secs(5),
         DEFAULT_POLICY,
     ));
-    let mut infer = shared.infer_handle();
+    let mut infer = shared.infer_handle("front");
     let timings = infer.timings();
     infer.infer(&sample_tensor()).expect("one answered request");
     assert_eq!(timings.worker_us(), 41, "the fake worker carried its time");
