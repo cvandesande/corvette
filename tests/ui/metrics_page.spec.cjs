@@ -90,6 +90,20 @@ test("the load history card shows its title, its line and both threshold labels"
   await expect(page.locator(".metrics-ref-label")).toHaveText(["tight", "falls behind"]);
 });
 
+test("thirty samples plot only the right of the thirty-minute axis", async ({ page }) => {
+  const base = makeReply();
+  await stubPerformance(page, makeReply({
+    series: {
+      ...base.series,
+      worker_load_tenths: Array.from({ length: 30 }, (_, i) => 200 + 4 * i),
+    },
+  }));
+  await page.goto("/performance");
+  const d = await page.locator(".metrics-line").first().getAttribute("d");
+  const firstX = Number(/^M ([\d.]+)/.exec(d)[1]);
+  expect(firstX).toBeGreaterThan(500);
+});
+
 test("the request-time figure gives typical and slowest from the series", async ({ page }) => {
   await stubPerformance(page, makeReply());
   await page.goto("/performance");

@@ -17,6 +17,8 @@ const FALLS_BEHIND_LOAD_PERCENT: f64 = 85.0;
 const DROPPED_RUN: usize = 3;
 const CHART_WIDTH: f64 = 1000.0;
 const CHART_HEIGHT: f64 = 180.0;
+/// Slots in the fixed 30-minute axis; a 10 s sample fits one slot.
+const WINDOW_SLOTS: usize = 180;
 const SPARK_WIDTH: f64 = 100.0;
 const SPARK_HEIGHT: f64 = 24.0;
 const NO_DATA_TEXT: &str = "-";
@@ -245,12 +247,11 @@ fn chart_top(ticks: &[f64]) -> f64 {
     ticks.last().copied().unwrap_or(1.0)
 }
 
-fn point_x(index: usize, last_index: usize) -> f64 {
-    if last_index == 0 {
-        CHART_WIDTH / 2.0
-    } else {
-        f64::from(u32::try_from(index).unwrap_or(u32::MAX)) * CHART_WIDTH / count_as_f64(last_index)
-    }
+/// Place a sample by its age on the fixed axis: newest at the right edge, the
+/// oldest present one at slot `WINDOW_SLOTS - count`, the left part empty.
+fn point_x(index: usize, count: usize, width: f64) -> f64 {
+    let slot = (WINDOW_SLOTS.saturating_sub(count) + index).min(WINDOW_SLOTS - 1);
+    count_as_f64(slot) * width / count_as_f64(WINDOW_SLOTS - 1)
 }
 
 fn point_y(value: f64, top: f64) -> f64 {
@@ -259,7 +260,7 @@ fn point_y(value: f64, top: f64) -> f64 {
 
 /// One SVG path per uninterrupted run; a sample without a request splits the line.
 fn line_segments(values: &[Option<f64>], top: f64) -> Vec<String> {
-    let last_index = values.len().saturating_sub(1);
+    let count = values.len();
     let mut segments = Vec::new();
     let mut run: Vec<String> = Vec::new();
     for (index, value) in values.iter().enumerate() {
@@ -267,7 +268,7 @@ fn line_segments(values: &[Option<f64>], top: f64) -> Vec<String> {
             run.push(format!(
                 "{} {:.1} {:.1}",
                 if run.is_empty() { "M" } else { "L" },
-                point_x(index, last_index),
+                point_x(index, count, CHART_WIDTH),
                 point_y(*value, top)
             ));
         } else if !run.is_empty() {
@@ -289,7 +290,6 @@ fn spark_layout(values: &[Option<f64>]) -> (Vec<String>, Option<(f64, f64)>) {
         low = low.min(*value);
         high = high.max(*value);
     }
-    let last_index = values.len().saturating_sub(1);
     let y = |value: f64| {
         if high <= low {
             SPARK_HEIGHT / 2.0
@@ -297,14 +297,7 @@ fn spark_layout(values: &[Option<f64>]) -> (Vec<String>, Option<(f64, f64)>) {
             SPARK_HEIGHT * (1.0 - (value - low) / (high - low))
         }
     };
-    let x = |index: usize| {
-        if last_index == 0 {
-            SPARK_WIDTH
-        } else {
-            f64::from(u32::try_from(index).unwrap_or(u32::MAX)) * SPARK_WIDTH
-                / count_as_f64(last_index)
-        }
-    };
+    let x = |index: usize| point_x(index, values.len(), SPARK_WIDTH);
     let mut segments = Vec::new();
     let mut run: Vec<String> = Vec::new();
     let mut dot = None;
@@ -435,7 +428,7 @@ fn hover_info(series: &SeriesPart, index: usize) -> HoverInfo {
                 || NO_DATA_TEXT.to_owned(),
                 |tenths| format!("{} %", (tenths / 10.0).round()),
             ),
-        x_percent: point_x(index, count.saturating_sub(1)) / CHART_WIDTH * 100.0,
+        x_percent: point_x(index, count, CHART_WIDTH) / CHART_WIDTH * 100.0,
     }
 }
 
@@ -1078,7 +1071,7 @@ fn LoadHistoryCard(series: SeriesPart) -> impl IntoView {
     let count = series_len(&series);
     let last_index = loads.iter().rposition(Option::is_some);
     let last_load = loads.iter().rev().find_map(|value| *value);
-    let end_x = last_index.map_or(0.0, |index| point_x(index, loads.len().saturating_sub(1)));
+    let end_x = last_index.map_or(0.0, |index| point_x(index, loads.len(), CHART_WIDTH));
     let end_y = last_load.map_or(0.0, |load| point_y(load, top));
     let hover = RwSignal::new(None::<usize>);
     view! {
@@ -1120,7 +1113,7 @@ fn LoadHistoryCard(series: SeriesPart) -> impl IntoView {
                             let last = count.saturating_sub(1);
                             let nearest = (0..=last).min_by(|a, b| {
                                 let distance = |index: &usize| {
-                                    (count_as_f64(*index) / count_as_f64(last) - fraction).abs()
+                                    (point_x(*index, count, 1.0) - fraction).abs()
                                 };
                                 distance(a).partial_cmp(&distance(b)).unwrap_or(Ordering::Equal)
                             });
@@ -1734,14 +1727,32 @@ mod tests {
         assert_eq!(rows[0].figure, NO_DATA_TEXT);
         assert_eq!(rows[1].label, "Container memory");
         assert_eq!(rows[1].figure, NO_DATA_TEXT);
-        assert_eq!(rows[0].spark, vec!["M 0.0 0.0 L 100.0 24.0".to_owned()]);
-        assert_eq!(rows[1].spark, vec!["M 0.0 24.0 L 100.0 0.0".to_owned()]);
+        assert_eq!(rows[0].spark, vec!["M 99.4 0.0 L 100.0 24.0".to_owned()]);
+        assert_eq!(rows[1].spark, vec!["M 99.4 24.0 L 100.0 0.0".to_owned()]);
     }
 
     #[test]
-    fn a_single_sample_point_sits_at_the_chart_centre() {
-        assert!((point_x(0, 0) - CHART_WIDTH / 2.0).abs() < f64::EPSILON);
-        assert!((point_x(1, 1) - CHART_WIDTH).abs() < f64::EPSILON);
+    fn a_single_sample_point_sits_at_the_right_edge() {
+        assert!((point_x(0, 1, CHART_WIDTH) - CHART_WIDTH).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn sixty_samples_occupy_only_the_right_third() {
+        let first = point_x(0, 60, CHART_WIDTH);
+        assert!((first - CHART_WIDTH * 120.0 / 179.0).abs() < f64::EPSILON);
+        assert!(first > CHART_WIDTH / 3.0);
+        assert!((point_x(59, 60, CHART_WIDTH) - CHART_WIDTH).abs() < f64::EPSILON);
+        let segments = line_segments(&vec![Some(10.0); 60], 20.0);
+        assert!(segments[0].starts_with("M 670.4 90.0"));
+    }
+
+    #[test]
+    fn a_full_window_spans_the_plot_from_edge_to_edge() {
+        assert!(point_x(0, WINDOW_SLOTS, CHART_WIDTH).abs() < f64::EPSILON);
+        assert!(
+            (point_x(WINDOW_SLOTS - 1, WINDOW_SLOTS, CHART_WIDTH) - CHART_WIDTH).abs()
+                < f64::EPSILON
+        );
     }
 
     #[test]
