@@ -8,13 +8,14 @@ use crate::calendar::recording_day_flags;
 use crate::local_time::{CalendarDay, next_local_day};
 use corvette_api::{
     Camera, CameraEntry, CameraList, CameraStatus, CameraStatusList, ClipLinkAnswer, MediaLink,
-    ReviewSeverity,
+    ReviewSeverity, SavedList, SavedUsage,
 };
 use gloo_net::http::{Request, RequestBuilder};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 
 const CAMERAS_PATH: &str = "/corvette/api/v1/cameras";
 const CAMERA_STATUS_PATH: &str = "/corvette/api/v1/cameras/status";
@@ -24,6 +25,7 @@ const EVENTS_PATH: &str = "/corvette/api/v1/events";
 const RECORDINGS_PATH: &str = "/corvette/api/v1/recordings";
 const SCRUB_PATH: &str = "/corvette/api/v1/scrub";
 const PERFORMANCE_PATH: &str = "/corvette/api/v1/performance";
+const SAVED_PATH: &str = "/corvette/api/v1/saved";
 
 // One request's bare path and its query pairs, kept apart: the request builder appends `&`
 // to a url that already has a query, and these routes answer 400 for that empty segment.
@@ -512,6 +514,126 @@ pub(super) async fn fetch_clip_link(
     fetch_json_or_absent(request, &path).await
 }
 
+/// The stitched-download address of an issued `master.m3u8`; any other final name is not one.
+pub(crate) fn clip_download_url(master_url: &str) -> Option<String> {
+    let (prefix, file) = master_url.rsplit_once('/')?;
+    (file == "master.m3u8").then(|| format!("{prefix}/download.mp4"))
+}
+
+/// The `POST /corvette/api/v1/saved` body: the keys the route's parser admits, id for event cards only.
+pub(crate) fn save_body(camera: &str, start: f64, end: f64, event: Option<i64>) -> String {
+    let mut body = format!(
+        "{{\"camera\":\"{}\",\"start\":{start},\"end\":{end}",
+        json_quoted(camera)
+    );
+    if let Some(event) = event {
+        let _ = write!(body, ",\"event\":{event}");
+    }
+    body.push('}');
+    body
+}
+
+fn json_quoted(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' | '\\' => {
+                quoted.push('\\');
+                quoted.push(ch);
+            }
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => {
+                let _ = write!(quoted, "\\u{:04x}", u32::from(ch));
+            }
+            ch => quoted.push(ch),
+        }
+    }
+    quoted
+}
+
+/// The line a refused save shows: `saved_full` keeps its plain words, a 400 shows the server's text.
+pub(crate) fn save_failure_line(status: u16, code: &str, message: &str) -> String {
+    let message = if message.is_empty() {
+        "the server did not explain"
+    } else {
+        message
+    };
+    if code == "saved_full" {
+        return "The saved list is using its share of the disk; an admin needs to delete some."
+            .to_owned();
+    }
+    if status == 400 {
+        return message.to_owned();
+    }
+    format!("Could not save the video: {message}")
+}
+
+/// The used percent once the saved bytes reach the warning level; a zero volume never warns.
+pub(crate) fn warning_fill_percent(usage: &SavedUsage) -> Option<u64> {
+    (usage.volume_bytes > 0
+        && usage.saved_bytes.saturating_mul(100)
+            >= usage.volume_bytes.saturating_mul(usage.warn_percent))
+    .then(|| usage.saved_bytes.saturating_mul(100) / usage.volume_bytes)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SaveError {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    message: String,
+}
+
+/// What a save press ends with: a new copy, an existing one, or the line to show.
+pub(crate) enum SaveAnswer {
+    Saved,
+    AlreadySaved,
+    Refused(String),
+}
+
+/// Asks the route to keep one range; failures arrive already turned into the line to show.
+pub(crate) async fn request_save(
+    camera: &str,
+    start: f64,
+    end: f64,
+    event: Option<i64>,
+) -> SaveAnswer {
+    let started = Request::post(SAVED_PATH)
+        .header("content-type", "application/json")
+        .body(save_body(camera, start, end, event));
+    let response = match started {
+        Ok(request) => request.send().await,
+        Err(error) => Err(error),
+    };
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            return SaveAnswer::Refused(format!(
+                "Could not save the video: request {SAVED_PATH}: {error}"
+            ));
+        }
+    };
+    if response.status() == 401 {
+        crate::auth::note_unauthorized();
+    }
+    match response.status() {
+        201 => SaveAnswer::Saved,
+        200 => SaveAnswer::AlreadySaved,
+        status => {
+            let failure = response.json::<SaveError>().await.unwrap_or_default();
+            SaveAnswer::Refused(save_failure_line(status, &failure.code, &failure.message))
+        }
+    }
+}
+
+/// The share figures beside the saved list, which a press reads before it posts.
+pub(crate) async fn fetch_saved_usage() -> Result<SavedUsage, String> {
+    let list: SavedList = fetch_json(Request::get(SAVED_PATH), SAVED_PATH).await?;
+    Ok(list.usage)
+}
+
 thread_local! {
     static MOTION_THUMB_STATE: RefCell<ThumbState> = RefCell::new(ThumbState::default());
 }
@@ -714,13 +836,14 @@ mod tests {
     use super::{
         EVENTS_WINDOW_SECONDS, EventReview, EventReviewList, MOTION_THUMB_STATE, MotionThumb,
         RecordedRange, RecordedRanges, RequestQuery, ThumbPlan, ThumbState,
-        activity_camera_request, activity_request, calendar_activity_request, clip_link_request,
-        event_detail_path, events_request, index_playlist_url, media_time, parse_utc_millis,
-        playlist_window, recent_reviews, recordings_calendar_requests, recordings_camera_request,
-        remember_thumb, review_title, thumb_plan,
+        activity_camera_request, activity_request, calendar_activity_request, clip_download_url,
+        clip_link_request, event_detail_path, events_request, index_playlist_url, media_time,
+        parse_utc_millis, playlist_window, recent_reviews, recordings_calendar_requests,
+        recordings_camera_request, remember_thumb, review_title, save_body, save_failure_line,
+        thumb_plan, warning_fill_percent,
     };
     use crate::api::ActivityReviewMedia;
-    use corvette_api::{ClipLinkAnswer, MediaLink, ReviewSeverity};
+    use corvette_api::{ClipLinkAnswer, MediaLink, ReviewSeverity, SavedUsage};
     use std::collections::HashMap;
 
     fn issued(query: &RequestQuery) -> String {
@@ -1348,5 +1471,79 @@ mod tests {
             state.begin_ask("front|100|130", 1_031.0),
             "after release and the span the window can be asked again"
         );
+    }
+
+    #[test]
+    fn the_download_address_is_the_issued_directorys_own_download() {
+        assert_eq!(
+            clip_download_url("/corvette/api/v1/media/front/start/96/end/204/master.m3u8"),
+            Some("/corvette/api/v1/media/front/start/96/end/204/download.mp4".to_owned())
+        );
+        assert_eq!(
+            clip_download_url("/corvette/api/v1/media/front/start/96/end/204/index.m3u8"),
+            None
+        );
+    }
+
+    #[test]
+    fn save_body_names_the_range_and_the_event_only_when_given() {
+        assert_eq!(
+            save_body("front", 96.0, 204.5, None),
+            r#"{"camera":"front","start":96,"end":204.5}"#
+        );
+        assert_eq!(
+            save_body("front", 100.0, 130.0, Some(7)),
+            r#"{"camera":"front","start":100,"end":130,"event":7}"#
+        );
+        assert_eq!(
+            save_body("a\"b\\c", 1.0, 2.0, None),
+            r#"{"camera":"a\"b\\c","start":1,"end":2}"#
+        );
+    }
+
+    #[test]
+    fn the_share_refusal_keeps_its_plain_words_and_other_failures_get_one_line() {
+        assert_eq!(
+            save_failure_line(
+                409,
+                "saved_full",
+                "the saved list is using its share of the disk; an admin needs to delete some"
+            ),
+            "The saved list is using its share of the disk; an admin needs to delete some."
+        );
+        assert_eq!(
+            save_failure_line(
+                400,
+                "bad_request",
+                "`end` is more than 14400 seconds after `start`"
+            ),
+            "`end` is more than 14400 seconds after `start`"
+        );
+        assert_eq!(
+            save_failure_line(
+                503,
+                "recording_unavailable",
+                "The recording index could not be read."
+            ),
+            "Could not save the video: The recording index could not be read."
+        );
+        assert_eq!(
+            save_failure_line(500, "unexpected", ""),
+            "Could not save the video: the server did not explain"
+        );
+    }
+
+    #[test]
+    fn the_confirmation_shows_at_the_warning_level_and_names_the_used_share() {
+        let usage = |saved, volume, warn| SavedUsage {
+            saved_bytes: saved,
+            volume_bytes: volume,
+            max_percent: 30,
+            warn_percent: warn,
+        };
+        assert_eq!(warning_fill_percent(&usage(19, 100, 20)), None);
+        assert_eq!(warning_fill_percent(&usage(20, 100, 20)), Some(20));
+        assert_eq!(warning_fill_percent(&usage(45, 100, 20)), Some(45));
+        assert_eq!(warning_fill_percent(&usage(50, 0, 20)), None);
     }
 }

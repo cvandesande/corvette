@@ -8,6 +8,7 @@ use gloo_net::http::Request;
 use leptos::prelude::*;
 use leptos::reactive::owner::LocalStorage;
 
+use crate::activity::SaveControl;
 use crate::media::RecordingRange;
 
 const NEXT_START_HEADER: &str = "X-Corvette-Next-Start";
@@ -84,6 +85,7 @@ fn head_outcome(status: u16, content_type: Option<&str>, next_start: Option<&str
 #[derive(Clone, Default)]
 pub(crate) struct DownloadSelection {
     urls: RwSignal<Vec<String>>,
+    selected: RwSignal<Option<RecordingRange>>,
     runs: Rc<RefCell<ProbeRuns>>,
 }
 
@@ -101,6 +103,7 @@ impl DownloadSelection {
     pub(crate) fn restart(&self, selection: Option<RecordingRange>) {
         self.cancel();
         self.urls.set(Vec::new());
+        self.selected.set(selection.clone());
         let Some(selection) = selection else {
             return;
         };
@@ -192,11 +195,24 @@ pub(crate) fn DownloadOffers(
                 </p>
             }
         });
+        let save = selection.get_value().selected.get().map(|range| {
+            view! {
+                <SaveControl
+                    camera=range.camera
+                    start=range.start_time.floor()
+                    end=range.end_time.floor()
+                    event=None
+                />
+            }
+        });
         view! {
-            <div class="download-offers" role="group" aria-label="Download the recording">
-                {links}
-                {note}
-            </div>
+            <>
+                <div class="download-offers" role="group" aria-label="Download the recording">
+                    {links}
+                    {note}
+                </div>
+                {save}
+            </>
         }
         .into_any()
     }
