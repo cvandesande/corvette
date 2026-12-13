@@ -2,9 +2,9 @@ const { expect, test } = require(process.env.PLAYWRIGHT_TEST_PATH);
 
 // The performance page reachable from the main page's System
 // section, reading a mocked `GET /corvette/api/v1/performance` reply: the
-// verdict hero, the inference line with its end label and keyboard crosshair,
-// camera rows in route order with the off camera in place, and the empty
-// state after a restart.
+// verdict hero with its request-time figure, the detector load history line
+// with its threshold labels and keyboard crosshair, camera rows in route order
+// with the off camera in place, and the empty state after a restart.
 
 const makeReply = (overrides = {}) => ({
   now: {
@@ -31,7 +31,7 @@ const makeReply = (overrides = {}) => ({
     interval_seconds: 10,
     worker_load_tenths: [300, 320, null, 360, 384],
     request_mean_us: [11000, 11500, null, 11800, 12000],
-    request_max_us: [28000, 29000, null, 29500, 30000],
+    request_max_us: [28000, 29000, null, 29500, 52000],
     frames_dropped: [0, 0, 0, 0, 0],
     gpu_load_percent: [30, 32, null, 36, 38],
     gpu_memory_mib: [140, 141, null, 142, 142],
@@ -68,7 +68,7 @@ test("the System section links to the performance page", async ({ page }) => {
 test("the verdict hero, status word and sentence follow the reply", async ({ page }) => {
   await stubPerformance(page, makeReply());
   await page.goto("/performance");
-  await expect(page.getByText("Detector load")).toBeVisible();
+  await expect(page.getByText("Detector load", { exact: true })).toBeVisible();
   await expect(page.locator(".metrics-hero")).toHaveText("38 %");
   await expect(page.locator(".metrics-status-word")).toHaveText("Keeps up");
   await expect(page.locator(".metrics-sentence").first()).toHaveText("yolov9t-640 is busy 38 % of the time");
@@ -81,19 +81,28 @@ test("the detector line names the device and the model once each", async ({ page
   await expect(page.getByText("yolov9t-640")).toHaveCount(1);
 });
 
-test("the inference chart draws the line, the band and the end label", async ({ page }) => {
+test("the load history card shows its title, its line and both threshold labels", async ({ page }) => {
   await stubPerformance(page, makeReply());
   await page.goto("/performance");
+  await expect(page.getByText("Detector load, last 30 minutes")).toBeVisible();
   await expect(page.locator(".metrics-line").first()).toBeAttached();
-  await expect(page.locator(".metrics-band").first()).toBeAttached();
-  await expect(page.locator(".metrics-end-label")).toHaveText("12 ms");
+  await expect(page.locator(".metrics-ref").first()).toBeAttached();
+  await expect(page.locator(".metrics-ref-label")).toHaveText(["tight", "falls behind"]);
+});
+
+test("the request-time figure gives typical and slowest from the series", async ({ page }) => {
+  await stubPerformance(page, makeReply());
+  await page.goto("/performance");
+  await expect(page.locator(".metrics-request-line")).toHaveText(
+    "Request time: typical 12 ms, slowest 52 ms, last 30 minutes",
+  );
 });
 
 test("the chart takes focus and the arrows move the crosshair tooltip", async ({ page }) => {
   await stubPerformance(page, makeReply());
   await page.goto("/performance");
   await page.locator(".metrics-chart").press("ArrowRight");
-  await expect(page.locator(".metrics-tooltip")).toContainText("ms");
+  await expect(page.locator(".metrics-tooltip")).toContainText("%");
   await page.locator(".metrics-chart").press("Escape");
   await expect(page.locator(".metrics-tooltip")).toHaveCount(0);
 });
@@ -121,7 +130,10 @@ test("host rows name the container, the worker and the whole card", async ({ pag
     "GPU memory",
   ]);
   await expect(page.locator(".metrics-host-row", { hasText: "Container CPU" })).toContainText("1.2 cores of 2");
-  await expect(page.locator(".metrics-host-row", { hasText: "Worker CPU" })).toContainText("part of the container's CPU");
+  const workerRow = page.locator(".metrics-host-row", { hasText: "Worker CPU" });
+  await expect(workerRow).toContainText("part of the container's CPU");
+  await expect(workerRow).toContainText("0.4 cores");
+  await expect(workerRow).not.toContainText("no limit set");
   await expect(page.locator(".metrics-host-row", { hasText: "GPU load" })).toContainText("38 %");
   await expect(page.locator(".metrics-host-row", { hasText: "GPU memory" })).toContainText("142 of 4096 MiB");
   await expect(page.locator(".metrics-host-note")).toHaveText([

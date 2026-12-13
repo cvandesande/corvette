@@ -25,6 +25,13 @@ const MISSING_SOURCE_TEXT: &str = "Not available on this host";
 const OFF_CAMERA_TEXT: &str = "Off by choice";
 const X_TICK_LABELS: [&str; 4] = ["30 min ago", "20", "10", "now"];
 const DETECTOR_LOAD_TITLE: &str = "Detector load";
+const LOAD_HISTORY_TITLE: &str = "Detector load, last 30 minutes";
+const LOAD_AXIS_TICKS: [f64; 5] = [0.0, 25.0, 50.0, 75.0, 100.0];
+const REFERENCE_LINES: [(f64, &str); 2] = [
+    (TIGHT_LOAD_PERCENT, "tight"),
+    (FALLS_BEHIND_LOAD_PERCENT, "falls behind"),
+];
+const NO_REQUESTS_TEXT: &str = "No requests in the last 30 minutes";
 
 /// The whole reply of `GET /corvette/api/v1/performance`, decoded once here.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -220,28 +227,13 @@ fn detector_line(device: Option<&str>, model: Option<&str>) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// Clean millisecond ticks from 0 to the top of the axis, at steps of 1, 2 or 5.
-fn request_ticks(max_us: Option<f64>) -> Vec<f64> {
-    let Some(span_ms) = max_us.map(|micros| micros / 1000.0) else {
-        return Vec::new();
-    };
-    let mut step = 1.0f64;
-    loop {
-        let Some(base) = [1.0, 2.0, 5.0]
-            .into_iter()
-            .find(|b| b * step >= span_ms / 4.0)
-        else {
-            step *= 10.0;
-            continue;
-        };
-        let tick = base * step;
-        let top = ((span_ms / tick).ceil() * tick).max(tick);
-        return std::iter::successors(Some(0.0), |value| {
-            let next = value + tick;
-            (next <= top).then_some(next)
-        })
-        .collect();
-    }
+/// Detector load percent per sample for the history chart, from the ring's tenths.
+fn load_percent_history(series: &SeriesPart) -> Vec<Option<f64>> {
+    series
+        .worker_load_tenths
+        .iter()
+        .map(|tenths| tenths.map(|tenths| tenths / 10.0))
+        .collect()
 }
 
 /// A collection size as a coordinate denominator, losslessly through `u32`.
@@ -287,49 +279,6 @@ fn line_segments(values: &[Option<f64>], top: f64) -> Vec<String> {
         segments.push(run.join(" "));
     }
     segments
-}
-
-/// The slowest-request band: area between the mean line and the slowest line.
-fn band_areas(mean: &[Option<f64>], slowest: &[Option<f64>], top: f64) -> Vec<String> {
-    let last_index = mean.len().saturating_sub(1);
-    let mut areas = Vec::new();
-    let mut upper: Vec<String> = Vec::new();
-    let mut lower: Vec<String> = Vec::new();
-    for (index, values) in mean.iter().zip(slowest).enumerate() {
-        let pair = match values {
-            (Some(mean), Some(slowest)) => Some((mean, slowest)),
-            (Some(_) | None, None) | (None, Some(_)) => None,
-        };
-        let closing = match pair {
-            Some((mean, slowest)) => {
-                upper.push(format!(
-                    "{:.1} {:.1}",
-                    point_x(index, last_index),
-                    point_y(*mean, top)
-                ));
-                lower.push(format!(
-                    "{:.1} {:.1}",
-                    point_x(index, last_index),
-                    point_y(*slowest, top)
-                ));
-                false
-            }
-            None => true,
-        };
-        if closing && upper.len() >= 2 {
-            lower.reverse();
-            areas.push(format!("M {} L {} Z", upper.join(" L "), lower.join(" L ")));
-        }
-        if closing {
-            upper.clear();
-            lower.clear();
-        }
-    }
-    if upper.len() >= 2 {
-        lower.reverse();
-        areas.push(format!("M {} L {} Z", upper.join(" L "), lower.join(" L ")));
-    }
-    areas
 }
 
 /// Sparkline paths in a flat-normalised box plus the latest value's dot position.
@@ -392,6 +341,48 @@ fn ms_text(micros: Option<f64>) -> String {
     }
 }
 
+/// The typical request time: the median of the per-sample means present in the series.
+fn typical_request_us(means: &[Option<f64>]) -> Option<f64> {
+    let mut values: Vec<f64> = means.iter().copied().flatten().collect();
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values.get(middle).copied()
+    } else {
+        Some(f64::midpoint(
+            *values.get(middle - 1)?,
+            *values.get(middle)?,
+        ))
+    }
+}
+
+/// The largest per-sample request maximum in the series.
+fn slowest_request_us(maxes: &[Option<f64>]) -> Option<f64> {
+    maxes.iter().copied().flatten().reduce(f64::max)
+}
+
+/// A request figure in whole milliseconds; under one millisecond reads plainly.
+fn request_figure_text(micros: f64) -> String {
+    let ms = (micros / 1000.0).round();
+    if ms < 1.0 {
+        "under 1 ms".to_owned()
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+/// The verdict card's request-time figure: typical and slowest over the whole series.
+fn request_time_line(means: &[Option<f64>], maxes: &[Option<f64>]) -> Option<String> {
+    let typical = typical_request_us(means).map(request_figure_text)?;
+    let slowest = slowest_request_us(maxes).map(request_figure_text)?;
+    Some(format!(
+        "Request time: typical {typical}, slowest {slowest}, last 30 minutes"
+    ))
+}
+
 /// A sample's distance from now as reader words.
 fn ago_text(seconds: f64) -> String {
     if seconds < 45.0 {
@@ -435,11 +426,15 @@ fn hover_info(series: &SeriesPart, index: usize) -> HoverInfo {
     let interval = series.interval_seconds.max(1);
     HoverInfo {
         label: ago_text(seconds_ago(index, count, interval)),
-        values: format!(
-            "{} · {}",
-            ms_text(series.request_mean_us.get(index).copied().flatten()),
-            ms_text(series.request_max_us.get(index).copied().flatten()),
-        ),
+        values: series
+            .worker_load_tenths
+            .get(index)
+            .copied()
+            .flatten()
+            .map_or_else(
+                || NO_DATA_TEXT.to_owned(),
+                |tenths| format!("{} %", (tenths / 10.0).round()),
+            ),
         x_percent: point_x(index, count.saturating_sub(1)) / CHART_WIDTH * 100.0,
     }
 }
@@ -511,33 +506,39 @@ struct HostRowSpec {
     label: &'static str,
     source: &'static str,
     note: Option<&'static str>,
+    shows_limit: bool,
 }
 
 const CONTAINER_CPU_ROW: HostRowSpec = HostRowSpec {
     label: "Container CPU",
     source: "nvr_cpu",
     note: None,
+    shows_limit: true,
 };
 const WORKER_CPU_ROW: HostRowSpec = HostRowSpec {
     label: "Worker CPU",
     source: "worker_cpu",
     note: Some("part of the container's CPU"),
+    shows_limit: false,
 };
 const CONTAINER_MEMORY_ROW: HostRowSpec = HostRowSpec {
     label: "Container memory",
     source: "nvr_memory",
     note: None,
+    shows_limit: false,
 };
 const GPU_ROW_NOTE: &str = "whole card, including video work";
 const GPU_LOAD_ROW: HostRowSpec = HostRowSpec {
     label: "GPU load",
     source: "gpu_load",
     note: Some(GPU_ROW_NOTE),
+    shows_limit: false,
 };
 const GPU_MEMORY_ROW: HostRowSpec = HostRowSpec {
     label: "GPU memory",
     source: "gpu_memory",
     note: Some(GPU_ROW_NOTE),
+    shows_limit: false,
 };
 
 /// The Host card's rows in their fixed order. The worker runs inside the NVR's
@@ -606,9 +607,14 @@ fn cpu_row(
         return missing_host_row(spec.label);
     }
     let cores = container.cpu_usec.map(|usec| usec / interval_micros);
-    let figure = match (cores, container.cpu_limit_cores) {
+    let limit = spec
+        .shows_limit
+        .then_some(container.cpu_limit_cores)
+        .flatten();
+    let figure = match (cores, limit) {
         (Some(cores), Some(limit)) => format!("{cores:.1} cores of {limit:.0}"),
-        (Some(cores), None) => format!("{cores:.1} cores, no limit set"),
+        (Some(cores), None) if spec.shows_limit => format!("{cores:.1} cores, no limit set"),
+        (Some(cores), None) => format!("{cores:.1} cores"),
         (None, _) => NO_DATA_TEXT.to_owned(),
     };
     let meter_percent = match (cores, container.cpu_limit_cores) {
@@ -989,6 +995,9 @@ pub(crate) fn PerformancePage() -> impl IntoView {
 fn MetricsCharts(reply: PerformanceReply) -> impl IntoView {
     let load = load_percent(reply.now.sample.as_ref(), &reply.series);
     let verdict = verdict_of(load, &reply.series.frames_dropped);
+    let request_line =
+        request_time_line(&reply.series.request_mean_us, &reply.series.request_max_us)
+            .unwrap_or_else(|| NO_REQUESTS_TEXT.to_owned());
     view! {
         <div class="metrics-layout">
             <VerdictCard
@@ -996,8 +1005,9 @@ fn MetricsCharts(reply: PerformanceReply) -> impl IntoView {
                 load=load
                 device=reply.now.device.clone()
                 model=reply.now.model.clone()
+                request_line=request_line
             />
-            <InferenceCard series=reply.series.clone()/>
+            <LoadHistoryCard series=reply.series.clone()/>
             <CamerasCard sample=reply.now.sample.clone()/>
             <HostCard
                 sample=reply.now.sample.clone()
@@ -1014,6 +1024,7 @@ fn VerdictCard(
     load: Option<f64>,
     device: Option<String>,
     model: Option<String>,
+    request_line: String,
 ) -> impl IntoView {
     // The sentence names the model when it renders; until then the detector line carries it.
     let detector = detector_line(
@@ -1037,6 +1048,7 @@ fn VerdictCard(
             </div>
             {load.map(|load| view! { <p class="metrics-sentence">{verdict_sentence(model.as_deref(), load)}</p> })}
             {detector.map(|detector| view! { <p class="metrics-sentence">{detector}</p> })}
+            <p class="metrics-sentence metrics-request-line">{request_line}</p>
             {load.map(|load| view! {
                 <div class="metrics-meter metrics-hero-meter"
                     role="meter"
@@ -1058,39 +1070,23 @@ fn VerdictCard(
 }
 
 #[component]
-fn InferenceCard(series: SeriesPart) -> impl IntoView {
-    let has_data = series.request_max_us.iter().any(Option::is_some);
-    let max_us = series
-        .request_max_us
-        .iter()
-        .flatten()
-        .fold(0.0f64, |highest, value| highest.max(*value));
-    let ticks = request_ticks(if has_data { Some(max_us) } else { None });
-    let top = chart_top(&ticks);
-    let mean_ms: Vec<Option<f64>> = series
-        .request_mean_us
-        .iter()
-        .map(|value| value.map(|micros| micros / 1000.0))
-        .collect();
-    let slowest_ms: Vec<Option<f64>> = series
-        .request_max_us
-        .iter()
-        .map(|value| value.map(|micros| micros / 1000.0))
-        .collect();
-    let band = band_areas(&mean_ms, &slowest_ms, top);
-    let lines = line_segments(&mean_ms, top);
+fn LoadHistoryCard(series: SeriesPart) -> impl IntoView {
+    let loads = load_percent_history(&series);
+    let has_data = loads.iter().any(Option::is_some);
+    let top = chart_top(&LOAD_AXIS_TICKS);
+    let lines = line_segments(&loads, top);
     let count = series_len(&series);
-    let last_mean_us = series.request_mean_us.iter().rev().find_map(|value| *value);
-    let last_index = mean_ms.iter().rposition(Option::is_some).unwrap_or(0);
-    let end_x = point_x(last_index, mean_ms.len().saturating_sub(1));
-    let end_y = last_mean_us.map_or(0.0, |micros| point_y(micros / 1000.0, top));
+    let last_index = loads.iter().rposition(Option::is_some);
+    let last_load = loads.iter().rev().find_map(|value| *value);
+    let end_x = last_index.map_or(0.0, |index| point_x(index, loads.len().saturating_sub(1)));
+    let end_y = last_load.map_or(0.0, |load| point_y(load, top));
     let hover = RwSignal::new(None::<usize>);
     view! {
-        <section class="metrics-card metrics-inference">
-            <p class="metrics-card-title">"Inference request time"</p>
+        <section class="metrics-card metrics-load-history">
+            <p class="metrics-card-title">{LOAD_HISTORY_TITLE}</p>
             <div class="metrics-chart-grid">
                 <div class="metrics-y-axis">
-                    {ticks.iter().map(|tick| view! {
+                    {LOAD_AXIS_TICKS.iter().map(|tick| view! {
                         <span style=format!("top: {:.1}%", point_y(*tick, top) / CHART_HEIGHT * 100.0)>
                             {format!("{:.0}", *tick)}
                         </span>
@@ -1105,7 +1101,7 @@ fn InferenceCard(series: SeriesPart) -> impl IntoView {
                         height="180"
                         tabindex="0"
                         role="img"
-                        aria-label="Mean inference request time over the last 30 minutes with the slowest-request band"
+                        aria-label="Detector load percent over the last 30 minutes with the verdict threshold lines"
                         on:pointermove=move |event: leptos::ev::PointerEvent| {
                             if count == 0 {
                                 return;
@@ -1152,8 +1148,16 @@ fn InferenceCard(series: SeriesPart) -> impl IntoView {
                             }
                         }
                     >
-                        {band.into_iter().map(|area| view! { <path d=area class="metrics-band"/> }).collect_view()}
-                        {ticks.iter().map(|tick| view! {
+                        {REFERENCE_LINES.iter().map(|(percent, _)| view! {
+                            <line
+                                x1="0"
+                                x2=format!("{CHART_WIDTH}")
+                                y1=format!("{:.1}", point_y(*percent, top))
+                                y2=format!("{:.1}", point_y(*percent, top))
+                                class="metrics-ref"
+                            />
+                        }).collect_view()}
+                        {LOAD_AXIS_TICKS.iter().map(|tick| view! {
                             <line
                                 x1="0"
                                 x2=format!("{CHART_WIDTH}")
@@ -1163,7 +1167,7 @@ fn InferenceCard(series: SeriesPart) -> impl IntoView {
                             />
                         }).collect_view()}
                         {lines.into_iter().map(|line| view! { <path d=line class="metrics-line"/> }).collect_view()}
-                        {last_mean_us.map(|_| view! {
+                        {last_load.map(|_| view! {
                             <circle
                                 cx=format!("{end_x:.1}")
                                 cy=format!("{end_y:.1}")
@@ -1187,13 +1191,14 @@ fn InferenceCard(series: SeriesPart) -> impl IntoView {
                             })
                         }}
                     </svg>
-                    <span
-                        class="metrics-end-label"
-                        hidden=last_mean_us.is_none()
-                        style=format!("top: {:.1}%", end_y / CHART_HEIGHT * 100.0)
-                    >
-                        {last_mean_us.map(|micros| ms_text(Some(micros))).unwrap_or_default()}
-                    </span>
+                    {REFERENCE_LINES.iter().map(|(percent, label)| view! {
+                        <span
+                            class="metrics-ref-label"
+                            style=format!("top: {:.1}%", point_y(*percent, top) / CHART_HEIGHT * 100.0)
+                        >
+                            {*label}
+                        </span>
+                    }).collect_view()}
                     {{
                         let tooltip_series = series;
                         move || hover.get().map(|index| {
@@ -1401,20 +1406,7 @@ mod tests {
     }
 
     #[test]
-    fn request_ticks_choose_clean_steps() {
-        assert_eq!(
-            request_ticks(Some(40_000.0)),
-            vec![0.0, 10.0, 20.0, 30.0, 40.0]
-        );
-        assert_eq!(
-            request_ticks(Some(1_200_000.0)),
-            vec![0.0, 500.0, 1000.0, 1500.0]
-        );
-        assert!(request_ticks(None).is_empty());
-    }
-
-    #[test]
-    fn a_sample_with_no_requests_leaves_a_gap_not_a_zero() {
+    fn a_sample_without_a_load_reading_leaves_a_gap_not_a_zero() {
         let segments = line_segments(&[Some(10.0), None, Some(20.0)], 20.0);
         assert_eq!(segments.len(), 2);
         assert!(segments[1].starts_with('M'));
@@ -1422,16 +1414,6 @@ mod tests {
             !segments.concat().contains(" 180.0"),
             "a gap must not touch the zero line"
         );
-    }
-
-    #[test]
-    fn the_band_splits_where_a_sample_has_no_request() {
-        let areas = band_areas(
-            &[Some(10.0), Some(10.0), None, Some(10.0), Some(10.0)],
-            &[Some(20.0), Some(20.0), None, Some(20.0), Some(20.0)],
-            20.0,
-        );
-        assert_eq!(areas.len(), 2);
     }
 
     #[test]
@@ -1584,7 +1566,7 @@ mod tests {
             ]
         );
         assert_eq!(rows[0].figure, "0.3 cores of 2");
-        assert_eq!(rows[1].figure, "0.1 cores, no limit set");
+        assert_eq!(rows[1].figure, "0.1 cores");
         assert_eq!(rows[1].note, Some("part of the container's CPU"));
         assert_eq!(rows[1].meter_percent, None);
         assert_eq!(rows[2].figure, "468 of 3072 MiB");
@@ -1612,6 +1594,36 @@ mod tests {
         );
         assert_eq!(rows[0].figure, "1.2 cores, no limit set");
         assert_eq!(rows[0].meter_percent, None);
+    }
+
+    #[test]
+    fn the_worker_cpu_row_reads_plain_cores_with_or_without_a_limit_entry() {
+        let with_limit = reply(
+            r#"{"now":{"sample":{"containers":[
+                 {"name":"nvr","cpu_usec":3000000,"cpu_limit_cores":2},
+                 {"name":"worker","cpu_usec":1000000,"cpu_limit_cores":4}]}},
+             "series":{"interval_seconds":10},"sources":{}}"#,
+        );
+        let rows = host_rows(
+            reply_to_sample(&with_limit).into(),
+            &with_limit.series,
+            &with_limit.sources,
+        );
+        assert_eq!(rows[0].figure, "0.3 cores of 2");
+        assert_eq!(rows[1].figure, "0.1 cores");
+        assert!(!rows[1].figure.contains("no limit set"));
+        assert!(!rows[1].figure.contains(" of "));
+        let without_limit = reply(
+            r#"{"now":{"sample":{"containers":[{"name":"worker","cpu_usec":1000000}]}},
+             "series":{"interval_seconds":10},"sources":{}}"#,
+        );
+        let rows = host_rows(
+            reply_to_sample(&without_limit).into(),
+            &without_limit.series,
+            &without_limit.sources,
+        );
+        assert_eq!(rows[0].label, "Worker CPU");
+        assert_eq!(rows[0].figure, "0.1 cores");
     }
 
     #[test]
@@ -1699,7 +1711,6 @@ mod tests {
             Verdict::Collecting
         );
         assert_eq!(Verdict::Collecting.word(), "Collecting");
-        assert!(request_ticks(None).is_empty());
         assert_eq!(
             host_rows(answer.now.sample.as_ref(), &answer.series, &answer.sources),
             Vec::new()
@@ -1773,17 +1784,83 @@ mod tests {
     }
 
     #[test]
-    fn the_crosshair_names_the_sample_and_its_values() {
+    fn the_crosshair_names_the_sample_and_its_load() {
         let answer = reply(
             r#"{"now":{"sample":{}},"series":{"interval_seconds":60,
-                "request_mean_us":[null,null,12000,null,null],
-                "request_max_us":[null,null,30000,null,null]},"sources":{}}"#,
+                "worker_load_tenths":[null,null,360,null,null]},"sources":{}}"#,
         );
         let info = hover_info(&answer.series, 2);
         assert_eq!(info.label, "2 minutes ago");
-        assert_eq!(info.values, "12 ms · 30 ms");
+        assert_eq!(info.values, "36 %");
         let clamped = hover_info(&answer.series, 99);
         assert_eq!(clamped.label, "now");
+        assert_eq!(clamped.values, NO_DATA_TEXT);
+    }
+
+    #[test]
+    fn the_history_reads_tenths_as_percent_on_a_fixed_axis() {
+        let answer = reply(r#"{"series":{"worker_load_tenths":[384,null,1000]}}"#);
+        assert_eq!(
+            load_percent_history(&answer.series),
+            vec![Some(38.4), None, Some(100.0)]
+        );
+        assert!((chart_top(&LOAD_AXIS_TICKS) - 100.0).abs() < f64::EPSILON);
+        assert_eq!(LOAD_HISTORY_TITLE, "Detector load, last 30 minutes");
+    }
+
+    #[test]
+    fn the_typical_request_time_is_the_median_of_the_means_present() {
+        let odd = [Some(10_000.0), None, Some(12_000.0), Some(50_000.0)];
+        assert_eq!(typical_request_us(&odd), Some(12_000.0));
+        let even = [
+            Some(37_000.0),
+            Some(120_000.0),
+            None,
+            Some(38_000.0),
+            Some(5_000.0),
+        ];
+        assert_eq!(typical_request_us(&even), Some(37_500.0));
+        assert_eq!(typical_request_us(&[]), None);
+        assert_eq!(typical_request_us(&[None, None]), None);
+    }
+
+    #[test]
+    fn the_slowest_request_time_is_the_largest_maximum_in_the_series() {
+        let maxes = [Some(28_000.0), None, Some(52_000.0), Some(15_000.0)];
+        assert_eq!(slowest_request_us(&maxes), Some(52_000.0));
+        assert_eq!(slowest_request_us(&[None, None]), None);
+    }
+
+    #[test]
+    fn the_request_line_reads_typical_and_slowest_in_whole_milliseconds() {
+        let means = [
+            Some(11_000.0),
+            Some(11_500.0),
+            None,
+            Some(11_800.0),
+            Some(12_000.0),
+        ];
+        let maxes = [Some(28_000.0), None, Some(52_000.0)];
+        assert_eq!(
+            request_time_line(&means, &maxes).as_deref(),
+            Some("Request time: typical 12 ms, slowest 52 ms, last 30 minutes")
+        );
+    }
+
+    #[test]
+    fn a_sub_millisecond_request_figure_reads_under_one_millisecond() {
+        let means = [Some(400.0), None, Some(300.0)];
+        let maxes = [Some(400.0)];
+        assert_eq!(
+            request_time_line(&means, &maxes).as_deref(),
+            Some("Request time: typical under 1 ms, slowest under 1 ms, last 30 minutes")
+        );
+    }
+
+    #[test]
+    fn a_series_without_requests_has_no_request_line() {
+        assert_eq!(request_time_line(&[], &[None, None]), None);
+        assert_eq!(NO_REQUESTS_TEXT, "No requests in the last 30 minutes");
     }
 
     #[test]

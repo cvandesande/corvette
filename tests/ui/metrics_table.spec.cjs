@@ -44,6 +44,8 @@ test("the table switch replaces the charts with every plotted number as text", a
   const headers = page.locator(".metrics-table thead th");
   await expect(headers).toHaveCount(10);
   await expect(headers.nth(1)).toHaveText("Detector load");
+  await expect(headers.nth(2)).toHaveText("Mean request");
+  await expect(headers.nth(3)).toHaveText("Slowest request");
   await expect(headers.nth(7)).toHaveText("worker CPU, cores");
   await expect(headers.nth(8)).toHaveText("GPU load, %");
   await expect(headers.nth(9)).toHaveText("GPU memory, MiB");

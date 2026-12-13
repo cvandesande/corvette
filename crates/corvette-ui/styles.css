@@ -2071,10 +2071,11 @@ main {
   vector-effect: non-scaling-stroke;
 }
 
-.metrics-band {
-  fill: #3cb39b;
-  fill-opacity: 0.15;
-  stroke: none;
+.metrics-ref {
+  stroke: #384849;
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+  vector-effect: non-scaling-stroke;
 }
 
 .metrics-line {
@@ -2100,19 +2101,12 @@ main {
   vector-effect: non-scaling-stroke;
 }
 
-.metrics-end-label {
+.metrics-ref-label {
   position: absolute;
-  right: 2px;
-  transform: translateY(-140%);
-  padding: 0 0.25rem;
-  color: #e8eeee;
-  background: #12191a;
+  left: 0.35rem;
+  transform: translateY(-100%);
+  color: #8fa4a1;
   font-size: 0.75rem;
-  font-variant-numeric: tabular-nums;
-}
-
-.metrics-end-label[hidden] {
-  display: none;
 }
 
 .metrics-tooltip {
@@ -2262,7 +2256,7 @@ main {
     grid-template-columns: 1fr 1fr;
     grid-template-areas:
       "verdict verdict"
-      "inference host"
+      "load-history host"
       "cameras cameras";
   }
 
@@ -2270,8 +2264,8 @@ main {
     grid-area: verdict;
   }
 
-  .metrics-inference {
-    grid-area: inference;
+  .metrics-load-history {
+    grid-area: load-history;
   }
 
   .metrics-host {

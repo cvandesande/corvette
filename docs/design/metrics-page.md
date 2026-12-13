@@ -22,19 +22,27 @@ three on a desktop. Sections, top to bottom:
    50 to 85 % is tight, over 85 % falls behind. Frames dropped in at
    least three consecutive samples while load is over 50 % also set "Falls behind". One
    worker serves every camera, so load is the sum over all cameras and shows what the
-   worker has left for another camera or a larger model.
-2. **Inference time.** A line over the last half hour of the mean time of one
-   inference request per interval, with the slowest request of the interval as a
-   light band above it. The line answers whether requests are quick; the verdict
-   answers whether the worker has headroom.
+   worker has left for another camera or a larger model. Under the detector line one
+   figure carries request time for the last half hour: a typical value, the median of
+   the per-sample means, beside the slowest request seen, both in whole milliseconds.
+   The request time reads as two figures because it is nearly constant per request, so
+   a history line would be a flat row of dots; a half hour with no request at all says
+   "No requests in the last 30 minutes".
+2. **Detector history.** A line of detector load percent for each sample over the last
+   half hour, on a 0 to 100 axis, with faint reference lines at the verdict thresholds:
+   the 50 % line reads "tight" and the 85 % line "falls behind", labelled in secondary
+   ink. Load rises and falls with motion, so the history answers what one reading
+   cannot: how often the half hour crossed a threshold. A sample with no load reading
+   leaves a gap in the line.
 3. **Cameras.** One row per camera in configuration order: name, a thin meter of the
    camera's share of worker time, frames per second in and processed, and frames
    dropped in the interval. A camera switched off shows "Off by choice" with its name
    and state, in its usual place.
 4. **Host.** Meter rows each with a figure and a sparkline over the last half hour,
    in this order: "Container CPU" (cores the container used, of its core limit, or
-   "N cores, no limit set" when the reply carries no limit), "Worker CPU" carrying
-   the note "part of the container's CPU", "Container memory" (the container's
+   "N cores, no limit set" when the reply carries no limit), "Worker CPU" (cores the
+   worker used, a plain "N cores" figure), carrying the note "part of the container's
+   CPU", "Container memory" (the container's
    working set against its limit), then the card: "GPU load" and "GPU memory".
    The worker runs inside the NVR's container: its memory is the container's
    counter, so one memory row covers both, and the container's CPU already
@@ -68,9 +76,10 @@ dark control room alike. The full build direction is kept with the plan.
   proportional numerals; columns of figures use tabular numerals. Section titles 15 px
   weight 600; row labels and values 14 px; axis and tooltip text 12 px. Units sit in
   secondary ink beside the number ("38 ms").
-- **Marks.** Lines 2 px; the slowest-request band at 15 % of the line hue; meters 8 px
-  tall with a rounded end on a track of the same hue at 15 %; sparklines with a dot on
-  the latest value; a 2 px surface gap between adjacent fills.
+- **Marks.** Lines 2 px; the verdict threshold lines dashed one step off the gridlines,
+  labelled in secondary ink; meters 8 px tall with a rounded end on a track of the same
+  hue at 15 %; sparklines with a dot on the latest value; a 2 px surface gap between
+  adjacent fills.
 - **Motion.** Values change in place; the page has no motion.
 - **Phone layout.** Touch targets are at least 44 px. The line chart takes the full
   width at 180 px height; touching it shows a crosshair and tooltip that stay until
@@ -81,7 +90,8 @@ dark control room alike. The full build direction is kept with the plan.
 | Number | Form | Why |
 |---|---|---|
 | Does the worker keep up | Hero figure with a status word and icon | One headline answers the question |
-| Request time over time | Line with a slowest-request band | Change over time |
+| Detector load over time | Line with reference lines at the verdict thresholds | Change over time |
+| Request time over the half hour | Figure: typical and slowest | The number is nearly constant; two figures carry it |
 | A camera's share of worker time | Meter row | One ratio against a whole, many rows |
 | CPU and memory now | Meter row | A ratio against a limit |
 | CPU and memory recently | Sparkline under the meter | Trend only |
@@ -137,8 +147,8 @@ and memory), and per camera its
 share of worker time and its frames in, processed and dropped. The ring takes 180 x
 (28 + 8 a container + 16 a camera) bytes: about 31 KB for eight cameras and two
 containers, and about 2.9 KB more for each camera. Memory is stored in MiB, shares to
-0.1 %, and times in whole microseconds. A sample with no requests leaves a gap in the
-inference line. A restart empties the ring; the page then shows what has been collected
+0.1 %, and times in whole microseconds. A sample with no load reading leaves a gap in
+the line. A restart empties the ring; the page then shows what has been collected
 since. The verdict and its dropped-frames rule read the ring.
 
 ## Contract
@@ -162,6 +172,8 @@ figures".
 - A 10-second ring over 30 minutes, in memory and empty after a restart. No disk table.
 - A longer range can be added later as a `range=` parameter without breaking readers.
 - One data hue; status colours on the verdict.
+- Detector load is the half-hour line; request time is a figure of typical and
+  slowest (human decision, 2026-12-13).
 - Each container reports its own figures; the worker sends its figures over the
   existing socket.
 - The card is shown whole, from its own driver files: load is the mean of the

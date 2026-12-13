@@ -34,7 +34,7 @@ test("a missing host source reads unavailable and draws no meter", async ({ page
   const reply = makeReply({ worker_load: true, request_times: true, nvr_cpu: false, nvr_memory: true });
   await page.route("**/corvette/api/v1/performance", (route) => route.fulfill({ json: reply }));
   await page.goto("/performance");
-  await expect(page.getByText("Detector load")).toBeVisible();
+  await expect(page.getByText("Detector load", { exact: true })).toBeVisible();
   const cpuRow = page.locator(".metrics-host-row", { hasText: "Container CPU" });
   await expect(cpuRow).toContainText("Not available on this host");
   await expect(cpuRow.locator(".metrics-meter")).toHaveCount(0);
