@@ -151,7 +151,7 @@ test("midsession_401_swaps_app_once_and_resumes", async ({ page }) => {
   await expect(page.locator(".camera-grid")).toBeVisible();
 
   authorized = false;
-  await page.getByRole("link", { name: "Recordings" }).click();
+  await page.getByRole("link", { name: "Events" }).click();
 
   await expect(page.getByLabel("Username", { exact: true })).toHaveCount(1);
   await expect(page.locator(".camera-grid")).toHaveCount(0);
@@ -161,7 +161,7 @@ test("midsession_401_swaps_app_once_and_resumes", async ({ page }) => {
   await page.getByLabel("Password", { exact: true }).fill("correct horse battery");
   await page.getByRole("button", { name: "Sign in" }).click();
 
-  await expect(page).toHaveURL("/recordings");
+  await expect(page).toHaveURL("/events");
   await expect(page.getByLabel("Username", { exact: true })).toHaveCount(0);
 });
 

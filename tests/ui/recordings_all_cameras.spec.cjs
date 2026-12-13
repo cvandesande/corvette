@@ -203,7 +203,7 @@ const tileBoxes = (page) =>
 test("recordings defaults to All cameras with no explicit selection", async ({ page }) => {
   await mockCameraList(page, nCameras(2));
 
-  await page.goto("/recordings");
+  await page.goto("/events");
 
   await expect(page.getByLabel("Camera")).toHaveValue("all");
   await expect(page.locator('option[value="all"]')).toHaveText("All cameras");
@@ -215,7 +215,7 @@ for (const cameraCount of [2, 4, 5]) {
   }) => {
     await mockCameraList(page, nMixedAspectCameras(cameraCount));
 
-    await page.goto("/recordings");
+    await page.goto("/events");
     await page.getByRole("button", { name: "Last hour" }).click();
 
     const tiles = page.locator(".all-cameras-tile");
@@ -248,7 +248,7 @@ test("resizing the viewport after tiles render re-packs them to the new grid box
   await page.setViewportSize({ width: 1280, height: 900 });
   await mockCameraList(page, nMixedAspectCameras(cameraCount));
 
-  await page.goto("/recordings");
+  await page.goto("/events");
   await page.getByRole("button", { name: "Last hour" }).click();
   await expect(page.locator(".all-cameras-tile")).toHaveCount(cameraCount);
 
@@ -284,7 +284,7 @@ test("All mode fetches each real camera's own recordings and never a synthetic \
   });
 
   await mockCameraList(page, nCameras(3));
-  await page.goto("/recordings");
+  await page.goto("/events");
   await page.getByRole("button", { name: "Last hour" }).click();
   await expect(page.locator(".all-cameras-tile")).toHaveCount(3);
 
@@ -312,13 +312,20 @@ for (const cameraCount of [1, 3]) {
     const reviewRequests = [];
     page.on("request", (request) => {
       const { pathname, searchParams } = new URL(request.url());
-      if (pathname === "/corvette/api/v1/activity" && searchParams.get("include") === "reviews") {
+      const span = Number(searchParams.get("before")) - Number(searchParams.get("after"));
+      // The combined "All" reviews request spans the recording window; the
+      // events grid's own requests for the selected day span exactly one day.
+      if (
+        pathname === "/corvette/api/v1/activity" &&
+        searchParams.get("include") === "reviews" &&
+        span > 86400
+      ) {
         reviewRequests.push(request.url());
       }
     });
 
     await mockCameraList(page, nCameras(cameraCount));
-    await page.goto("/recordings");
+    await page.goto("/events");
     await page.getByRole("button", { name: "Last hour" }).click();
     await expect(page.locator(".all-cameras-tile")).toHaveCount(cameraCount);
 
@@ -352,7 +359,7 @@ test("moving the shared scrub updates each tile independently of the others' cli
     route.fulfill({ json: { ranges: [{ camera: "camera-1", start: now - 3500, end: now - 50 }] } }),
   );
 
-  await page.goto("/recordings");
+  await page.goto("/events");
   await page.getByRole("button", { name: "Last hour" }).click();
 
   const tileVideo = (camera) =>
@@ -447,7 +454,7 @@ test("the \"not yet settled\" indicator is independent per tile", async ({ page 
     route.fulfill({ json: { ranges: [{ camera: "camera-1", start: 0, end: 9_999_999_999 }] } }),
   );
 
-  await page.goto("/recordings");
+  await page.goto("/events");
   await page.getByRole("button", { name: "Last hour" }).click();
   await expect(page.locator(".all-cameras-tile video")).toHaveCount(2);
 
@@ -501,7 +508,7 @@ test("a camera with no recordings anywhere in range shows the no-recordings plac
     route.fulfill({ json: { ranges: [{ camera: "camera-1", start: 0, end: 9_999_999_999 }] } }),
   );
 
-  await page.goto("/recordings");
+  await page.goto("/events");
   await page.getByRole("button", { name: "Last hour" }).click();
 
   const tile = (camera) => page.locator(`.all-cameras-tile[data-camera="${camera}"]`);
@@ -556,7 +563,7 @@ test("a real gap at the scrubbed time shows a plain label and a signed offset", 
     route.fulfill({ json: { ranges: [{ camera: "camera-1", start: now - 3500, end: now - 100 }] } }),
   );
 
-  await page.goto("/recordings");
+  await page.goto("/events");
   await page.getByRole("button", { name: "Last hour" }).click();
 
   const tile = page.locator('.all-cameras-tile[data-camera="camera-0"]');
@@ -623,7 +630,7 @@ test("dragging to an instant no camera covers snaps the shared playhead to the n
     }),
   );
 
-  await page.goto("/recordings");
+  await page.goto("/events");
   await page.getByRole("button", { name: "Last hour" }).click();
 
   const playhead = page.getByRole("slider", { name: "All-cameras playhead" });
@@ -680,7 +687,7 @@ test("a camera with previews but no clips gets the gap treatment, not the no-rec
     route.fulfill({ contentType: "video/mp4", body: Buffer.alloc(0) }),
   );
 
-  await page.goto("/recordings");
+  await page.goto("/events");
   await page.getByRole("button", { name: "Last hour" }).click();
 
   const tile = page.locator('.all-cameras-tile[data-camera="camera-0"]');
@@ -776,7 +783,7 @@ test("the merged track shows availability, motion, and review spans from more th
     });
   });
 
-  await page.goto("/recordings");
+  await page.goto("/events");
   await page.getByRole("button", { name: "Last hour" }).click();
 
   const track = page.locator(".recording-timeline .timeline-track");
@@ -806,7 +813,7 @@ test("no merged availability span exposes which camera contributed to it", async
     route.fulfill({ json: { ranges: [{ camera: "camera-1", start: now - 1500, end: now - 1000 }] } }),
   );
 
-  await page.goto("/recordings");
+  await page.goto("/events");
   await page.getByRole("button", { name: "Last hour" }).click();
 
   const spans = page.locator(".recording-timeline .timeline-availability");
@@ -896,7 +903,7 @@ test("a review marker rendered once a camera's own recording_clips resolves empt
     });
   });
 
-  await page.goto("/recordings");
+  await page.goto("/events");
   await page.getByRole("button", { name: "Last hour" }).click();
 
   // The scrubber (and the review marker inside it) stays gated behind the

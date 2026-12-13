@@ -165,7 +165,7 @@ test.describe("recording browser controls", () => {
       return route.fulfill({ json: { ranges: recentRecordingRanges(21) } });
     });
 
-    await page.goto("/recordings");
+    await page.goto("/events");
     // The calendar's day buttons render disabled until `recording_days`
     // resolves; waiting for the first one to enable avoids a race between
     // that fetch and the Tab presses below.
@@ -357,7 +357,7 @@ test.describe("recording timeline", () => {
       return route.fulfill({ contentType: "image/jpeg", body: Buffer.alloc(0) });
     });
 
-    await page.goto("/recordings");
+    await page.goto("/events");
     await expect(page.locator(".calendar-grid button").first()).toBeEnabled();
     // Recordings default to the all-cameras view (issue #22, D-5); select the
     // single camera these tests target so "Last hour" lands on the
@@ -496,13 +496,11 @@ test.describe("selected-event playback", () => {
       return route.fulfill({ json: { ranges: recentRecordingRanges(21) } });
     });
 
-    await page.goto("/recordings?event=7");
+    await page.goto("/events?event=7");
     await expect(page.locator(".calendar-grid button").first()).toBeEnabled();
-    await expect(page.getByRole("heading", { name: "person on front" })).toBeVisible();
-    await expect(page.locator("video.recording-player")).toHaveAttribute(
-      "poster",
-      review.media.snapshot.url,
-    );
+    const dialog = page.getByRole("dialog", { name: "Selected event playback" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("heading", { name: "person", exact: true })).toBeVisible();
     const lastDay = page.locator(".calendar-grid button").last();
     const closeButton = page.getByRole("button", { name: "Close", exact: true });
 

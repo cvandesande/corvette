@@ -147,13 +147,17 @@ test("recording payload loads only after recordings navigation", async ({ page }
   );
   expect(recordingPayloads).toEqual([]);
 
+  await page.getByRole("link", { name: "Events" }).click();
+  await expect(page).toHaveURL(/\/events$/);
+  expect(recordingPayloads).toEqual([]);
+
   await page.getByRole("link", { name: "Recordings" }).click();
   await expect(page).toHaveURL(/\/recordings$/);
   await expect.poll(() => recordingPayloads.length).toBe(1);
 });
 
-test("recordings route supports direct navigation", async ({ page }) => {
-  const response = await page.goto("/recordings");
+test("events route supports direct navigation", async ({ page }) => {
+  const response = await page.goto("/events");
 
   expect(response?.status()).toBe(200);
   await expect(page.getByRole("link", { name: "Recordings" })).toBeVisible();
@@ -308,7 +312,7 @@ test.describe("recording timeline", () => {
       return route.fulfill({ contentType: "image/jpeg", body: Buffer.alloc(0) });
     });
 
-    await page.goto("/recordings");
+    await page.goto("/events");
     // "All cameras" is the page's own default (issue #22 D-5); every test in
     // this block exercises the single-camera path, so it must explicitly
     // pick the one mocked camera rather than relying on a former
@@ -658,7 +662,7 @@ test.describe("recording timeline", () => {
   test("tapping two days on a phone selects a calendar range", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     const recordingDayButtons = page
-      .getByRole("group", { name: "Recent days" })
+      .getByRole("group", { name: "Event days" })
       .getByRole("button", { disabled: false });
 
     await recordingDayButtons.nth(0).click();
@@ -670,7 +674,7 @@ test.describe("recording timeline", () => {
   test("a cleared start time is reported instead of loading a range", async ({ page }) => {
     await page.getByRole("textbox", { name: "From" }).fill("");
     await page
-      .getByRole("group", { name: "Recent days" })
+      .getByRole("group", { name: "Event days" })
       .getByRole("button", { disabled: false })
       .nth(0)
       .click();

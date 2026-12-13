@@ -3,7 +3,7 @@
 use corvette_api::{ClipLinkAnswer, ReviewSeverity};
 use leptos::prelude::*;
 
-use crate::api::{ActivityMotion, ActivityReview, MotionThumb};
+use crate::api::{ActivityMotion, ActivityReview, EventReview, MotionThumb};
 use crate::clip_ladder::ClipVideo;
 use crate::local_time::format_event_time;
 use crate::media::RecordingRange;
@@ -195,8 +195,24 @@ pub(crate) fn ReviewEventList(
     }
 }
 
+/// The dialog card an `event` query opens, built from the detail route's review.
+pub(crate) fn card_from_event_review(review: EventReview) -> ActivityCard {
+    ActivityCard {
+        camera: review.camera,
+        start: review.start,
+        end: review.end,
+        severity: review.severity,
+        labels: review.labels,
+        picture: CardPicture::Snapshot {
+            review_id: review.id,
+            url: review.media.snapshot.map(|snapshot| snapshot.url),
+        },
+        review_picture: None,
+    }
+}
+
 #[component]
-fn ReviewPlayback(
+pub(crate) fn ReviewPlayback(
     review: ActivityCard,
     selected_review: RwSignal<Option<ActivityCard>>,
 ) -> impl IntoView {
@@ -206,15 +222,17 @@ fn ReviewPlayback(
             _ = button.focus();
         }
     });
-    let camera = review.camera.clone();
-    let action_camera = review.camera.clone();
+    let heading = activity_card_title(&review);
     let saved_from = match &review.picture {
         CardPicture::Snapshot { review_id, .. } => Some(*review_id),
         CardPicture::MotionThumb(_) => None,
     };
     let start_time = review.start;
     let end_time = review.end.unwrap_or_else(|| js_sys::Date::now() / 1_000.0);
-    let picture = review.picture.clone();
+    let ActivityCard {
+        camera, picture, ..
+    } = review;
+    let action_camera = camera.clone();
     let clip = LocalResource::new(move || {
         let camera = camera.clone();
         let picture = picture.clone();
@@ -233,7 +251,6 @@ fn ReviewPlayback(
             }
         }
     });
-    let heading = activity_card_title(&review);
     view! {
         <div
             class="playback-modal"
@@ -252,7 +269,7 @@ fn ReviewPlayback(
                 on:click=|event| event.stop_propagation()
             >
                 <div class="recording-heading playback-heading">
-                    <div><h2>{heading}</h2><p>{format_event_time(review.start)}</p></div>
+                    <div><h2>{heading}</h2><p>{format_event_time(start_time)}</p></div>
                     <button
                         type="button"
                         node_ref=close_button
@@ -840,6 +857,36 @@ mod tests {
             activity_card_title(&card(ReviewSeverity::SignificantMotion)),
             "Motion"
         );
+    }
+
+    #[test]
+    fn a_linked_review_becomes_a_dialog_card_with_its_own_picture() {
+        let review = EventReview {
+            id: 7,
+            camera: "front".to_owned(),
+            severity: ReviewSeverity::Alert,
+            start: 100.0,
+            end: Some(110.0),
+            labels: vec!["person".to_owned()],
+            media: ActivityReviewMedia {
+                clip: Some(MediaLink {
+                    url: "/a.m3u8".to_owned(),
+                }),
+                snapshot: Some(MediaLink {
+                    url: "/p.jpg".to_owned(),
+                }),
+            },
+        };
+        let card = card_from_event_review(review);
+        assert_eq!(card.labels, ["person"]);
+        assert_eq!(
+            card_picture(&card, &std::collections::HashMap::new()),
+            Some("/p.jpg".to_owned())
+        );
+        let CardPicture::Snapshot { review_id, .. } = card.picture else {
+            panic!("the dialog card keeps its review id for the availability re-check");
+        };
+        assert_eq!(review_id, 7);
     }
 
     #[test]

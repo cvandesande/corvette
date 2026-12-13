@@ -247,7 +247,7 @@ const ONE_CAMERA = [
 
 async function openSingleCamera(page, scrub = {}, markers = {}, ranges = {}) {
   const requests = await stubRecordingsPage(page, ONE_CAMERA, scrub, markers, ranges);
-  await page.goto("/recordings");
+  await page.goto("/events");
   await page.selectOption("select", "front");
   await page.getByRole("button", { name: "Last hour" }).click();
   const track = page.locator(".recording-timeline .timeline-track");
@@ -614,7 +614,7 @@ test("the all-cameras grid paints one scrub overlay per tile during a drag", asy
     },
   ];
   const requests = await stubRecordingsPage(page, cameras);
-  await page.goto("/recordings");
+  await page.goto("/events");
   await page.getByRole("button", { name: "Last hour" }).click();
   await expect(page.locator(".all-cameras-grid .all-cameras-tile")).toHaveCount(2);
   await page.locator(".recording-timeline .timeline-track").scrollIntoViewIfNeeded();

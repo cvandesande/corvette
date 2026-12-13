@@ -2307,3 +2307,19 @@ main {
     grid-area: 4 / 1 / 5 / 3;
   }
 }
+
+.controls-disclosure {
+  display: none;
+}
+
+@media (max-width: 44rem) {
+  .controls-disclosure {
+    display: inline-flex;
+  }
+
+  .recording-browser.folded .recording-presets,
+  .recording-browser.folded .recording-calendar > label,
+  .recording-browser.folded .recording-times {
+    display: none;
+  }
+}

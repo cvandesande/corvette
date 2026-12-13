@@ -119,7 +119,7 @@ async function stubRecordingsPage(page, download) {
 }
 
 async function selectFrontAndLoadLastTenMinutes(page) {
-  await page.goto("/recordings");
+  await page.goto("/events");
   await page.selectOption("select", "front");
   await page.getByRole("button", { name: "Last 10 minutes" }).click();
 }

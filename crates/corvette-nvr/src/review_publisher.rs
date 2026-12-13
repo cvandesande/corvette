@@ -529,7 +529,7 @@ pub fn event_json(review: &ReviewTransition, public_url: Option<&str>) -> Vec<u8
     let labels = quoted_list(&review.labels);
     let zones = quoted_list(&review.zones);
     let url = public_url.map_or_else(String::new, |base| {
-        let link = format!("{base}/recordings?event={}", review.id);
+        let link = format!("{base}/events?event={}", review.id);
         format!(",\"url\":\"{}\"", escape(&link))
     });
     format!(
@@ -765,9 +765,13 @@ mod tests {
             &review(ReviewChange::New, "alert", None),
             "https://view.example",
         );
+        assert!(
+            payload.ends_with("\"url\":\"https://view.example/events?event=7\"}"),
+            "{payload}"
+        );
         assert_eq!(
             payload,
-            "{\"event_type\":\"alert\",\"type\":\"new\",\"id\":7,\"camera\":\"front\",\"start\":1.5,\"end\":null,\"labels\":[\"person\"],\"zones\":[\"yard\"],\"url\":\"https://view.example/recordings?event=7\"}"
+            "{\"event_type\":\"alert\",\"type\":\"new\",\"id\":7,\"camera\":\"front\",\"start\":1.5,\"end\":null,\"labels\":[\"person\"],\"zones\":[\"yard\"],\"url\":\"https://view.example/events?event=7\"}"
         );
     }
 
@@ -775,7 +779,7 @@ mod tests {
     fn the_link_is_escaped_like_the_other_strings() {
         let payload = json_with_url(&review(ReviewChange::New, "alert", None), "http://a\\\"b");
         assert!(
-            payload.ends_with("\"url\":\"http://a\\\\\\\"b/recordings?event=7\"}"),
+            payload.ends_with("\"url\":\"http://a\\\\\\\"b/events?event=7\"}"),
             "{payload}"
         );
     }

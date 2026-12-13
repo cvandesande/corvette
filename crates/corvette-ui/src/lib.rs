@@ -9,6 +9,7 @@ mod activity;
 mod all_cameras;
 mod api;
 mod auth;
+mod browser;
 mod calendar;
 mod camera_page;
 mod clip_ladder;
