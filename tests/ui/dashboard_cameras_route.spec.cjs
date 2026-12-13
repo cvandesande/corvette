@@ -107,9 +107,10 @@ test("no page asks Frigate's /api/config for its camera list", async ({ page }) 
   // is awaited up to that request; otherwise a navigation would cancel the
   // previous page mid-boot and the assertion below would judge nothing.
   for (const path of ["/", "/recordings", "/monitor"]) {
-    const camerasRequested = page.waitForRequest("**/corvette/api/v1/cameras", { timeout: 10_000 });
+    const firstRequest = path === "/recordings" ? "**/corvette/api/v1/saved" : "**/corvette/api/v1/cameras";
+    const pageRequested = page.waitForRequest(firstRequest, { timeout: 10_000 });
     await page.goto(path);
-    await camerasRequested;
+    await pageRequested;
   }
 
   expect(requestPaths, `pages requested: ${requestPaths.join(", ")}`).not.toContain("/api/config");

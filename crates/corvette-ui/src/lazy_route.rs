@@ -1,4 +1,4 @@
-//! Lazy route boundary for the recording browser.
+//! Lazy route boundary for the saved videos page.
 
 use leptos::prelude::*;
 use leptos_router::{LazyRoute, lazy_route};
@@ -11,6 +11,6 @@ impl LazyRoute for crate::RecordingsRoute {
 
     fn view(this: Self) -> AnyView {
         let _ = this;
-        view! { <crate::RecordingBrowser/> }.into_any()
+        view! { <crate::SavedVideos/> }.into_any()
     }
 }

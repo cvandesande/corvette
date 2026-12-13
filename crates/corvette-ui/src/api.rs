@@ -25,7 +25,7 @@ const EVENTS_PATH: &str = "/corvette/api/v1/events";
 const RECORDINGS_PATH: &str = "/corvette/api/v1/recordings";
 const SCRUB_PATH: &str = "/corvette/api/v1/scrub";
 const PERFORMANCE_PATH: &str = "/corvette/api/v1/performance";
-const SAVED_PATH: &str = "/corvette/api/v1/saved";
+pub(crate) const SAVED_PATH: &str = "/corvette/api/v1/saved";
 
 // One request's bare path and its query pairs, kept apart: the request builder appends `&`
 // to a url that already has a query, and these routes answer 400 for that empty segment.
@@ -253,14 +253,6 @@ const fn severity_group(severity: ReviewSeverity) -> u8 {
         ReviewSeverity::Alert => 0,
         ReviewSeverity::Detection | ReviewSeverity::SignificantMotion => 1,
     }
-}
-
-/// The shown title is the review's first label, else the motion word.
-pub(crate) fn review_title(labels: &[String]) -> String {
-    labels
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "Motion".to_owned())
 }
 
 fn activity_request(after: f64, before: f64, include: &str) -> RequestQuery {
@@ -628,10 +620,13 @@ pub(crate) async fn request_save(
     }
 }
 
+pub(crate) async fn fetch_saved_list() -> Result<SavedList, String> {
+    fetch_json(Request::get(SAVED_PATH), SAVED_PATH).await
+}
+
 /// The share figures beside the saved list, which a press reads before it posts.
 pub(crate) async fn fetch_saved_usage() -> Result<SavedUsage, String> {
-    let list: SavedList = fetch_json(Request::get(SAVED_PATH), SAVED_PATH).await?;
-    Ok(list.usage)
+    Ok(fetch_saved_list().await?.usage)
 }
 
 thread_local! {
@@ -839,8 +834,8 @@ mod tests {
         activity_camera_request, activity_request, calendar_activity_request, clip_download_url,
         clip_link_request, event_detail_path, events_request, index_playlist_url, media_time,
         parse_utc_millis, playlist_window, recent_reviews, recordings_calendar_requests,
-        recordings_camera_request, remember_thumb, review_title, save_body, save_failure_line,
-        thumb_plan, warning_fill_percent,
+        recordings_camera_request, remember_thumb, save_body, save_failure_line, thumb_plan,
+        warning_fill_percent,
     };
     use crate::api::ActivityReviewMedia;
     use corvette_api::{ClipLinkAnswer, MediaLink, ReviewSeverity, SavedUsage};
@@ -1029,7 +1024,6 @@ mod tests {
         .expect("open review decodes");
         assert!(review.end.is_none());
         assert!(review.media.clip.is_none() && review.media.snapshot.is_none());
-        assert_eq!(review_title(&review.labels), "Motion");
     }
 
     #[test]
@@ -1050,14 +1044,13 @@ mod tests {
 
     #[test]
     fn event_detail_decodes_despite_its_own_events_list() {
-        let detail: EventReview = serde_json::from_str(
+        let _detail: EventReview = serde_json::from_str(
             r#"{"id":12,"camera":"front","severity":"alert","start":100.0,"end":110.0,
                 "labels":["person"],
                 "media":{"clip":{"url":"/corvette/api/v1/media/front/start/100/end/110/master.m3u8"},"snapshot":null},
                 "events":[{"label":"person","box":[0.1,0.2,0.3,0.4],"zones":["yard"],"first_motion":100.25}]}"#,
         )
         .expect("detail fields are a superset of the list row");
-        assert_eq!(review_title(&detail.labels), "person");
     }
 
     fn clip_review(id: i64, severity: ReviewSeverity, start: f64) -> EventReview {
@@ -1121,15 +1114,6 @@ mod tests {
         assert_eq!(kept.len(), 10);
         assert_eq!(kept.first().map(|review| review.id), Some(11));
         assert_eq!(kept.last().map(|review| review.id), Some(2));
-    }
-
-    #[test]
-    fn review_title_falls_back_to_the_motion_word() {
-        assert_eq!(
-            review_title(&["car".to_owned(), "person".to_owned()]),
-            "car"
-        );
-        assert_eq!(review_title(&[]), "Motion");
     }
 
     const T0_TEXT: &str = "2023-11-14T22:13:20.000Z";

@@ -667,20 +667,6 @@ fn motion_ranges_touch(previous: &RecordingRange, next: &RecordingRange) -> bool
     same_camera && intervals_touch
 }
 
-pub(crate) fn review_event_day_severity(
-    reviews: &[ActivityReview],
-    day_start: f64,
-    day_end: f64,
-) -> Option<ReviewSeverity> {
-    day_severity_from_ranges(
-        reviews
-            .iter()
-            .map(|review| (review.start, review.end, review.severity)),
-        day_start,
-        day_end,
-    )
-}
-
 // A motion bucket belongs to the day whose window holds its start.
 pub(crate) fn review_and_motion_day_severity(
     reviews: &[ActivityReview],
@@ -887,21 +873,6 @@ mod tests {
             panic!("the dialog card keeps its review id for the availability re-check");
         };
         assert_eq!(review_id, 7);
-    }
-
-    #[test]
-    fn day_severity_uses_the_reviews_overlapping_the_day() {
-        let reviews = [activity_review(1, Some(110.0), None), {
-            let mut later = activity_review(2, Some(210.0), None);
-            later.start = 140.0;
-            later.severity = ReviewSeverity::Detection;
-            later
-        }];
-        assert_eq!(
-            review_event_day_severity(&reviews, 90.0, 120.0),
-            Some(ReviewSeverity::Alert)
-        );
-        assert_eq!(review_event_day_severity(&reviews, 220.0, 230.0), None);
     }
 
     fn motion_bucket(start: f64, level: i64) -> ActivityMotion {

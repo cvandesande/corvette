@@ -9,8 +9,8 @@ use crate::activity::{
     review_and_motion_day_severity, review_and_motion_events, severity_class,
 };
 use crate::browser::{
-    CameraAndTimeControls, EventOpening, QuickRanges, RecordingContext, RecordingPlayback,
-    SelectionErrors, provide_browser, select_calendar_day,
+    CameraAndTimeControls, QuickRanges, RecordingContext, RecordingPlayback, SelectionErrors,
+    provide_browser, select_calendar_day,
 };
 use crate::calendar::{
     ActivityLegend, CalendarRecordingStatus, calendar_day_label, recording_day_available,
@@ -20,7 +20,7 @@ use crate::shell::{PageShell, Status, StatusGlyph};
 
 #[component]
 pub(crate) fn EventBrowser() -> impl IntoView {
-    let context = provide_browser(EventOpening::AsDialog, StatusGlyph::Event);
+    let context = provide_browser();
     let default_day = local_day_start(&js_sys::Date::new_0());
     let activity_filter = RwSignal::new(ActivityFilter::default());
     let calendar_after = context

@@ -96,6 +96,13 @@ struct ProbeRuns {
 }
 
 impl DownloadSelection {
+    // The saved page names its parts from the entry, so no probe chain runs.
+    pub(crate) fn offered_parts(urls: Vec<String>) -> Self {
+        let selection = Self::default();
+        selection.urls.set(urls);
+        selection
+    }
+
     // Repoints the offer at a new selection: stops the previous chain, clears the list,
     // then probes the new range part by part until a part is not offered, carries no next
     // start, or the ceiling is reached; answers older than the newest generation are

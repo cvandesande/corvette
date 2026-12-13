@@ -25,9 +25,9 @@ mod media;
 mod monitor;
 mod monitor_layout;
 mod performance;
-mod recordings;
 mod rotation;
 mod rotation_fullscreen;
+mod saved;
 mod scrub;
 mod shell;
 mod still_tile;
@@ -44,7 +44,7 @@ use crate::dashboard::Dashboard;
 use crate::events::EventBrowser;
 use crate::monitor::Monitor;
 use crate::performance::PerformancePage;
-use crate::recordings::RecordingBrowser;
+use crate::saved::SavedVideos;
 use crate::shell::{Status, StatusGlyph};
 use crate::users::Users;
 
@@ -66,7 +66,7 @@ fn AppRoutes() -> impl IntoView {
                 <Route path=path!("") view=Dashboard/>
                 <Route path=path!("camera/:name") view=CameraPage/>
                 <Route path=path!("events") view=EventBrowser/>
-                <Route path=path!("recordings") view=RecordingBrowser/>
+                <Route path=path!("recordings") view=SavedVideos/>
                 <Route path=path!("users") view=Users/>
                 <Route path=path!("monitor") view=Monitor/>
                 <Route path=path!("performance") view=PerformancePage/>

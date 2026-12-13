@@ -282,7 +282,7 @@ test("a range already in the saved list is reported as already saved", async ({ 
 test("the download block's Save keeps the range its first link offers", async ({ page }) => {
   await stubRecordingsPage(page);
   const saved = await stubSaved(page);
-  await page.goto("/recordings");
+  await page.goto("/events");
   await page.selectOption("select", "front");
   await page.getByRole("button", { name: "Last 10 minutes" }).click();
   const link = page

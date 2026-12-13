@@ -1,22 +1,17 @@
-//! The controls, calendar and playback parts shared by the `/events` and `/recordings`
-//! pages: one reactive context, its controls components and the playback block.
+//! The controls, calendar and playback parts of the `/events` page: one reactive
+//! context, its controls components and the playback block.
 
 use corvette_api::Camera;
 use leptos::prelude::*;
 use leptos::reactive::owner::LocalStorage;
 
-use crate::activity::{
-    ActivityCard, ReviewPlayback, card_from_event_review, review_event_day_severity, severity_class,
-};
+use crate::activity::{ActivityCard, ReviewPlayback, card_from_event_review};
 use crate::all_cameras::AllCamerasPlayback;
 use crate::api::{ActivityReview, EventReview};
-use crate::calendar::{
-    ActivityLegend, CalendarRecordingStatus, calendar_day_label, recording_day_available,
-};
 use crate::download_offer::{DownloadOffers, DownloadSelection};
 use crate::local_time::{
-    CalendarDay, CalendarSelection, format_event_time, local_day_time, next_local_day,
-    recent_calendar_days, select_calendar_range,
+    CalendarDay, CalendarSelection, format_event_time, local_day_time, recent_calendar_days,
+    select_calendar_range,
 };
 use crate::media::{RECORDING_PRESETS, RecordingMedia, RecordingRange, recording_media};
 use crate::shell::{Status, StatusGlyph};
@@ -112,13 +107,6 @@ fn motion_bars(
     })
 }
 
-/// Whether an `event` query opens the inline player or the review dialog.
-#[derive(Clone, Copy)]
-pub(crate) enum EventOpening {
-    Inline,
-    AsDialog,
-}
-
 #[derive(Clone)]
 pub(crate) struct RecordingContext {
     cameras: LocalResource<Result<Vec<Camera>, String>>,
@@ -137,9 +125,6 @@ pub(crate) struct RecordingContext {
     recording_clips: LocalResource<Result<RecordingMedia, String>>,
     window_motion: LocalResource<Result<Vec<RecordingRange>, String>>,
     downloads: StoredValue<DownloadSelection, LocalStorage>,
-    event_opening: EventOpening,
-    /// Glyph the hosting page puts in the no-range status.
-    status_glyph: StatusGlyph,
 }
 
 impl RecordingContext {
@@ -164,10 +149,7 @@ impl RecordingContext {
 
 /// Builds the shared browser state, wires the `event` query and the download block,
 /// provides the context and returns it for the page's own calendar and list.
-pub(crate) fn provide_browser(
-    event_opening: EventOpening,
-    status_glyph: StatusGlyph,
-) -> RecordingContext {
+pub(crate) fn provide_browser() -> RecordingContext {
     let cameras = LocalResource::new(crate::api::fetch_cameras);
     let events = LocalResource::new(crate::api::fetch_events);
     let selected_event = RwSignal::new(None::<i64>);
@@ -255,8 +237,6 @@ pub(crate) fn provide_browser(
         recording_clips,
         window_motion,
         downloads,
-        event_opening,
-        status_glyph,
     };
     provide_context(context.clone());
     context
@@ -292,26 +272,6 @@ pub(crate) fn QuickRanges() -> impl IntoView {
 }
 
 #[component]
-pub(crate) fn RecordingControls() -> impl IntoView {
-    view! {
-        <SelectionErrors/>
-        <div class="recording-browser">
-            <QuickRanges/>
-            <div class="recording-calendar">
-                <CameraAndTimeControls/>
-                <div class="calendar-heading"><div>
-                    <h2>"Choose dates"</h2>
-                    <p>"Tap a start day, then an end day to load a range."</p>
-                </div></div>
-                <RecordingCalendarDays/>
-                <RecordingCalendarStatus/>
-                <ActivityLegend/>
-            </div>
-        </div>
-    }
-}
-
-#[component]
 pub(crate) fn CameraAndTimeControls() -> impl IntoView {
     let context = expect_context::<RecordingContext>();
     let camera_context = context.clone();
@@ -343,39 +303,6 @@ pub(crate) fn CameraAndTimeControls() -> impl IntoView {
     }
 }
 
-#[component]
-fn RecordingCalendarDays() -> impl IntoView {
-    let context = expect_context::<RecordingContext>();
-    view! { <div class="calendar-grid" role="group" aria-label="Recent days">
-        {context.calendar_days.clone().into_iter().map(|day| {
-            let day_start = day.start_time;
-            let date_key = day.date_key.clone();
-            let label_key = date_key.clone();
-            let accessible_label = day.accessible_label.clone();
-            let click_context = context.clone();
-            view! { <button type="button"
-                disabled=move || !recording_day_available(
-                    context.recording_days.get(), &date_key,
-                )
-                class:in-range=move || context.calendar_selection.get()
-                    .is_some_and(|selection| selection.contains(day_start))
-                aria-pressed=move || context.calendar_selection.get()
-                    .is_some_and(|selection| selection.contains(day_start))
-                    .to_string()
-                on:click=move |_| select_calendar_day(&click_context, day_start)
-                aria-label=move || calendar_day_label(
-                    context.recording_days.get(), &accessible_label, &label_key,
-                )
-            >
-                <span>{day.weekday}</span><strong>{day.day_number}</strong><small>{day.month}</small>
-                <i class=move || context.review_activity.get().and_then(Result::ok)
-                    .and_then(|reviews| review_event_day_severity(&reviews, day_start, next_local_day(day_start)))
-                    .map_or("activity-none", severity_class) aria-hidden="true"></i>
-            </button> }
-        }).collect_view()}
-    </div> }
-}
-
 pub(crate) fn select_calendar_day(context: &RecordingContext, day_start: f64) {
     let selection = select_calendar_range(context.calendar_selection.get_untracked(), day_start);
     let (Some(start_time), Some(end_time)) = (
@@ -399,23 +326,11 @@ pub(crate) fn select_calendar_day(context: &RecordingContext, day_start: f64) {
 }
 
 #[component]
-fn RecordingCalendarStatus() -> impl IntoView {
-    let context = expect_context::<RecordingContext>();
-    view! { <CalendarRecordingStatus
-        recording_days=context.recording_days
-        empty_detail="No retained recordings are available for this camera."
-    /> }
-}
-
-#[component]
 pub(crate) fn RecordingPlayback() -> impl IntoView {
     let context = expect_context::<RecordingContext>();
     move || {
         if let Some(event_id) = context.selected_event.get() {
-            match context.event_opening {
-                EventOpening::Inline => view! { <EventPlayback event_id/> }.into_any(),
-                EventOpening::AsDialog => view! { <EventQueryDialog event_id/> }.into_any(),
-            }
+            view! { <EventQueryDialog event_id/> }.into_any()
         } else if let Some(range) = context.recording_range.get() {
             if context.recording_camera.get() == ALL_CAMERAS {
                 view! {
@@ -435,60 +350,10 @@ pub(crate) fn RecordingPlayback() -> impl IntoView {
             view! { <Status
                 heading="Choose a time range"
                 detail="Load continuous footage above, or choose a recent event."
-                glyph=context.status_glyph
+                glyph=StatusGlyph::Event
             /> }
             .into_any()
         }
-    }
-}
-
-#[component]
-fn EventPlayback(event_id: i64) -> impl IntoView {
-    let context = expect_context::<RecordingContext>();
-    let detail = LocalResource::new(move || crate::api::fetch_event_detail(event_id));
-    view! {
-        <div class="recording-heading playback-heading">
-            <div>
-                <h2>{move || {
-                    detail.get().and_then(Result::ok).map(|review| {
-                        format!("{} on {}", crate::api::review_title(&review.labels), review.camera)
-                    })
-                }}</h2>
-                <p>{move || {
-                    detail.get()
-                        .and_then(Result::ok)
-                        .map(|review| format_event_time(review.start))
-                }}</p>
-            </div>
-            <button type="button" on:click=move |_| {
-                context.playback_failed.set(false);
-                context.selected_event.set(None);
-            }>"Close"</button>
-        </div>
-        {move || match detail.get() {
-            None => view! { <Status
-                heading="Checking availability"
-                detail="Asking the server for this event's recording."
-                glyph=StatusGlyph::Recording
-            /> }.into_any(),
-            Some(Err(error)) => view! { <p class="recording-error" role="alert">{error}</p> }.into_any(),
-            Some(Ok(review)) => match (review.media.clip, review.media.snapshot) {
-                (Some(clip), snapshot) => view! { <video
-                    class="recording-player" src=clip.url
-                    poster=snapshot.map(|picture| picture.url)
-                    controls autoplay playsinline
-                    on:error=move |_| context.playback_failed.set(true)
-                >"This browser cannot play the event recording."</video> }.into_any(),
-                (None, _) => view! { <p class="recording-error" role="alert">
-                    "The recording could not be loaded. It may have expired or still be processing."
-                </p> }.into_any(),
-            },
-        }}
-        {move || context.playback_failed.get().then(|| view! {
-            <p class="recording-error" role="alert">
-                "The recording could not be loaded. It may have expired or still be processing."
-            </p>
-        })}
     }
 }
 
