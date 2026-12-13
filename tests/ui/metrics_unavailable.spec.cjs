@@ -35,10 +35,28 @@ test("a missing host source reads unavailable and draws no meter", async ({ page
   await page.route("**/corvette/api/v1/performance", (route) => route.fulfill({ json: reply }));
   await page.goto("/performance");
   await expect(page.getByText("Detector load")).toBeVisible();
-  const cpuRow = page.locator(".metrics-host-row", { hasText: "nvr CPU" });
+  const cpuRow = page.locator(".metrics-host-row", { hasText: "Container CPU" });
   await expect(cpuRow).toContainText("Not available on this host");
   await expect(cpuRow.locator(".metrics-meter")).toHaveCount(0);
   await expect(cpuRow.locator(".metrics-spark")).toHaveCount(0);
+});
+
+test("a host without the card reads its GPU rows unavailable, never zero", async ({ page }) => {
+  const reply = makeReply({
+    worker_load: true,
+    request_times: true,
+    nvr_memory: true,
+    gpu_load: false,
+    gpu_memory: false,
+  });
+  await page.route("**/corvette/api/v1/performance", (route) => route.fulfill({ json: reply }));
+  await page.goto("/performance");
+  for (const label of ["GPU load", "GPU memory"]) {
+    const row = page.locator(".metrics-host-row", { hasText: label });
+    await expect(row).toContainText("Not available on this host");
+    await expect(row.locator(".metrics-meter")).toHaveCount(0);
+    await expect(row.locator(".metrics-spark")).toHaveCount(0);
+  }
 });
 
 test("a fetch failure dims the last readings and names the last update", async ({ page }) => {

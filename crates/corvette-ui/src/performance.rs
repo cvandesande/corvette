@@ -59,9 +59,22 @@ struct Sample {
     #[serde(default)]
     frames_dropped: Option<f64>,
     #[serde(default)]
+    gpu: Option<GpuNow>,
+    #[serde(default)]
     containers: Vec<ContainerNow>,
     #[serde(default)]
     cameras: Vec<CameraNow>,
+}
+
+/// The whole card's latest figures, as the host's driver files report them.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct GpuNow {
+    #[serde(default)]
+    load_percent: Option<f64>,
+    #[serde(default)]
+    memory_mib: Option<f64>,
+    #[serde(default)]
+    memory_limit_mib: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -105,6 +118,10 @@ struct SeriesPart {
     request_max_us: Vec<Option<f64>>,
     #[serde(default)]
     frames_dropped: Vec<Option<f64>>,
+    #[serde(default)]
+    gpu_load_percent: Vec<Option<f64>>,
+    #[serde(default)]
+    gpu_memory_mib: Vec<Option<f64>>,
     #[serde(default)]
     containers: Vec<ContainerSeries>,
 }
@@ -473,20 +490,58 @@ struct HostRowView {
     meter_percent: Option<f64>,
     spark: Vec<String>,
     spark_dot: Option<(f64, f64)>,
+    note: Option<&'static str>,
     missing: bool,
 }
 
-fn missing_host_row(label: String) -> HostRowView {
+fn missing_host_row(label: &'static str) -> HostRowView {
     HostRowView {
-        label,
+        label: label.to_owned(),
         figure: MISSING_SOURCE_TEXT.to_owned(),
         meter_percent: None,
         spark: Vec::new(),
         spark_dot: None,
+        note: None,
         missing: true,
     }
 }
 
+/// Which figure feeds one host row, with the wording the page shows for it.
+struct HostRowSpec {
+    label: &'static str,
+    source: &'static str,
+    note: Option<&'static str>,
+}
+
+const CONTAINER_CPU_ROW: HostRowSpec = HostRowSpec {
+    label: "Container CPU",
+    source: "nvr_cpu",
+    note: None,
+};
+const WORKER_CPU_ROW: HostRowSpec = HostRowSpec {
+    label: "Worker CPU",
+    source: "worker_cpu",
+    note: Some("part of the container's CPU"),
+};
+const CONTAINER_MEMORY_ROW: HostRowSpec = HostRowSpec {
+    label: "Container memory",
+    source: "nvr_memory",
+    note: None,
+};
+const GPU_ROW_NOTE: &str = "whole card, including video work";
+const GPU_LOAD_ROW: HostRowSpec = HostRowSpec {
+    label: "GPU load",
+    source: "gpu_load",
+    note: Some(GPU_ROW_NOTE),
+};
+const GPU_MEMORY_ROW: HostRowSpec = HostRowSpec {
+    label: "GPU memory",
+    source: "gpu_memory",
+    note: Some(GPU_ROW_NOTE),
+};
+
+/// The Host card's rows in their fixed order. The worker runs inside the NVR's
+/// container, so its memory is the container's counter and gets no row of its own.
 fn host_rows(
     sample: Option<&Sample>,
     series: &SeriesPart,
@@ -496,36 +551,64 @@ fn host_rows(
         return Vec::new();
     };
     let interval_micros = f64::from(series.interval_seconds.max(1)) * 1_000_000.0;
-    sample
-        .containers
-        .iter()
-        .flat_map(|container| {
-            let history = series
-                .containers
-                .iter()
-                .find(|entry| entry.name == container.name);
-            [
-                cpu_row(container, history, sources, interval_micros),
-                memory_row(container, history, sources),
-            ]
-        })
-        .collect()
+    let entry = |wanted: &str| {
+        sample
+            .containers
+            .iter()
+            .find(|container| container.name == wanted)
+    };
+    let history = |wanted: &str| {
+        series
+            .containers
+            .iter()
+            .find(|container| container.name == wanted)
+    };
+    let mut rows = Vec::new();
+    if let Some(container) = entry("nvr") {
+        rows.push(cpu_row(
+            &CONTAINER_CPU_ROW,
+            container,
+            history("nvr"),
+            sources,
+            interval_micros,
+        ));
+    }
+    if let Some(container) = entry("worker") {
+        rows.push(cpu_row(
+            &WORKER_CPU_ROW,
+            container,
+            history("worker"),
+            sources,
+            interval_micros,
+        ));
+    }
+    if let Some(container) = entry("nvr") {
+        rows.push(memory_row(
+            &CONTAINER_MEMORY_ROW,
+            container,
+            history("nvr"),
+            sources,
+        ));
+    }
+    rows.push(gpu_load_row(sample.gpu.as_ref(), series, sources));
+    rows.push(gpu_memory_row(sample.gpu.as_ref(), series, sources));
+    rows
 }
 
 fn cpu_row(
+    spec: &HostRowSpec,
     container: &ContainerNow,
     history: Option<&ContainerSeries>,
     sources: &BTreeMap<String, bool>,
     interval_micros: f64,
 ) -> HostRowView {
-    let label = format!("{} CPU", container.name);
-    if !source_available(sources, &format!("{}_cpu", container.name)) {
-        return missing_host_row(label);
+    if !source_available(sources, spec.source) {
+        return missing_host_row(spec.label);
     }
     let cores = container.cpu_usec.map(|usec| usec / interval_micros);
     let figure = match (cores, container.cpu_limit_cores) {
-        (Some(cores), Some(limit)) => format!("{cores:.1} of {limit:.0} cores"),
-        (Some(cores), None) => format!("{cores:.1} cores"),
+        (Some(cores), Some(limit)) => format!("{cores:.1} cores of {limit:.0}"),
+        (Some(cores), None) => format!("{cores:.1} cores, no limit set"),
         (None, _) => NO_DATA_TEXT.to_owned(),
     };
     let meter_percent = match (cores, container.cpu_limit_cores) {
@@ -538,42 +621,97 @@ fn cpu_row(
         spark_layout(&history.cpu_usec)
     });
     HostRowView {
-        label,
+        label: spec.label.to_owned(),
         figure,
         meter_percent,
         spark,
         spark_dot,
+        note: spec.note,
         missing: false,
     }
 }
 
 fn memory_row(
+    spec: &HostRowSpec,
     container: &ContainerNow,
     history: Option<&ContainerSeries>,
     sources: &BTreeMap<String, bool>,
 ) -> HostRowView {
-    let label = format!("{} memory", container.name);
-    if !source_available(sources, &format!("{}_memory", container.name)) {
-        return missing_host_row(label);
+    if !source_available(sources, spec.source) {
+        return missing_host_row(spec.label);
     }
-    let figure = match (container.memory_mib, container.memory_limit_mib) {
-        (Some(mib), Some(limit)) => format!("{mib:.0} of {limit:.0} MiB"),
-        (Some(mib), None) => format!("{mib:.0} MiB"),
-        (None, _) => NO_DATA_TEXT.to_owned(),
-    };
-    let meter_percent = match (container.memory_mib, container.memory_limit_mib) {
-        (Some(mib), Some(limit)) if limit > 0.0 => Some((mib / limit * 100.0).clamp(0.0, 100.0)),
-        _ => None,
-    };
     let (spark, spark_dot) = history.map_or((Vec::new(), None), |history| {
         spark_layout(&history.memory_mib)
     });
     HostRowView {
-        label,
-        figure,
-        meter_percent,
+        label: spec.label.to_owned(),
+        figure: mib_figure(container.memory_mib, container.memory_limit_mib),
+        meter_percent: mib_meter_percent(container.memory_mib, container.memory_limit_mib),
         spark,
         spark_dot,
+        note: spec.note,
+        missing: false,
+    }
+}
+
+/// Memory text: used against its limit when the host reports one.
+fn mib_figure(used: Option<f64>, limit: Option<f64>) -> String {
+    match (used, limit) {
+        (Some(used), Some(limit)) => format!("{used:.0} of {limit:.0} MiB"),
+        (Some(used), None) => format!("{used:.0} MiB"),
+        (None, _) => NO_DATA_TEXT.to_owned(),
+    }
+}
+
+fn mib_meter_percent(used: Option<f64>, limit: Option<f64>) -> Option<f64> {
+    match (used, limit) {
+        (Some(used), Some(limit)) if limit > 0.0 => Some((used / limit * 100.0).clamp(0.0, 100.0)),
+        _ => None,
+    }
+}
+
+fn gpu_load_row(
+    gpu: Option<&GpuNow>,
+    series: &SeriesPart,
+    sources: &BTreeMap<String, bool>,
+) -> HostRowView {
+    if !source_available(sources, GPU_LOAD_ROW.source) {
+        return missing_host_row(GPU_LOAD_ROW.label);
+    }
+    let percent = gpu.and_then(|gpu| gpu.load_percent);
+    let (spark, spark_dot) = spark_layout(&series.gpu_load_percent);
+    HostRowView {
+        label: GPU_LOAD_ROW.label.to_owned(),
+        figure: percent.map_or_else(
+            || NO_DATA_TEXT.to_owned(),
+            |percent| format!("{} %", percent.round()),
+        ),
+        meter_percent: percent.map(|percent| percent.clamp(0.0, 100.0)),
+        spark,
+        spark_dot,
+        note: GPU_LOAD_ROW.note,
+        missing: false,
+    }
+}
+
+fn gpu_memory_row(
+    gpu: Option<&GpuNow>,
+    series: &SeriesPart,
+    sources: &BTreeMap<String, bool>,
+) -> HostRowView {
+    if !source_available(sources, GPU_MEMORY_ROW.source) {
+        return missing_host_row(GPU_MEMORY_ROW.label);
+    }
+    let used = gpu.and_then(|gpu| gpu.memory_mib);
+    let limit = gpu.and_then(|gpu| gpu.memory_limit_mib);
+    let (spark, spark_dot) = spark_layout(&series.gpu_memory_mib);
+    HostRowView {
+        label: GPU_MEMORY_ROW.label.to_owned(),
+        figure: mib_figure(used, limit),
+        meter_percent: mib_meter_percent(used, limit),
+        spark,
+        spark_dot,
+        note: GPU_MEMORY_ROW.note,
         missing: false,
     }
 }
@@ -585,7 +723,7 @@ const fn meter_width(percent: f64) -> f64 {
 #[derive(Debug, PartialEq)]
 struct HostCell {
     cpu_text: String,
-    memory_text: String,
+    memory_text: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -596,6 +734,14 @@ struct TableRowView {
     slowest_text: String,
     dropped_text: String,
     hosts: Vec<HostCell>,
+    gpu_load_text: String,
+    gpu_memory_text: String,
+}
+
+/// Whether a container entry gets its own memory column. The worker runs inside
+/// the NVR's container, so its memory is the container's counter, as on the Host card.
+fn has_own_memory_column(name: &str) -> bool {
+    name != "worker"
 }
 
 fn cell_text(value: Option<f64>, format: impl Fn(f64) -> String) -> String {
@@ -611,7 +757,10 @@ fn table_rows(series: &SeriesPart) -> Vec<TableRowView> {
         .map(|container| container.cpu_usec.len().max(container.memory_mib.len()))
         .max()
         .unwrap_or(0);
-    let count = from_ring.max(from_containers);
+    let count = from_ring
+        .max(from_containers)
+        .max(series.gpu_load_percent.len())
+        .max(series.gpu_memory_mib.len());
     let interval = series.interval_seconds.max(1);
     let per_sample_cores = 1_000_000.0 * f64::from(interval);
     (0..count)
@@ -635,12 +784,21 @@ fn table_rows(series: &SeriesPart) -> Vec<TableRowView> {
                     cpu_text: cell_text(container.cpu_usec.get(index).copied().flatten(), |usec| {
                         format!("{:.1}", usec / per_sample_cores)
                     }),
-                    memory_text: cell_text(
-                        container.memory_mib.get(index).copied().flatten(),
-                        |mib| format!("{mib:.0}"),
-                    ),
+                    memory_text: has_own_memory_column(&container.name).then(|| {
+                        cell_text(container.memory_mib.get(index).copied().flatten(), |mib| {
+                            format!("{mib:.0}")
+                        })
+                    }),
                 })
                 .collect(),
+            gpu_load_text: cell_text(
+                series.gpu_load_percent.get(index).copied().flatten(),
+                |percent| format!("{} %", percent.round()),
+            ),
+            gpu_memory_text: cell_text(
+                series.gpu_memory_mib.get(index).copied().flatten(),
+                |mib| format!("{mib:.0}"),
+            ),
         })
         .collect()
 }
@@ -1133,6 +1291,7 @@ fn HostCard(
                             })}
                         </svg>
                     })}
+                    {row.note.map(|note| view! { <span class="metrics-host-note">{note}</span> })}
                 </div>
             }).collect_view()}
         </section>
@@ -1143,11 +1302,13 @@ fn HostCard(
 fn MetricsTable(reply: PerformanceReply) -> impl IntoView {
     let rows = table_rows(&reply.series);
     let headers = reply.series.containers.iter().flat_map(|container| {
-        [
-            format!("{} CPU, cores", container.name),
-            format!("{} memory, MiB", container.name),
-        ]
+        let mut columns = vec![format!("{} CPU, cores", container.name)];
+        if has_own_memory_column(&container.name) {
+            columns.push(format!("{} memory, MiB", container.name));
+        }
+        columns.into_iter()
     });
+    let headers = headers.chain(["GPU load, %".to_owned(), "GPU memory, MiB".to_owned()]);
     view! {
         <table class="metrics-table">
             <caption>"Every plotted figure, newest sample first."</caption>
@@ -1169,7 +1330,12 @@ fn MetricsTable(reply: PerformanceReply) -> impl IntoView {
                         <td>{row.mean_text}</td>
                         <td>{row.slowest_text}</td>
                         <td>{row.dropped_text}</td>
-                        {row.hosts.into_iter().flat_map(|cell| [cell.cpu_text, cell.memory_text])
+                        {row.hosts.into_iter().flat_map(|cell| {
+                            let mut figures = vec![cell.cpu_text];
+                            figures.extend(cell.memory_text);
+                            figures
+                        })
+                            .chain([row.gpu_load_text, row.gpu_memory_text])
                             .map(|figure| view! { <td>{figure}</td> }).collect_view()}
                     </tr>
                 }).collect_view()}
@@ -1315,7 +1481,38 @@ mod tests {
         assert_eq!(rows[0].mean_text, "12 ms");
         assert_eq!(rows[4].time_text, "4 minutes ago");
         assert_eq!(rows[4].hosts[0].cpu_text, "0.0");
-        assert_eq!(rows[4].hosts[0].memory_text, "240");
+        assert_eq!(rows[4].hosts[0].memory_text, Some("240".to_owned()));
+    }
+
+    #[test]
+    fn the_table_tabulates_the_gpu_series_and_the_worker_gets_no_memory_cell() {
+        let answer = reply(
+            r#"{"now":{"sample":{}},
+             "series":{"interval_seconds":60,
+                "worker_load_tenths":[100,200,300,400,500],
+                "request_mean_us":[12000,12000,12000,12000,12000],
+                "request_max_us":[30000,30000,30000,30000,30000],
+                "frames_dropped":[0,0,0,0,2],
+                "gpu_load_percent":[31,33,null,37,38,40],
+                "gpu_memory_mib":[140,141,141,null,142,143],
+                "containers":[{"name":"nvr","cpu_usec":[1000000,1000000,1000000,1000000,1000000],
+                               "memory_mib":[240,240,240,240,240]},
+                              {"name":"worker","cpu_usec":[100000,100000,100000,100000,100000],
+                               "memory_mib":[80,80,80,80,80]}]},
+             "sources":{}}"#,
+        );
+        let rows = table_rows(&answer.series);
+        assert_eq!(rows.len(), 6, "the gpu arrays set the row count");
+        assert_eq!(rows[0].time_text, "now");
+        assert_eq!(rows[0].load_text, NO_DATA_TEXT);
+        assert_eq!(rows[0].gpu_load_text, "40 %");
+        assert_eq!(rows[0].gpu_memory_text, "143");
+        assert_eq!(rows[1].gpu_load_text, "38 %");
+        assert_eq!(rows[1].gpu_memory_text, "142");
+        assert_eq!(rows[2].gpu_memory_text, NO_DATA_TEXT);
+        assert_eq!(rows[3].gpu_load_text, NO_DATA_TEXT);
+        assert_eq!(rows[0].hosts[0].memory_text, Some(NO_DATA_TEXT.to_owned()));
+        assert_eq!(rows[0].hosts[1].memory_text, None);
     }
 
     #[test]
@@ -1331,10 +1528,11 @@ mod tests {
             &answer.series,
             &answer.sources,
         );
-        assert_eq!(rows[0].label, "nvr CPU");
+        assert_eq!(rows[0].label, "Container CPU");
         assert_eq!(rows[0].figure, MISSING_SOURCE_TEXT);
         assert_eq!(rows[0].meter_percent, None);
         assert!(rows[0].spark.is_empty());
+        assert_eq!(rows[1].label, "Container memory");
         assert_eq!(rows[1].figure, "240 of 2048 MiB");
         assert_eq!(rows[1].meter_percent, Some(240.0 / 2048.0 * 100.0));
     }
@@ -1342,7 +1540,7 @@ mod tests {
     #[test]
     fn host_figures_read_as_a_share_of_their_limit() {
         let answer = reply(
-            r#"{"now":{"sample":{"containers":[{"name":"worker","cpu_usec":12000000,
+            r#"{"now":{"sample":{"containers":[{"name":"nvr","cpu_usec":12000000,
                  "memory_mib":240,"cpu_limit_cores":2}]}},
              "series":{"interval_seconds":10},
              "sources":{}}"#,
@@ -1352,9 +1550,144 @@ mod tests {
             &answer.series,
             &answer.sources,
         );
-        assert_eq!(rows[0].figure, "1.2 of 2 cores");
+        assert_eq!(rows[0].label, "Container CPU");
+        assert_eq!(rows[0].figure, "1.2 cores of 2");
         assert_eq!(rows[0].meter_percent, Some(60.0));
+        assert_eq!(rows[1].label, "Container memory");
         assert_eq!(rows[1].figure, "240 MiB");
+    }
+
+    #[test]
+    fn host_rows_carry_the_fixed_labels_figures_and_notes() {
+        let answer = reply(
+            r#"{"now":{"sample":{"gpu":{"load_percent":38,"memory_mib":142,"memory_limit_mib":4096},
+                "containers":[{"name":"nvr","cpu_usec":3000000,"memory_mib":468,
+                               "cpu_limit_cores":2,"memory_limit_mib":3072},
+                              {"name":"worker","cpu_usec":1000000}]}},
+             "series":{"interval_seconds":10,"gpu_load_percent":[30,38],"gpu_memory_mib":[140,142]},
+             "sources":{}}"#,
+        );
+        let rows = host_rows(
+            reply_to_sample(&answer).into(),
+            &answer.series,
+            &answer.sources,
+        );
+        let labels: Vec<&str> = rows.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Container CPU",
+                "Worker CPU",
+                "Container memory",
+                "GPU load",
+                "GPU memory",
+            ]
+        );
+        assert_eq!(rows[0].figure, "0.3 cores of 2");
+        assert_eq!(rows[1].figure, "0.1 cores, no limit set");
+        assert_eq!(rows[1].note, Some("part of the container's CPU"));
+        assert_eq!(rows[1].meter_percent, None);
+        assert_eq!(rows[2].figure, "468 of 3072 MiB");
+        assert_eq!(rows[3].figure, "38 %");
+        assert_eq!(rows[3].note, Some("whole card, including video work"));
+        assert_eq!(rows[4].figure, "142 of 4096 MiB");
+        assert_eq!(rows[4].note, Some("whole card, including video work"));
+        assert_eq!(rows[4].meter_percent, Some(142.0 / 4096.0 * 100.0));
+        assert!(!rows[3].spark.is_empty());
+        assert!(!rows[4].spark.is_empty());
+    }
+
+    #[test]
+    fn a_reply_without_a_cpu_limit_says_no_limit_set() {
+        let answer = reply(
+            r#"{"now":{"sample":{"containers":[{"name":"nvr","cpu_usec":12000000,
+                 "memory_mib":240}]}},
+             "series":{"interval_seconds":10},
+             "sources":{}}"#,
+        );
+        let rows = host_rows(
+            reply_to_sample(&answer).into(),
+            &answer.series,
+            &answer.sources,
+        );
+        assert_eq!(rows[0].figure, "1.2 cores, no limit set");
+        assert_eq!(rows[0].meter_percent, None);
+    }
+
+    #[test]
+    fn gpu_rows_read_unavailable_on_a_host_without_the_card() {
+        let answer = reply(
+            r#"{"now":{"sample":{"containers":[]}},"series":{"interval_seconds":10},
+             "sources":{"gpu_load":false,"gpu_memory":false}}"#,
+        );
+        let rows = host_rows(
+            reply_to_sample(&answer).into(),
+            &answer.series,
+            &answer.sources,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "GPU load");
+        assert_eq!(rows[0].figure, MISSING_SOURCE_TEXT);
+        assert!(rows[0].missing);
+        assert_eq!(rows[0].meter_percent, None);
+        assert!(rows[0].spark.is_empty());
+        assert_eq!(rows[1].label, "GPU memory");
+        assert_eq!(rows[1].figure, MISSING_SOURCE_TEXT);
+        assert_eq!(rows[1].note, None);
+    }
+
+    #[test]
+    fn the_gpu_object_decodes_and_its_absence_reads_as_nothing_known() {
+        let known = reply(
+            r#"{"now":{"sample":{"gpu":{"load_percent":38,"memory_mib":142,"memory_limit_mib":4096}}},
+             "series":{"gpu_load_percent":[30,null,38],"gpu_memory_mib":[140,null,142]},
+             "sources":{}}"#,
+        );
+        let gpu = reply_to_sample(&known)
+            .gpu
+            .clone()
+            .expect("the card figures decode");
+        assert_eq!(gpu.load_percent, Some(38.0));
+        assert_eq!(gpu.memory_mib, Some(142.0));
+        assert_eq!(gpu.memory_limit_mib, Some(4096.0));
+        assert_eq!(
+            known.series.gpu_load_percent,
+            vec![Some(30.0), None, Some(38.0)]
+        );
+        assert_eq!(
+            known.series.gpu_memory_mib,
+            vec![Some(140.0), None, Some(142.0)]
+        );
+        let part =
+            reply(r#"{"now":{"sample":{"gpu":{"load_percent":20}}},"series":{},"sources":{}}"#);
+        let gpu = reply_to_sample(&part)
+            .gpu
+            .clone()
+            .expect("the part decodes");
+        assert_eq!(gpu.load_percent, Some(20.0));
+        assert_eq!(gpu.memory_mib, None);
+        let unknown = reply(r#"{"now":{"sample":{}},"series":{},"sources":{}}"#);
+        assert!(reply_to_sample(&unknown).gpu.is_none());
+    }
+
+    #[test]
+    fn a_gpu_object_with_only_the_load_key_leaves_the_memory_row_empty() {
+        let answer = reply(
+            r#"{"now":{"sample":{"gpu":{"load_percent":20}}},
+             "series":{"interval_seconds":10},"sources":{}}"#,
+        );
+        let rows = host_rows(
+            reply_to_sample(&answer).into(),
+            &answer.series,
+            &answer.sources,
+        );
+        assert_eq!(rows[0].label, "GPU load");
+        assert_eq!(rows[0].figure, "20 %");
+        assert_eq!(rows[0].meter_percent, Some(20.0));
+        assert_eq!(rows[1].label, "GPU memory");
+        assert_eq!(rows[1].figure, NO_DATA_TEXT);
+        assert_eq!(rows[1].meter_percent, None);
+        assert!(!rows[1].missing);
     }
 
     #[test]
@@ -1386,8 +1719,9 @@ mod tests {
             &answer.series,
             &answer.sources,
         );
-        assert_eq!(rows[0].label, "nvr CPU");
+        assert_eq!(rows[0].label, "Container CPU");
         assert_eq!(rows[0].figure, NO_DATA_TEXT);
+        assert_eq!(rows[1].label, "Container memory");
         assert_eq!(rows[1].figure, NO_DATA_TEXT);
         assert_eq!(rows[0].spark, vec!["M 0.0 0.0 L 100.0 24.0".to_owned()]);
         assert_eq!(rows[1].spark, vec!["M 0.0 24.0 L 100.0 0.0".to_owned()]);
@@ -1467,10 +1801,27 @@ mod tests {
         assert_eq!(sample.worker_load_tenths, Some(380.0));
         assert_eq!(sample.cameras[1].name, "living");
         assert_eq!(sample.cameras[1].state, "off");
+        let gpu = sample
+            .gpu
+            .as_ref()
+            .expect("fixture carries the card figures");
+        assert_eq!(gpu.load_percent, Some(38.0));
+        assert_eq!(gpu.memory_mib, Some(142.0));
+        assert_eq!(gpu.memory_limit_mib, Some(4096.0));
         assert_eq!(
             answer.series.request_mean_us,
             vec![Some(220.0), None, Some(240.0), Some(250.0)]
         );
+        assert_eq!(
+            answer.series.gpu_load_percent,
+            vec![Some(30.0), None, Some(35.0), Some(38.0)]
+        );
+        assert_eq!(
+            answer.series.gpu_memory_mib,
+            vec![Some(140.0), None, Some(141.0), Some(142.0)]
+        );
         assert_eq!(answer.sources.get("worker_cpu"), Some(&false));
+        assert_eq!(answer.sources.get("gpu_load"), Some(&true));
+        assert_eq!(answer.sources.get("gpu_memory"), Some(&true));
     }
 }

@@ -2203,6 +2203,12 @@ main {
   color: #8fa4a1;
 }
 
+.metrics-host-note {
+  grid-column: 1 / -1;
+  color: #8fa4a1;
+  font-size: 0.75rem;
+}
+
 .metrics-spark {
   display: block;
 }
@@ -2301,5 +2307,9 @@ main {
 
   .metrics-host-row .metrics-spark {
     grid-area: 3 / 1 / 4 / 3;
+  }
+
+  .metrics-host-row .metrics-host-note {
+    grid-area: 4 / 1 / 5 / 3;
   }
 }

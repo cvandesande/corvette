@@ -31,21 +31,25 @@ three on a desktop. Sections, top to bottom:
    camera's share of worker time, frames per second in and processed, and frames
    dropped in the interval. A camera switched off shows "Off by choice" with its name
    and state, in its usual place.
-4. **Host.** Meter rows each with a figure and a sparkline over the last half hour:
-   CPU (cores in use, of the core count) and memory (working set against its limit).
-   The GPU rows are the whole card: its load, the share of the interval it spent busy
-   as the mean of readings taken once a second, and its video memory, the interval's
-   last reading of memory in use against the card's total. The figures cover every
-   process using the card, ffmpeg included; when the host has several cards, the one
-   with the largest total answers.
-   Each container has its own row in the two-container layout; one row covers both
-   when the worker is the NVR's child.
+4. **Host.** Meter rows each with a figure and a sparkline over the last half hour,
+   in this order: "Container CPU" (cores the container used, of its core limit, or
+   "N cores, no limit set" when the reply carries no limit), "Worker CPU" carrying
+   the note "part of the container's CPU", "Container memory" (the container's
+   working set against its limit), then the card: "GPU load" and "GPU memory".
+   The worker runs inside the NVR's container: its memory is the container's
+   counter, so one memory row covers both, and the container's CPU already
+   includes the worker, which is what the note says. Each GPU row carries the note
+   "whole card, including video work": the load is the share of the interval the
+   card spent busy, the mean of readings taken once a second, and the memory is
+   the interval's last reading of video memory in use against the card's total.
+   The figures cover every process using the card, ffmpeg included; when the host
+   has several cards, the one with the largest total answers.
 5. **Table view.** A "Show as table" switch gives every plotted number as text, for
    assistive software and for copying.
 
 After a restart the charts start empty and fill from the first sample, and the time
 axis begins there. A source missing on the machine shows "Not available on this
-host" as text in place of the meter.
+host" as text in place of the meter and its figures, never a zero.
 
 ## Art direction
 

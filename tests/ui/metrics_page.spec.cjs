@@ -15,6 +15,7 @@ const makeReply = (overrides = {}) => ({
       request_mean_us: 12000,
       request_max_us: 30000,
       frames_dropped: 0,
+      gpu: { load_percent: 38, memory_mib: 142, memory_limit_mib: 4096 },
       containers: [
         { name: "nvr", cpu_usec: 12000000, memory_mib: 240, cpu_limit_cores: 2, memory_limit_mib: 2048 },
         { name: "worker", cpu_usec: 3800000, memory_mib: 512, cpu_limit_cores: 4, memory_limit_mib: 2048 },
@@ -32,12 +33,14 @@ const makeReply = (overrides = {}) => ({
     request_mean_us: [11000, 11500, null, 11800, 12000],
     request_max_us: [28000, 29000, null, 29500, 30000],
     frames_dropped: [0, 0, 0, 0, 0],
+    gpu_load_percent: [30, 32, null, 36, 38],
+    gpu_memory_mib: [140, 141, null, 142, 142],
     containers: [
       { name: "nvr", cpu_usec: [12000000, 12100000, 11900000, 12050000, 12000000], memory_mib: [240, 241, 241, 242, 240] },
       { name: "worker", cpu_usec: [3000000, 3100000, 3050000, 3000000, 3800000], memory_mib: [500, 501, 501, 502, 512] },
     ],
   },
-  sources: { worker_load: true, request_times: true, nvr_cpu: true, nvr_memory: true, worker_cpu: true, worker_memory: true },
+  sources: { worker_load: true, request_times: true, nvr_cpu: true, nvr_memory: true, worker_cpu: true, worker_memory: true, gpu_load: true, gpu_memory: true },
   ...overrides,
 });
 
@@ -107,11 +110,32 @@ test("camera rows keep configuration order with the off camera in place", async 
   await expect(rows.nth(1).locator(".metrics-meter")).toHaveCount(0);
 });
 
+test("host rows name the container, the worker and the whole card", async ({ page }) => {
+  await stubPerformance(page, makeReply());
+  await page.goto("/performance");
+  await expect(page.locator(".metrics-host-label")).toHaveText([
+    "Container CPU",
+    "Worker CPU",
+    "Container memory",
+    "GPU load",
+    "GPU memory",
+  ]);
+  await expect(page.locator(".metrics-host-row", { hasText: "Container CPU" })).toContainText("1.2 cores of 2");
+  await expect(page.locator(".metrics-host-row", { hasText: "Worker CPU" })).toContainText("part of the container's CPU");
+  await expect(page.locator(".metrics-host-row", { hasText: "GPU load" })).toContainText("38 %");
+  await expect(page.locator(".metrics-host-row", { hasText: "GPU memory" })).toContainText("142 of 4096 MiB");
+  await expect(page.locator(".metrics-host-note")).toHaveText([
+    "part of the container's CPU",
+    "whole card, including video work",
+    "whole card, including video work",
+  ]);
+});
+
 test("a phone host row stacks the sparkline below its own meter row", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await stubPerformance(page, makeReply());
   await page.goto("/performance");
-  const row = page.locator(".metrics-host-row", { hasText: "nvr CPU" });
+  const row = page.locator(".metrics-host-row", { hasText: "Container CPU" });
   await expect(row.locator(".metrics-spark")).toBeVisible();
   const meter = await row.locator(".metrics-meter").boundingBox();
   const spark = await row.locator(".metrics-spark").boundingBox();
