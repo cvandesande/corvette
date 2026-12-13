@@ -128,6 +128,7 @@ const REVIEW_KEYS: &[&str] = &[
 ];
 const OBJECTS_KEYS: &[&str] = &["track"];
 const STORAGE_KEYS: &[&str] = &["staging", "block", "retention_enforce"];
+const SAVED_KEYS: &[&str] = &["max_disk_percent", "warn_disk_percent"];
 const STAGING_KEYS: &[&str] = &["path", "max_mb"];
 pub const REQUIRED_CAMERA_KEYS: &[&str] = &["name", "width", "height", "fps"];
 pub const AREA_KEYS: &[&str] = &["name", "polygon", "pad_pixels"];
@@ -440,6 +441,9 @@ impl Config {
         require_present(root, at, REQUIRED_CONFIG_KEYS, &mut out);
         if let Some(storage) = root.get("storage") {
             storage_at(storage, "storage", &mut out);
+        }
+        if let Some(saved) = root.get("saved") {
+            named_table_at(saved, "saved", SAVED_KEYS, &mut out);
         }
         let worker_socket = text_at(root, at, "worker_socket", &mut out).map(PathBuf::from);
         let labels = text_at(root, at, "labels", &mut out).map(PathBuf::from);
@@ -1950,12 +1954,13 @@ fn object_at<'v>(
     }
 }
 
-/// The root keys of the camera file: the served keys plus `storage` and `log`, the two
+/// The root keys of the camera file: the served keys plus `storage`, `log` and `saved`, the
 /// file-only tables the detection API and its schema leave out.
 fn file_config_keys() -> Vec<&'static str> {
     let mut keys = CONFIG_KEYS.to_vec();
     keys.push("storage");
     keys.push("log");
+    keys.push("saved");
     keys
 }
 

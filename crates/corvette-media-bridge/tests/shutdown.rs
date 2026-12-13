@@ -2,7 +2,7 @@
 //! its index row committed, and the real binary exits zero within the deadline.
 
 use corvette_media_bridge::record_config::{
-    CameraRecord, Gating, RecordConfig, RecordKeep, RecordMode, Scrub, Storage, Streams,
+    CameraRecord, Gating, RecordConfig, RecordKeep, RecordMode, Saved, Scrub, Storage, Streams,
     WhenDetectionDown,
 };
 use corvette_media_bridge::{record_role, shutdown};
@@ -47,6 +47,7 @@ fn temp_root(name: &str) -> PathBuf {
 
 fn recording_config(root: &Path) -> RecordConfig {
     RecordConfig {
+        saved: Saved::default(),
         cameras: vec![CameraRecord {
             name: "gate".to_owned(),
             enabled: true,

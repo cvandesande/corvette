@@ -1449,6 +1449,104 @@ under the storage root.
 The route accepts `GET` only, with the identity rules "Corvette's own API lives under
 `/corvette/api/v1/`" states for every route.
 
+## Saved videos are copies that outlive the retention windows
+
+A person sometimes wants one video kept for good: an incident to show an insurer, a moment
+worth keeping. A saved video is a stitched MP4 copy the server wrote once, at save time,
+held outside the three class windows until a person deletes it. Saved bytes live under
+`saved/` at the storage root — `<storage.block.path>/saved/<id>/part-<n>.mp4` — with the
+catalog at `saved/catalog.sqlite`, and the API server owns and writes both. A saved video
+holds no recording-index row, and the expiry and pressure passes read the recording index
+alone, so neither can delete, move or trim a saved copy, under any retention setting,
+including a camera's zero windows and `storage.retention_enforce`. `saved/` and
+`saved/catalog.sqlite` stand with the camera TOML and secrets, `index.sqlite` itself, the
+newest hour of footage and objects already uploaded to S3 as what nothing deletes
+automatically. After a restart the ready catalog rows and the numbered directories under
+`saved/` agree one-to-one: a startup sweep removes rows that never reached ready together
+with their directories, and numeric directories that hold no row.
+
+`POST /corvette/api/v1/saved` answers the saved entry. The body is
+`{"camera": "<name>", "start": <unix>, "end": <unix>}` with optional `"title"` (at most 120
+characters), optional `"note"` (free text, at most 500 characters) and optional `"event"` (a
+review id, a decimal integer). Bounds are the clip-link route's: finite, not negative,
+`start < end`, at most 31 days, decimals allowed; `camera` follows the same percent-decoding
+rule. One saved video covers at most 14400 seconds, 4 hours: a longer range answers `400`
+`bad_request` naming the bound, checked with the other body bounds before any file is
+written. A malformed body, a title or note over its bound, or a body key other than
+`camera`, `start`, `end`, `title`, `note` or `event` answers `400` `bad_request` with a
+message naming the reason, checked before any file is written. A camera the caller's role may
+not see, and a range whose camera holds no piece overlapping it, each answer `404`
+`not_found` with the same message, so the route reveals nothing about cameras the caller
+cannot see — the clip-link rule. An unreadable recording index answers `503`
+`recording_unavailable`.
+
+The copy is assembled at save time by the same serve-time stitch and rebase "A recorded range
+downloads as one stitched MP4" defines, written part by part in time order, and the answer is
+`201` with the entry `{"id","camera","start","end","duration","bytes","parts","event",
+"title","note","saved_by","saved_at"}`: `duration` is the saved file's own duration in
+seconds with milliseconds, `bytes` the total over the parts, `parts` the number of files,
+`event` the review id from the body or null, `note` the body's note or the empty string,
+`saved_by` the caller's user name, `saved_at` the save instant. The whole save completes
+before the answer: a `201` means every byte is on disk.
+
+Saving is idempotent by range: the pair `(camera, start floored to a millisecond, end
+floored to a millisecond)` names at most one entry; a second save answers `200` with the
+existing entry, creates no second copy and updates nothing — `title`, `note` and `event` from
+a duplicate body are ignored. Saving a range that overlaps a saved range but differs in any
+bound creates a separate copy; two copies of overlapping footage each hold their own bytes.
+
+Before any file is written, the bytes already under `saved/` plus the bytes the copy would
+add are compared with the share `saved.max_disk_percent` of the volume: a save that would
+take `saved/` to or past that share answers `409` `saved_full` with the plain-words message
+"the saved list is using its share of the disk; an admin needs to delete some"; no file and
+no row are created, and nothing is deleted anywhere to make room. A save either fits inside
+the share and the free space, or is refused. An idempotent duplicate of an existing entry
+answers `200` with the existing entry even at the limit, and a `PUT` of a title or note is
+never refused. A filesystem refusal during the copy answers `507` `no_space` with the message
+"The filesystem refused to write the saved copy."; the partial files are removed before the
+answer and one fixed-word line is logged. Recording continues untouched either way.
+
+`GET /corvette/api/v1/saved` answers `{"videos": [entry, ...], "usage": {...}}` — the same
+entry shape — newest `saved_at` first, carrying only entries whose camera the caller's role
+may see. A role that may see no cameras answers `200` with an empty list. `usage` is
+`{"saved_bytes": <n>, "volume_bytes": <n>, "max_percent": <n>, "warn_percent": <n>}`:
+`saved_bytes` the total bytes under `saved/`, `volume_bytes` the block volume's total bytes
+as `statvfs` reports them, and the two configured percentages; the Recordings page builds
+its cost line and its warning line from these figures.
+
+`GET /corvette/api/v1/saved/<id>/video.mp4` answers the first part inline, `200` `video/mp4`
+with `Accept-Ranges: bytes` and `Cache-Control: no-store`; a single byte-range request answers
+`206` with `Content-Range`, the playlist route's range rules. A further part is
+`GET /corvette/api/v1/saved/<id>/part-<n>.mp4` for `n` from 2 through the entry's `parts`,
+answered identically. `GET /corvette/api/v1/saved/<id>/download.mp4` answers the first part
+as an attachment with the stitched route's filename rule, and
+`GET /corvette/api/v1/saved/<id>/part-<n>.download.mp4` answers a later part the same way.
+The body is the stored file's bytes read straight through; the file is whole at save time, so
+these routes rebase nothing.
+
+`PUT /corvette/api/v1/saved/<id>` with body `{"title": "<text>"}`, `{"note": "<text>"}` or
+both replaces the named fields and answers the updated entry; a body key other than `title`
+or `note`, a title or note over its bound, and a body that is not a JSON object each answer
+`400` `bad_request`. `DELETE /corvette/api/v1/saved/<id>`
+removes the entry's files and its catalog row and answers `204` with no body; a file that
+cannot be removed — an IO or permission failure — answers `500` `apply_incomplete`, the
+contract's code for a write that did not land, and keeps the entry, so a person never loses
+the row and the bytes separately. An unknown `<id>` and an entry on a camera the role may not
+see answer the same `404` `not_found`, revealing nothing; `<id>` is a decimal integer and any
+query parameter answers `400` `bad_request`, following the review-detail route.
+
+Every route takes the identity rules "Corvette's own API lives under `/corvette/api/v1/`"
+states. `POST` and `PUT` on these routes accept any signed-in role — saving, titling and
+noting are open to every user — the stated exception to the admin-write rule; `DELETE`
+requires `admin`, the general write rule's role, and a refusal answers `403` `forbidden`.
+A title and a note are plain text and never appear in a log line.
+
+**Current backing**: Frigate's export feature plays this role for the current backing today:
+`frigate/api/export.py` at the deployed revision `3d4dd3a` answers `GET /exports` with a
+camera-filtered `Export` table (read there with
+`git -C ~/github/frigate show 3d4dd3a:frigate/api/export.py`). Corvette's routes above stand
+on their own.
+
 ## Recorded coverage answers as merged ranges
 
 A timeline and a player need to know where footage exists before addressing it.
@@ -2227,6 +2325,8 @@ writer's tick in `crates/corvette-media-bridge/src/gate_pass.rs`.
 | `storage.retention_enforce` | `false` | while `true`, deletion runs: footage, index rows, review pictures and strip pictures age out on the class windows, and low-disk pressure deletion can remove the oldest footage early; while `false`, footage and rows record intent only: the dry run logs what it would delete and touches nothing; strip picture hours are neither deleted nor logged |
 | `storage.staging.path` | — | required when any camera uses events mode; startup refuses unless the path is a tmpfs mount |
 | `storage.staging.max_mb` | `640` | staging cap in MiB, 16-65536 |
+| `saved.max_disk_percent` | `30` | the share of the block volume the saved list may use, integer 1 to 90; a save that would take `saved/` to or past that share answers `409` `saved_full`, and nothing deletes to make room |
+| `saved.warn_disk_percent` | `20` | integer 1 to 90, startup refuses one at or above `saved.max_disk_percent`; at or above it the Recordings page shows its warning line and a Save press first shows a confirmation naming the filling share |
 | `scrub.enabled` | `true` | the camera keeps strip pictures; the strip writer reads it at startup, so a change takes effect at the next restart, and a camera with it off writes no pictures |
 | `review.alert_labels` | `["person","car"]` | the labels whose events make a review an `alert` |
 | `review.detection_labels` | every label | when present, only these labels' events create rows |
@@ -2886,8 +2986,10 @@ The camera file's `[web]` table, a top-level table beside `[mqtt]`, carries one 
 `public_url`: the absolute http or https
 URL the deployment answers on, written as the site root — no path, no trailing slash —
 the contract for the build that follows. An event message's `url` is that value followed
-by `/recordings?event=<review id>`; when `[web] public_url` is absent, event messages
-carry no `url` key. A `public_url` that is not an absolute http or https URL with a host,
+by `/events?event=<review id>`; when `[web] public_url` is absent, event messages
+carry no `url` key. Event notifications delivered before this change carry the
+`/recordings?event=` form, and those links open the saved list; the break is accepted, and
+the owner points Home Assistant's own configured links at `/events` after the swap. A `public_url` that is not an absolute http or https URL with a host,
 that carries a path, query or fragment, or that ends with a slash, is refused at startup
 with a message naming the key.
 
@@ -2935,7 +3037,7 @@ commits:
 | `end` | number or `null` | seconds since the epoch once the review closes; `null` while it is open |
 | `labels` | string array | the object labels overlapping the review window |
 | `zones` | string array | the zone names overlapping the review window |
-| `url` | string, omitted without `[web] public_url` | the absolute link to the review in the web UI: the `[web] public_url` value followed by `/recordings?event=<review id>`, an address that opens the review it names whatever the review's age or severity. Today the page matches the id against the reviews its recent list loaded — the last 24 hours, reviews with a clip, up to the shown cap; the contract for the in-progress build fetches a review by id when the list does not hold it |
+| `url` | string, omitted without `[web] public_url` | the absolute link to the review in the web UI: the `[web] public_url` value followed by `/events?event=<review id>`, an address that opens the review it names whatever the review's age or severity. Today the page matches the id against the reviews its recent list loaded — the last 24 hours, reviews with a clip, up to the shown cap; the contract for the in-progress build fetches a review by id when the list does not hold it |
 
 A snapshot publish precedes the event that triggered it — a new review, or an update that
 raises the severity to `alert` — so a consumer that reads the image when the event arrives

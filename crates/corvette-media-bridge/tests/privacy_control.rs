@@ -9,7 +9,7 @@ use corvette_media_bridge::config::{CameraSpec, Config};
 use corvette_media_bridge::event_consumer::Transport;
 use corvette_media_bridge::hls::MultiCameraHlsStore;
 use corvette_media_bridge::record_config::{
-    CameraRecord, Gating, RecordConfig, RecordKeep, RecordMode, Scrub, Storage, Streams,
+    CameraRecord, Gating, RecordConfig, RecordKeep, RecordMode, Saved, Scrub, Storage, Streams,
     WhenDetectionDown,
 };
 use corvette_media_bridge::{CameraControl, record_role, shutdown, switch_channel};
@@ -609,6 +609,7 @@ async fn a_switch_off_empties_the_live_window_and_the_on_refills_it() {
 
 fn recording_config(root: &Path) -> RecordConfig {
     RecordConfig {
+        saved: Saved::default(),
         cameras: vec![CameraRecord {
             name: "cam".to_owned(),
             enabled: true,

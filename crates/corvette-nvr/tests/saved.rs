@@ -79,6 +79,16 @@ impl TestEnv {
     }
 
     async fn start_seeded(dir: PathBuf, seed: impl FnOnce(&Path)) -> Self {
+        Self::start_seeded_shares(dir, seed, None).await
+    }
+
+    /// `Some((max, warn))` builds the server with those configured shares; `None`
+    /// keeps the built-in defaults.
+    async fn start_seeded_shares(
+        dir: PathBuf,
+        seed: impl FnOnce(&Path),
+        shares: Option<(u64, u64)>,
+    ) -> Self {
         let config_addr = start_config_backing().await;
         let root = dir.join("storage");
         std::fs::create_dir_all(&root).expect("storage root");
@@ -89,6 +99,12 @@ impl TestEnv {
         let server = ApiServer::bind(&socket, CONNECTION_TIMEOUT, config, &dir.join("absent.db"))
             .expect("bind")
             .with_index_path(&index_path);
+        let server = match shares {
+            Some((max_percent, warn_percent)) => {
+                server.with_saved_shares(max_percent, warn_percent)
+            }
+            None => server,
+        };
         let socket = server.socket_path().to_path_buf();
         let handle = tokio::spawn(server.serve_until(std::future::pending::<()>()));
         Self {
@@ -698,6 +714,62 @@ async fn a_save_landing_exactly_on_the_share_is_refused_and_one_byte_under_saves
         .await;
     assert_eq!(status_code(&http_parts(&saved).0), "201");
     env.finish();
+}
+
+#[tokio::test]
+async fn the_list_usage_answers_the_configured_shares() {
+    let env = TestEnv::start_seeded_shares(unique_dir("shareusage"), |_| {}, Some((10, 5))).await;
+    let listed = env.list("admin").await;
+    assert_eq!(
+        (listed.usage.max_percent, listed.usage.warn_percent),
+        (10, 5)
+    );
+    env.finish();
+}
+
+#[tokio::test]
+async fn a_save_landing_on_the_configured_share_is_refused_where_the_default_allows() {
+    let probe = unique_dir("sharecfg");
+    std::fs::create_dir_all(probe.join("storage/saved")).expect("probe dir");
+    let volume = total_bytes(&probe.join("storage/saved")).expect("volume bytes");
+    let _ = std::fs::remove_dir_all(&probe);
+    let add_bytes = u64::try_from(fixture_piece(0).len() * 3).expect("piece sizes fit u64");
+    // Seed so the save lands exactly on 10 % of the same volume the servers read:
+    // at or past a 10 % max, and well under the default 30 %.
+    let landing = u64::try_from((u128::from(volume) * 10).div_ceil(100)).expect("share fits u64");
+    let seed_bytes = i64::try_from(landing - add_bytes).expect("seed fits i64");
+    let body = r#"{"camera":"front","start":1000,"end":1012}"#;
+
+    let tight_dir = unique_dir("sharecfgtight");
+    let tight_root = tight_dir.join("storage");
+    let tight = TestEnv::start_seeded_shares(
+        tight_dir,
+        |root| {
+            seed_catalog_row(root, 500, "front", 5_000_000, 5_012_000, seed_bytes, 1);
+        },
+        Some((10, 5)),
+    )
+    .await;
+    seed_three_contiguous(&tight);
+    let refused = tight.post_save(body, "admin").await;
+    assert_error(&refused, "409", "saved_full");
+    assert!(!tight.saved_dir().join("1").exists());
+    assert_eq!(catalog_rows(&tight_root).len(), 1);
+    tight.finish();
+
+    let wide_dir = unique_dir("sharecfgwide");
+    let wide = TestEnv::start_seeded_shares(
+        wide_dir,
+        |root| {
+            seed_catalog_row(root, 500, "front", 5_000_000, 5_012_000, seed_bytes, 1);
+        },
+        None,
+    )
+    .await;
+    seed_three_contiguous(&wide);
+    let accepted = wide.post_save(body, "admin").await;
+    assert_eq!(status_code(&http_parts(&accepted).0), "201");
+    wide.finish();
 }
 
 #[tokio::test]

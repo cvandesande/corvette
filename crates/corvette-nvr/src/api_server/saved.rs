@@ -19,7 +19,7 @@ use std::sync::{Arc, OnceLock};
 
 pub(crate) mod catalog;
 
-/// The share of the volume the saved list may use; config keys arrive with a later item.
+/// The share of the volume the saved list may use, before the `[saved]` keys say otherwise.
 pub(crate) const SHARE_MAX_PERCENT: u64 = 30;
 pub(crate) const SHARE_WARN_PERCENT: u64 = 20;
 const MAX_SAVE_SECONDS: u32 = 14_400;
@@ -130,13 +130,17 @@ pub(crate) fn share_check(
 pub(crate) struct Store {
     dir: PathBuf,
     catalog: OnceLock<Option<Arc<Catalog>>>,
+    max_percent: u64,
+    warn_percent: u64,
 }
 
 impl Store {
-    pub(crate) fn new(storage_root: &Path) -> Self {
+    pub(crate) fn new(storage_root: &Path, max_percent: u64, warn_percent: u64) -> Self {
         Self {
             dir: storage_root.join("saved"),
             catalog: OnceLock::new(),
+            max_percent,
+            warn_percent,
         }
     }
 
@@ -339,8 +343,8 @@ async fn list(request: &Request, config: &ConfigSource, store: &Store) -> Respon
     let usage = SavedUsage {
         saved_bytes: u64::try_from(saved_bytes).unwrap_or(0),
         volume_bytes: total_bytes(&store.dir).unwrap_or(0),
-        max_percent: SHARE_MAX_PERCENT,
-        warn_percent: SHARE_WARN_PERCENT,
+        max_percent: store.max_percent,
+        warn_percent: store.warn_percent,
     };
     Response::json(
         "200 OK",
@@ -406,7 +410,7 @@ async fn save(
         saved_bytes,
         add_bytes,
         total_bytes(&store.dir).unwrap_or(0),
-        SHARE_MAX_PERCENT,
+        store.max_percent,
     ) {
         return error_response("409 Conflict", "saved_full", FULL_MESSAGE);
     }

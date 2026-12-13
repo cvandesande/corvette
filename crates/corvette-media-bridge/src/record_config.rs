@@ -22,6 +22,10 @@ const RETIRED_RETENTION_KEYS: [&str; 3] = [
 ];
 const RETIRED_RETENTION_RULE: &str = "replaced by record.motion_retention_days, record.detection_retention_days and record.alert_retention_days";
 const RETIRED_PACING_RULE: &str = "replaced by activity pacing: the picture rate follows detection activity and no key configures it";
+const DEFAULT_SAVED_MAX_PERCENT: u32 = 30;
+const DEFAULT_SAVED_WARN_PERCENT: u32 = 20;
+const MIN_SAVED_PERCENT: u32 = 1;
+const MAX_SAVED_PERCENT: u32 = 90;
 const DEFAULT_PRE_ROLL_SECONDS: u32 = 5;
 const MAX_PRE_ROLL_SECONDS: u32 = 60;
 const DEFAULT_RENDER_NODE: &str = "/dev/dri/renderD128";
@@ -45,7 +49,24 @@ fn default_alert_labels() -> Vec<String> {
 pub struct RecordConfig {
     pub cameras: Vec<CameraRecord>,
     pub storage: Storage,
+    pub saved: Saved,
     pub warnings: Vec<String>,
+}
+
+/// The saved-video disk shares: the cap and the warning level, both percent of the block volume.
+#[derive(Debug, Clone, Copy)]
+pub struct Saved {
+    pub max_percent: u32,
+    pub warn_percent: u32,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Self {
+            max_percent: DEFAULT_SAVED_MAX_PERCENT,
+            warn_percent: DEFAULT_SAVED_WARN_PERCENT,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -327,6 +348,7 @@ pub fn parse(text: &str) -> Result<RecordConfig, RecordConfigError> {
                 })?,
         },
     };
+    let saved = saved_at(root)?;
     if cameras.iter().any(CameraRecord::records) && storage.block_path.is_none() {
         return Err(field(
             "file",
@@ -348,7 +370,37 @@ pub fn parse(text: &str) -> Result<RecordConfig, RecordConfigError> {
     Ok(RecordConfig {
         cameras,
         storage,
+        saved,
         warnings,
+    })
+}
+
+/// The `[saved]` shares: each key an integer in 1 to 90, and the warning below the cap.
+fn saved_at(root: &Table) -> Result<Saved, RecordConfigError> {
+    let saved = Saved {
+        max_percent: saved_percent_at(root, "saved.max_disk_percent", DEFAULT_SAVED_MAX_PERCENT)?,
+        warn_percent: saved_percent_at(
+            root,
+            "saved.warn_disk_percent",
+            DEFAULT_SAVED_WARN_PERCENT,
+        )?,
+    };
+    if saved.warn_percent >= saved.max_percent {
+        return Err(field(
+            "file",
+            "saved.warn_disk_percent",
+            "expected an integer below saved.max_disk_percent",
+        ));
+    }
+    Ok(saved)
+}
+
+fn saved_percent_at(root: &Table, path: &str, default: u32) -> Result<u32, RecordConfigError> {
+    int_at(root, path, "file")?.map_or(Ok(default), |value| {
+        u32::try_from(value)
+            .ok()
+            .filter(|percent| (MIN_SAVED_PERCENT..=MAX_SAVED_PERCENT).contains(percent))
+            .ok_or_else(|| field("file", path, "expected an integer in 1 to 90"))
     })
 }
 

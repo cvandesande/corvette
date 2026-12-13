@@ -346,3 +346,85 @@ fn detection_refuses_the_replaced_scrub_density_key() {
         "{error} must name the refused key"
     );
 }
+
+fn saved_file(max: &str, warn: &str) -> String {
+    format!("{TWO_CAMERAS}\n[saved]\nmax_disk_percent = {max}\nwarn_disk_percent = {warn}\n")
+}
+
+#[test]
+fn a_saved_table_parses_in_both_parsers_and_leaves_the_served_view_unchanged() {
+    let text = saved_file("40", "25");
+    let record = record_config::parse(&text).expect("the record parser accepts the saved keys");
+    assert_eq!(record.saved.max_percent, 40);
+    assert_eq!(record.saved.warn_percent, 25);
+    Config::from_toml(&text).expect("the detection parser accepts the saved table");
+    assert_eq!(served_bytes(&text), SERVED_BEFORE.as_bytes());
+}
+
+#[test]
+fn absent_saved_keys_answer_thirty_and_twenty_in_the_record_parser() {
+    let record = record_config::parse(TWO_CAMERAS).expect("the defaults parse");
+    assert_eq!(record.saved.max_percent, 30);
+    assert_eq!(record.saved.warn_percent, 20);
+    Config::from_toml(TWO_CAMERAS).expect("the detection parser accepts the absent table");
+}
+
+#[test]
+fn each_saved_share_outside_one_to_ninety_is_refused_naming_the_key() {
+    for (key, value) in [
+        ("max_disk_percent", "0"),
+        ("max_disk_percent", "91"),
+        ("warn_disk_percent", "0"),
+        ("warn_disk_percent", "91"),
+    ] {
+        let text = if key == "max_disk_percent" {
+            saved_file(value, "20")
+        } else {
+            saved_file("30", value)
+        };
+        let error = record_config::parse(&text)
+            .err()
+            .unwrap_or_else(|| panic!("saved.{key} = {value} must be refused"))
+            .to_string();
+        assert!(
+            error.contains(&format!("saved.{key}"))
+                && error.contains("expected an integer in 1 to 90"),
+            "{error} must name saved.{key} and the bound"
+        );
+    }
+}
+
+#[test]
+fn a_warn_share_at_or_above_the_max_share_is_refused_naming_both_keys() {
+    for (max, warn) in [("30", "30"), ("30", "45")] {
+        let error = record_config::parse(&saved_file(max, warn))
+            .err()
+            .unwrap_or_else(|| panic!("warn {warn} at or above max {max} must be refused"))
+            .to_string();
+        assert!(
+            error.contains("saved.warn_disk_percent") && error.contains("saved.max_disk_percent"),
+            "{error} must name both keys"
+        );
+    }
+}
+
+#[test]
+fn a_saved_share_that_is_not_an_integer_is_refused_naming_the_key() {
+    let error = record_config::parse(&saved_file("30", "\"25\""))
+        .expect_err("text is not an integer")
+        .to_string();
+    assert!(
+        error.contains("saved.warn_disk_percent") && error.contains("expected an integer"),
+        "{error} must name the key and the rule"
+    );
+}
+
+#[test]
+fn detection_refuses_an_unknown_key_under_saved() {
+    let text = format!("{TWO_CAMERAS}\n[saved]\nbogus = 1\n");
+    let error = Config::from_toml(&text).expect_err("saved takes only its two keys");
+    assert!(
+        error.to_string().contains("saved.bogus"),
+        "{error} must name the key"
+    );
+}

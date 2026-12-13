@@ -265,6 +265,8 @@ pub struct ApiServer {
     identity: Arc<auth::identity::IdentityState>,
     login_limiter: Arc<auth::rate_limit::RateLimiter>,
     proxy_depth: usize,
+    saved_max_percent: u64,
+    saved_warn_percent: u64,
 }
 
 impl std::fmt::Debug for ApiServer {
@@ -323,6 +325,8 @@ impl ApiServer {
             identity: Arc::new(auth::identity::IdentityState::headers()),
             login_limiter: Arc::new(auth::rate_limit::RateLimiter::new()),
             proxy_depth: auth::rate_limit::DEFAULT_PROXY_DEPTH,
+            saved_max_percent: saved::SHARE_MAX_PERCENT,
+            saved_warn_percent: saved::SHARE_WARN_PERCENT,
         };
         let bound_ms = step.elapsed().as_millis();
         step.stop();
@@ -388,6 +392,14 @@ impl ApiServer {
         self
     }
 
+    /// The disk shares the saved routes answer with, from the camera file's `[saved]` keys.
+    #[must_use]
+    pub const fn with_saved_shares(mut self, max_percent: u64, warn_percent: u64) -> Self {
+        self.saved_max_percent = max_percent;
+        self.saved_warn_percent = warn_percent;
+        self
+    }
+
     #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
@@ -411,11 +423,17 @@ impl ApiServer {
             identity,
             login_limiter,
             proxy_depth,
+            saved_max_percent,
+            saved_warn_percent,
         } = self;
         let storage_root = index_path
             .parent()
             .map_or_else(PathBuf::new, Path::to_path_buf);
-        let saved = Arc::new(saved::Store::new(&storage_root));
+        let saved = Arc::new(saved::Store::new(
+            &storage_root,
+            saved_max_percent,
+            saved_warn_percent,
+        ));
         saved.sweep_at_startup();
         let context = ConnectionContext {
             timeout: connection_timeout,

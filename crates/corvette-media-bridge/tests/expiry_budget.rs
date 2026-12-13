@@ -3,8 +3,8 @@ use corvette_media_bridge::expiry::{self, PassReport};
 use corvette_media_bridge::gate_pass;
 use corvette_media_bridge::index::{self, Index, IndexWrite, PieceRow};
 use corvette_media_bridge::record_config::{
-    CameraRecord, Decode, Gating, RecordConfig, RecordKeep, RecordMode, Review, Scrub, Storage,
-    Streams, WhenDetectionDown,
+    CameraRecord, Decode, Gating, RecordConfig, RecordKeep, RecordMode, Review, Saved, Scrub,
+    Storage, Streams, WhenDetectionDown,
 };
 use corvette_media_bridge::record_role;
 use corvette_media_bridge::utc::utc_parts;
@@ -241,6 +241,7 @@ fn repeated_budgeted_passes_drain_to_the_same_end_state_as_one_unbounded_pass() 
 
 fn startup_record(root: &Path) -> RecordConfig {
     RecordConfig {
+        saved: Saved::default(),
         cameras: vec![CameraRecord {
             name: "front".to_owned(),
             enabled: true,

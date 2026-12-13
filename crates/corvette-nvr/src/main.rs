@@ -240,10 +240,11 @@ fn load_camera_file(path: &Path) -> Result<(corvette_nvr::detect::Config, String
     Ok((config, text.to_owned()))
 }
 
-/// The camera file's `storage.block.path`; a rejected record rule is logged and read as no block storage.
-fn camera_file_block_path(text: &str) -> Option<PathBuf> {
+/// The camera file's record view; a rejected record rule is logged and read as absent,
+/// leaving the defaults to stand for this reader.
+fn camera_file_record(text: &str) -> Option<corvette_media_bridge::record_config::RecordConfig> {
     match corvette_media_bridge::record_config::parse(text) {
-        Ok(record) => record.storage.block_path,
+        Ok(record) => Some(record),
         Err(err) => {
             corvette_log::warn(Component::Nvr, format_args!("{err}"));
             None
@@ -311,11 +312,16 @@ fn api_server(
     let index_path =
         std::env::var(INDEX_PATH_ENV).unwrap_or_else(|_| DEFAULT_INDEX_PATH.to_owned());
     let env_media_root = std::env::var(MEDIA_ROOT_ENV).ok();
-    let block_path = if env_media_root.is_some() {
+    let record = if env_media_root.is_some() {
         None
     } else {
-        camera_file_block_path(camera_text)
+        camera_file_record(camera_text)
     };
+    let block_path = record.as_ref().and_then(|r| r.storage.block_path.clone());
+    let saved = record.map_or_else(
+        corvette_media_bridge::record_config::Saved::default,
+        |record| record.saved,
+    );
     let (media_root, media_root_source) = media_root_choice(env_media_root, block_path.as_deref());
     corvette_log::info(
         Component::Nvr,
@@ -348,6 +354,7 @@ fn api_server(
             .with_index_path(Path::new(&index_path))
             .with_identity(setup.identity)
             .with_proxy_depth(setup.proxy_depth)
+            .with_saved_shares(u64::from(saved.max_percent), u64::from(saved.warn_percent))
             .with_window_stills(window_stills),
         Err(err) => {
             corvette_log::error(

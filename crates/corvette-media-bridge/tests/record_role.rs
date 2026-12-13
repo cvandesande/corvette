@@ -5,8 +5,8 @@
 use corvette_media_bridge::index::Index;
 use corvette_media_bridge::piece_walk;
 use corvette_media_bridge::record_config::{
-    self, CameraRecord, Gating, RecordConfig, RecordKeep, RecordMode, Scrub, Storage, Streams,
-    WhenDetectionDown,
+    self, CameraRecord, Gating, RecordConfig, RecordKeep, RecordMode, Saved, Scrub, Storage,
+    Streams, WhenDetectionDown,
 };
 use corvette_media_bridge::record_role;
 use corvette_media_bridge::recorder::PieceRecorder;
@@ -80,6 +80,10 @@ const fn config(cameras: Vec<CameraRecord>, block_path: Option<PathBuf>) -> Reco
             staging_max_mb: 640,
         },
         warnings: Vec::new(),
+        saved: Saved {
+            max_percent: 30,
+            warn_percent: 20,
+        },
     }
 }
 
