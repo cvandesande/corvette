@@ -6,6 +6,7 @@ use corvette_media_bridge::review_picture;
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::future::Future;
+use std::io::{Read as _, Seek as _};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +29,7 @@ pub mod playlist;
 pub mod range_still;
 pub mod rebase;
 pub mod recordings;
+pub mod saved;
 pub mod scrub;
 pub mod status;
 pub mod still;
@@ -70,7 +72,7 @@ fn classify_word(unit: &str, event: &str, detail: &str) -> Word {
     let level = match event {
         // A route fault that answers 503 is warn; a failed database read is the broken dependency itself.
         "clip-link-read-error" | "clip-link-task-error" | "probe-error" => Level::Error,
-        "recording-index-readable" => Level::Info,
+        "recording-index-readable" | "startup-sweep" => Level::Info,
         "chunk-built" => Level::Debug,
         "accept-error"
         | "request-incomplete"
@@ -172,7 +174,19 @@ pub(crate) struct Response {
     content_type: Cow<'static, str>,
     cache_control: Cow<'static, str>,
     extra: Vec<(Cow<'static, str>, String)>,
-    stream: Option<download::StreamBody>,
+    stream: Option<ResponseStream>,
+}
+
+pub(crate) enum ResponseStream {
+    Download(download::StreamBody),
+    File(FileRange),
+}
+
+/// An open file and the byte range its body answers, streamed at write time.
+pub(crate) struct FileRange {
+    file: std::fs::File,
+    start: u64,
+    length: u64,
 }
 
 impl Response {
@@ -232,6 +246,7 @@ pub(crate) struct ConnectionContext {
     identity: Arc<auth::identity::IdentityState>,
     login_limiter: Arc<auth::rate_limit::RateLimiter>,
     proxy_depth: usize,
+    saved: Arc<saved::Store>,
 }
 
 pub struct ApiServer {
@@ -397,6 +412,11 @@ impl ApiServer {
             login_limiter,
             proxy_depth,
         } = self;
+        let storage_root = index_path
+            .parent()
+            .map_or_else(PathBuf::new, Path::to_path_buf);
+        let saved = Arc::new(saved::Store::new(&storage_root));
+        saved.sweep_at_startup();
         let context = ConnectionContext {
             timeout: connection_timeout,
             detection,
@@ -411,6 +431,7 @@ impl ApiServer {
             identity,
             login_limiter,
             proxy_depth,
+            saved,
         };
         tokio::pin!(shutdown);
         loop {
@@ -783,7 +804,12 @@ fn parse_request_line(line: &[u8]) -> Result<(&str, &str, &str), String> {
         detection_config::serves(parts[1]) || camera_enabled::serves(parts[1]);
     // The auth routes reach the router with their own methods; every other path keeps GET-only.
     let auth_route = auth::routes::serves(parts[1]) || auth::users::serves(parts[1]);
-    if parts[0] != "GET" && !(body_method && target_ok && relayed_write_route) && !auth_route {
+    let saved_route = saved::method_served(parts[0], parts[1]);
+    if !(parts[0] == "GET"
+        || (body_method && target_ok && relayed_write_route)
+        || auth_route
+        || saved_route)
+    {
         return Err(format!("method {} is not GET", parts[0]));
     }
     if parts[2] != "HTTP/1.0" && parts[2] != "HTTP/1.1" {
@@ -986,6 +1012,7 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
         range_stills,
         window_stills: stills,
         scrub_chunks: chunks,
+        saved,
         ..
     } = context;
     if context.identity.mode() != auth::identity::IdentityMode::Headers
@@ -1028,6 +1055,9 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
     }
     if let Some(segment) = events::review_id_segment(&request.path) {
         return event_detail(request, config, index, media_root, segment, clock).await;
+    }
+    if let Some(target) = saved::route_parts(&request.path) {
+        return saved::handle(request, target, user, config, index, clock, saved).await;
     }
     let Some(route) = Route::ALL
         .into_iter()
@@ -1576,7 +1606,12 @@ fn drain_buffered(stream: &UnixStream) {
 
 async fn write_response(stream: &mut UnixStream, response: &mut Response) -> std::io::Result<()> {
     if let Some(body) = response.stream.take() {
-        return download::write_streamed(stream, response, body, download::WRITE_INACTIVITY).await;
+        return match body {
+            ResponseStream::Download(body) => {
+                download::write_streamed(stream, response, body, download::WRITE_INACTIVITY).await
+            }
+            ResponseStream::File(range) => write_file_range(stream, response, range).await,
+        };
     }
     let mut header = format!(
         "HTTP/1.0 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\n",
@@ -1592,6 +1627,49 @@ async fn write_response(stream: &mut UnixStream, response: &mut Response) -> std
     stream.write_all(header.as_bytes()).await?;
     stream.write_all(&response.body).await?;
     stream.shutdown().await
+}
+
+const FILE_CHUNK_BYTES: usize = 64 * 1024;
+
+async fn write_file_range(
+    socket: &mut UnixStream,
+    response: &Response,
+    range: FileRange,
+) -> std::io::Result<()> {
+    let mut header = format!(
+        "HTTP/1.0 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\n",
+        response.status, response.content_type, range.length, response.cache_control
+    );
+    for (name, value) in &response.extra {
+        let _ = write!(header, "{name}: {value}\r\n");
+    }
+    header.push_str("Connection: close\r\n\r\n");
+    bounded_socket_write(socket, header.as_bytes()).await?;
+    let mut file = range.file;
+    file.seek(std::io::SeekFrom::Start(range.start))?;
+    let mut remaining = range.length;
+    let mut chunk = vec![0_u8; FILE_CHUNK_BYTES];
+    while remaining > 0 {
+        let want = usize::try_from(remaining)
+            .unwrap_or(FILE_CHUNK_BYTES)
+            .min(FILE_CHUNK_BYTES);
+        let read = file.read(&mut chunk[..want])?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the streamed file ended before its announced length",
+            ));
+        }
+        bounded_socket_write(socket, &chunk[..read]).await?;
+        remaining -= read as u64;
+    }
+    socket.shutdown().await
+}
+
+async fn bounded_socket_write(socket: &mut UnixStream, bytes: &[u8]) -> std::io::Result<()> {
+    tokio::time::timeout(download::WRITE_INACTIVITY, socket.write_all(bytes))
+        .await
+        .unwrap_or_else(|_elapsed| Err(std::io::Error::from(std::io::ErrorKind::TimedOut)))
 }
 
 #[cfg(test)]

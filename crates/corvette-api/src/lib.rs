@@ -342,6 +342,37 @@ pub struct ClipLinkAnswer {
     pub still: Option<String>,
 }
 
+/// One saved entry: a copy of a recording range held outside every retention window; seconds at ms precision.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedVideo {
+    pub id: i64,
+    pub camera: String,
+    pub start: f64,
+    pub end: f64,
+    pub duration: f64,
+    pub bytes: u64,
+    pub parts: u64,
+    pub event: Option<i64>,
+    pub title: Option<String>,
+    pub note: Option<String>,
+    pub saved_by: String,
+    pub saved_at: f64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct SavedUsage {
+    pub saved_bytes: u64,
+    pub volume_bytes: u64,
+    pub max_percent: u64,
+    pub warn_percent: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedList {
+    pub videos: Vec<SavedVideo>,
+    pub usage: SavedUsage,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct MotionBucket {
     /// Bucket start as Unix seconds, a multiple of `motion_bucket_seconds`.

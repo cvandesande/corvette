@@ -4,7 +4,7 @@ use crate::api_server::config::ConfigSource;
 use crate::api_server::playlist::{self, Answer, MediaPath, PieceRead, PlanError, PlannedPiece};
 use crate::api_server::rebase;
 use crate::api_server::recordings::to_millis;
-use crate::api_server::{Request, Response, log_event, recording_unavailable};
+use crate::api_server::{Request, Response, ResponseStream, log_event, recording_unavailable};
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -19,10 +19,66 @@ const MEDIA_TYPE_DOWNLOAD: &str = "application/mp4";
 /// Each streamed-body socket write must complete within this bound; there is no total deadline.
 pub(crate) const WRITE_INACTIVITY: Duration = Duration::from_secs(15);
 
-struct PendingPiece {
+pub(crate) struct PendingPiece {
     seq: i64,
-    path: PathBuf,
-    offset_ticks: u64,
+    pub(crate) path: PathBuf,
+    pub(crate) offset_ticks: u64,
+}
+
+/// The piece-index span of every run in a plan, in order.
+pub(crate) fn run_bounds(plan: &playlist::Plan) -> Vec<(usize, usize)> {
+    let starts = plan.timeline.run_first_pieces();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(index, &first)| {
+            let last = starts.get(index + 1).copied().unwrap_or(plan.pieces.len());
+            (first, last)
+        })
+        .collect()
+}
+
+/// One stitched run: head bytes, then tail pieces rebased onto the cumulative duration.
+pub(crate) fn stitch_run(
+    plan: &playlist::Plan,
+    first: usize,
+    last: usize,
+) -> Result<(Vec<u8>, Vec<PendingPiece>), Answer> {
+    let head_piece = plan.pieces.get(first).ok_or(Answer::NotFound)?;
+    let read_answer = |err| match err {
+        PieceRead::Unreadable => Answer::PieceUnreadable {
+            seq: head_piece.seq,
+        },
+        PieceRead::Malformed => Answer::PieceMalformed {
+            seq: head_piece.seq,
+        },
+    };
+    let init = playlist::read_init_prefix(&head_piece.path).map_err(read_answer)?;
+    let timescale = rebase::fingerprint(&init)
+        .map_err(|_| Answer::PieceMalformed {
+            seq: head_piece.seq,
+        })?
+        .timescale;
+    let mut head = init;
+    head.extend(playlist::segment_body(&head_piece.path, 0).map_err(read_answer)?);
+    // A gap inside a run is collapsed: the offset keeps accumulating across it.
+    let mut tail = Vec::new();
+    let mut cumulative = 0_u64;
+    let mut previous: Option<&PlannedPiece> = None;
+    for piece in plan.pieces.iter().take(last).skip(first) {
+        if let Some(previous) = previous {
+            cumulative = cumulative
+                .checked_add(playlist::duration_ticks(previous.duration_s, timescale))
+                .ok_or(Answer::PieceMalformed { seq: piece.seq })?;
+            tail.push(PendingPiece {
+                seq: piece.seq,
+                path: piece.path.clone(),
+                offset_ticks: cumulative,
+            });
+        }
+        previous = Some(piece);
+    }
+    Ok((head, tail))
 }
 
 /// The streamed body: the first piece already read, the rest as paths plus one shared read count.
@@ -79,12 +135,12 @@ pub(crate) async fn handle(
         content_type: Cow::Borrowed(MEDIA_TYPE_DOWNLOAD),
         cache_control: Cow::Borrowed("no-store"),
         extra,
-        stream: Some(StreamBody {
+        stream: Some(ResponseStream::Download(StreamBody {
             camera,
             head: prepared.head,
             tail: prepared.tail,
             reads: Arc::new(AtomicUsize::new(0)),
-        }),
+        })),
     }
 }
 
@@ -112,42 +168,13 @@ fn prepare(
     if plan.pieces.is_empty() {
         return Err(Answer::NotFound);
     }
-    let Some(first) = plan.pieces.first() else {
-        return Err(Answer::NotFound);
-    };
-    let read_answer = |err| match err {
-        PieceRead::Unreadable => Answer::PieceUnreadable { seq: first.seq },
-        PieceRead::Malformed => Answer::PieceMalformed { seq: first.seq },
-    };
-    let init = playlist::read_init_prefix(&first.path).map_err(read_answer)?;
-    let timescale = rebase::fingerprint(&init)
-        .map_err(|_| Answer::PieceMalformed { seq: first.seq })?
-        .timescale;
-    let mut head = init;
-    head.extend(playlist::segment_body(&first.path, 0).map_err(read_answer)?);
-    // A gap inside a run is collapsed: the offset keeps accumulating across it.
     let run_end = plan
         .timeline
         .run_first_pieces()
         .get(1)
         .copied()
         .unwrap_or(plan.pieces.len());
-    let mut tail = Vec::new();
-    let mut cumulative = 0_u64;
-    let mut previous: Option<&PlannedPiece> = None;
-    for piece in plan.pieces.iter().take(run_end) {
-        if let Some(previous) = previous {
-            cumulative = cumulative
-                .checked_add(playlist::duration_ticks(previous.duration_s, timescale))
-                .ok_or(Answer::PieceMalformed { seq: piece.seq })?;
-            tail.push(PendingPiece {
-                seq: piece.seq,
-                path: piece.path.clone(),
-                offset_ticks: cumulative,
-            });
-        }
-        previous = Some(piece);
-    }
+    let (head, tail) = stitch_run(&plan, 0, run_end)?;
     let next_start_ms = match (
         plan.timeline.run_first_pieces().get(1),
         plan.pieces.get(run_end - 1),
