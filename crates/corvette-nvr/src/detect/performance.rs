@@ -35,6 +35,7 @@ impl Sources {
     const WORKER_MEM: u8 = 0b00_1000;
     const GPU_LOAD: u8 = 0b01_0000;
     const GPU_MEMORY: u8 = 0b10_0000;
+    const NVR_HEAP: u8 = 0b100_0000;
 
     #[must_use]
     pub const fn nvr_cpu(self) -> bool {
@@ -65,6 +66,11 @@ impl Sources {
     pub const fn gpu_memory(self) -> bool {
         self.0 & Self::GPU_MEMORY != 0
     }
+
+    #[must_use]
+    pub const fn nvr_heap(self) -> bool {
+        self.0 & Self::NVR_HEAP != 0
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -87,6 +93,8 @@ pub struct Sample {
     pub nvr_mem_mib: Option<u32>,
     pub worker_cpu_usec: Option<u32>,
     pub worker_mem_mib: Option<u32>,
+    pub heap_in_use_mib: Option<u32>,
+    pub heap_free_mib: Option<u32>,
     pub gpu_busy_percent: Option<u32>,
     pub gpu_memory_mib: Option<u32>,
     pub gpu_memory_limit_mib: Option<u32>,
@@ -200,10 +208,11 @@ pub(super) fn reply_body(snapshot: &PerformanceSnapshot) -> String {
     );
     let sources = snapshot.sources;
     format!(
-        "{{\"now\":{now},\"series\":{},\"sources\":{{\"nvr_cpu\":{},\"nvr_memory\":{},\"worker_cpu\":{},\"worker_memory\":{},\"gpu_load\":{},\"gpu_memory\":{}}}}}",
+        "{{\"now\":{now},\"series\":{},\"sources\":{{\"nvr_cpu\":{},\"nvr_memory\":{},\"nvr_heap\":{},\"worker_cpu\":{},\"worker_memory\":{},\"gpu_load\":{},\"gpu_memory\":{}}}}}",
         series_body(snapshot),
         sources.nvr_cpu(),
         sources.nvr_mem(),
+        sources.nvr_heap(),
         sources.worker_cpu(),
         sources.worker_mem(),
         sources.gpu_load(),
@@ -241,6 +250,14 @@ fn sample_body(sample: &Sample, snapshot: &PerformanceSnapshot) -> String {
             format!("\"gpu\":{{{}}},", fields.join(","))
         }
     };
+    let mut heap_fields = Vec::new();
+    container_figure(&mut heap_fields, "heap_in_use_mib", sample.heap_in_use_mib);
+    container_figure(&mut heap_fields, "heap_free_mib", sample.heap_free_mib);
+    let heap = if heap_fields.is_empty() {
+        String::new()
+    } else {
+        format!("{},", heap_fields.join(","))
+    };
     let containers = [
         nvr_container(sample, snapshot),
         worker_container(sample, snapshot),
@@ -248,7 +265,7 @@ fn sample_body(sample: &Sample, snapshot: &PerformanceSnapshot) -> String {
     .join(",");
     let cameras: Vec<String> = sample.cameras.iter().map(camera_body).collect();
     format!(
-        "{{\"worker_load_tenths\":{},{requests}\"frames_dropped\":{dropped},{gpu}\"containers\":[{containers}],\"cameras\":[{}]}}",
+        "{{\"worker_load_tenths\":{},{requests}\"frames_dropped\":{dropped},{heap}{gpu}\"containers\":[{containers}],\"cameras\":[{}]}}",
         sample.worker_load_permille,
         cameras.join(","),
     )
@@ -340,12 +357,14 @@ fn series_body(snapshot: &PerformanceSnapshot) -> String {
     ]
     .join(",");
     format!(
-        "{{\"interval_seconds\":{},\"worker_load_tenths\":[{}],\"request_mean_us\":[{}],\"request_max_us\":[{}],\"frames_dropped\":[{}],\"gpu_load_percent\":[{}],\"gpu_memory_mib\":[{}],\"containers\":[{}]}}",
+        "{{\"interval_seconds\":{},\"worker_load_tenths\":[{}],\"request_mean_us\":[{}],\"request_max_us\":[{}],\"frames_dropped\":[{}],\"heap_in_use_mib\":[{}],\"heap_free_mib\":[{}],\"gpu_load_percent\":[{}],\"gpu_memory_mib\":[{}],\"containers\":[{}]}}",
         snapshot.interval_secs,
         column(samples, |sample| Some(sample.worker_load_permille)),
         column(samples, request_mean),
         column(samples, request_max),
         column(samples, |sample| Some(dropped_total(sample))),
+        column(samples, |sample| sample.heap_in_use_mib),
+        column(samples, |sample| sample.heap_free_mib),
         column(samples, |sample| sample.gpu_busy_percent),
         column(samples, |sample| sample.gpu_memory_mib),
         containers,
@@ -379,7 +398,7 @@ struct CameraSource {
     live: Option<watch::Receiver<crate::detect::camera_runner::CameraStatus>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Sampler {
     cpu_usec: Option<u64>,
     worker_cpu_usec: Option<u64>,
@@ -388,6 +407,22 @@ struct Sampler {
     gpu_busy_readings: u32,
     gpu_mem_used_mib: Option<u32>,
     gpu_mem_total_mib: Option<u32>,
+    heap: fn() -> Option<corvette_media_bridge::heap::HeapBytes>,
+}
+
+impl Default for Sampler {
+    fn default() -> Self {
+        Self {
+            cpu_usec: None,
+            worker_cpu_usec: None,
+            dropped: HashMap::new(),
+            gpu_busy_sum: 0,
+            gpu_busy_readings: 0,
+            gpu_mem_used_mib: None,
+            gpu_mem_total_mib: None,
+            heap: corvette_media_bridge::heap::heap_bytes,
+        }
+    }
 }
 
 impl Sampler {
@@ -461,7 +496,7 @@ impl Sampler {
         };
         self.cpu_usec = host.cpu_usec;
         let nvr_mem_mib = host.working_set_bytes.map(bytes_to_mib);
-
+        let heap_figs = (self.heap)().map(|f| (bytes_to_mib(f.in_use), bytes_to_mib(f.free_held)));
         let (worker_cpu_usec, worker_mem_mib, model, device, worker_mem_limit) = match link.health()
         {
             Ok(health) => {
@@ -491,7 +526,7 @@ impl Sampler {
         };
 
         let (gpu_busy_percent, gpu_memory_mib, gpu_memory_limit_mib) = self.take_gpu_figures();
-        let mut source_bits = 0_u8;
+        let mut source_bits = u8::from(heap_figs.is_some()) * Sources::NVR_HEAP;
         if nvr_cpu_usec.is_some() {
             source_bits |= Sources::NVR_CPU;
         }
@@ -521,6 +556,8 @@ impl Sampler {
                 nvr_mem_mib,
                 worker_cpu_usec,
                 worker_mem_mib,
+                heap_in_use_mib: heap_figs.map(|figures| figures.0),
+                heap_free_mib: heap_figs.map(|figures| figures.1),
                 gpu_busy_percent,
                 gpu_memory_mib,
                 gpu_memory_limit_mib,
@@ -790,6 +827,8 @@ mod tests {
                 nvr_mem_mib: None,
                 worker_cpu_usec: None,
                 worker_mem_mib: None,
+                heap_in_use_mib: None,
+                heap_free_mib: None,
                 gpu_busy_percent: None,
                 gpu_memory_mib: None,
                 gpu_memory_limit_mib: None,
@@ -836,7 +875,10 @@ mod tests {
     fn sample_missing_source_marks_sources_not_a_figure() {
         let link = dead_link();
         let files = missing_files();
-        let mut sampler = Sampler::default();
+        let mut sampler = Sampler {
+            heap: || None,
+            ..Sampler::default()
+        };
         let first = sampler.sample(&link, &[], &files, SAMPLE_INTERVAL);
         assert_eq!(first.sources, Sources::default());
         let second = sampler.sample(&link, &[], &files, SAMPLE_INTERVAL);
@@ -1023,11 +1065,12 @@ mod tests {
                       cpu_usec: u32,
                       mem_mib: u32,
                       worker_mem: u32,
+                      heap: (u32, u32),
                       gpu: (Option<u32>, Option<u32>, Option<u32>),
                       camera: CameraSample,
                       model: Option<&str>,
                       device: Option<&str>| {
-            let mut bits = 0b1011;
+            let mut bits = 0b1011 | Sources::NVR_HEAP;
             if gpu.0.is_some() {
                 bits |= Sources::GPU_LOAD;
             }
@@ -1044,6 +1087,8 @@ mod tests {
                     nvr_mem_mib: Some(mem_mib),
                     worker_cpu_usec: None,
                     worker_mem_mib: Some(worker_mem),
+                    heap_in_use_mib: Some(heap.0),
+                    heap_free_mib: Some(heap.1),
                     gpu_busy_percent: gpu.0,
                     gpu_memory_mib: gpu.1,
                     gpu_memory_limit_mib: gpu.2,
@@ -1064,6 +1109,7 @@ mod tests {
                 3_000_000,
                 240,
                 512,
+                (1800, 150),
                 (Some(30), Some(140), Some(4096)),
                 live_camera(0, 300),
                 None,
@@ -1075,6 +1121,7 @@ mod tests {
                 2_950_000,
                 241,
                 513,
+                (1810, 155),
                 (None, None, None),
                 live_camera(1, 40),
                 None,
@@ -1086,6 +1133,7 @@ mod tests {
                 3_000_001,
                 242,
                 512,
+                (1805, 140),
                 (Some(35), Some(141), Some(4096)),
                 live_camera(0, 250),
                 None,
@@ -1097,6 +1145,7 @@ mod tests {
                 3_050_000,
                 243,
                 511,
+                (1820, 160),
                 (Some(38), Some(142), Some(4096)),
                 live_camera(2, 380),
                 Some("yolov9t-640"),
@@ -1228,13 +1277,59 @@ mod tests {
     }
 
     #[test]
+    fn heap_figures_reach_the_reply_when_the_allocator_reports() {
+        let mut sampler = Sampler {
+            heap: || {
+                Some(corvette_media_bridge::heap::HeapBytes {
+                    in_use: 1500 << 20,
+                    free_held: 400 << 20,
+                })
+            },
+            ..Sampler::default()
+        };
+        let record = sampler.sample(&dead_link(), &[], &missing_files(), SAMPLE_INTERVAL);
+        assert_eq!(record.sample.heap_in_use_mib, Some(1500));
+        assert_eq!(record.sample.heap_free_mib, Some(400));
+        assert!(record.sources.nvr_heap());
+        let performance = Performance::new();
+        performance.record(record);
+        let value = reply_value(&ServiceState::new(Vec::new()).with_performance(performance));
+        assert_eq!(value["now"]["sample"]["heap_in_use_mib"], 1500);
+        assert_eq!(value["now"]["sample"]["heap_free_mib"], 400);
+        assert_eq!(
+            value["series"]["heap_in_use_mib"],
+            serde_json::json!([1500])
+        );
+        assert_eq!(value["series"]["heap_free_mib"], serde_json::json!([400]));
+        assert_eq!(value["sources"]["nvr_heap"], true);
+    }
+
+    #[test]
+    fn heap_figures_stay_out_of_the_reply_when_the_allocator_reports_nothing() {
+        let mut sampler = Sampler {
+            heap: || None,
+            ..Sampler::default()
+        };
+        let record = sampler.sample(&dead_link(), &[], &missing_files(), SAMPLE_INTERVAL);
+        assert_eq!(record.sample.heap_in_use_mib, None);
+        assert_eq!(record.sample.heap_free_mib, None);
+        assert!(!record.sources.nvr_heap());
+        let performance = Performance::new();
+        performance.record(record);
+        let value = reply_value(&ServiceState::new(Vec::new()).with_performance(performance));
+        assert!(value["now"]["sample"].get("heap_in_use_mib").is_none());
+        assert!(value["now"]["sample"].get("heap_free_mib").is_none());
+        assert_eq!(value["sources"]["nvr_heap"], false);
+    }
+
+    #[test]
     fn a_sample_without_card_figures_replies_no_gpu_object_and_flags_sources_off() {
         let performance = Performance::new();
         performance.record(make_sample(0));
         let body = reply_body(&performance.snapshot());
         assert_eq!(
             body,
-            "{\"now\":{\"sample\":{\"worker_load_tenths\":0,\"frames_dropped\":0,\"containers\":[{\"name\":\"nvr\"},{\"name\":\"worker\"}],\"cameras\":[]}},\"series\":{\"interval_seconds\":10,\"worker_load_tenths\":[0],\"request_mean_us\":[null],\"request_max_us\":[null],\"frames_dropped\":[0],\"gpu_load_percent\":[null],\"gpu_memory_mib\":[null],\"containers\":[{\"name\":\"nvr\",\"cpu_usec\":[null],\"memory_mib\":[null]},{\"name\":\"worker\",\"cpu_usec\":[null],\"memory_mib\":[null]}]},\"sources\":{\"nvr_cpu\":false,\"nvr_memory\":false,\"worker_cpu\":false,\"worker_memory\":false,\"gpu_load\":false,\"gpu_memory\":false}}"
+            "{\"now\":{\"sample\":{\"worker_load_tenths\":0,\"frames_dropped\":0,\"containers\":[{\"name\":\"nvr\"},{\"name\":\"worker\"}],\"cameras\":[]}},\"series\":{\"interval_seconds\":10,\"worker_load_tenths\":[0],\"request_mean_us\":[null],\"request_max_us\":[null],\"frames_dropped\":[0],\"heap_in_use_mib\":[null],\"heap_free_mib\":[null],\"gpu_load_percent\":[null],\"gpu_memory_mib\":[null],\"containers\":[{\"name\":\"nvr\",\"cpu_usec\":[null],\"memory_mib\":[null]},{\"name\":\"worker\",\"cpu_usec\":[null],\"memory_mib\":[null]}]},\"sources\":{\"nvr_cpu\":false,\"nvr_memory\":false,\"nvr_heap\":false,\"worker_cpu\":false,\"worker_memory\":false,\"gpu_load\":false,\"gpu_memory\":false}}"
         );
     }
 

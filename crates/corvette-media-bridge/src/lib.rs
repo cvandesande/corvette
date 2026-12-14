@@ -6,6 +6,7 @@ pub mod expiry;
 pub mod fmp4;
 pub mod gate;
 pub mod gate_pass;
+pub mod heap;
 pub mod hls;
 pub mod index;
 pub mod parameter_sets;
