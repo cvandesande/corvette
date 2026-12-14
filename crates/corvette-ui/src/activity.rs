@@ -270,11 +270,13 @@ pub(crate) fn ReviewPlayback(
             >
                 <div class="recording-heading playback-heading">
                     <div><h2>{heading}</h2><p>{format_event_time(start_time)}</p></div>
-                    <button
-                        type="button"
-                        node_ref=close_button
-                        on:click=move |_| selected_review.set(None)
-                    >"Close"</button>
+                    <ClipActions
+                        clip
+                        camera=action_camera
+                        event=saved_from
+                        on_close=Callback::new(move |()| selected_review.set(None))
+                        close_button
+                    />
                 </div>
                 {move || match clip.get() {
                     None => view! { <Status
@@ -283,22 +285,7 @@ pub(crate) fn ReviewPlayback(
                         glyph=StatusGlyph::Recording
                     /> }.into_any(),
                     Some(ClipOutcome::Playable(url)) => {
-                        match (crate::api::playlist_window(&url), crate::api::clip_download_url(&url)) {
-                            (Some((clip_start, clip_end)), Some(href)) => view! {
-                                <>
-                                    <ClipPlayer url=url/>
-                                    <SaveControl
-                                        camera=action_camera.clone()
-                                        start=clip_start
-                                        end=clip_end
-                                        event=saved_from
-                                    />
-                                    <a class="download-offer" href=href download="">"Download"</a>
-                                </>
-                            }
-                            .into_any(),
-                            _ => view! { <ClipPlayer url=url/> }.into_any(),
-                        }
+                        view! { <ClipPlayer url=url/> }.into_any()
                     }
                     Some(outcome) => view! {
                         <>
@@ -316,7 +303,7 @@ pub(crate) fn ReviewPlayback(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum SaveState {
+pub(crate) enum SaveState {
     Idle,
     Working,
     Confirm { percent: u64 },
@@ -354,39 +341,83 @@ fn post_save(state: RwSignal<SaveState>, target: SaveTarget) {
     });
 }
 
-/// The Save control both save places share. The press first reads the saved
-/// share and asks before posting when it is filling; the request keeps the button
-/// disabled until it answers, and every answer leaves exactly one line.
+/// The whole action row an answer offers once a playable clip is known: the
+/// buttons first and the save answer on its own line below all of them.
 #[component]
-pub(crate) fn SaveControl(
+fn ClipActions(
+    clip: LocalResource<ClipOutcome>,
+    camera: String,
+    event: Option<i64>,
+    on_close: Callback<()>,
+    close_button: NodeRef<leptos::html::Button>,
+) -> impl IntoView {
+    let state = RwSignal::new(SaveState::Idle);
+    let controls = {
+        let camera = camera.clone();
+        move || match clip.get() {
+            Some(ClipOutcome::Playable(url)) => {
+                match (
+                    crate::api::playlist_window(&url),
+                    crate::api::clip_download_url(&url),
+                ) {
+                    (Some((start, end)), Some(href)) => Some(
+                        view! {
+                            <>
+                                {save_button(state, camera.clone(), start, end, event)}
+                                <a class="download-offer" href=href download="">"Download"</a>
+                            </>
+                        }
+                        .into_any(),
+                    ),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
+    let answer = move || match clip.get() {
+        Some(ClipOutcome::Playable(url)) => crate::api::playlist_window(&url)
+            .map(|(start, end)| save_status(state, camera.clone(), start, end, event).into_any()),
+        _ => None,
+    };
+    view! {
+        <div class="playback-actions">
+            {controls}
+            <button type="button" node_ref=close_button on:click=move |_| on_close.run(())>"Close"</button>
+            {answer}
+        </div>
+    }
+}
+
+/// The Save button half of a save place: the press first reads the saved share
+/// and asks before posting when it is filling, and the request keeps the button
+/// disabled until it answers.
+pub(crate) fn save_button(
+    state: RwSignal<SaveState>,
     camera: String,
     start: f64,
     end: f64,
     event: Option<i64>,
 ) -> impl IntoView {
-    let state = RwSignal::new(SaveState::Idle);
     let target = SaveTarget {
         camera,
         start,
         end,
         event,
     };
-    let press = {
+    let press = move |_| {
+        state.set(SaveState::Working);
         let target = target.clone();
-        move |_| {
-            state.set(SaveState::Working);
-            let target = target.clone();
-            leptos::task::spawn_local(async move {
-                let filling = crate::api::fetch_saved_usage()
-                    .await
-                    .ok()
-                    .and_then(|usage| crate::api::warning_fill_percent(&usage));
-                match filling {
-                    Some(percent) => state.set(SaveState::Confirm { percent }),
-                    None => post_save(state, target),
-                }
-            });
-        }
+        leptos::task::spawn_local(async move {
+            let filling = crate::api::fetch_saved_usage()
+                .await
+                .ok()
+                .and_then(|usage| crate::api::warning_fill_percent(&usage));
+            match filling {
+                Some(percent) => state.set(SaveState::Confirm { percent }),
+                None => post_save(state, target),
+            }
+        });
     };
     view! {
         <button
@@ -394,38 +425,53 @@ pub(crate) fn SaveControl(
             disabled=move || state.get() == SaveState::Working
             on:click=press
         >"Save"</button>
-        {move || {
-            let target = target.clone();
-            match state.get() {
-                SaveState::Idle | SaveState::Working => None,
-                SaveState::Saved => {
-                    Some(view! { <p role="status">"Saved the video."</p> }.into_any())
+    }
+}
+
+/// The answer half of a save place: exactly one line, the confirm's second
+/// button sitting under its question.
+pub(crate) fn save_status(
+    state: RwSignal<SaveState>,
+    camera: String,
+    start: f64,
+    end: f64,
+    event: Option<i64>,
+) -> impl IntoView {
+    let target = SaveTarget {
+        camera,
+        start,
+        end,
+        event,
+    };
+    move || {
+        let target = target.clone();
+        match state.get() {
+            SaveState::Idle | SaveState::Working => None,
+            SaveState::Saved => Some(view! { <p role="status">"Saved the video."</p> }.into_any()),
+            SaveState::AlreadySaved => Some(
+                view! { <p role="status">"This video is already saved."</p> }.into_any(),
+            ),
+            SaveState::Refused(line) => Some(
+                view! { <p class="recording-error" role="alert">{line}</p> }.into_any(),
+            ),
+            SaveState::Confirm { percent } => Some(
+                view! {
+                    <>
+                        <p role="status">{format!(
+                            "Saved videos are filling their share of the recording disk: {percent}% used. Save anyway?"
+                        )}</p>
+                        <button
+                            type="button"
+                            on:click=move |_| {
+                                let target = target.clone();
+                                post_save(state, target);
+                            }
+                        >"Save anyway"</button>
+                    </>
                 }
-                SaveState::AlreadySaved => Some(
-                    view! { <p role="status">"This video is already saved."</p> }.into_any(),
-                ),
-                SaveState::Refused(line) => Some(
-                    view! { <p class="recording-error" role="alert">{line}</p> }.into_any(),
-                ),
-                SaveState::Confirm { percent } => Some(
-                    view! {
-                        <>
-                            <p role="status">{format!(
-                                "Saved videos are filling their share of the recording disk: {percent}% used. Save anyway?"
-                            )}</p>
-                            <button
-                                type="button"
-                                on:click=move |_| {
-                                    let target = target.clone();
-                                    post_save(state, target);
-                                }
-                            >"Save anyway"</button>
-                        </>
-                    }
-                    .into_any(),
-                ),
-            }
-        }}
+                .into_any(),
+            ),
+        }
     }
 }
 

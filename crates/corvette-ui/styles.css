@@ -809,21 +809,40 @@ main {
   color: #8fa09e;
 }
 
-.recording-heading button {
+.recording-heading button,
+.download-offers button,
+.download-offer {
   padding: 0.55rem 0.8rem;
   border: 1px solid #3a4848;
   border-radius: 0.45rem;
   color: #dce7e5;
   background: #1b2425;
   cursor: pointer;
+  font: inherit;
 }
 
-.recording-heading button:hover {
+.recording-heading button:hover,
+.download-offers button:hover,
+.download-offer:hover {
   border-color: #69d1ba;
   outline: none;
 }
 
-.recording-heading button:focus-visible {
+.recording-heading button:disabled,
+.download-offers button:disabled {
+  color: #60706e;
+  border-color: #253031;
+  cursor: default;
+}
+
+.recording-heading button:disabled:hover,
+.download-offers button:disabled:hover {
+  border-color: #253031;
+}
+
+.recording-heading button:focus-visible,
+.download-offers button:focus-visible,
+.download-offer:focus-visible {
   outline: 2px solid #69d1ba;
   outline-offset: -2px;
 }
@@ -1054,6 +1073,22 @@ main {
   max-height: calc(100dvh - 12rem);
 }
 
+.playback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.playback-actions > p {
+  flex-basis: 100%;
+}
+
+.playback-heading > :first-child {
+  flex-shrink: 0;
+}
+
 .activity-filters button {
   padding: 0.5rem 0.8rem;
   border: 1px solid #2f3c3d;
@@ -1098,15 +1133,11 @@ main {
 }
 
 .download-offer {
-  padding: 0.55rem 0.8rem;
-  border: 1px solid #3a4848;
-  border-radius: 0.55rem;
-  color: inherit;
   text-decoration: none;
 }
 
-.download-offer:hover {
-  border-color: #8fa09e;
+.download-offers > p {
+  flex-basis: 100%;
 }
 
 .download-note {
@@ -1221,6 +1252,14 @@ main {
 
   .review-playback .recording-player {
     max-height: calc(100dvh - 8rem);
+  }
+
+  .playback-heading {
+    flex-wrap: wrap;
+  }
+
+  .playback-actions {
+    width: 100%;
   }
 
   .expanded-view {

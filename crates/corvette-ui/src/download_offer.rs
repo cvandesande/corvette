@@ -8,7 +8,7 @@ use gloo_net::http::Request;
 use leptos::prelude::*;
 use leptos::reactive::owner::LocalStorage;
 
-use crate::activity::SaveControl;
+use crate::activity::{SaveState, save_button, save_status};
 use crate::media::RecordingRange;
 
 const NEXT_START_HEADER: &str = "X-Corvette-Next-Start";
@@ -177,6 +177,7 @@ impl DownloadSelection {
 pub(crate) fn DownloadOffers(
     selection: StoredValue<DownloadSelection, LocalStorage>,
 ) -> impl IntoView {
+    let state = RwSignal::new(SaveState::Idle);
     move || {
         let urls = selection.get_value().urls.get();
         if urls.is_empty() {
@@ -202,24 +203,32 @@ pub(crate) fn DownloadOffers(
                 </p>
             }
         });
-        let save = selection.get_value().selected.get().map(|range| {
-            view! {
-                <SaveControl
-                    camera=range.camera
-                    start=range.start_time.floor()
-                    end=range.end_time.floor()
-                    event=None
-                />
-            }
+        let range = selection.get_value().selected.get();
+        let save = range.as_ref().map(|range| {
+            save_button(
+                state,
+                range.camera.clone(),
+                range.start_time.floor(),
+                range.end_time.floor(),
+                None,
+            )
+        });
+        let answer = range.map(|range| {
+            save_status(
+                state,
+                range.camera.clone(),
+                range.start_time.floor(),
+                range.end_time.floor(),
+                None,
+            )
         });
         view! {
-            <>
-                <div class="download-offers" role="group" aria-label="Download the recording">
-                    {links}
-                    {note}
-                </div>
+            <div class="download-offers" role="group" aria-label="Download the recording">
                 {save}
-            </>
+                {links}
+                {note}
+                {answer}
+            </div>
         }
         .into_any()
     }
