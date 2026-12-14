@@ -121,6 +121,7 @@ fn configs(broker: &FakeBroker) -> Vec<(String, String)> {
         .publishes
         .iter()
         .filter(|publish| publish.topic.starts_with("homeassistant/"))
+        .filter(|publish| !publish.payload.is_empty())
         .map(|publish| {
             (
                 publish.topic.clone(),
@@ -939,19 +940,19 @@ async fn three_onlines_in_one_second_republish_once_and_a_later_online_republish
     let handle = Service::start_with_seed(settings, control, rx, || 10, silent_still_log);
     // A paused runtime only moves the clock on explicit advances or an armed
     // timer; token waits carry no timer so loopback bytes keep flowing.
-    await_fresh(&broker, &mut notes, 10).await;
+    await_fresh(&broker, &mut notes, 11).await;
     for _ in 0..3 {
         broker.inject_publish("homeassistant/status", b"online", QoS::AtMostOnce, false);
     }
     tokio::time::advance(Duration::from_millis(31)).await;
-    await_fresh(&broker, &mut notes, 20).await;
-    assert_eq!(fresh_republishes(&broker), 20);
+    await_fresh(&broker, &mut notes, 22).await;
+    assert_eq!(fresh_republishes(&broker), 22);
     broker.inject_publish("homeassistant/status", b"online", QoS::AtMostOnce, false);
     // The next online inside the 30 s window is deferred to its end, so its
     // republish only lands once the clock passes it.
     tokio::time::advance(Duration::from_secs(61)).await;
-    await_fresh(&broker, &mut notes, 30).await;
-    assert_eq!(fresh_republishes(&broker), 30);
+    await_fresh(&broker, &mut notes, 33).await;
+    assert_eq!(fresh_republishes(&broker), 33);
     handle.stop().await;
     drop(tx);
 }
@@ -984,7 +985,7 @@ async fn the_stats_payload_matches_the_golden_bytes() {
     settings.broker.keepalive_secs = 0;
     settings.stats_interval = Duration::from_hours(10);
     let handle = Service::start_with_seed(settings, control, rx, || 10, silent_still_log);
-    await_fresh(&broker, &mut notes, 10).await;
+    await_fresh(&broker, &mut notes, 11).await;
     tokio::time::advance(Duration::from_hours(10)).await;
     wait_until("stats publish", || {
         !publishes_on(&broker, "corvette/stats").is_empty()
@@ -993,7 +994,7 @@ async fn the_stats_payload_matches_the_golden_bytes() {
     let stats = publishes_on(&broker, "corvette/stats");
     assert_eq!(
         String::from_utf8(stats[0].payload.clone()).expect("utf-8 stats"),
-        "{\"published\":10,\"dropped\":0,\"skipped_snapshots\":0,\"invalid_snapshots\":0,\"dropped_events\":0}"
+        "{\"published\":11,\"dropped\":0,\"skipped_snapshots\":0,\"invalid_snapshots\":0,\"dropped_events\":0}"
     );
     assert!(stats[0].retain);
     handle.stop().await;
@@ -1132,22 +1133,22 @@ async fn a_birth_inside_the_cooldown_window_waits_for_the_window_end() {
         || 0,
         silent_still_log,
     );
-    await_fresh(&broker, &mut notes, 10).await;
+    await_fresh(&broker, &mut notes, 11).await;
     broker.inject_publish("homeassistant/status", b"online", QoS::AtMostOnce, false);
     tokio::time::advance(Duration::from_millis(5)).await;
-    await_fresh(&broker, &mut notes, 20).await;
+    await_fresh(&broker, &mut notes, 22).await;
     let birth_at = Instant::now();
     broker.inject_publish("homeassistant/status", b"online", QoS::AtMostOnce, false);
     // The deferred birth arms one timer at the window end; a parked paused clock
     // jumps to it and no earlier, so the next fresh burst carries that clock.
-    await_fresh(&broker, &mut notes, 21).await;
+    await_fresh(&broker, &mut notes, 23).await;
     assert!(
         birth_at.elapsed() >= Duration::from_secs(29),
         "an in-window birth must wait for the window end, landed after {:?}",
         birth_at.elapsed()
     );
-    await_fresh(&broker, &mut notes, 30).await;
-    assert_eq!(fresh_republishes(&broker), 30);
+    await_fresh(&broker, &mut notes, 33).await;
+    assert_eq!(fresh_republishes(&broker), 33);
     handle.stop().await;
     drop(tx);
 }
@@ -1203,7 +1204,7 @@ fn a_quoted_display_name_escapes_into_the_camera_device_name() {
 }
 
 #[test]
-fn the_still_camera_takes_the_device_name_and_the_switch_names_itself() {
+fn the_still_image_and_the_switch_each_name_themselves() {
     let built = discovery::configs(
         "corvette",
         "homeassistant",
@@ -1212,14 +1213,58 @@ fn the_still_camera_takes_the_device_name_and_the_switch_names_itself() {
         &[camera("front", true)],
         true,
     );
-    let still = built_config_payload(&built, "homeassistant/camera/front/still/config");
+    let still = built_config_payload(&built, "homeassistant/image/front/still/config");
     assert!(
-        still.contains(r#""name":null"#),
-        "the camera entity must take the device name: {still}"
+        still.contains(r#""name":"Still""#),
+        "the image entity must name itself Still: {still}"
     );
     let switch = built_config_payload(&built, "homeassistant/switch/front/enabled/config");
     assert!(
         switch.contains(r#""name":"Enabled""#),
         "the switch entity must name itself Enabled: {switch}"
+    );
+}
+
+#[test]
+fn no_discovery_config_is_a_camera_entity_with_or_without_stills() {
+    for stills in [false, true] {
+        let built = discovery::configs(
+            "corvette",
+            "homeassistant",
+            "corvette",
+            false,
+            &[camera("front", true)],
+            stills,
+        );
+        let camera_topics: Vec<&str> = built
+            .iter()
+            .map(|config| config.topic.as_str())
+            .filter(|topic| topic.starts_with("homeassistant/camera/"))
+            .collect();
+        assert!(
+            camera_topics.is_empty(),
+            "no config publishes a camera entity, stills {stills}: {camera_topics:?}"
+        );
+    }
+}
+
+#[test]
+fn the_still_image_config_names_the_still_data_topic_and_unique_id() {
+    let built = discovery::configs(
+        "corvette",
+        "homeassistant",
+        "corvette",
+        false,
+        &[camera("front", true)],
+        true,
+    );
+    let still = built_config_payload(&built, "homeassistant/image/front/still/config");
+    assert!(
+        still.contains(r#""image_topic":"corvette/front/still""#),
+        "the image config carries the still data topic: {still}"
+    );
+    assert!(
+        still.contains(r#""unique_id":"corvette:front:still""#),
+        "the image config keeps the still unique id: {still}"
     );
 }

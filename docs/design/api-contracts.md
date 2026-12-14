@@ -3080,8 +3080,14 @@ identifier is the camera name and whose `unique_id` is `corvette:<camera>:<kind>
 - `binary_sensor/<camera>/occupancy` — `device_class: occupancy` over `<prefix>/<camera>/occupancy`.
 - `event/<camera>/event` — `event_types: ["alert","detection"]` over `<prefix>/<camera>/event`.
 - `image/<camera>/snapshot` — raw JPEG over `<prefix>/<camera>/snapshot`.
-- `camera/<camera>/still` — raw JPEG over `<prefix>/<camera>/still`, published only while
+- `image/<camera>/still` — raw JPEG over `<prefix>/<camera>/still`, published only while
   `still_interval_seconds` is not `0`.
+
+The still is an image entity, not a camera entity: Home Assistant offers Turn off on every
+camera entity and an MQTT camera has nothing behind that action, so the `Enabled` switch is
+the control for a camera. Each connect publishes a retained empty payload on
+`camera/<camera>/still/config`, which clears the camera config a previous release left on
+the broker.
 
 The NVR device — identifier `client_id`, name `Corvette NVR`, manufacturer `Corvette` —
 carries one config, published once per connect even with zero cameras:

@@ -452,6 +452,11 @@ impl Context {
             self.publish(&config.topic, &config.payload, QoS::AtLeastOnce, true);
         }
         for camera in &self.settings.cameras {
+            let previous_camera_config = format!(
+                "{}/camera/{}/still/config",
+                self.settings.discovery_prefix, camera.name
+            );
+            self.publish(&previous_camera_config, &[], QoS::AtLeastOnce, true);
             self.publish_enabled(&camera.name);
             let occupied = self
                 .states

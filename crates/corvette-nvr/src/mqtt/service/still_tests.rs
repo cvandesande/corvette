@@ -250,7 +250,7 @@ async fn a_still_publishes_retained_jpeg_on_every_interval() {
 }
 
 #[tokio::test]
-async fn interval_zero_publishes_no_still_and_no_camera_config() {
+async fn interval_zero_publishes_no_still_and_no_still_config() {
     tokio::time::pause();
     let broker = FakeBroker::start().expect("broker");
     let mut notes = broker.publish_notes();
@@ -278,15 +278,15 @@ async fn interval_zero_publishes_no_still_and_no_camera_config() {
         0,
         "a zero interval publishes no still"
     );
-    let camera_configs = broker
+    let still_configs = broker
         .record()
         .publishes
         .iter()
-        .filter(|publish| publish.topic.starts_with("homeassistant/camera/"))
+        .filter(|publish| publish.topic == "homeassistant/image/front/still/config")
         .count();
     assert_eq!(
-        camera_configs, 0,
-        "a zero interval publishes no camera entity"
+        still_configs, 0,
+        "a zero interval publishes no still image config"
     );
     handle.stop().await;
     drop(tx);
@@ -464,7 +464,7 @@ async fn cameras_are_staggered_across_the_interval() {
 }
 
 #[tokio::test]
-async fn the_camera_discovery_config_carries_the_still_topic_and_unique_id() {
+async fn the_still_discovery_config_carries_the_still_topic_and_unique_id() {
     tokio::time::pause();
     let broker = FakeBroker::start().expect("broker");
     let mut notes = broker.publish_notes();
@@ -480,7 +480,7 @@ async fn the_camera_discovery_config_carries_the_still_topic_and_unique_id() {
     await_publishes(
         &broker,
         &mut notes,
-        "homeassistant/camera/front/still/config",
+        "homeassistant/image/front/still/config",
         1,
     )
     .await;
@@ -488,15 +488,53 @@ async fn the_camera_discovery_config_carries_the_still_topic_and_unique_id() {
     let config = record
         .publishes
         .iter()
-        .find(|publish| publish.topic == "homeassistant/camera/front/still/config")
-        .expect("the camera config");
+        .find(|publish| publish.topic == "homeassistant/image/front/still/config")
+        .expect("the still image config");
     assert!(config.retain, "discovery configs are retained");
     assert_eq!(
         String::from_utf8(config.payload.clone()).expect("utf-8 payload"),
-        "{\"availability_topic\":\"corvette/available\",\"device\":{\"identifiers\":[\"front\"],\"manufacturer\":\"Corvette\",\"name\":\"Corvette front\"},\"name\":null,\"topic\":\"corvette/front/still\",\"unique_id\":\"corvette:front:still\"}"
+        "{\"availability_topic\":\"corvette/available\",\"device\":{\"identifiers\":[\"front\"],\"manufacturer\":\"Corvette\",\"name\":\"Corvette front\"},\"image_topic\":\"corvette/front/still\",\"name\":\"Still\",\"unique_id\":\"corvette:front:still\"}"
     );
     handle.stop().await;
     drop(tx);
+}
+
+#[tokio::test]
+async fn each_connect_clears_the_previous_camera_still_config_with_stills_on_and_off() {
+    tokio::time::pause();
+    for interval in [Duration::from_secs(10), Duration::ZERO] {
+        let broker = FakeBroker::start().expect("broker");
+        let mut notes = broker.publish_notes();
+        let deliver = Arc::new(AtomicBool::new(true));
+        let settings = settings_for(
+            &broker,
+            vec![camera("front", true), camera("yard", true)],
+            interval,
+            Some(stills(Arc::clone(&deliver))),
+        );
+        let (tx, rx) = mpsc::channel(16);
+        let handle =
+            Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, silent_still_log);
+        await_publishes(&broker, &mut notes, "corvette/front/enabled/state", 1).await;
+        for name in ["front", "yard"] {
+            let topic = format!("homeassistant/camera/{name}/still/config");
+            let cleared = broker
+                .record()
+                .publishes
+                .iter()
+                .filter(|publish| publish.topic == topic)
+                .filter(|publish| {
+                    publish.payload.is_empty() && publish.retain && publish.qos == QoS::AtLeastOnce
+                })
+                .count();
+            assert!(
+                cleared >= 1,
+                "the connect cleared {topic} with a retained empty payload: {topic} seen {cleared}"
+            );
+        }
+        handle.stop().await;
+        drop(tx);
+    }
 }
 
 #[tokio::test]

@@ -45,7 +45,7 @@ fn device_object(name: &str, display: &str) -> String {
     )
 }
 
-/// The four configs per camera in camera order, plus the still camera entity per camera while
+/// The four configs per camera in camera order, plus the still image entity per camera while
 /// the still loop runs, then the NVR drop-counter sensor once;
 /// a switch with commands off omits `command_topic`, leaving it read-only.
 pub(crate) fn configs(
@@ -111,11 +111,11 @@ pub(crate) fn configs(
         });
         if stills {
             configs.push(Config {
-                topic: format!("{discovery_prefix}/camera/{name}/still/config"),
+                topic: format!("{discovery_prefix}/image/{name}/still/config"),
                 payload: format!(
                     "{{\"availability_topic\":{availability},\"device\":{device},\
-                     \"name\":null,\"topic\":{topic},\"unique_id\":\"corvette:{name}:still\"}}",
-                    topic = quoted(&format!("{prefix}/{name}/still"))
+                     \"image_topic\":{image},\"name\":\"Still\",\"unique_id\":\"corvette:{name}:still\"}}",
+                    image = quoted(&format!("{prefix}/{name}/still"))
                 )
                 .into_bytes(),
             });
