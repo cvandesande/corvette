@@ -106,6 +106,7 @@ pub struct PerformanceSnapshot {
     pub interval_secs: u64,
     pub samples: Vec<Sample>,
     pub latest: Option<Sample>,
+    pub sampled_at: Option<Instant>,
     pub sources: Sources,
     pub model: Option<String>,
     pub device: Option<String>,
@@ -127,6 +128,7 @@ struct SampleRecord {
 #[derive(Debug, Default)]
 struct RingState {
     samples: std::collections::VecDeque<Sample>,
+    latest_at: Option<Instant>,
     sources: Sources,
     model: Option<String>,
     device: Option<String>,
@@ -155,6 +157,7 @@ impl Performance {
         while state.samples.len() > RING_SAMPLES {
             state.samples.pop_front();
         }
+        state.latest_at = Some(Instant::now());
         state.sources = record.sources;
         if record.model.is_some() {
             state.model = record.model;
@@ -179,6 +182,7 @@ impl Performance {
             interval_secs: SAMPLE_INTERVAL.as_secs(),
             samples: state.samples.iter().cloned().collect(),
             latest: state.samples.back().cloned(),
+            sampled_at: state.latest_at,
             sources: state.sources,
             model: state.model.clone(),
             device: state.device.clone(),
@@ -391,6 +395,283 @@ fn mean_rounded(sum: u64, count: u64) -> u32 {
 
 fn cores_text(permille: u32) -> String {
     format!("{}.{digit}", permille / 1000, digit = permille % 1000 / 100)
+}
+
+const MIB_BYTES: u64 = 1 << 20;
+
+/// The newest sample as Prometheus text exposition: one gauge per figure the performance route reports, each
+/// omitted when its source is off or its value absent; `age` is the time since the newest sample was taken.
+pub(super) fn metrics_body(snapshot: &PerformanceSnapshot, age: Option<Duration>) -> String {
+    let Some(sample) = snapshot.latest.as_ref() else {
+        return "# no sample yet\n".to_owned();
+    };
+    let mut body = String::new();
+    container_metrics(&mut body, snapshot, sample);
+    request_metrics(&mut body, sample);
+    camera_metrics(&mut body, sample);
+    gauge(
+        &mut body,
+        "corvette_sample_age_seconds",
+        "Seconds since the newest sample was taken.",
+        age.map(|age| {
+            decimal(
+                age.as_secs() * 1_000_000 + u64::from(age.subsec_micros()),
+                6,
+            )
+        }),
+    );
+    body
+}
+
+fn container_metrics(body: &mut String, snapshot: &PerformanceSnapshot, sample: &Sample) {
+    let sources = snapshot.sources;
+    let interval_secs = snapshot.interval_secs.max(1);
+    let figures: [(&str, &str, Option<String>); 12] = [
+        (
+            "corvette_nvr_heap_in_use_bytes",
+            "Memory the NVR process allocator has handed out.",
+            sample
+                .heap_in_use_mib
+                .filter(|_| sources.nvr_heap())
+                .map(bytes_text),
+        ),
+        (
+            "corvette_nvr_heap_free_held_bytes",
+            "Memory freed into the NVR process allocator and kept from the system.",
+            sample
+                .heap_free_mib
+                .filter(|_| sources.nvr_heap())
+                .map(bytes_text),
+        ),
+        (
+            "corvette_nvr_memory_bytes",
+            "Working-set memory of the NVR container.",
+            sample
+                .nvr_mem_mib
+                .filter(|_| sources.nvr_mem())
+                .map(bytes_text),
+        ),
+        (
+            "corvette_nvr_memory_limit_bytes",
+            "Memory limit of the NVR container.",
+            limit_bytes(snapshot.mem_limit),
+        ),
+        (
+            "corvette_nvr_cpu_limit_cores",
+            "CPU limit of the NVR container in cores.",
+            snapshot
+                .cpu_limit_cores_permille
+                .map(|permille| decimal(u64::from(permille), 3)),
+        ),
+        (
+            "corvette_nvr_cpu_cores",
+            "Average CPU cores used by the NVR container over the sample interval.",
+            sample
+                .nvr_cpu_usec
+                .filter(|_| sources.nvr_cpu())
+                .map(|usec| used_cores_text(usec, interval_secs)),
+        ),
+        (
+            "corvette_worker_cpu_cores",
+            "Average CPU cores used by the worker over the sample interval.",
+            sample
+                .worker_cpu_usec
+                .filter(|_| sources.worker_cpu())
+                .map(|usec| used_cores_text(usec, interval_secs)),
+        ),
+        (
+            "corvette_worker_memory_bytes",
+            "Working-set memory of the worker.",
+            sample
+                .worker_mem_mib
+                .filter(|_| sources.worker_mem())
+                .map(bytes_text),
+        ),
+        (
+            "corvette_worker_memory_limit_bytes",
+            "Memory limit of the worker.",
+            limit_bytes(snapshot.worker_mem_limit),
+        ),
+        (
+            "corvette_gpu_load_ratio",
+            "Share of the interval the card was busy.",
+            sample
+                .gpu_busy_percent
+                .filter(|_| sources.gpu_load())
+                .map(|percent| decimal(u64::from(percent), 2)),
+        ),
+        (
+            "corvette_gpu_memory_bytes",
+            "Video memory the card holds in use.",
+            sample
+                .gpu_memory_mib
+                .filter(|_| sources.gpu_memory())
+                .map(bytes_text),
+        ),
+        (
+            "corvette_gpu_memory_total_bytes",
+            "Total video memory on the card.",
+            sample
+                .gpu_memory_limit_mib
+                .filter(|_| sources.gpu_memory())
+                .map(bytes_text),
+        ),
+    ];
+    for (name, help, value) in &figures {
+        gauge(body, name, help, value.clone());
+    }
+}
+
+fn request_metrics(body: &mut String, sample: &Sample) {
+    gauge(
+        body,
+        "corvette_detector_load_ratio",
+        "Share of the interval the detector spent inside requests.",
+        Some(decimal(u64::from(sample.worker_load_permille), 3)),
+    );
+    gauge(
+        body,
+        "corvette_inference_request_seconds",
+        "Mean worker time of one inference request in the interval.",
+        request_mean(sample).map(microseconds_text),
+    );
+    gauge(
+        body,
+        "corvette_inference_request_max_seconds",
+        "Worker time of the slowest inference request in the interval.",
+        request_max(sample).map(microseconds_text),
+    );
+    gauge(
+        body,
+        "corvette_frames_dropped",
+        "Frames dropped across all cameras in the interval.",
+        Some(dropped_total(sample).to_string()),
+    );
+}
+
+fn camera_metrics(body: &mut String, sample: &Sample) {
+    let live: Vec<&CameraSample> = sample
+        .cameras
+        .iter()
+        .filter(|camera| camera.is_live)
+        .collect();
+    camera_gauge(
+        body,
+        "corvette_camera_load_ratio",
+        "Share of the interval this camera kept the detector busy.",
+        &live,
+        |camera| decimal(u64::from(camera.share_permille), 3),
+    );
+    camera_gauge(
+        body,
+        "corvette_camera_requests_per_second",
+        "Frames this camera received per second.",
+        &live,
+        |camera| decimal(u64::from(camera.fps_in_tenths), 1),
+    );
+    camera_gauge(
+        body,
+        "corvette_camera_frames_done_per_second",
+        "Frames this camera processed per second.",
+        &live,
+        |camera| decimal(u64::from(camera.fps_processed_tenths), 1),
+    );
+    camera_gauge(
+        body,
+        "corvette_camera_frames_dropped",
+        "Frames this camera dropped in the interval.",
+        &live,
+        |camera| u64::from(camera.frames_dropped).to_string(),
+    );
+}
+
+fn bytes_text(mib: u32) -> String {
+    (u64::from(mib) * MIB_BYTES).to_string()
+}
+
+fn used_cores_text(usec: u32, interval_secs: u64) -> String {
+    decimal(u64::from(usec) / interval_secs, 6)
+}
+
+fn microseconds_text(value: u32) -> String {
+    decimal(u64::from(value), 6)
+}
+
+fn limit_bytes(limit: Option<MemLimit>) -> Option<String> {
+    match limit {
+        Some(MemLimit::Mib(mib)) => Some(bytes_text(mib)),
+        Some(MemLimit::Unlimited) | None => None,
+    }
+}
+
+/// Writes `value` as a decimal with `scale` places, trailing zeros trimmed.
+fn decimal(value: u64, scale: usize) -> String {
+    let divisor = 10_u64.pow(u32::try_from(scale).expect("a scale of at most 9 digits fits a u32"));
+    let whole = value / divisor;
+    let fraction = value % divisor;
+    if fraction == 0 {
+        return whole.to_string();
+    }
+    let mut text = format!("{whole}.{fraction:0scale$}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    text
+}
+
+fn gauge(body: &mut String, name: &str, help: &str, value: Option<String>) {
+    let Some(value) = value else { return };
+    push_metric(body, name, help, &[format!("{name} {value}")]);
+}
+
+fn camera_gauge(
+    body: &mut String,
+    name: &str,
+    help: &str,
+    cameras: &[&CameraSample],
+    figure: impl Fn(&CameraSample) -> String,
+) {
+    if cameras.is_empty() {
+        return;
+    }
+    let lines: Vec<String> = cameras
+        .iter()
+        .map(|camera| {
+            format!(
+                "{name}{{camera=\"{}\"}} {}",
+                escape_label_value(&camera.name),
+                figure(camera)
+            )
+        })
+        .collect();
+    push_metric(body, name, help, &lines);
+}
+
+fn push_metric(body: &mut String, name: &str, help: &str, lines: &[String]) {
+    body.push_str("# HELP ");
+    body.push_str(name);
+    body.push(' ');
+    body.push_str(help);
+    body.push_str("\n# TYPE ");
+    body.push_str(name);
+    body.push_str(" gauge\n");
+    for line in lines {
+        body.push_str(line);
+        body.push('\n');
+    }
+}
+
+fn escape_label_value(name: &str) -> String {
+    let mut escaped = String::with_capacity(name.len());
+    for letter in name.chars() {
+        match letter {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
 }
 
 struct CameraSource {
@@ -700,7 +981,7 @@ mod tests {
     use crate::detect::candidate_stage::Infer;
     use crate::detect::engine::WorkerHealth;
     use crate::detect::live_pipeline::PipelineCounters;
-    use crate::detect::service_socket::{ServiceState, performance_answer};
+    use crate::detect::service_socket::{RouteAnswer, ServiceState, performance_answer, route};
     use crate::detect::worker_link::WorkerLink;
 
     use super::*;
@@ -1347,5 +1628,211 @@ mod tests {
             format!("{body}\n"),
             include_str!("../../tests/fixtures/performance_reply.json")
         );
+    }
+
+    fn full_snapshot() -> PerformanceSnapshot {
+        let sample = Sample {
+            worker_load_permille: 375,
+            request_us_sum: 660,
+            request_count: 3,
+            request_us_max: 400,
+            nvr_cpu_usec: Some(2_500_000),
+            nvr_mem_mib: Some(240),
+            worker_cpu_usec: Some(500_000),
+            worker_mem_mib: Some(512),
+            heap_in_use_mib: Some(1_800),
+            heap_free_mib: Some(150),
+            gpu_busy_percent: Some(30),
+            gpu_memory_mib: Some(140),
+            gpu_memory_limit_mib: Some(4_096),
+            cameras: vec![live_camera(3, 300), off_camera()],
+        };
+        PerformanceSnapshot {
+            interval_secs: 10,
+            samples: vec![sample.clone()],
+            latest: Some(sample),
+            sampled_at: Some(Instant::now()),
+            sources: Sources(0b111_1111),
+            model: None,
+            device: None,
+            cpu_limit_cores_permille: Some(2_000),
+            mem_limit: Some(MemLimit::Mib(2_048)),
+            worker_mem_limit: Some(MemLimit::Mib(1_024)),
+        }
+    }
+
+    #[test]
+    fn the_metrics_body_renders_a_full_sample_byte_for_byte() {
+        let body = metrics_body(&full_snapshot(), Some(Duration::from_millis(2_500)));
+        assert_eq!(body, include_str!("../../tests/fixtures/metrics_body.txt"));
+    }
+
+    #[test]
+    fn a_sample_without_heap_or_card_figures_omits_their_metrics() {
+        let mut snapshot = full_snapshot();
+        let sample = snapshot.latest.as_mut().expect("latest sample");
+        sample.heap_in_use_mib = None;
+        sample.heap_free_mib = None;
+        sample.gpu_busy_percent = None;
+        sample.gpu_memory_mib = None;
+        sample.gpu_memory_limit_mib = None;
+        snapshot.sources = Sources(
+            Sources::NVR_CPU | Sources::NVR_MEM | Sources::WORKER_CPU | Sources::WORKER_MEM,
+        );
+        let body = metrics_body(&snapshot, Some(Duration::from_secs(1)));
+        for family in ["heap", "gpu"] {
+            assert!(
+                !body.contains(family),
+                "a figure with its source off stays out entirely: {body}"
+            );
+        }
+        assert!(body.contains("corvette_nvr_memory_bytes 251658240"));
+        assert!(body.contains("corvette_sample_age_seconds 1"));
+    }
+
+    #[test]
+    fn an_empty_ring_metrics_body_is_one_comment_line() {
+        let snapshot = Performance::new().snapshot();
+        assert_eq!(metrics_body(&snapshot, None), "# no sample yet\n");
+    }
+
+    fn metrics_route_answer(state: &ServiceState, method: &str) -> String {
+        let RouteAnswer::Done(answer) =
+            route(state, method, "/corvette/api/v1/metrics", b"", None, None)
+        else {
+            panic!("the metrics route answers in one response");
+        };
+        answer
+    }
+
+    fn shaped_like_prometheus_sample(line: &str) -> bool {
+        let Some((left, value)) = line.rsplit_once(' ') else {
+            return false;
+        };
+        if value.is_empty()
+            || !value
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | '+' | '-'))
+        {
+            return false;
+        }
+        let (name, labels_shaped) = match left.split_once('{') {
+            None => (left, !left.contains('}')),
+            Some((name, labels)) => (
+                name,
+                labels.ends_with('}') && !labels[..labels.len() - 1].contains('}'),
+            ),
+        };
+        labels_shaped
+            && !name.is_empty()
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    }
+
+    #[test]
+    fn the_status_socket_router_answers_metrics_as_prometheus_text() {
+        let performance = Performance::new();
+        for record in fixture_ring() {
+            performance.record(record);
+        }
+        let state = ServiceState::new(Vec::new()).with_performance(performance);
+        let answer = metrics_route_answer(&state, "GET");
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"));
+        let head_end = answer.find("\r\n\r\n").expect("header terminator");
+        let head = &answer[..head_end];
+        assert!(
+            head.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"),
+            "head: {head}"
+        );
+        assert!(head.contains("Cache-Control: no-store"), "head: {head}");
+        let body = &answer[head_end + 4..];
+        assert!(body.ends_with('\n'));
+        assert!(body.contains("corvette_sample_age_seconds"));
+        for line in body.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            assert!(
+                shaped_like_prometheus_sample(line),
+                "malformed sample line {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_metrics_route_answers_the_empty_ring_with_one_comment_line() {
+        let state = ServiceState::new(Vec::new()).with_performance(Performance::new());
+        let answer = metrics_route_answer(&state, "GET");
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"));
+        let head_end = answer.find("\r\n\r\n").expect("header terminator");
+        assert_eq!(&answer[head_end + 4..], "# no sample yet\n");
+    }
+
+    #[test]
+    fn the_metrics_route_refuses_methods_beyond_get_like_the_other_status_routes() {
+        let state = ServiceState::new(Vec::new()).with_performance(Performance::new());
+        let answer = metrics_route_answer(&state, "POST");
+        assert!(answer.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+        assert!(answer.contains("Allow: GET"));
+    }
+
+    #[test]
+    fn the_metrics_route_misses_when_no_sampler_is_attached() {
+        let state = ServiceState::new(Vec::new());
+        let answer = metrics_route_answer(&state, "GET");
+        assert!(answer.starts_with("HTTP/1.1 404 Not Found\r\n"), "{answer}");
+    }
+
+    #[test]
+    fn each_metric_name_is_documented_once_with_adjacent_samples() {
+        fn name_of(line: &str) -> &str {
+            line.split([' ', '{']).next().unwrap_or(line)
+        }
+        let mut extra = live_camera(5, 250);
+        extra.name = "back".to_owned();
+        let mut snapshot = full_snapshot();
+        let sample = snapshot.latest.as_mut().expect("latest sample");
+        sample.cameras = vec![live_camera(3, 300), extra];
+        let body = metrics_body(&snapshot, Some(Duration::from_millis(2_500)));
+        let docs: Vec<&str> = body.lines().filter(|line| line.starts_with('#')).collect();
+        let samples: Vec<&str> = body.lines().filter(|line| !line.starts_with('#')).collect();
+        let mut names: Vec<&str> = samples.iter().map(|line| name_of(line)).collect();
+        names.sort_unstable();
+        names.dedup();
+        let mut blocks: Vec<&str> = samples.iter().map(|line| name_of(line)).collect();
+        blocks.dedup();
+        assert_eq!(
+            blocks.len(),
+            names.len(),
+            "every metric name must sit in one adjacent block"
+        );
+        let mut camera_gauges = 0;
+        for name in &names {
+            for head in [format!("# HELP {name} "), format!("# TYPE {name} ")] {
+                assert_eq!(
+                    docs.iter()
+                        .filter(|line| line.starts_with(head.as_str()))
+                        .count(),
+                    1,
+                    "{name} must carry exactly one {head} line"
+                );
+            }
+            let watched: Vec<&str> = samples
+                .iter()
+                .copied()
+                .filter(|line| name_of(line) == *name && line.contains("camera=\""))
+                .collect();
+            if !watched.is_empty() {
+                camera_gauges += 1;
+                assert_eq!(watched.len(), 2, "{name} must carry both live cameras");
+                assert_ne!(watched[0].contains("front"), watched[1].contains("front"));
+            }
+        }
+        assert_eq!(camera_gauges, 4, "one gauge per live camera figure");
     }
 }

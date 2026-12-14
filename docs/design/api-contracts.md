@@ -2262,6 +2262,53 @@ API server relays it under the same conditions as detection status, including `5
 route accepts `GET` only, with the identity rules "Corvette's own API lives under
 `/corvette/api/v1/`" states for every route.
 
+## The detection service publishes metrics to local collectors
+
+`GET /corvette/api/v1/metrics` on the detection service's status socket answers `200` with
+the newest performance sample in the Prometheus text exposition format
+(`Content-Type: text/plain; version=0.0.4; charset=utf-8`, `Cache-Control: no-store`): per
+metric a `# HELP` line, a `# TYPE <name> gauge` line and the sample lines, label values
+quoted and escaped, one trailing newline. The figures are the newest ring sample of "The
+detection service reports performance figures", so the two routes never disagree. The route
+serves operators' tooling, a cluster Prometheus and pod measurement — readers with no
+browser session.
+
+The route lives on the status socket alone: these figures carry no identity check, the socket
+lives in `/run/corvette-nvr`, the NVR container's private mount that no other container
+mounts, and nginx forwards only the public API socket and loopback ports, so nothing outside
+the NVR container can reach it and the figures stay inside the pod while the public API keeps
+its login rule. A future public
+exposure needs an access token. The route accepts `GET` only — another method answers `405`
+as on the other status-socket routes — and a query string is refused as on those routes. An
+empty ring answers `200` with the single comment line `# no sample yet`.
+
+Figures leave in base units: bytes for memory, seconds for times, ratios in `0..1`, cores in
+cores. A figure whose source is off or whose value is absent is omitted; an absent figure
+never appears as `0`. Metrics, each prefixed `corvette_`:
+
+- `nvr_heap_in_use_bytes` — memory the NVR process allocator has handed out.
+- `nvr_heap_free_held_bytes` — memory freed into the allocator and kept from the system.
+- `nvr_memory_bytes` — working-set memory of the NVR container.
+- `nvr_memory_limit_bytes` — the NVR container's memory limit, when it carries one.
+- `nvr_cpu_limit_cores` — the NVR container's CPU limit in cores, when it carries one.
+- `nvr_cpu_cores` — CPU cores the NVR container used, averaged over the interval.
+- `worker_cpu_cores` — CPU cores the worker used, averaged over the interval.
+- `worker_memory_bytes` — working-set memory of the worker.
+- `worker_memory_limit_bytes` — the worker's memory limit, when it carries one.
+- `gpu_load_ratio` — share of the interval the card was busy.
+- `gpu_memory_bytes` — video memory the card holds in use.
+- `gpu_memory_total_bytes` — the card's total video memory, when the driver reports it.
+- `detector_load_ratio` — share of the interval the detector spent inside requests.
+- `inference_request_seconds` — mean worker time of one inference request in the interval.
+- `inference_request_max_seconds` — worker time of the slowest request in the interval.
+- `frames_dropped` — frames dropped across all cameras in the interval.
+- `camera_load_ratio{camera}` — share of the interval this camera kept the detector busy.
+- `camera_requests_per_second{camera}` — frames this camera received per second.
+- `camera_frames_done_per_second{camera}` — frames this camera processed per second.
+- `camera_frames_dropped{camera}` — frames this camera dropped in the interval.
+- `sample_age_seconds` — seconds since the newest sample was taken; a growing figure says
+  the sampler stalled.
+
 ## The detection service streams an event feed
 
 The detection service publishes each camera's track events on a line feed served at

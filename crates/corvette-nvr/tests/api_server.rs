@@ -206,6 +206,18 @@ async fn the_retired_previews_paths_answer_exactly_like_unknown_routes() {
 }
 
 #[tokio::test]
+async fn the_public_socket_has_no_metrics_route() {
+    let server = start_server(CONNECTION_TIMEOUT);
+    let answer = exchange(
+        &server.socket,
+        &get("/corvette/api/v1/metrics", &["Remote-User: alice"]),
+    )
+    .await;
+    assert_error_shape(&answer, "404", "not_found");
+    server.finish();
+}
+
+#[tokio::test]
 async fn the_remote_user_header_name_is_case_insensitive() {
     let server = start_server(CONNECTION_TIMEOUT);
     // A non-401 answer proves the header passed the identity gate.

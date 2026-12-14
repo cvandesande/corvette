@@ -130,6 +130,10 @@ process's memory the program is using and how much is freed memory the allocator
 holding back, so a growing figure on a healthy system says the allocator is keeping
 memory rather than the program needing it.
 
+The same figures also leave the pod on the detection service's status socket as a
+Prometheus text feed; "The detection service publishes metrics to local collectors" in
+`api-contracts.md` names each metric and states its units and rules.
+
 ## Wire change
 
 The health reply today carries an id and nothing else, and the rows reply carries

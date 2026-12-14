@@ -1,0 +1,63 @@
+# HELP corvette_nvr_heap_in_use_bytes Memory the NVR process allocator has handed out.
+# TYPE corvette_nvr_heap_in_use_bytes gauge
+corvette_nvr_heap_in_use_bytes 1887436800
+# HELP corvette_nvr_heap_free_held_bytes Memory freed into the NVR process allocator and kept from the system.
+# TYPE corvette_nvr_heap_free_held_bytes gauge
+corvette_nvr_heap_free_held_bytes 157286400
+# HELP corvette_nvr_memory_bytes Working-set memory of the NVR container.
+# TYPE corvette_nvr_memory_bytes gauge
+corvette_nvr_memory_bytes 251658240
+# HELP corvette_nvr_memory_limit_bytes Memory limit of the NVR container.
+# TYPE corvette_nvr_memory_limit_bytes gauge
+corvette_nvr_memory_limit_bytes 2147483648
+# HELP corvette_nvr_cpu_limit_cores CPU limit of the NVR container in cores.
+# TYPE corvette_nvr_cpu_limit_cores gauge
+corvette_nvr_cpu_limit_cores 2
+# HELP corvette_nvr_cpu_cores Average CPU cores used by the NVR container over the sample interval.
+# TYPE corvette_nvr_cpu_cores gauge
+corvette_nvr_cpu_cores 0.25
+# HELP corvette_worker_cpu_cores Average CPU cores used by the worker over the sample interval.
+# TYPE corvette_worker_cpu_cores gauge
+corvette_worker_cpu_cores 0.05
+# HELP corvette_worker_memory_bytes Working-set memory of the worker.
+# TYPE corvette_worker_memory_bytes gauge
+corvette_worker_memory_bytes 536870912
+# HELP corvette_worker_memory_limit_bytes Memory limit of the worker.
+# TYPE corvette_worker_memory_limit_bytes gauge
+corvette_worker_memory_limit_bytes 1073741824
+# HELP corvette_gpu_load_ratio Share of the interval the card was busy.
+# TYPE corvette_gpu_load_ratio gauge
+corvette_gpu_load_ratio 0.3
+# HELP corvette_gpu_memory_bytes Video memory the card holds in use.
+# TYPE corvette_gpu_memory_bytes gauge
+corvette_gpu_memory_bytes 146800640
+# HELP corvette_gpu_memory_total_bytes Total video memory on the card.
+# TYPE corvette_gpu_memory_total_bytes gauge
+corvette_gpu_memory_total_bytes 4294967296
+# HELP corvette_detector_load_ratio Share of the interval the detector spent inside requests.
+# TYPE corvette_detector_load_ratio gauge
+corvette_detector_load_ratio 0.375
+# HELP corvette_inference_request_seconds Mean worker time of one inference request in the interval.
+# TYPE corvette_inference_request_seconds gauge
+corvette_inference_request_seconds 0.00022
+# HELP corvette_inference_request_max_seconds Worker time of the slowest inference request in the interval.
+# TYPE corvette_inference_request_max_seconds gauge
+corvette_inference_request_max_seconds 0.0004
+# HELP corvette_frames_dropped Frames dropped across all cameras in the interval.
+# TYPE corvette_frames_dropped gauge
+corvette_frames_dropped 3
+# HELP corvette_camera_load_ratio Share of the interval this camera kept the detector busy.
+# TYPE corvette_camera_load_ratio gauge
+corvette_camera_load_ratio{camera="front"} 0.3
+# HELP corvette_camera_requests_per_second Frames this camera received per second.
+# TYPE corvette_camera_requests_per_second gauge
+corvette_camera_requests_per_second{camera="front"} 25
+# HELP corvette_camera_frames_done_per_second Frames this camera processed per second.
+# TYPE corvette_camera_frames_done_per_second gauge
+corvette_camera_frames_done_per_second{camera="front"} 24.5
+# HELP corvette_camera_frames_dropped Frames this camera dropped in the interval.
+# TYPE corvette_camera_frames_dropped gauge
+corvette_camera_frames_dropped{camera="front"} 3
+# HELP corvette_sample_age_seconds Seconds since the newest sample was taken.
+# TYPE corvette_sample_age_seconds gauge
+corvette_sample_age_seconds 2.5
