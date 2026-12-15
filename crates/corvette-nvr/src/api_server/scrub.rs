@@ -239,7 +239,11 @@ fn build_chunk(root: &Path, camera: &str, start_ms: i64, end_ms: i64) -> Built {
 
 fn chunk_body(start_ms: i64, pictures: &[StripRecord]) -> Option<Vec<u8>> {
     let count = u32::try_from(pictures.len()).ok()?;
-    let mut out = Vec::new();
+    let table_bytes = usize::try_from(count).ok()? * (size_of::<i64>() + size_of::<u32>());
+    let body_bytes: usize = pictures.iter().map(|picture| picture.jpeg.len()).sum();
+    // The exact final size, so the one allocation never doubles through the span.
+    let mut out =
+        Vec::with_capacity(CHUNK_MAGIC.len() + 2 * size_of::<u32>() + table_bytes + body_bytes);
     out.extend_from_slice(&CHUNK_MAGIC);
     out.extend_from_slice(&CHUNK_VERSION.to_be_bytes());
     out.extend_from_slice(&count.to_be_bytes());
@@ -457,5 +461,34 @@ mod tests {
             b"firstsecondlate",
             "each record in the span answers exactly once"
         );
+    }
+
+    #[test]
+    fn chunk_body_reserves_the_exact_size_and_writes_the_documented_layout() {
+        let pictures = [
+            StripRecord {
+                wall_ms: 1_000,
+                jpeg: vec![0x11u8; 5],
+            },
+            StripRecord {
+                wall_ms: 2_500,
+                jpeg: vec![0x22u8; 7],
+            },
+        ];
+        let body = chunk_body(1_000, &pictures).expect("two pictures build a chunk");
+        let mut expected: Vec<u8> = Vec::new();
+        expected.extend_from_slice(&CHUNK_MAGIC);
+        expected.extend_from_slice(&CHUNK_VERSION.to_be_bytes());
+        expected.extend_from_slice(&2u32.to_be_bytes());
+        for picture in &pictures {
+            expected.extend_from_slice(&(picture.wall_ms - 1_000).to_be_bytes());
+            let len = u32::try_from(picture.jpeg.len()).expect("fixture length fits u32");
+            expected.extend_from_slice(&len.to_be_bytes());
+        }
+        for picture in &pictures {
+            expected.extend_from_slice(&picture.jpeg);
+        }
+        assert_eq!(body.capacity(), expected.len(), "one exact allocation");
+        assert_eq!(body, expected);
     }
 }

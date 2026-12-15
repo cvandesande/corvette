@@ -1,4 +1,4 @@
-//! Serves stored pieces on one continuous timeline: hand-written box walks over bytes in memory that read a piece's init prefix and fragments and shift fragment decode times. No I/O; stored bytes are never touched, and every rewrite happens on an owned copy.
+//! Serves stored pieces on one continuous timeline: hand-written box walks over bytes in memory that read a piece's init prefix and fragments and shift fragment decode times. No I/O; every rewrite happens in place in the caller's buffer.
 
 use std::fmt;
 
@@ -179,36 +179,32 @@ pub fn fingerprint(init: &[u8]) -> Result<InitFingerprint, RebaseError> {
     })
 }
 
-/// Returns one `moof`/`mdat` pair with the `tfdt` base media decode time increased by `offset_ticks`.
+/// Returns the piece's parts after adding `offset_ticks` to each fragment's `tfdt` base media decode time, in place.
 ///
-/// Every other byte is unchanged, so the fragment keeps its size and its internal byte offsets. The `tfdt` must be version 1: a version-0 `tfdt` is refused as `Malformed` rather than widened, because the bridge always writes version 1.
+/// Every other byte keeps its value and position, so each fragment keeps its size and its internal byte offsets. The `tfdt` must be version 1: a version-0 `tfdt` is refused as `Malformed` rather than widened, because the bridge always writes version 1.
 ///
 /// # Errors
 ///
-/// `Truncated` when a box runs past the buffer; `Malformed` when the bytes are not a `moof`/`mdat` pair with a readable version-1 `tfdt`; `Overflow` when the shifted decode time exceeds 64 bits.
-pub fn rebase_fragment(fragment: &[u8], offset_ticks: u64) -> Result<Vec<u8>, RebaseError> {
-    let moof = read_box(fragment, 0, fragment.len())?;
-    if moof.kind != *b"moof" {
-        return Err(RebaseError::Malformed);
+/// `Truncated` when a box runs past the buffer; `Malformed` when the bytes are not an init prefix followed by complete `moof`/`mdat` pairs with readable version-1 `tfdt`s; `Overflow` when a shifted decode time exceeds 64 bits.
+pub fn rebase_piece(bytes: &mut [u8], offset_ticks: u64) -> Result<PieceParts, RebaseError> {
+    let parts = split_piece(bytes)?;
+    for fragment in &parts.fragments {
+        let moof = read_box(bytes, fragment.start, fragment.end)?;
+        let times = moof_times(bytes, moof)?;
+        let shifted = times
+            .base_decode_ticks
+            .checked_add(offset_ticks)
+            .ok_or(RebaseError::Overflow)?;
+        let end = times
+            .tfdt_field_start
+            .checked_add(8)
+            .ok_or(RebaseError::Malformed)?;
+        let field = bytes
+            .get_mut(times.tfdt_field_start..end)
+            .ok_or(RebaseError::Malformed)?;
+        field.copy_from_slice(&shifted.to_be_bytes());
     }
-    if moof.end >= fragment.len() {
-        return Err(RebaseError::Malformed);
-    }
-    let mdat = read_box(fragment, moof.end, fragment.len())?;
-    if mdat.kind != *b"mdat" || mdat.end != fragment.len() {
-        return Err(RebaseError::Malformed);
-    }
-    let times = moof_times(fragment, moof)?;
-    let shifted = times
-        .base_decode_ticks
-        .checked_add(offset_ticks)
-        .ok_or(RebaseError::Overflow)?;
-    let mut out = fragment.to_vec();
-    let field = out
-        .get_mut(times.tfdt_field_start..times.tfdt_field_start + 8)
-        .ok_or(RebaseError::Malformed)?;
-    field.copy_from_slice(&shifted.to_be_bytes());
-    Ok(out)
+    Ok(parts)
 }
 
 impl Timeline {

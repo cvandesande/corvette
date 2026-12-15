@@ -1,7 +1,7 @@
 //! Builds stored-piece bytes by hand and pins the rebase library's reads: split ranges and durations, fingerprints, decode-time rewrites, and the timeline plan.
 
 use corvette_nvr::api_server::rebase::{
-    InitFingerprint, RebaseError, Timeline, fingerprint, rebase_fragment, split_piece,
+    InitFingerprint, RebaseError, Timeline, fingerprint, rebase_piece, split_piece,
 };
 
 /// One stored piece's init parameters as the fixtures write them.
@@ -639,37 +639,44 @@ fn fingerprint_refuses_stsd_that_declares_other_than_one_entry() {
 
 #[test]
 fn rebase_adds_offset_to_tfdt_and_changes_no_other_byte() {
+    let init = init_bytes(&default_init_spec());
     let frag = fragment(&[40, 60], 7);
-    let rebased = rebase_fragment(&frag, 1_000).expect("rebase succeeds");
-    assert_eq!(rebased.len(), frag.len());
+    let mut piece = stored_piece(&init, &[&frag]);
+    rebase_piece(&mut piece, 1_000).expect("rebase succeeds");
+    let body = &piece[init.len()..];
+    assert_eq!(body.len(), frag.len());
     let field = tfdt_field_of(&frag);
-    let changed: Vec<usize> = (0..frag.len())
-        .filter(|i| rebased[*i] != frag[*i])
-        .collect();
+    let changed: Vec<usize> = (0..body.len()).filter(|i| body[*i] != frag[*i]).collect();
     assert!(!changed.is_empty(), "the rewrite must change something");
     assert!(
         changed.iter().all(|i| (field..field + 8).contains(i)),
         "only tfdt-field bytes may differ, got {changed:?}"
     );
-    assert_eq!(&rebased[field..field + 8], &(7u64 + 1_000).to_be_bytes());
+    assert_eq!(&body[field..field + 8], &(7u64 + 1_000).to_be_bytes());
 }
 
 #[test]
 fn rebase_with_zero_offset_returns_identical_bytes() {
+    let init = init_bytes(&default_init_spec());
     let frag = fragment(&[40, 60], 123_456_789);
-    assert_eq!(rebase_fragment(&frag, 0).expect("identity rebase"), frag);
+    let mut piece = stored_piece(&init, &[&frag]);
+    rebase_piece(&mut piece, 0).expect("identity rebase");
+    assert_eq!(piece, stored_piece(&init, &[&frag]));
 }
 
 #[test]
 fn rebase_overflow_is_refused() {
+    let init = init_bytes(&default_init_spec());
     let frag = fragment(&[10], u64::MAX - 5);
+    let mut piece = stored_piece(&init, &[&frag]);
     assert!(matches!(
-        rebase_fragment(&frag, 10),
+        rebase_piece(&mut piece, 10),
         Err(RebaseError::Overflow)
     ));
-    let exact = rebase_fragment(&frag, 5).expect("exact maximum is reachable");
-    let field = tfdt_field_of(&frag);
-    assert_eq!(&exact[field..field + 8], &u64::MAX.to_be_bytes());
+    let mut piece = stored_piece(&init, &[&frag]);
+    rebase_piece(&mut piece, 5).expect("exact maximum is reachable");
+    let field = init.len() + tfdt_field_of(&frag);
+    assert_eq!(&piece[field..field + 8], &u64::MAX.to_be_bytes());
 }
 
 #[test]
@@ -678,29 +685,42 @@ fn rebase_refuses_a_version_zero_tfdt_rather_than_widening_it() {
     // so a version-0 field is foreign data, not a narrower encoding to widen.
     let mut frag = moof_box(1, 0, 7, None, TrunKind::SampleDurations(vec![10]));
     frag.extend_from_slice(&mdat_box(16));
-    assert!(matches!(
-        rebase_fragment(&frag, 1),
-        Err(RebaseError::Malformed)
-    ));
     let piece = stored_piece(&init_bytes(&default_init_spec()), &[&frag]);
     assert!(matches!(split_piece(&piece), Err(RebaseError::Malformed)));
+    let mut piece = stored_piece(&init_bytes(&default_init_spec()), &[&frag]);
+    assert!(matches!(
+        rebase_piece(&mut piece, 1),
+        Err(RebaseError::Malformed)
+    ));
 }
 
 #[test]
 fn rebase_refuses_bytes_that_are_not_a_moof_mdat_pair() {
+    let mut empty = Vec::new();
     assert!(matches!(
-        rebase_fragment(b"", 0),
+        rebase_piece(&mut empty, 0),
         Err(RebaseError::Truncated | RebaseError::Malformed)
     ));
-    let only_moof = moof_box(1, 1, 0, None, TrunKind::SampleDurations(vec![10]));
+    let mut only_moof = moof_box(1, 1, 0, None, TrunKind::SampleDurations(vec![10]));
     assert!(matches!(
-        rebase_fragment(&only_moof, 0),
+        rebase_piece(&mut only_moof, 0),
         Err(RebaseError::Malformed)
     ));
     let mut mdat_first = mdat_box(8);
-    mdat_first.extend_from_slice(&only_moof);
+    mdat_first.extend_from_slice(&moof_box(
+        1,
+        1,
+        0,
+        None,
+        TrunKind::SampleDurations(vec![10]),
+    ));
     assert!(matches!(
-        rebase_fragment(&mdat_first, 0),
+        rebase_piece(&mut mdat_first, 0),
+        Err(RebaseError::Malformed)
+    ));
+    let mut pair_without_init = fragment(&[10], 0);
+    assert!(matches!(
+        rebase_piece(&mut pair_without_init, 0),
         Err(RebaseError::Malformed)
     ));
 }
@@ -843,21 +863,10 @@ fn split_round_trips_a_rebased_two_fragment_piece() {
     let init = init_bytes(&default_init_spec());
     let first = fragment(&[10], 0);
     let second = fragment(&[20], 10);
-    let piece = stored_piece(&init, &[&first, &second]);
+    let mut piece = stored_piece(&init, &[&first, &second]);
     let before = split_piece(&piece).expect("original splits");
-
-    let rebased_first = rebase_fragment(
-        &piece[before.fragments[0].start..before.fragments[0].end],
-        0,
-    )
-    .expect("rebase first");
-    let rebased_second = rebase_fragment(
-        &piece[before.fragments[1].start..before.fragments[1].end],
-        5,
-    )
-    .expect("rebase second");
-    let after = split_piece(&stored_piece(&init, &[&rebased_first, &rebased_second]))
-        .expect("rebased piece splits");
+    rebase_piece(&mut piece, 5).expect("rebase piece");
+    let after = split_piece(&piece).expect("rebased piece splits");
 
     assert_eq!(after.init_len, before.init_len);
     let before_ranges: Vec<(usize, usize)> =
@@ -868,7 +877,7 @@ fn split_round_trips_a_rebased_two_fragment_piece() {
     let before_durations: Vec<u64> = before.fragments.iter().map(|f| f.duration_ticks).collect();
     let after_durations: Vec<u64> = after.fragments.iter().map(|f| f.duration_ticks).collect();
     assert_eq!(after_durations, before_durations);
-    assert_eq!(after.fragments[0].base_decode_ticks, 0);
+    assert_eq!(after.fragments[0].base_decode_ticks, 5);
     assert_eq!(after.fragments[1].base_decode_ticks, 15);
 }
 
@@ -931,7 +940,7 @@ fn generated_byte_strings_never_panic_any_of_the_three_reads() {
             }
         }
         let _ = fingerprint(&bytes);
-        let _ = rebase_fragment(&bytes, rng.next_u64());
+        let _ = rebase_piece(&mut bytes, rng.next_u64());
     }
     assert!(split_ok_count >= 2, "fuzz corpus reaches valid pieces");
 }

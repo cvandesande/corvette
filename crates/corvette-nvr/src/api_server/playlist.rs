@@ -478,18 +478,16 @@ pub(crate) fn segment_body(path: &Path, offset_ticks: u64) -> Result<Vec<u8>, Pi
     if length > MAX_SEGMENT_BYTES {
         return Err(PieceRead::Unreadable);
     }
-    let bytes = std::fs::read(path).map_err(|_| PieceRead::Unreadable)?;
-    let parts = rebase::split_piece(&bytes).map_err(|_| PieceRead::Malformed)?;
-    let mut out = Vec::with_capacity(bytes.len());
-    for fragment in &parts.fragments {
-        let slice = bytes
-            .get(fragment.start..fragment.end)
-            .ok_or(PieceRead::Malformed)?;
-        out.extend_from_slice(
-            &rebase::rebase_fragment(slice, offset_ticks).map_err(|_| PieceRead::Malformed)?,
-        );
-    }
-    Ok(out)
+    let size = usize::try_from(length).map_err(|_| PieceRead::Unreadable)?;
+    let mut file = File::open(path).map_err(|_| PieceRead::Unreadable)?;
+    let mut bytes = Vec::with_capacity(size);
+    file.read_to_end(&mut bytes)
+        .map_err(|_| PieceRead::Unreadable)?;
+    let parts = rebase::rebase_piece(&mut bytes, offset_ticks).map_err(|_| PieceRead::Malformed)?;
+    // The init prefix is served by its own address, so the body starts at the
+    // first fragment; the shift-in-place keeps this the request's one allocation.
+    bytes.drain(..parts.init_len);
+    Ok(bytes)
 }
 
 fn serve(plan: &Plan, file: MediaFile, range: Option<&str>) -> Answer {
@@ -707,8 +705,8 @@ fn plain_u64(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        InitFingerprint, MAX_CACHED_PIECE_FINGERPRINTS, PIECE_FINGERPRINTS, cached_fingerprint,
-        store_fingerprint,
+        InitFingerprint, MAX_CACHED_PIECE_FINGERPRINTS, PIECE_FINGERPRINTS, PieceRead,
+        cached_fingerprint, segment_body, store_fingerprint,
     };
     use std::path::PathBuf;
     use std::sync::PoisonError;
@@ -737,5 +735,127 @@ mod tests {
             "the store over the bound cleared the map"
         );
         assert!(cached_fingerprint(&newest, 1).is_some());
+    }
+
+    fn put_u32(out: &mut Vec<u8>, value: u32) {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn mp4_box(kind: [u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_u32(
+            &mut out,
+            u32::try_from(body.len() + 8).expect("fixture box fits u32"),
+        );
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn fixture_init() -> Vec<u8> {
+        let mut out = mp4_box(*b"ftyp", b"iso5");
+        out.extend_from_slice(&mp4_box(*b"moov", b""));
+        out
+    }
+
+    fn fixture_fragment(durations: &[u32], tfdt_value: u64) -> Vec<u8> {
+        let mut traf = Vec::new();
+        let mut tfdt_body = Vec::new();
+        put_u32(&mut tfdt_body, 1 << 24);
+        tfdt_body.extend_from_slice(&tfdt_value.to_be_bytes());
+        traf.extend_from_slice(&mp4_box(*b"tfdt", &tfdt_body));
+        let mut trun_body = Vec::new();
+        put_u32(&mut trun_body, 0x0000_0101);
+        put_u32(
+            &mut trun_body,
+            u32::try_from(durations.len()).expect("fixture count fits u32"),
+        );
+        put_u32(&mut trun_body, 0);
+        for duration in durations {
+            put_u32(&mut trun_body, *duration);
+        }
+        traf.extend_from_slice(&mp4_box(*b"trun", &trun_body));
+        let mut out = mp4_box(*b"moof", &mp4_box(*b"traf", &traf));
+        let payload = durations.len() * 8 + 4;
+        let mut mdat_body = Vec::new();
+        put_u32(
+            &mut mdat_body,
+            u32::try_from(payload).expect("fixture payload fits u32"),
+        );
+        mdat_body.extend_from_slice(&vec![0x5Au8; payload]);
+        out.extend_from_slice(&mp4_box(*b"mdat", &mdat_body));
+        out
+    }
+
+    fn shifted_fragment(fragment: &[u8], offset: u64) -> Vec<u8> {
+        let mut out = fragment.to_vec();
+        let marker = out
+            .windows(4)
+            .position(|window| window == *b"tfdt")
+            .expect("fixture fragment carries a tfdt");
+        let field = marker + 8;
+        let base = u64::from_be_bytes(out[field..field + 8].try_into().expect("fixture u64"));
+        out[field..field + 8].copy_from_slice(&(base + offset).to_be_bytes());
+        out
+    }
+
+    fn temp_piece_path(name: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "corvette-segment-body-{name}-{}",
+            std::process::id()
+        ));
+        path
+    }
+
+    #[test]
+    fn segment_body_returns_the_shifted_fragments_from_one_file_sized_allocation() {
+        let first = fixture_fragment(&[40], 0);
+        let second = fixture_fragment(&[60], 40);
+        let mut piece = fixture_init();
+        piece.extend_from_slice(&first);
+        piece.extend_from_slice(&second);
+        let path = temp_piece_path("shifted");
+        std::fs::write(&path, &piece).expect("write fixture");
+        let body = segment_body(&path, 1_000).expect("fixture piece answers");
+        std::fs::remove_file(&path).expect("remove fixture");
+        assert_eq!(body.capacity(), piece.len(), "one file-sized allocation");
+        let mut expected = shifted_fragment(&first, 1_000);
+        expected.extend_from_slice(&shifted_fragment(&second, 1_000));
+        assert_eq!(body, expected, "the fragment bytes carry the shifted tfdt");
+    }
+
+    #[test]
+    fn segment_body_refuses_a_shift_that_overflows_the_tfdt_field() {
+        let mut piece = fixture_init();
+        piece.extend_from_slice(&fixture_fragment(&[10], u64::MAX - 5));
+        let path = temp_piece_path("overflow");
+        std::fs::write(&path, &piece).expect("write fixture");
+        let answer = segment_body(&path, 10);
+        std::fs::remove_file(&path).expect("remove fixture");
+        assert!(matches!(answer, Err(PieceRead::Malformed)));
+    }
+
+    #[test]
+    fn segment_body_refuses_a_piece_truncated_inside_the_mdat() {
+        let mut piece = fixture_init();
+        piece.extend_from_slice(&fixture_fragment(&[10], 0));
+        let path = temp_piece_path("truncated");
+        std::fs::write(&path, &piece[..piece.len() - 3]).expect("write fixture");
+        let answer = segment_body(&path, 0);
+        std::fs::remove_file(&path).expect("remove fixture");
+        assert!(matches!(answer, Err(PieceRead::Malformed)));
+    }
+
+    #[test]
+    fn segment_body_refuses_bytes_that_are_not_a_piece() {
+        let path = temp_piece_path("garbage");
+        std::fs::write(&path, b"not an mp4 at all").expect("write fixture");
+        let garbage = segment_body(&path, 0);
+        std::fs::write(&path, []).expect("write empty fixture");
+        let empty = segment_body(&path, 0);
+        std::fs::remove_file(&path).expect("remove fixture");
+        assert!(matches!(garbage, Err(PieceRead::Malformed)));
+        assert!(matches!(empty, Err(PieceRead::Malformed)));
     }
 }
