@@ -130,6 +130,7 @@
             (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
             self.packages.${pkgs.stdenv.hostPlatform.system}.ncnn
             pkgs.binaryen
+            pkgs.cargo-audit
             pkgs.cargo-leptos
             pkgs.clang-tools
             pkgs.cmake

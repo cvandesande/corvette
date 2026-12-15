@@ -1,16 +1,37 @@
-.PHONY: check check-cpp check-nginx-parity check-nix check-no-go2rtc check-no-mutation \
+.PHONY: check check-audit check-cpp check-nginx-parity check-nix check-no-go2rtc check-no-mutation \
 	check-no-trailing-slash-hrefs check-oci-layout check-progress check-rust check-standards \
 	check-standards-range check-shell check-site-shape check-ui check-whitespace \
 	issue-staleness serve-ui
 
 check: check-rust check-cpp check-shell check-nix check-ui check-whitespace check-site-shape \
 	check-nginx-parity check-no-mutation check-no-go2rtc check-no-trailing-slash-hrefs \
-	check-oci-layout
+	check-oci-layout check-audit
 
 check-rust:
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 	cargo test --workspace --all-targets --all-features --locked
+
+# A published vulnerability we choose to live with is recorded as a GitHub issue
+# with the reason and added to this target as `--ignore <RUSTSEC-id>` (none today).
+check-audit:
+	@if command -v cargo-audit >/dev/null 2>&1; then \
+		audit="cargo audit"; \
+	else \
+		audit="nix shell nixpkgs#cargo-audit -c cargo audit"; \
+	fi; \
+	online="$$($$audit 2>&1)" && rc=0 || rc=$$?; \
+	printf '%s\n' "$$online"; \
+	if [ "$$rc" -eq 0 ]; then exit 0; fi; \
+	if printf '%s\n' "$$online" | grep -q '^Crate:'; then exit "$$rc"; fi; \
+	echo "check-audit: the RustSec database could not be fetched; retrying with the cached copy, which may be stale"; \
+	cached="$$($$audit --no-fetch 2>&1)" && rc2=0 || rc2=$$?; \
+	printf '%s\n' "$$cached"; \
+	if printf '%s\n' "$$cached" | grep -q '^Crate:'; then exit "$$rc2"; fi; \
+	if [ "$$rc2" -ne 0 ]; then \
+		echo "check-audit: no usable cached RustSec database; run this target online once to populate it" >&2; \
+		exit "$$rc2"; \
+	fi
 
 check-cpp:
 	clang-format --dry-run --Werror crates/ncnn-sys/csrc/c_api_ext.cpp \
