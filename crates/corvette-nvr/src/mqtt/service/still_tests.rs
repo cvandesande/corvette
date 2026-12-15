@@ -309,6 +309,11 @@ async fn a_failing_capture_publishes_nothing_and_its_streak_logs_once_each_way()
         let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, log_still_line);
         await_publishes(&broker, &mut notes, "corvette/front/enabled/state", 1).await;
         tokio::time::advance(Duration::from_secs(25)).await;
+        // The advance only moves the clock; the streak line lands once the clock runs.
+        tokio::time::resume();
+        tokio::time::timeout(WAIT, wait_for_streak_lines(1))
+            .await
+            .expect("the failing capture logs its streak line");
         let lines = corvette_log::captured();
         assert!(
             !lines.is_empty(),
@@ -327,7 +332,6 @@ async fn a_failing_capture_publishes_nothing_and_its_streak_logs_once_each_way()
             "a failed capture publishes nothing"
         );
         deliver.store(true, Ordering::Relaxed);
-        tokio::time::resume();
         let recovery = async {
             await_publishes(&broker, &mut notes, "corvette/front/still", 1).await;
             wait_for_streak_lines(2).await;
@@ -424,7 +428,13 @@ async fn cameras_are_staggered_across_the_interval() {
     fn record(line: &str) {
         LINES.lock().expect("lines").push(line.to_owned());
     }
-    tokio::time::pause();
+    async fn wait_lines(target: usize) {
+        let began = Instant::now();
+        while LINES.lock().expect("lines").len() < target {
+            assert!(began.elapsed() < WAIT, "the staged lines never arrived");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
     let broker = FakeBroker::start().expect("broker");
     let mut notes = broker.publish_notes();
     let deliver = Arc::new(AtomicBool::new(false));
@@ -435,9 +445,12 @@ async fn cameras_are_staggered_across_the_interval() {
         Some(stills(deliver)),
     );
     let (tx, rx) = mpsc::channel(16);
+    let began = Instant::now();
     let handle = Service::start_with_seed(settings, Arc::new(Quiet), rx, || 10, record);
     await_publishes(&broker, &mut notes, "corvette/front/enabled/state", 1).await;
-    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::timeout(WAIT, wait_lines(1))
+        .await
+        .expect("the first camera never logged");
     let lines = LINES.lock().expect("lines").clone();
     assert_eq!(
         lines.len(),
@@ -448,7 +461,14 @@ async fn cameras_are_staggered_across_the_interval() {
         lines[0].contains("front"),
         "the first line is front's: {lines:?}"
     );
-    tokio::time::advance(Duration::from_secs(5)).await;
+    let front_at = began.elapsed();
+    assert!(
+        front_at <= Duration::from_secs(2),
+        "the first camera is due within the first two seconds: {front_at:?}"
+    );
+    tokio::time::timeout(WAIT, wait_lines(2))
+        .await
+        .expect("the second camera never logged");
     let lines = LINES.lock().expect("lines").clone();
     assert_eq!(
         lines.len(),
@@ -458,6 +478,11 @@ async fn cameras_are_staggered_across_the_interval() {
     assert!(
         lines[1].contains("yard"),
         "the second line is yard's: {lines:?}"
+    );
+    let yard_at = began.elapsed();
+    assert!(
+        yard_at > Duration::from_secs(2) && yard_at <= Duration::from_secs(7),
+        "the second camera is due after the first two seconds and within seven: {yard_at:?}"
     );
     handle.stop().await;
     drop(tx);
