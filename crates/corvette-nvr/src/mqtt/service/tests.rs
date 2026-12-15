@@ -170,7 +170,7 @@ async fn discovery_payloads_match_the_golden_strings_with_commands_on() {
     let golden: Vec<(&str, &str)> = vec![
         (
             "homeassistant/switch/front_door/enabled/config",
-            r#"{"availability_topic":"corvette/available","command_topic":"corvette/front_door/enabled/set","device":{"identifiers":["front_door"],"manufacturer":"Corvette","name":"Corvette Front \"Hall\" Door"},"name":"Enabled","payload_off":"OFF","payload_on":"ON","state_off":"OFF","state_on":"ON","state_topic":"corvette/front_door/enabled/state","unique_id":"corvette:front_door:enabled"}"#,
+            r#"{"availability_topic":"corvette/available","command_topic":"corvette/front_door/enabled/set","device":{"identifiers":["front_door"],"manufacturer":"Corvette","name":"Corvette Front \"Hall\" Door"},"name":"Camera on","payload_off":"OFF","payload_on":"ON","state_off":"OFF","state_on":"ON","state_topic":"corvette/front_door/enabled/state","unique_id":"corvette:front_door:enabled"}"#,
         ),
         (
             "homeassistant/binary_sensor/front_door/occupancy/config",
@@ -186,7 +186,7 @@ async fn discovery_payloads_match_the_golden_strings_with_commands_on() {
         ),
         (
             "homeassistant/switch/yard/enabled/config",
-            r#"{"availability_topic":"corvette/available","command_topic":"corvette/yard/enabled/set","device":{"identifiers":["yard"],"manufacturer":"Corvette","name":"Corvette Yard"},"name":"Enabled","payload_off":"OFF","payload_on":"ON","state_off":"OFF","state_on":"ON","state_topic":"corvette/yard/enabled/state","unique_id":"corvette:yard:enabled"}"#,
+            r#"{"availability_topic":"corvette/available","command_topic":"corvette/yard/enabled/set","device":{"identifiers":["yard"],"manufacturer":"Corvette","name":"Corvette Yard"},"name":"Camera on","payload_off":"OFF","payload_on":"ON","state_off":"OFF","state_on":"ON","state_topic":"corvette/yard/enabled/state","unique_id":"corvette:yard:enabled"}"#,
         ),
         (
             "homeassistant/binary_sensor/yard/occupancy/config",
@@ -231,7 +231,7 @@ async fn discovery_switch_omits_the_command_topic_when_commands_are_off() {
         .expect("switch config");
     assert_eq!(
         switch.1,
-        r#"{"availability_topic":"corvette/available","device":{"identifiers":["front"],"manufacturer":"Corvette","name":"Corvette front"},"name":"Enabled","payload_off":"OFF","payload_on":"ON","state_off":"OFF","state_on":"ON","state_topic":"corvette/front/enabled/state","unique_id":"corvette:front:enabled"}"#
+        r#"{"availability_topic":"corvette/available","device":{"identifiers":["front"],"manufacturer":"Corvette","name":"Corvette front"},"name":"Camera on","payload_off":"OFF","payload_on":"ON","state_off":"OFF","state_on":"ON","state_topic":"corvette/front/enabled/state","unique_id":"corvette:front:enabled"}"#
     );
     handle.stop().await;
 }
@@ -1506,8 +1506,8 @@ fn the_still_image_and_the_switch_each_name_themselves() {
     );
     let switch = built_config_payload(&built, "homeassistant/switch/front/enabled/config");
     assert!(
-        switch.contains(r#""name":"Enabled""#),
-        "the switch entity must name itself Enabled: {switch}"
+        switch.contains(r#""name":"Camera on""#),
+        "the switch entity must name itself Camera on: {switch}"
     );
 }
 

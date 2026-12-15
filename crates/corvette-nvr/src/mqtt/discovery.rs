@@ -73,7 +73,7 @@ pub(crate) fn configs(
             topic: format!("{discovery_prefix}/switch/{name}/enabled/config"),
             payload: format!(
                 "{{\"availability_topic\":{availability},{command}\"device\":{device},\
-                 \"name\":\"Enabled\",\"payload_off\":\"OFF\",\"payload_on\":\"ON\",\"state_off\":\"OFF\",\
+                 \"name\":\"Camera on\",\"payload_off\":\"OFF\",\"payload_on\":\"ON\",\"state_off\":\"OFF\",\
                  \"state_on\":\"ON\",\"state_topic\":{state},\
                  \"unique_id\":\"corvette:{name}:enabled\"}}",
                 state = quoted(&format!("{prefix}/{name}/enabled/state"))
@@ -139,7 +139,49 @@ pub(crate) fn configs(
 
 #[cfg(test)]
 mod tests {
+    use super::configs;
     use super::escape;
+    use crate::mqtt::service::CameraInfo;
+
+    #[test]
+    fn the_switch_config_names_the_switch_camera_on_and_keeps_its_identity() {
+        let cameras = [CameraInfo {
+            name: "front".to_string(),
+            display_name: "front".to_string(),
+            enabled: true,
+            alert_labels: Vec::new(),
+        }];
+        let configs = configs(
+            "corvette",
+            "homeassistant",
+            "corvette",
+            true,
+            &cameras,
+            false,
+        );
+        let switch = configs
+            .iter()
+            .find(|config| config.topic.contains("/switch/"))
+            .expect("a switch config");
+        assert_eq!(switch.topic, "homeassistant/switch/front/enabled/config");
+        let payload = String::from_utf8(switch.payload.clone()).expect("utf-8 config");
+        assert!(
+            payload.contains(r#""name":"Camera on""#),
+            "the switch names itself Camera on: {payload}"
+        );
+        assert!(
+            payload.contains(r#""unique_id":"corvette:front:enabled""#),
+            "the unique id stays: {payload}"
+        );
+        assert!(
+            payload.contains(r#""command_topic":"corvette/front/enabled/set""#),
+            "the command topic stays: {payload}"
+        );
+        assert!(
+            payload.contains(r#""state_topic":"corvette/front/enabled/state""#),
+            "the state topic stays: {payload}"
+        );
+    }
 
     #[test]
     fn escaper_escapes_quotes_backslash_and_control_characters_and_keeps_solidus() {

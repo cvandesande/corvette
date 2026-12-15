@@ -3147,8 +3147,11 @@ Configs publish retained at
 a `device`, plus `availability_topic: <prefix>/available`. Per camera, whose `device`
 identifier is the camera name and whose `unique_id` is `corvette:<camera>:<kind>`:
 
-- `switch/<camera>/enabled` — the state and set topics above with `ON`/`OFF` payloads; with
-  `commands` off the config omits `command_topic`, which leaves the switch read-only.
+- `switch/<camera>/enabled` — name `Camera on`, the state and set topics above with
+  `ON`/`OFF` payloads; with `commands` off the config omits `command_topic`, which leaves the
+  switch read-only. The switch turns the camera off for detection and recording.
+  Home Assistant scripts turn it off with `action: switch.turn_off` and
+  `target: entity_id: switch.corvette_<camera>_enabled`.
 - `binary_sensor/<camera>/occupancy` — `device_class: occupancy` over `<prefix>/<camera>/occupancy`.
 - `event/<camera>/event` — `event_types: ["alert","detection"]` over `<prefix>/<camera>/event`.
 - `image/<camera>/snapshot` — raw JPEG over `<prefix>/<camera>/snapshot`.
@@ -3156,7 +3159,7 @@ identifier is the camera name and whose `unique_id` is `corvette:<camera>:<kind>
   `still_interval_seconds` is not `0`.
 
 The still is an image entity, not a camera entity: Home Assistant offers Turn off on every
-camera entity and an MQTT camera has nothing behind that action, so the `Enabled` switch is
+camera entity and an MQTT camera has nothing behind that action, so the `Camera on` switch is
 the control for a camera. Each connect publishes a retained empty payload on
 `camera/<camera>/still/config`, which clears the camera config a previous release left on
 the broker.
