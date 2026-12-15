@@ -65,6 +65,13 @@ pub fn log_still_line(line: &str) {
     corvette_log::warn(Component::Mqtt, line);
 }
 
+/// Quoted token of an unrecognised payload, at most 16 characters; raw bytes never reach a line.
+fn payload_token(payload: &[u8]) -> String {
+    let text = String::from_utf8_lossy(payload);
+    let token: String = text.chars().take(16).collect();
+    format!("\"{token}\"")
+}
+
 #[derive(Debug)]
 struct StillCycle {
     camera: String,
@@ -645,6 +652,13 @@ impl Context {
             return;
         }
         let Some(camera) = self.set_topics.get(&message.topic).cloned() else {
+            corvette_log::warn(
+                Component::Mqtt,
+                format!(
+                    "switch command refused: unknown camera for topic {}",
+                    message.topic
+                ),
+            );
             return;
         };
         self.on_command(&camera, message);
@@ -742,28 +756,60 @@ impl Context {
         let wanted = match message.payload.as_slice() {
             ON => true,
             OFF => false,
-            _ => {
+            other => {
                 self.counters.ignored_payload();
+                corvette_log::warn(
+                    Component::Mqtt,
+                    format!(
+                        "{camera}: switch command refused: payload not ON or OFF, got {}",
+                        payload_token(other)
+                    ),
+                );
                 return;
             }
         };
+        let action = if wanted { "on" } else { "off" };
         if self
             .control_queue
             .try_send((camera.to_string(), wanted))
             .is_err()
         {
             self.counters.dropped_commands();
+            corvette_log::warn(
+                Component::Mqtt,
+                format!("{camera}: switch command {action} not sent: the command queue is full"),
+            );
+            return;
         }
+        let outcome = if self
+            .states
+            .get(camera)
+            .is_some_and(|state| state.enabled == wanted)
+        {
+            "unchanged"
+        } else {
+            "applied"
+        };
+        corvette_log::info(
+            Component::Mqtt,
+            format!("{camera}: switch command {action} {outcome}"),
+        );
     }
 
     fn on_control_outcome(&self, outcome: Option<(String, Result<bool, ControlError>)>) {
         let Some((camera, result)) = outcome else {
             return;
         };
-        if result == Ok(true) {
-            return;
-        }
+        let reason = match result {
+            Ok(true) => return,
+            Ok(false) => "the camera switch refused".to_string(),
+            Err(err) => err.to_string(),
+        };
         self.counters.failed_controls();
+        corvette_log::warn(
+            Component::Mqtt,
+            format!("{camera}: switch command failed: {reason}"),
+        );
         self.publish_enabled(&camera);
     }
 }

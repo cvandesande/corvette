@@ -927,6 +927,292 @@ async fn a_failed_control_call_republishes_the_current_state() {
     handle.stop().await;
 }
 
+fn command_lines(captured: &[corvette_log::Triple], camera: &str) -> Vec<String> {
+    let start = format!("{camera}: switch command");
+    captured
+        .iter()
+        .filter(|(_, component, sentence)| {
+            *component == corvette_log::Component::Mqtt && sentence.starts_with(&start)
+        })
+        .map(|(_, _, sentence)| sentence.clone())
+        .collect()
+}
+
+fn command_line_count(captured: &[corvette_log::Triple], sentence: &str) -> usize {
+    captured
+        .iter()
+        .filter(|(level, component, seen)| {
+            *level == corvette_log::Level::Warn
+                && *component == corvette_log::Component::Mqtt
+                && *seen == sentence
+        })
+        .count()
+}
+
+async fn wait_for_set_subscription(broker: &FakeBroker, camera: &str) {
+    let topic = format!("corvette/{camera}/enabled/set");
+    wait_until("set-topic subscription", || {
+        broker.record().subscribes.iter().any(|subscribe| {
+            subscribe
+                .topics
+                .iter()
+                .any(|subscribed| subscribed.topic == topic)
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_applied_switch_command_logs_one_info_line() {
+    let broker = FakeBroker::start().expect("broker");
+    let ((), captured) = crate::startup::captured_while(async {
+        let (handle, control, _updates) = start(&broker, vec![camera("appliedcam", false)], true);
+        wait_for_set_subscription(&broker, "appliedcam").await;
+        broker.inject_publish(
+            "corvette/appliedcam/enabled/set",
+            b"ON",
+            QoS::AtLeastOnce,
+            false,
+        );
+        wait_until("control call", || !control.calls().is_empty()).await;
+        let lines = command_lines(&corvette_log::captured(), "appliedcam");
+        assert!(
+            !lines.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
+        );
+        assert_eq!(lines, ["appliedcam: switch command on applied".to_string()]);
+        handle.stop().await;
+    })
+    .await;
+    let applied: Vec<&corvette_log::Triple> = captured
+        .iter()
+        .filter(|(_, _, sentence)| sentence == "appliedcam: switch command on applied")
+        .collect();
+    assert_eq!(
+        applied.len(),
+        1,
+        "the applied line appears once: {captured:?}"
+    );
+    assert_eq!(applied[0].0, corvette_log::Level::Info);
+    assert_eq!(applied[0].1, corvette_log::Component::Mqtt);
+}
+
+#[tokio::test]
+async fn an_unchanged_switch_command_still_logs_once() {
+    let broker = FakeBroker::start().expect("broker");
+    let ((), captured) = crate::startup::captured_while(async {
+        let (handle, control, _updates) = start(&broker, vec![camera("samecam", true)], true);
+        wait_for_set_subscription(&broker, "samecam").await;
+        broker.inject_publish(
+            "corvette/samecam/enabled/set",
+            b"ON",
+            QoS::AtLeastOnce,
+            false,
+        );
+        wait_until("control call", || !control.calls().is_empty()).await;
+        sleep(Duration::from_millis(200)).await;
+        let lines = command_lines(&corvette_log::captured(), "samecam");
+        assert!(
+            !lines.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
+        );
+        assert_eq!(
+            lines,
+            ["samecam: switch command on unchanged".to_string()],
+            "an unchanged command logs once"
+        );
+        handle.stop().await;
+    })
+    .await;
+    assert_eq!(command_lines(&captured, "samecam").len(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_switch_command_logs_the_refusal_as_warn() {
+    let broker = FakeBroker::start().expect("broker");
+    let ((), captured) = crate::startup::captured_while(async {
+        let (handle, control, _updates) = start(&broker, vec![camera("refusedcam", false)], true);
+        control.set_outcome(Ok(false));
+        wait_for_set_subscription(&broker, "refusedcam").await;
+        broker.inject_publish(
+            "corvette/refusedcam/enabled/set",
+            b"ON",
+            QoS::AtLeastOnce,
+            false,
+        );
+        wait_until("failed-control counter", || {
+            handle.counters().failed_controls == 1
+        })
+        .await;
+        let lines = command_lines(&corvette_log::captured(), "refusedcam");
+        assert!(
+            !lines.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
+        );
+        assert_eq!(
+            lines,
+            [
+                "refusedcam: switch command on applied".to_string(),
+                "refusedcam: switch command failed: the camera switch refused".to_string(),
+            ]
+        );
+        handle.stop().await;
+    })
+    .await;
+    assert_eq!(
+        command_line_count(
+            &captured,
+            "refusedcam: switch command failed: the camera switch refused"
+        ),
+        1,
+        "the refusal is one warn line: {captured:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_switch_command_logs_the_failure_reason() {
+    let broker = FakeBroker::start().expect("broker");
+    let ((), captured) = crate::startup::captured_while(async {
+        let (handle, control, _updates) = start(&broker, vec![camera("failedcam", false)], true);
+        control.set_outcome(Err(ControlError {
+            reason: "the camera is off".to_string(),
+        }));
+        wait_for_set_subscription(&broker, "failedcam").await;
+        broker.inject_publish(
+            "corvette/failedcam/enabled/set",
+            b"OFF",
+            QoS::AtLeastOnce,
+            false,
+        );
+        wait_until("failed-control counter", || {
+            handle.counters().failed_controls == 1
+        })
+        .await;
+        let lines = command_lines(&corvette_log::captured(), "failedcam");
+        assert!(
+            !lines.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
+        );
+        assert_eq!(
+            lines,
+            [
+                "failedcam: switch command off unchanged".to_string(),
+                "failedcam: switch command failed: the camera is off".to_string(),
+            ]
+        );
+        handle.stop().await;
+    })
+    .await;
+    assert_eq!(
+        command_line_count(
+            &captured,
+            "failedcam: switch command failed: the camera is off"
+        ),
+        1,
+        "the failure is one warn line: {captured:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unrecognised_payload_logs_a_warn_with_a_short_quoted_token() {
+    let broker = FakeBroker::start().expect("broker");
+    let ((), captured) = crate::startup::captured_while(async {
+        let (handle, control, _updates) = start(&broker, vec![camera("tokencam", true)], true);
+        wait_for_set_subscription(&broker, "tokencam").await;
+        broker.inject_publish(
+            "corvette/tokencam/enabled/set",
+            b"on",
+            QoS::AtMostOnce,
+            false,
+        );
+        wait_until("first payload counter", || {
+            handle.counters().ignored_payload == 1
+        })
+        .await;
+        broker.inject_publish(
+            "corvette/tokencam/enabled/set",
+            b"on_and_then_some_more",
+            QoS::AtMostOnce,
+            false,
+        );
+        wait_until("second payload counter", || {
+            handle.counters().ignored_payload == 2
+        })
+        .await;
+        let lines = command_lines(&corvette_log::captured(), "tokencam");
+        assert!(
+            !lines.is_empty(),
+            "capture caught nothing; the assertions below would be vacuous"
+        );
+        assert_eq!(
+            lines,
+            [
+                "tokencam: switch command refused: payload not ON or OFF, got \"on\"".to_string(),
+                "tokencam: switch command refused: payload not ON or OFF, got \"on_and_then_some\""
+                    .to_string(),
+            ],
+            "the token is quoted and at most 16 characters"
+        );
+        assert!(control.calls().is_empty());
+        handle.stop().await;
+    })
+    .await;
+    assert_eq!(
+        command_line_count(
+            &captured,
+            "tokencam: switch command refused: payload not ON or OFF, got \"on_and_then_some\""
+        ),
+        1,
+        "the unrecognised payload is one warn line: {captured:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_retained_command_and_a_state_publish_log_nothing() {
+    let broker = FakeBroker::start().expect("broker");
+    let ((), captured) = crate::startup::captured_while(async {
+        let (handle, control, updates) = start(&broker, vec![camera("quietcam", true)], true);
+        wait_for_set_subscription(&broker, "quietcam").await;
+        broker.inject_publish(
+            "corvette/quietcam/enabled/set",
+            b"ON",
+            QoS::AtLeastOnce,
+            true,
+        );
+        wait_until("retained-command counter", || {
+            handle.counters().ignored_retained == 1
+        })
+        .await;
+        updates
+            .send(StateUpdate::Enabled {
+                camera: "quietcam".to_string(),
+                enabled: false,
+            })
+            .await
+            .expect("state update accepted");
+        wait_until("state republish", || {
+            publishes_on(&broker, "corvette/quietcam/enabled/state").len() >= 2
+        })
+        .await;
+        broker.inject_publish(
+            "corvette/quietcam/enabled/set",
+            b"ON",
+            QoS::AtLeastOnce,
+            false,
+        );
+        wait_until("control call", || !control.calls().is_empty()).await;
+        let lines = command_lines(&corvette_log::captured(), "quietcam");
+        assert_eq!(
+            lines,
+            ["quietcam: switch command on applied".to_string()],
+            "the one real command is the only line; replays and state publishes log nothing"
+        );
+        handle.stop().await;
+    })
+    .await;
+    assert_eq!(command_lines(&captured, "quietcam").len(), 1);
+}
+
 #[tokio::test]
 async fn three_onlines_in_one_second_republish_once_and_a_later_online_republishes_again() {
     tokio::time::pause();
