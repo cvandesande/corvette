@@ -42,6 +42,10 @@ pub enum RecordSetupError {
     CreateRoot {
         source: std::io::Error,
     },
+    IndexDirUnreachable {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     Index {
         source: IndexError,
     },
@@ -82,6 +86,12 @@ impl std::fmt::Display for RecordSetupError {
                     source.kind()
                 )
             }
+            Self::IndexDirUnreachable { path, source } => write!(
+                f,
+                "storage.index.dir {} could not be created: {}",
+                path.display(),
+                source.kind()
+            ),
             Self::Index { .. } => write!(f, "recording index could not be opened"),
             Self::Scan { source } => match source {
                 RecoveryError::Io { source: cause, .. } => {
@@ -100,7 +110,9 @@ impl std::error::Error for RecordSetupError {
             Self::MissingBlockPath | Self::StagingPathRequired | Self::StagingNotTmpfs { .. } => {
                 None
             }
-            Self::StagingUnreachable { source, .. } | Self::CreateRoot { source } => Some(source),
+            Self::StagingUnreachable { source, .. }
+            | Self::CreateRoot { source }
+            | Self::IndexDirUnreachable { source, .. } => Some(source),
             Self::Index { source } => Some(source),
             Self::Scan { source } => Some(source),
             Self::Expiry { source } => Some(source),
@@ -376,6 +388,25 @@ fn run_startup_recovery(root: &Path, index: &mut Index) -> Result<(), RecordSetu
     Ok(())
 }
 
+/// Creates the named index directory and says once about an index left in the media directory.
+fn ready_index_dir(
+    index_dir: &Path,
+    index_path: &Path,
+    block_path: &Path,
+) -> Result<(), RecordSetupError> {
+    std::fs::create_dir_all(index_dir).map_err(|source| RecordSetupError::IndexDirUnreachable {
+        path: index_dir.to_path_buf(),
+        source,
+    })?;
+    if !index_path.exists() && block_path.join("index.sqlite").exists() {
+        corvette_log::warn(
+            corvette_log::Component::Index,
+            "an index exists in the media directory and is not being used; the index directory holds none",
+        );
+    }
+    Ok(())
+}
+
 /// # Errors
 pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, RecordSetupError> {
     let cameras: Vec<(String, u32)> = record
@@ -394,9 +425,16 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
     let root = block_path.clone();
     std::fs::create_dir_all(root.join("recordings"))
         .map_err(|source| RecordSetupError::CreateRoot { source })?;
+    let index_path = record
+        .storage
+        .index_db_path()
+        .ok_or(RecordSetupError::MissingBlockPath)?;
+    if let Some(index_dir) = &record.storage.index_dir {
+        ready_index_dir(index_dir, &index_path, block_path)?;
+    }
     let index_step = startup::Step::begin("index", "index-open");
-    let mut index = Index::open(&root.join("index.sqlite"), &cameras)
-        .map_err(|source| RecordSetupError::Index { source })?;
+    let mut index =
+        Index::open(&index_path, &cameras).map_err(|source| RecordSetupError::Index { source })?;
     index_step.end("");
     run_startup_recovery(&root, &mut index)?;
     let class_days = per_recording_camera(record, class_days);

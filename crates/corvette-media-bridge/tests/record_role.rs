@@ -75,6 +75,7 @@ const fn config(cameras: Vec<CameraRecord>, block_path: Option<PathBuf>) -> Reco
         cameras,
         storage: Storage {
             block_path,
+            index_dir: None,
             retention_enforce: false,
             staging_path: None,
             staging_max_mb: 640,
@@ -886,4 +887,140 @@ async fn a_per_camera_stop_settles_an_open_piece_while_the_process_stop_stays_un
     assert_eq!(rows.len(), 1, "the finalized piece committed its index row");
     drop(index);
     cleanup(&root);
+}
+
+#[test]
+fn an_unset_index_dir_leaves_the_index_where_the_media_directory_holds_it() {
+    let root = fresh_root("idx-unset");
+    let record = config(vec![camera_record("cam-u", true, 4)], Some(root.clone()));
+    let runtime = record_role::prepare(&record)
+        .expect("prepare succeeds")
+        .expect("a recording camera prepares");
+    assert!(
+        root.join("index.sqlite").exists(),
+        "the index stays in the media directory"
+    );
+    drop(join_writer(runtime));
+    cleanup(&root);
+}
+
+#[test]
+fn an_index_directory_that_cannot_be_made_is_refused_naming_the_key() {
+    let root = fresh_root("idx-bad");
+    std::fs::write(root.join("not-a-dir"), b"not a directory").expect("plain file written");
+    let mut record = config(vec![camera_record("cam-b", true, 4)], Some(root.clone()));
+    record.storage.index_dir = Some(root.join("not-a-dir/nested"));
+    let err = record_role::prepare(&record).expect_err("an unmakeable index directory fails setup");
+    assert!(
+        err.to_string().contains("storage.index.dir"),
+        "the error names the setting the operator must fix: {err}"
+    );
+    cleanup(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_set_index_dir_holds_the_index_and_nothing_stays_in_the_media_directory() {
+    let root = fresh_root("idx-set");
+    let index_dir = temp_path("idx-set-dir");
+    let _ = std::fs::remove_dir_all(&index_dir);
+    let mut record = config(vec![camera_record("cam-i", true, 4)], Some(root.clone()));
+    record.storage.index_dir = Some(index_dir.clone());
+    let runtime = record_role::prepare(&record)
+        .expect("prepare succeeds")
+        .expect("a recording camera prepares");
+    assert!(
+        index_dir.is_dir(),
+        "prepare created the missing index directory"
+    );
+    let recorder = runtime.recorder_for("cam-i").expect("cam-i records");
+    let (sender, receiver) = broadcast::channel::<ClientFrame>(600);
+    feed_video(&sender, 450, 150);
+    drop(sender);
+    let (_stop_trigger, stop) = shutdown::Shutdown::channel();
+    let (settled_tx, _settled_rx) = watch::channel(false);
+    record_role::run_record(
+        "cam-i".to_string(),
+        receiver,
+        recorder,
+        Duration::from_hours(1),
+        stop.clone(),
+        stop,
+        settled_tx,
+    )
+    .await;
+    assert!(
+        index_dir.join("index.sqlite").exists(),
+        "the index lives in the index directory"
+    );
+    assert!(
+        index_dir.join("index.sqlite-wal").exists(),
+        "the live write-ahead log sits beside it"
+    );
+    drop(join_writer(runtime));
+    let root_names: Vec<String> = std::fs::read_dir(&root)
+        .expect("root readable")
+        .map(|entry| {
+            entry
+                .expect("readable entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert!(
+        !root_names
+            .iter()
+            .any(|name| name.starts_with("index.sqlite")),
+        "no index files were left in the media directory: {root_names:?}"
+    );
+    let index = Index::open(&index_dir.join("index.sqlite"), &[("cam-i".to_owned(), 4)])
+        .expect("the index reopens from the index directory");
+    assert_eq!(
+        index.all_pieces().expect("rows read").len(),
+        3,
+        "the recorder path wrote its pieces to the index at the resolved path"
+    );
+    drop(index);
+    cleanup(&root);
+    let _ = std::fs::remove_dir_all(&index_dir);
+}
+
+static CAPTURE_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const LEFTOVER_SENTENCE: &str = "an index exists in the media directory and is not being used; \
+                                the index directory holds none";
+
+#[test]
+fn an_index_left_in_the_media_directory_is_warned_about_once() {
+    let _capture_turn = CAPTURE_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = fresh_root("idx-left");
+    std::fs::write(root.join("index.sqlite"), b"an old index").expect("leftover index planted");
+    let index_dir = temp_path("idx-left-dir");
+    let _ = std::fs::remove_dir_all(&index_dir);
+    std::fs::create_dir_all(&index_dir).expect("empty index dir created");
+    let mut record = config(vec![camera_record("cam-l", true, 4)], Some(root.clone()));
+    record.storage.index_dir = Some(index_dir.clone());
+    corvette_log::install_capture();
+    let runtime = record_role::prepare(&record)
+        .expect("prepare succeeds")
+        .expect("a recording camera prepares");
+    let captured = corvette_log::captured();
+    assert!(
+        !captured.is_empty(),
+        "capture caught nothing; the assertions below would be vacuous"
+    );
+    let hits = captured.iter().filter(|(level, component, sentence)| {
+        matches!(level, corvette_log::Level::Warn)
+            && matches!(component, corvette_log::Component::Index)
+            && sentence == LEFTOVER_SENTENCE
+    });
+    assert_eq!(
+        hits.count(),
+        1,
+        "one warn line says the media-directory index goes unused: {captured:?}"
+    );
+    drop(join_writer(runtime));
+    cleanup(&root);
+    let _ = std::fs::remove_dir_all(&index_dir);
 }

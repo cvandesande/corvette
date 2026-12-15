@@ -614,3 +614,79 @@ async fn a_range_read_leaves_the_wal_index_bytes_unchanged() {
     drop(writer);
     env.finish();
 }
+
+/// The recorder path's index, created by `prepare` with the index-directory key set, is what
+/// the route reads: the resolver's answer is the one path both sides use.
+#[tokio::test]
+async fn the_route_reads_the_index_prepare_created_in_the_index_directory() {
+    let config_addr = start_config_backing().await;
+    let dir = unique_dir("index-dir-route");
+    std::fs::create_dir_all(&dir).expect("root created");
+    let media = dir.join("media");
+    std::fs::create_dir_all(&media).expect("media dir created");
+    let index_dir = dir.join("nvme");
+    let record = corvette_media_bridge::record_config::parse(&format!(
+        "[[cameras]]\nname = \"front\"\n[cameras.record]\nenabled = true\n[cameras.source.main]\nurl = \"rtsp://127.0.0.1/live\"\n\n[storage.block]\npath = \"{}\"\n[storage.index]\ndir = \"{}\"\n",
+        media.display(),
+        index_dir.display()
+    ))
+    .expect("the camera file parses");
+    assert_eq!(
+        record.storage.index_db_path(),
+        Some(index_dir.join("index.sqlite"))
+    );
+    let runtime = corvette_media_bridge::record_role::prepare(&record)
+        .expect("prepare succeeds")
+        .expect("a recording camera prepares");
+    runtime
+        .into_writer()
+        .join()
+        .expect("the index writer thread joins");
+    assert!(
+        !media.join("index.sqlite").exists(),
+        "the media directory holds no index"
+    );
+    let created = rusqlite::Connection::open(index_dir.join("index.sqlite"))
+        .expect("prepare created a readable index");
+    created
+        .execute(
+            "INSERT INTO pieces \
+             (camera, seq, start_ts, end_ts, duration_s, path, size_bytes, codec) \
+             VALUES ('front', 1, 1000000, 1050000, 50.0, '/front/1000000.mp4', 1, 'h264')",
+            params![],
+        )
+        .expect("a piece row lands in the created index");
+    drop(created);
+
+    let config = Arc::new(ConfigSource::new(config_addr, DEFAULT_CACHE_TTL));
+    let server = ApiServer::bind(
+        &dir.join("api.sock"),
+        CONNECTION_TIMEOUT,
+        config,
+        &dir.join("absent.db"),
+    )
+    .expect("bind")
+    .with_index_path(
+        &record
+            .storage
+            .index_db_path()
+            .expect("the camera file names an index path"),
+    );
+    let socket = server.socket_path().to_path_buf();
+    let handle = tokio::spawn(server.serve_until(std::future::pending::<()>()));
+
+    let raw = exchange(
+        &socket,
+        &recordings_request("admin", "camera=front&start=0&end=2000"),
+    )
+    .await;
+    let (status, _headers, body) = http_parts(&raw);
+    assert_eq!(status_code(&status), "200", "status line {status:?}");
+    let answer: Value = serde_json::from_slice(&body).expect("recordings answer is JSON");
+    assert_eq!(
+        answer["ranges"],
+        json!([{"camera": "front", "start": 1000.0, "end": 1050.0}])
+    );
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

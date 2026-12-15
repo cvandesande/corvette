@@ -231,6 +231,16 @@ fn each_bad_new_setting_is_refused_naming_camera_and_key() {
             "file",
             "storage.staging.max_mb",
         ),
+        (
+            "[[cameras]]\nname = \"front\"\n\n[storage.index]\ndir = \"cache\"\n",
+            "file",
+            "storage.index.dir",
+        ),
+        (
+            "[[cameras]]\nname = \"front\"\n\n[storage.index]\ndir = \"\"\n",
+            "file",
+            "storage.index.dir",
+        ),
     ];
     for (text, camera, key) in refusals {
         let error = record_config::parse(text)
@@ -240,6 +250,26 @@ fn each_bad_new_setting_is_refused_naming_camera_and_key() {
         assert!(error.contains(camera), "{error} must name {camera}");
         assert!(error.contains(key), "{error} must name {key}");
     }
+}
+
+#[test]
+fn the_index_path_follows_the_index_dir_key_and_otherwise_the_media_directory() {
+    let media_only = record_config::parse(
+        "[[cameras]]\nname = \"front\"\n[storage.block]\npath = \"/media/corvette\"\n",
+    )
+    .expect("a media directory alone parses");
+    assert_eq!(
+        media_only.storage.index_db_path(),
+        Some(PathBuf::from("/media/corvette/index.sqlite"))
+    );
+    let with_index_dir = record_config::parse(
+        "[[cameras]]\nname = \"front\"\n[storage.block]\npath = \"/media/corvette\"\n[storage.index]\ndir = \"/srv/index\"\n",
+    )
+    .expect("an absolute index directory parses");
+    assert_eq!(
+        with_index_dir.storage.index_db_path(),
+        Some(PathBuf::from("/srv/index/index.sqlite"))
+    );
 }
 
 #[test]

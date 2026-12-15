@@ -127,7 +127,7 @@ const REVIEW_KEYS: &[&str] = &[
     "stationary_seconds",
 ];
 const OBJECTS_KEYS: &[&str] = &["track"];
-const STORAGE_KEYS: &[&str] = &["staging", "block", "retention_enforce"];
+const STORAGE_KEYS: &[&str] = &["staging", "block", "index", "retention_enforce"];
 const SAVED_KEYS: &[&str] = &["max_disk_percent", "warn_disk_percent"];
 const STAGING_KEYS: &[&str] = &["path", "max_mb"];
 pub const REQUIRED_CAMERA_KEYS: &[&str] = &["name", "width", "height", "fps"];
@@ -1973,8 +1973,8 @@ fn file_camera_keys() -> Vec<&'static str> {
 }
 
 /// Accepts the recorder's `storage` table and its `staging` subtable by name only.
-/// `block` is accepted as a table; its keys are the record parser's rules, validated by
-/// `record_config::parse` when the same file loads for recording.
+/// `block` and `index` are accepted as tables; their keys are the record parser's rules,
+/// validated by `record_config::parse` when the same file loads for recording.
 fn storage_at(value: &Value, base: &str, out: &mut Vec<Violation>) {
     let Some(object) = object_at(value, base, out) else {
         return;
@@ -1982,6 +1982,9 @@ fn storage_at(value: &Value, base: &str, out: &mut Vec<Violation>) {
     reject_unknown(object, Locator { base, link: dotted }, STORAGE_KEYS, out);
     if let Some(block) = object.get("block") {
         object_at(block, &dotted(base, "block"), out);
+    }
+    if let Some(index) = object.get("index") {
+        object_at(index, &dotted(base, "index"), out);
     }
     let Some(staging) = object.get("staging") else {
         return;

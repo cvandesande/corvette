@@ -269,6 +269,7 @@ fn startup_record(root: &Path) -> RecordConfig {
         }],
         storage: Storage {
             block_path: Some(root.to_owned()),
+            index_dir: None,
             retention_enforce: true,
             staging_path: None,
             staging_max_mb: 640,

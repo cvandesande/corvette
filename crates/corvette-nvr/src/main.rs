@@ -53,6 +53,7 @@ async fn main() -> ExitCode {
         }
     };
     corvette_nvr::startup::apply_levels(&camera_file.log);
+    let (record, index) = index_setup(&camera_text);
     let mqtt = match corvette_nvr::mqtt_source::settings(&camera_file, &secret_lookup) {
         Ok(mqtt) => mqtt,
         Err(reason) => {
@@ -83,14 +84,14 @@ async fn main() -> ExitCode {
         hls_store.register(&camera.name);
     }
     let hls_store = Arc::new(hls_store);
-    let window_stills = window_stills(&camera_file, Arc::clone(&hls_store));
-    let Some(api) = api_server(&camera_file, &camera_text, Arc::clone(&window_stills)) else {
+    let stills = window_stills(&camera_file, Arc::clone(&hls_store));
+    let Some(api) = api_server(&camera_file, record.as_ref(), &index, Arc::clone(&stills)) else {
         return ExitCode::FAILURE;
     };
     let Ok(recording) = record_setup() else {
         return ExitCode::FAILURE;
     };
-    let (bridge_boot_off, bridge_switch_names) = bridge_boot_switches(&camera_file, &args);
+    let (bridge_boot_off, bridge_switch_names) = bridge_boot_switches(&camera_file, &args, &index);
 
     let (review_transitions, review_store) = review_picture_wiring(recording.as_deref());
     let outcome = corvette_nvr::run(
@@ -102,8 +103,8 @@ async fn main() -> ExitCode {
             bridge_boot_off,
             bridge_switch_names,
             review_transitions,
-            window_stills: Arc::clone(&window_stills),
-            detect_args: enabled_state(args),
+            window_stills: Arc::clone(&stills),
+            detect_args: enabled_state(args, &index),
             detect_env_socket: env_socket,
             detect_env_ipc_socket: env_ipc_socket,
             mqtt,
@@ -144,55 +145,67 @@ fn warn_mqtt_commands_without_login(camera_file: &corvette_nvr::detect::Config) 
     }
 }
 
-fn state_path_from(index_path: &str) -> PathBuf {
-    corvette_nvr::detect::state_path_in(
-        Path::new(index_path)
-            .parent()
-            .unwrap_or_else(|| Path::new(".")),
-    )
+fn index_setup(
+    camera_text: &str,
+) -> (
+    Option<corvette_media_bridge::record_config::RecordConfig>,
+    PathBuf,
+) {
+    let record = camera_file_record(camera_text);
+    let index = index_path_choice(std::env::var(INDEX_PATH_ENV).ok(), record.as_ref());
+    (record, index)
+}
+
+/// The recording index path, resolved once: the env value wins when set, then the camera
+/// file's resolved index path, then the built-in default.
+fn index_path_choice(
+    env_value: Option<String>,
+    record: Option<&corvette_media_bridge::record_config::RecordConfig>,
+) -> PathBuf {
+    env_value
+        .map(PathBuf::from)
+        .or_else(|| record.and_then(|record| record.storage.index_db_path()))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_INDEX_PATH))
+}
+
+fn state_path_from(index_path: &Path) -> PathBuf {
+    corvette_nvr::detect::state_path_in(index_path.parent().unwrap_or_else(|| Path::new(".")))
 }
 
 /// The detection arguments with the switch state file added when absent, handed to the detection role as it starts.
-fn enabled_state(mut args: Vec<OsString>) -> Vec<OsString> {
+fn enabled_state(mut args: Vec<OsString>, index_path: &Path) -> Vec<OsString> {
     if !args.iter().any(|arg| arg == "--enabled-state") {
-        let index_path =
-            std::env::var(INDEX_PATH_ENV).unwrap_or_else(|_| DEFAULT_INDEX_PATH.to_owned());
         args.push("--enabled-state".into());
-        args.push(state_path_from(&index_path).into());
+        args.push(state_path_from(index_path).into());
     }
     args
 }
 
-fn enabled_state_path(args: &[OsString]) -> PathBuf {
+fn enabled_state_path(args: &[OsString], index_path: &Path) -> PathBuf {
     args.iter()
         .position(|arg| arg == "--enabled-state")
         .and_then(|position| args.get(position + 1))
-        .map_or_else(
-            || {
-                let index_path =
-                    std::env::var(INDEX_PATH_ENV).unwrap_or_else(|_| DEFAULT_INDEX_PATH.to_owned());
-                state_path_from(&index_path)
-            },
-            PathBuf::from,
-        )
+        .map_or_else(|| state_path_from(index_path), PathBuf::from)
 }
 
 /// What the bridge needs from the switch state before startup: the registrations to hold quiet, and which bridge registrations each camera's switch drives. An unreadable state file is fail-closed here too, matching the detection service. This is where the startup switch value is settled for every camera, so the startup line naming the cameras that start on and off is logged here, once.
 fn bridge_boot_switches(
     camera_file: &corvette_nvr::detect::Config,
     args: &[OsString],
+    index_path: &Path,
 ) -> (Vec<String>, std::collections::HashMap<String, Vec<String>>) {
-    let states = match corvette_nvr::detect::read_enabled_state(&enabled_state_path(args)) {
-        corvette_nvr::detect::EnabledState::States(states) => Some(states),
-        corvette_nvr::detect::EnabledState::Missing => Some(std::collections::BTreeMap::new()),
-        corvette_nvr::detect::EnabledState::Unreadable(reason) => {
-            corvette_log::warn(
-                Component::Cameras,
-                format_args!("switch state unreadable, every camera starts off: {reason}"),
-            );
-            None
-        }
-    };
+    let states =
+        match corvette_nvr::detect::read_enabled_state(&enabled_state_path(args, index_path)) {
+            corvette_nvr::detect::EnabledState::States(states) => Some(states),
+            corvette_nvr::detect::EnabledState::Missing => Some(std::collections::BTreeMap::new()),
+            corvette_nvr::detect::EnabledState::Unreadable(reason) => {
+                corvette_log::warn(
+                    Component::Cameras,
+                    format_args!("switch state unreadable, every camera starts off: {reason}"),
+                );
+                None
+            }
+        };
     let (on, off) = corvette_nvr::bridge_source::boot_switches(camera_file, states.as_ref());
     corvette_nvr::startup::announce_cameras(&on, &off);
     (
@@ -296,7 +309,8 @@ fn window_stills(
 
 fn api_server(
     camera_file: &corvette_nvr::detect::Config,
-    camera_text: &str,
+    record: Option<&corvette_media_bridge::record_config::RecordConfig>,
+    index_path: &Path,
     window_stills: Arc<corvette_nvr::api_server::window_still::WindowStills>,
 ) -> Option<ApiServer> {
     let Ok(socket_path) = std::env::var(SOCKET_PATH_ENV) else {
@@ -309,19 +323,16 @@ fn api_server(
     let config_addr =
         std::env::var(CONFIG_ADDR_ENV).unwrap_or_else(|_| DEFAULT_CONFIG_ADDR.to_owned());
     let db_path = std::env::var(DB_PATH_ENV).unwrap_or_else(|_| DEFAULT_DB_PATH.to_owned());
-    let index_path =
-        std::env::var(INDEX_PATH_ENV).unwrap_or_else(|_| DEFAULT_INDEX_PATH.to_owned());
     let env_media_root = std::env::var(MEDIA_ROOT_ENV).ok();
-    let record = if env_media_root.is_some() {
-        None
+    let block_path = record.and_then(|record| record.storage.block_path.clone());
+    let saved = if env_media_root.is_some() {
+        corvette_media_bridge::record_config::Saved::default()
     } else {
-        camera_file_record(camera_text)
+        record.map_or_else(
+            corvette_media_bridge::record_config::Saved::default,
+            |record| record.saved,
+        )
     };
-    let block_path = record.as_ref().and_then(|r| r.storage.block_path.clone());
-    let saved = record.map_or_else(
-        corvette_media_bridge::record_config::Saved::default,
-        |record| record.saved,
-    );
     let (media_root, media_root_source) = media_root_choice(env_media_root, block_path.as_deref());
     corvette_log::info(
         Component::Nvr,
@@ -341,7 +352,7 @@ fn api_server(
     let api_config = corvette_nvr::api_source::from_camera_file(camera_file);
     let config = Arc::new(
         ConfigSource::with_config(api_config, config_addr)
-            .with_enabled_state_path(state_path_from(&index_path)),
+            .with_enabled_state_path(state_path_from(index_path)),
     );
     let server = match ApiServer::bind(
         Path::new(&socket_path),
@@ -351,7 +362,7 @@ fn api_server(
     ) {
         Ok(server) => server
             .with_media_root(Path::new(&media_root))
-            .with_index_path(Path::new(&index_path))
+            .with_index_path(index_path)
             .with_identity(setup.identity)
             .with_proxy_depth(setup.proxy_depth)
             .with_saved_shares(u64::from(saved.max_percent), u64::from(saved.warn_percent))
@@ -446,5 +457,59 @@ mod tests {
         let (root, source) = media_root_choice(None, Some(Path::new("/media/corvette/")));
         assert_eq!(root.display().to_string(), "/media/corvette/");
         assert_eq!(source, "storage.block.path");
+    }
+
+    fn parsed_record(tail: &str) -> corvette_media_bridge::record_config::RecordConfig {
+        let text = format!("[[cameras]]\nname = \"front\"\n{tail}");
+        corvette_media_bridge::record_config::parse(&text).expect("the record parser accepts it")
+    }
+
+    #[test]
+    fn the_index_path_environment_value_wins_over_the_camera_file() {
+        let record = parsed_record("[storage.index]\ndir = \"/srv/index\"\n");
+        let path = index_path_choice(Some("/env/index.sqlite".to_owned()), Some(&record));
+        assert_eq!(path, PathBuf::from("/env/index.sqlite"));
+    }
+
+    #[test]
+    fn a_set_index_dir_moves_the_index_path_to_it() {
+        let record = parsed_record(
+            "[storage.block]\npath = \"/media/corvette\"\n[storage.index]\ndir = \"/srv/index\"\n",
+        );
+        let path = index_path_choice(None, Some(&record));
+        assert_eq!(path, PathBuf::from("/srv/index/index.sqlite"));
+    }
+
+    #[test]
+    fn an_unset_index_dir_keeps_the_index_in_the_media_directory() {
+        let record = parsed_record("[storage.block]\npath = \"/media/corvette\"\n");
+        let path = index_path_choice(None, Some(&record));
+        assert_eq!(path, PathBuf::from("/media/corvette/index.sqlite"));
+        let state = state_path_from(&path);
+        assert_eq!(state, PathBuf::from("/media/corvette/enabled-state.json"));
+    }
+
+    #[test]
+    fn the_index_path_falls_back_to_the_default_when_the_file_names_no_dir() {
+        let record = parsed_record("");
+        let path = index_path_choice(None, Some(&record));
+        assert_eq!(path, PathBuf::from(DEFAULT_INDEX_PATH));
+        let path = index_path_choice(None, None);
+        assert_eq!(path, PathBuf::from(DEFAULT_INDEX_PATH));
+    }
+
+    #[test]
+    fn an_explicit_enabled_state_argument_still_wins() {
+        let explicit = vec![
+            OsString::from("--enabled-state"),
+            OsString::from("/elsewhere/state.json"),
+        ];
+        let path = enabled_state_path(&explicit, Path::new("/srv/index/index.sqlite"));
+        assert_eq!(path, PathBuf::from("/elsewhere/state.json"));
+        let args = enabled_state(vec![], Path::new("/srv/index/index.sqlite"));
+        assert_eq!(
+            enabled_state_path(&args, Path::new("/srv/index/index.sqlite")),
+            PathBuf::from("/srv/index/enabled-state.json")
+        );
     }
 }

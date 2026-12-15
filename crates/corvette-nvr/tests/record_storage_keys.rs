@@ -103,6 +103,36 @@ fn a_block_table_with_staging_parses_in_both_parsers() {
     Config::from_toml(&text).expect("the detection parser accepts the block table");
 }
 
+const INDEX_TABLE: &str = "
+[storage.index]
+dir = \"/srv/index\"
+";
+
+#[test]
+fn an_index_table_parses_in_both_parsers_and_moves_the_resolved_index_path() {
+    let text = format!("{TWO_CAMERAS}{BLOCK_TABLE}{INDEX_TABLE}");
+    let record = record_config::parse(&text).expect("the record parser accepts the index table");
+    assert_eq!(
+        record.storage.index_db_path(),
+        Some(std::path::PathBuf::from("/srv/index/index.sqlite"))
+    );
+    Config::from_toml(&text).expect("the detection parser accepts the index table");
+    assert_eq!(served_bytes(&text), SERVED_BEFORE.as_bytes());
+}
+
+#[test]
+fn a_relative_index_dir_is_refused_by_the_record_parser_only() {
+    let text = format!("{TWO_CAMERAS}{BLOCK_TABLE}\n[storage.index]\ndir = \"cache\"\n");
+    let error = record_config::parse(&text).expect_err("a relative index dir is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("storage.index.dir: expected a non-empty absolute path"),
+        "{error} must be the record parser's message"
+    );
+    Config::from_toml(&text).expect("the detection parser validates nothing there");
+}
+
 #[test]
 fn a_misspelt_storage_key_is_still_refused() {
     let text = format!("{TWO_CAMERAS}{NEW_TABLES}{BLOCK_TABLE}")

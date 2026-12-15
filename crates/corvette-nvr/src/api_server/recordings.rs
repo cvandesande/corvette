@@ -7,7 +7,7 @@ use std::path::Path;
 
 pub const INDEX_PATH_ENV: &str = "CORVETTE_API_INDEX_PATH";
 
-/// The index path when the env var is unset: the bridge writes `<root>/index.sqlite`, and the root has no built-in default.
+/// The index path when neither the env var nor the camera file names one: the bridge writes `<root>/index.sqlite`, and the root has no built-in default.
 pub const DEFAULT_INDEX_PATH: &str = "/media/corvette/index.sqlite";
 
 pub(crate) const RECORDING_PIECE_MULTIPLE: i64 = 3;

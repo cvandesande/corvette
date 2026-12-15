@@ -75,6 +75,7 @@ fn recording_config(root: &Path) -> RecordConfig {
         }],
         storage: Storage {
             block_path: Some(root.to_path_buf()),
+            index_dir: None,
             retention_enforce: false,
             staging_path: None,
             staging_max_mb: 640,

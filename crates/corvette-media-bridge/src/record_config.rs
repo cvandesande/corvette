@@ -190,9 +190,18 @@ impl CameraRecord {
 #[derive(Debug, Clone)]
 pub struct Storage {
     pub block_path: Option<PathBuf>,
+    pub index_dir: Option<PathBuf>,
     pub retention_enforce: bool,
     pub staging_path: Option<PathBuf>,
     pub staging_max_mb: u32,
+}
+
+impl Storage {
+    #[must_use]
+    pub fn index_db_path(&self) -> Option<PathBuf> {
+        let dir = self.index_dir.as_ref().or(self.block_path.as_ref())?;
+        Some(dir.join("index.sqlite"))
+    }
 }
 
 #[derive(Debug)]
@@ -308,7 +317,36 @@ pub fn parse(text: &str) -> Result<RecordConfig, RecordConfigError> {
         }
     }
 
-    let storage = Storage {
+    let storage = storage_at(root)?;
+    let saved = saved_at(root)?;
+    if cameras.iter().any(CameraRecord::records) && storage.block_path.is_none() {
+        return Err(field(
+            "file",
+            "storage.block.path",
+            "required when a camera records",
+        ));
+    }
+    if storage.staging_path.is_none()
+        && let Some(events) = cameras
+            .iter()
+            .find(|camera| camera.gating.mode == RecordMode::Events)
+    {
+        return Err(field(
+            &events.name,
+            "record.mode",
+            "events requires storage.staging.path",
+        ));
+    }
+    Ok(RecordConfig {
+        cameras,
+        storage,
+        saved,
+        warnings,
+    })
+}
+
+fn storage_at(root: &Table) -> Result<Storage, RecordConfigError> {
+    Ok(Storage {
         block_path: match lookup(root, "storage.block.path", "file")? {
             None => None,
             Some(item) => Some(PathBuf::from(
@@ -316,6 +354,20 @@ pub fn parse(text: &str) -> Result<RecordConfig, RecordConfigError> {
                     .filter(|path| !path.is_empty())
                     .ok_or_else(|| {
                         field("file", "storage.block.path", "expected a non-empty string")
+                    })?,
+            )),
+        },
+        index_dir: match lookup(root, "storage.index.dir", "file")? {
+            None => None,
+            Some(item) => Some(PathBuf::from(
+                item.as_str()
+                    .filter(|path| Path::new(path).is_absolute())
+                    .ok_or_else(|| {
+                        field(
+                            "file",
+                            "storage.index.dir",
+                            "expected a non-empty absolute path",
+                        )
                     })?,
             )),
         },
@@ -347,31 +399,6 @@ pub fn parse(text: &str) -> Result<RecordConfig, RecordConfigError> {
                     )
                 })?,
         },
-    };
-    let saved = saved_at(root)?;
-    if cameras.iter().any(CameraRecord::records) && storage.block_path.is_none() {
-        return Err(field(
-            "file",
-            "storage.block.path",
-            "required when a camera records",
-        ));
-    }
-    if storage.staging_path.is_none()
-        && let Some(events) = cameras
-            .iter()
-            .find(|camera| camera.gating.mode == RecordMode::Events)
-    {
-        return Err(field(
-            &events.name,
-            "record.mode",
-            "events requires storage.staging.path",
-        ));
-    }
-    Ok(RecordConfig {
-        cameras,
-        storage,
-        saved,
-        warnings,
     })
 }
 
