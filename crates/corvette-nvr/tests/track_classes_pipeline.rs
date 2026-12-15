@@ -8,7 +8,7 @@ use corvette_detect_proto::{
 };
 use corvette_media_bridge::coverage::Coverage;
 use corvette_media_bridge::event_consumer::EventWriter;
-use corvette_media_bridge::index::{self, Index, IndexWrite, PIECE_CHANNEL_CAPACITY};
+use corvette_media_bridge::index::{self, Index, IndexSenders, IndexWrite, PIECE_CHANNEL_CAPACITY};
 use corvette_media_bridge::record_config::Review;
 use corvette_nvr::detect::{
     CameraConfig, CameraPlan, CandidateStage, Config, DEFAULT_RENDER_NODE, Decode, EngineError,
@@ -20,7 +20,6 @@ use corvette_nvr::track::{IdSource, ObjectFilters, TrackerSettings, ZoneSet};
 use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::SyncSender;
 use std::thread::JoinHandle;
 
 const WIDTH: usize = 160;
@@ -125,7 +124,7 @@ fn plan_inputs(dir: &Path) -> (Config, CameraConfig) {
     )
 }
 
-fn rig(name: &str) -> (PathBuf, SyncSender<IndexWrite>, JoinHandle<Index>) {
+fn rig(name: &str) -> (PathBuf, IndexSenders, JoinHandle<Index>) {
     let root = std::env::temp_dir().join(format!(
         "corvette-trackclasses-{name}-{}",
         std::process::id()

@@ -1,7 +1,7 @@
 //! Turns one camera's frame stream into the stored-piece tree: fragments land in a `.part` file, and a closed piece is synced and renamed into the visible tree before its index row is offered; with `staging` set that tree is the memory staging directory and no row is offered.
 
 use crate::fmp4::{Fragmenter, InitSegmentTracker};
-use crate::index::{IndexWrite, PieceRow, SeqAllocator};
+use crate::index::{IndexSenders, IndexWrite, PieceRow, SeqAllocator};
 use crate::rtp_clock::VIDEO_CLOCK_RATE_HZ;
 use crate::supervise::log_event;
 use crate::utc::utc_parts;
@@ -9,7 +9,6 @@ use corvette_rtsp_client::depacketize::Frame as ClientFrame;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::SyncSender;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
@@ -40,7 +39,7 @@ const DISCONTINUOUS_TICKS: i64 = 2 * VIDEO_CLOCK_RATE_HZ as i64;
 pub struct PieceRecorder {
     settings: RecorderSettings,
     seqs: SeqAllocator,
-    rows: SyncSender<IndexWrite>,
+    rows: IndexSenders,
     clock: Box<dyn Fn() -> i64 + Send>,
     tracker: InitSegmentTracker,
     open: Option<OpenPiece>,
@@ -62,7 +61,7 @@ impl PieceRecorder {
     pub fn new(
         settings: RecorderSettings,
         seqs: SeqAllocator,
-        rows: SyncSender<IndexWrite>,
+        rows: IndexSenders,
         clock: Box<dyn Fn() -> i64 + Send>,
     ) -> Self {
         Self {
@@ -277,7 +276,12 @@ impl PieceRecorder {
                 .expect("a length this process could write fits u64"),
             codec: codec.to_owned(),
         };
-        if self.rows.try_send(IndexWrite::Piece(row)).is_err() {
+        if self
+            .rows
+            .droppable
+            .try_send(IndexWrite::Piece(row))
+            .is_err()
+        {
             log_event(camera, "record-index-queue-full", format!("seq={seq}"));
         }
     }
@@ -377,7 +381,9 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp directory created");
         let index = Index::open(&dir.join("index.sqlite"), &[("streak".to_owned(), 4)])
             .expect("index opens");
-        let (rows, _rx) = std::sync::mpsc::sync_channel(1);
+        let (droppable, _rx) = std::sync::mpsc::sync_channel(1);
+        let (guaranteed, _guaranteed_rx) = std::sync::mpsc::channel();
+        let rows = IndexSenders::from_parts(droppable, guaranteed);
         let counter = AtomicI64::new(0);
         let mut recorder = PieceRecorder::new(
             RecorderSettings {

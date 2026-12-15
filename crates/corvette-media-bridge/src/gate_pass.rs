@@ -4,8 +4,8 @@ use crate::coverage::Coverage;
 use crate::expiry::PassReport;
 use crate::gate::{self, Decision, GateInputs, StagedPiece};
 use crate::index::{
-    self, EXPIRY_PASS_INTERVAL_MS, ExpiryWiring, Index, IndexWrite, PieceRow, ReviewOverlap,
-    SeqAllocator,
+    self, EXPIRY_PASS_INTERVAL_MS, ExpiryWiring, Index, IndexSenders, IndexWrite, PieceRow,
+    ReviewOverlap, SeqAllocator,
 };
 use crate::pressure::{self, PressureBudget};
 use crate::record_config::{Gating, RecordKeep};
@@ -15,7 +15,7 @@ use crate::supervise::log_event;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -505,13 +505,22 @@ pub fn spawn_writer_with_gating(
     coverage: Coverage,
     gate: Option<GatePass>,
     writer_death: WriterDeath,
-) -> (SyncSender<IndexWrite>, JoinHandle<Index>) {
-    let (sender, receiver) = sync_channel(capacity);
+) -> (IndexSenders, JoinHandle<Index>) {
+    let (droppable, droppable_rx) = sync_channel(capacity);
+    let (guaranteed, guaranteed_rx) = channel();
+    let senders = IndexSenders::from_parts(droppable, guaranteed);
     let handle = std::thread::spawn(move || {
         let _death = writer_death;
-        writer_loop(index, &receiver, &wiring, &coverage, gate.as_ref())
+        writer_loop(
+            index,
+            &droppable_rx,
+            &guaranteed_rx,
+            &wiring,
+            &coverage,
+            gate.as_ref(),
+        )
     });
-    (sender, handle)
+    (senders, handle)
 }
 
 /// Cadence until the writer thread's next expiry pass: an enforcing pass that stopped on its budget retries at the pressure tick; a completed pass, a failed pass and a dry-run stop keep [`crate::index::EXPIRY_PASS_INTERVAL_MS`], because a dry run never drains and its retries would only repeat one hour of logging every minute.
@@ -526,7 +535,8 @@ pub const fn next_expiry_pass_interval_ms(report: &crate::expiry::PassReport) ->
 
 fn writer_loop(
     mut index: Index,
-    receiver: &Receiver<IndexWrite>,
+    droppable: &Receiver<IndexWrite>,
+    guaranteed: &Receiver<IndexWrite>,
     wiring: &ExpiryWiring,
     coverage: &Coverage,
     gate: Option<&GatePass>,
@@ -538,11 +548,17 @@ fn writer_loop(
     let mut next_gate_ms = (wiring.clock)();
     let mut free_unreadable = false;
     loop {
-        match receiver.recv_timeout(WRITER_TICK) {
-            Ok(write) => index::apply_write(&mut index, coverage, write),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
+        let first = match droppable.recv_timeout(WRITER_TICK) {
+            Ok(write) => Some(write),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => {
+                let left = index::next_batch(None, droppable, guaranteed);
+                index::apply_batch(&mut index, coverage, left);
+                break;
+            }
+        };
+        let batch = index::next_batch(first, droppable, guaranteed);
+        index::apply_batch(&mut index, coverage, batch);
         let now_ms = (wiring.clock)();
         if now_ms >= next_pass_ms {
             let outcome = crate::expiry::run_pass(

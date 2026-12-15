@@ -459,6 +459,8 @@ fn the_writer_thread_lands_an_insert_within_the_budget_while_the_backlog_drains(
         sender
             .send(insert_write(20_000 + wake, t0 + 2_000_000))
             .expect("wake accepted");
+        // One writer turn costs one batch now, so each wake is paced to land as its own turn.
+        std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(
         expired_rows_in_writer_db(&root, t0),

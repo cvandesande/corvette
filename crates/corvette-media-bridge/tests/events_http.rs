@@ -3,11 +3,12 @@
 use corvette_detect_proto::{TrackFrame, TrackInfo, encode_track_line};
 use corvette_media_bridge::coverage::Coverage;
 use corvette_media_bridge::event_consumer::{self, EventWriter, StreamOutcome};
-use corvette_media_bridge::index::{EventWrite, Index, IndexWrite, PIECE_CHANNEL_CAPACITY};
+use corvette_media_bridge::index::{
+    EventWrite, Index, IndexSenders, IndexWrite, PIECE_CHANNEL_CAPACITY,
+};
 use corvette_media_bridge::record_config::Review;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::SyncSender;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,7 +28,7 @@ fn temp_root(name: &str) -> PathBuf {
     root
 }
 
-fn rig(name: &str) -> (PathBuf, SyncSender<IndexWrite>, JoinHandle<Index>) {
+fn rig(name: &str) -> (PathBuf, IndexSenders, JoinHandle<Index>) {
     let root = temp_root(name);
     let index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
         .expect("index opens");
@@ -138,7 +139,9 @@ async fn row_count_matches(root: &std::path::Path, query: &str, want: i64) -> bo
 #[tokio::test]
 async fn chunked_frames_over_an_in_memory_stream_open_and_close_a_track() {
     let (mut server, client) = tokio::io::duplex(64 * 1024);
-    let (tx, rx) = std::sync::mpsc::sync_channel(64);
+    let (droppable, rx) = std::sync::mpsc::sync_channel(64);
+    let (guaranteed, guaranteed_rx) = std::sync::mpsc::channel();
+    let tx = IndexSenders::from_parts(droppable, guaranteed);
     let pumping = tokio::spawn(async move {
         let mut writer = EventWriter::new(review_all());
         event_consumer::pump_events_http(
@@ -174,7 +177,7 @@ async fn chunked_frames_over_an_in_memory_stream_open_and_close_a_track() {
     );
     let mut saw_open = false;
     let mut saw_close = false;
-    while let Ok(write) = rx.try_recv() {
+    for write in rx.try_iter().chain(guaranteed_rx.try_iter()) {
         if let IndexWrite::Event(event) = write {
             match event {
                 EventWrite::Open { track_id, .. } if track_id == "one" => saw_open = true,
@@ -227,7 +230,9 @@ async fn a_chunk_over_the_line_limit_faults_and_the_consumer_redials() {
 #[tokio::test]
 async fn an_over_cap_size_line_ending_in_crlf_faults_and_forwards_nothing() {
     let (mut server, client) = tokio::io::duplex(64 * 1024);
-    let (tx, rx) = std::sync::mpsc::sync_channel(64);
+    let (droppable, rx) = std::sync::mpsc::sync_channel(64);
+    let (guaranteed, guaranteed_rx) = std::sync::mpsc::channel();
+    let tx = IndexSenders::from_parts(droppable, guaranteed);
     let pumping = tokio::spawn(async move {
         let mut writer = EventWriter::new(review_all());
         event_consumer::pump_events_http(
@@ -258,12 +263,18 @@ async fn an_over_cap_size_line_ending_in_crlf_faults_and_forwards_nothing() {
         rx.try_recv().is_err(),
         "the line behind the over-cap size line reaches nobody"
     );
+    assert!(
+        guaranteed_rx.try_recv().is_err(),
+        "the guaranteed lane carries nothing either"
+    );
 }
 
 #[tokio::test]
 async fn a_zero_padded_size_line_over_the_cap_faults_instead_of_parsing_small() {
     let (mut server, client) = tokio::io::duplex(64 * 1024);
-    let (tx, rx) = std::sync::mpsc::sync_channel(64);
+    let (droppable, rx) = std::sync::mpsc::sync_channel(64);
+    let (guaranteed, guaranteed_rx) = std::sync::mpsc::channel();
+    let tx = IndexSenders::from_parts(droppable, guaranteed);
     let pumping = tokio::spawn(async move {
         let mut writer = EventWriter::new(review_all());
         event_consumer::pump_events_http(
@@ -290,6 +301,10 @@ async fn a_zero_padded_size_line_over_the_cap_faults_instead_of_parsing_small() 
     assert!(
         rx.try_recv().is_err(),
         "the frame behind the zero-padded size line reaches nobody"
+    );
+    assert!(
+        guaranteed_rx.try_recv().is_err(),
+        "the guaranteed lane carries nothing either"
     );
 }
 
@@ -436,7 +451,9 @@ async fn the_sweep_keeps_running_while_the_stream_stalls() {
     let dir = temp_root("stall");
     let socket = dir.join("events.sock");
     let _ = std::fs::remove_file(&socket);
-    let (tx, rx) = std::sync::mpsc::sync_channel(64);
+    let (droppable, rx) = std::sync::mpsc::sync_channel(64);
+    let (guaranteed, _guaranteed_rx) = std::sync::mpsc::channel();
+    let tx = IndexSenders::from_parts(droppable, guaranteed);
     tokio::spawn(event_consumer::run_http(
         socket.clone(),
         tx,

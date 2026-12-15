@@ -3,11 +3,12 @@
 use corvette_detect_proto::{TrackFrame, TrackInfo, encode_track_line};
 use corvette_media_bridge::coverage::Coverage;
 use corvette_media_bridge::event_consumer::EventWriter;
-use corvette_media_bridge::index::{self, EventWrite, Index, IndexWrite, PIECE_CHANNEL_CAPACITY};
+use corvette_media_bridge::index::{
+    self, EventWrite, Index, IndexSenders, IndexWrite, PIECE_CHANNEL_CAPACITY,
+};
 use corvette_media_bridge::record_config::Review;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::SyncSender;
 use std::thread::JoinHandle;
 
 const BASE_EPOCH_MS: i64 = 1_780_000_000_000;
@@ -19,7 +20,7 @@ fn temp_root(name: &str) -> PathBuf {
     root
 }
 
-fn rig(name: &str) -> (PathBuf, SyncSender<IndexWrite>, JoinHandle<Index>) {
+fn rig(name: &str) -> (PathBuf, IndexSenders, JoinHandle<Index>) {
     let root = temp_root(name);
     let index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
         .expect("index opens");
@@ -27,7 +28,7 @@ fn rig(name: &str) -> (PathBuf, SyncSender<IndexWrite>, JoinHandle<Index>) {
     (root, sender, handle)
 }
 
-fn flush(sender: SyncSender<IndexWrite>, handle: JoinHandle<Index>) -> Index {
+fn flush(sender: IndexSenders, handle: JoinHandle<Index>) -> Index {
     drop(sender);
     handle.join().expect("writer thread returned the index")
 }

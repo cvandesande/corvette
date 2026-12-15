@@ -4,15 +4,14 @@ use corvette_detect_proto::{TrackFrame, TrackInfo};
 use corvette_media_bridge::coverage::Coverage;
 use corvette_media_bridge::event_consumer::EventWriter;
 use corvette_media_bridge::index::{
-    self, ALERT_EVENT_CUTOFF_MS, DETECTION_EVENT_CUTOFF_MS, EventWrite, Index, IndexWrite,
-    PIECE_CHANNEL_CAPACITY, ReviewActivity,
+    self, ALERT_EVENT_CUTOFF_MS, DETECTION_EVENT_CUTOFF_MS, EventWrite, Index, IndexSenders,
+    IndexWrite, PIECE_CHANNEL_CAPACITY, ReviewActivity,
 };
 use corvette_media_bridge::record_config::Review;
 use corvette_media_bridge::review_transitions::{ReviewChange, ReviewReceiver, review_channel};
 use corvette_media_bridge::reviews::ReviewCutoffs;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::SyncSender;
 use std::thread::JoinHandle;
 
 const BRIDGE_MS: i64 = 1_780_000_000_000;
@@ -25,7 +24,7 @@ fn temp_root(name: &str) -> PathBuf {
     root
 }
 
-fn rig(name: &str) -> (PathBuf, SyncSender<IndexWrite>, JoinHandle<Index>) {
+fn rig(name: &str) -> (PathBuf, IndexSenders, JoinHandle<Index>) {
     let root = temp_root(name);
     let index = Index::open(
         &root.join("index.sqlite"),
@@ -36,7 +35,7 @@ fn rig(name: &str) -> (PathBuf, SyncSender<IndexWrite>, JoinHandle<Index>) {
     (root, sender, handle)
 }
 
-fn flush(sender: SyncSender<IndexWrite>, handle: JoinHandle<Index>) -> Index {
+fn flush(sender: IndexSenders, handle: JoinHandle<Index>) -> Index {
     drop(sender);
     handle.join().expect("writer thread returned the index")
 }
@@ -585,21 +584,19 @@ fn a_line_dated_an_hour_ahead_is_used_at_the_bridge_clock_and_closes_by_its_cuto
 fn an_older_dated_line_never_moves_activity_or_motion_backwards() {
     let (root, sender, handle) = rig("old-line");
     let mut writer = EventWriter::new(review_all());
-    let forward_line = |writer: &mut EventWriter,
-                        line: TrackFrame,
-                        bridge: i64,
-                        sender: &SyncSender<IndexWrite>| {
-        let (event_writes, review_activity, _) = writer.apply(&line, bridge);
-        assert!(!event_writes.is_empty(), "the line wrote an event row");
-        for event in event_writes {
-            sender.send(IndexWrite::Event(event)).expect("queued");
-        }
-        sender
-            .send(IndexWrite::Review(
-                review_activity.expect("the line is activity"),
-            ))
-            .expect("queued");
-    };
+    let forward_line =
+        |writer: &mut EventWriter, line: TrackFrame, bridge: i64, sender: &IndexSenders| {
+            let (event_writes, review_activity, _) = writer.apply(&line, bridge);
+            assert!(!event_writes.is_empty(), "the line wrote an event row");
+            for event in event_writes {
+                sender.send(IndexWrite::Event(event)).expect("queued");
+            }
+            sender
+                .send(IndexWrite::Review(
+                    review_activity.expect("the line is activity"),
+                ))
+                .expect("queued");
+        };
     let first = TrackFrame::Start(TrackInfo {
         camera: "front".to_owned(),
         track_id: "7".to_owned(),
@@ -888,14 +885,7 @@ fn epoch_ms() -> i64 {
         })
 }
 
-fn rig_with_sink(
-    name: &str,
-) -> (
-    PathBuf,
-    SyncSender<IndexWrite>,
-    JoinHandle<Index>,
-    ReviewReceiver,
-) {
+fn rig_with_sink(name: &str) -> (PathBuf, IndexSenders, JoinHandle<Index>, ReviewReceiver) {
     let root = temp_root(name);
     let mut index = Index::open(
         &root.join("index.sqlite"),

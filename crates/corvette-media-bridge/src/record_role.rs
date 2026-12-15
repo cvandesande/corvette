@@ -4,7 +4,9 @@ use crate::coverage::Coverage;
 use crate::event_consumer::{self, EventWriter};
 use crate::expiry::{self, ExpiryError};
 use crate::gate_pass::{self, CapturedBytes, GatePass, WriterDeath};
-use crate::index::{self, Index, IndexError, IndexWrite, PIECE_CHANNEL_CAPACITY, SeqAllocator};
+use crate::index::{
+    self, Index, IndexError, IndexSenders, IndexWrite, PIECE_CHANNEL_CAPACITY, SeqAllocator,
+};
 use crate::record_config::{CameraRecord, Gating, RecordConfig, RecordMode, Review};
 use crate::recorder::{PieceRecorder, RecorderSettings};
 use crate::recovery::{self, RecoveryError};
@@ -18,7 +20,6 @@ use corvette_rtsp_client::depacketize::Frame as ClientFrame;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::SyncSender;
 use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -110,7 +111,7 @@ impl std::error::Error for RecordSetupError {
 #[derive(Debug)]
 pub struct RecordingRuntime {
     seqs: SeqAllocator,
-    rows: SyncSender<IndexWrite>,
+    rows: IndexSenders,
     writer: JoinHandle<Index>,
     root: PathBuf,
     staging_dirs: HashMap<String, PathBuf>,
@@ -147,8 +148,8 @@ impl RecordingRuntime {
             camera: camera.to_owned(),
             cutoffs,
         };
-        if self.rows.try_send(write).is_err() {
-            log_event(camera, "reviews-off", "queue full; the sweep closes it");
+        if self.rows.send(write).is_err() {
+            log_event(camera, "reviews-off", "writer gone; the sweep closes it");
         }
     }
 

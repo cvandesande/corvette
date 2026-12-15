@@ -2,8 +2,8 @@
 
 use corvette_media_bridge::coverage::Coverage;
 use corvette_media_bridge::index::{
-    self, DETECTION_EVENT_CUTOFF_MS, EventWrite, Index, IndexWrite, PIECE_CHANNEL_CAPACITY,
-    ReviewActivity,
+    self, DETECTION_EVENT_CUTOFF_MS, EventWrite, Index, IndexSenders, IndexWrite,
+    PIECE_CHANNEL_CAPACITY, ReviewActivity,
 };
 use corvette_media_bridge::review_transitions::{
     ReviewChange, ReviewReceiver, ReviewSink, ReviewTransition, review_channel,
@@ -11,7 +11,7 @@ use corvette_media_bridge::review_transitions::{
 use corvette_media_bridge::reviews::ReviewCutoffs;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{TryRecvError, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,7 @@ fn rig(
     PathBuf,
     ReviewSink,
     ReviewReceiver,
-    SyncSender<IndexWrite>,
+    IndexSenders,
     JoinHandle<Index>,
 ) {
     let root = temp_root(name);
@@ -48,7 +48,7 @@ fn rig(
     (root, sink, receiver, sender, handle)
 }
 
-fn flush(sender: SyncSender<IndexWrite>, handle: JoinHandle<Index>) {
+fn flush(sender: IndexSenders, handle: JoinHandle<Index>) {
     drop(sender);
     handle.join().expect("writer thread returned the index");
 }
@@ -347,7 +347,7 @@ fn a_full_channel_drops_counts_and_the_writer_keeps_committing() {
         let mut item = activity(&camera.0, T0, false);
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            match sender.try_send(item) {
+            match sender.droppable.try_send(item) {
                 Ok(()) => break,
                 Err(TrySendError::Full(returned)) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(5));

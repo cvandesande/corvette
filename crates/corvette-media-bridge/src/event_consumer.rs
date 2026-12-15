@@ -1,7 +1,7 @@
 //! Persists the detection service's track lifecycle and motion tick lines into the recording index, read either as raw lines from the track-events socket or as chunk-framed lines from the events route over HTTP, dialed from an environment-named socket path and kept alive across disconnects with backoff.
 
 use crate::coverage::Coverage;
-use crate::index::{EventWrite, IndexWrite, ReviewActivity};
+use crate::index::{EventWrite, IndexSenders, IndexWrite, ReviewActivity, Submission};
 use crate::record_config::Review;
 use crate::supervise::log_event;
 use corvette_detect_proto::{
@@ -10,7 +10,6 @@ use corvette_detect_proto::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -300,18 +299,12 @@ impl Forwarded {
     }
 }
 
-fn forward(sender: &SyncSender<IndexWrite>, write: IndexWrite) -> Forwarded {
-    match sender.try_send(write) {
-        Ok(()) => Forwarded::Sent,
-        Err(TrySendError::Full(_)) => {
-            log_event(
-                "events",
-                "track-events-queue",
-                "index queue full; write dropped",
-            );
-            Forwarded::Full
-        }
-        Err(TrySendError::Disconnected(_)) => Forwarded::Disconnected,
+/// Queues one write on its lane: opens and closes on the lane that never fills, everything else on the bounded lane whose turn-aways are counted as one drop episode per reporting window.
+fn forward(senders: &IndexSenders, write: IndexWrite, now_ms: i64) -> Forwarded {
+    match senders.submit(write, now_ms) {
+        Submission::Sent => Forwarded::Sent,
+        Submission::Full => Forwarded::Full,
+        Submission::Disconnected => Forwarded::Disconnected,
     }
 }
 
@@ -319,14 +312,6 @@ fn track_line_camera(frame: &TrackFrame) -> &str {
     match frame {
         TrackFrame::Start(info) | TrackFrame::Update(info) => &info.camera,
         TrackFrame::End { camera, .. } | TrackFrame::Motion { camera, .. } => camera,
-    }
-}
-
-fn event_camera(event: &EventWrite) -> &str {
-    match event {
-        EventWrite::Open { camera, .. }
-        | EventWrite::Refresh { camera, .. }
-        | EventWrite::Close { camera, .. } => camera,
     }
 }
 
@@ -368,7 +353,7 @@ impl FeedHealth {
     /// An `alive` that is `ok`, skips nothing and does not turn back queues its coverage advance; any other `alive` ends the camera's coverage at once. A queue-full drop only leaves coverage shorter.
     fn note_alive(
         &mut self,
-        sender: &SyncSender<IndexWrite>,
+        senders: &IndexSenders,
         alive: &AliveLine,
         now_ms: i64,
     ) -> Result<(), ()> {
@@ -390,11 +375,12 @@ impl FeedHealth {
             return Ok(());
         };
         match forward(
-            sender,
+            senders,
             IndexWrite::CoverageAdvance {
                 camera: alive.camera.clone(),
                 through_ms,
             },
+            now_ms,
         ) {
             Forwarded::Sent | Forwarded::Full => {}
             Forwarded::Disconnected => return Err(()),
@@ -403,9 +389,9 @@ impl FeedHealth {
     }
 }
 
-/// Forwards the index writes one decoded line causes: a motion tick becomes one write with its second clamped to the bridge clock's current second, a track line becomes its event writes and review activity. A queue-full drop or a malformed skipped line ends the camera's coverage directly at `now_ms`.
+/// Forwards the index writes one decoded line causes: a motion tick becomes one write with its second clamped to the bridge clock's current second, a track line becomes its event writes and review activity. Opens and closes ride the lane that never fills; a dropped refresh or review line leaves the rows a following line repairs, while a dropped motion tick or a malformed skipped line ends the camera's coverage directly at `now_ms`.
 fn forward_frame(
-    sender: &SyncSender<IndexWrite>,
+    senders: &IndexSenders,
     writer: &mut EventWriter,
     feed: &FeedHealth,
     frame: &TrackFrame,
@@ -416,11 +402,12 @@ fn forward_frame(
             .unwrap_or(i64::MAX)
             .min(now_ms / MILLIS_PER_SECOND);
         return match forward(
-            sender,
+            senders,
             IndexWrite::Motion {
                 camera: camera.clone(),
                 second,
             },
+            now_ms,
         ) {
             Forwarded::Sent => Ok(()),
             Forwarded::Full => {
@@ -435,18 +422,14 @@ fn forward_frame(
         feed.coverage.mark_lost(track_line_camera(frame), now_ms);
     }
     for event in line_writes {
-        let camera = event_camera(&event).to_owned();
-        match forward(sender, IndexWrite::Event(event)) {
-            Forwarded::Sent => {}
-            Forwarded::Full => feed.coverage.mark_lost(&camera, now_ms),
+        match forward(senders, IndexWrite::Event(event), now_ms) {
+            Forwarded::Sent | Forwarded::Full => {}
             Forwarded::Disconnected => return Err(()),
         }
     }
     if let Some(activity) = review_activity {
-        let camera = activity.camera.clone();
-        match forward(sender, IndexWrite::Review(activity)) {
-            Forwarded::Sent => {}
-            Forwarded::Full => feed.coverage.mark_lost(&camera, now_ms),
+        match forward(senders, IndexWrite::Review(activity), now_ms) {
+            Forwarded::Sent | Forwarded::Full => {}
             Forwarded::Disconnected => return Err(()),
         }
     }
@@ -501,7 +484,7 @@ fn camera_and_sequence(body: &[u8]) -> Option<(String, u64)> {
 
 /// Forwards each complete line through the splitter; the trailing newline is dropped for the codec. A line that fails to decode is accounted by its framing before it is skipped, so a skipped kind does not read as a gap.
 fn forward_lines(
-    sender: &SyncSender<IndexWrite>,
+    senders: &IndexSenders,
     writer: &mut EventWriter,
     feed: &mut FeedHealth,
     splitter: &mut LineSplitter,
@@ -515,14 +498,14 @@ fn forward_lines(
                 if let Some(sequence) = track_line_sequence(body) {
                     feed.note_sequence(track_line_camera(&frame), sequence, clock);
                 }
-                forward_frame(sender, writer, feed, &frame, clock)?;
+                forward_frame(senders, writer, feed, &frame, clock)?;
             }
             // An `alive` line reads as an unknown kind to the frame decoder; its kind byte is `a`.
             Err(LineError::Kind(b'a')) => match decode_alive_line(body) {
                 Err(source) => log_event("events", "track-events-line", source),
                 Ok(alive) => {
                     feed.note_sequence(&alive.camera, alive.sequence, clock);
-                    feed.note_alive(sender, &alive, clock)?;
+                    feed.note_alive(senders, &alive, clock)?;
                 }
             },
             Err(source) => {
@@ -637,12 +620,12 @@ fn event_head_is_ok(head: &[u8]) -> bool {
     status_ok && transfer_chunked
 }
 
-/// Reads newline-framed track lines from `stream`, forwarding their writes to `sender`, and emits the cutoff sweep every [`EVENT_SWEEP_INTERVAL`].
+/// Reads newline-framed track lines from `stream`, forwarding their writes to `senders`, and emits the cutoff sweep every [`EVENT_SWEEP_INTERVAL`].
 ///
 /// Ok ends on stream end, read failure or an over-long line (the caller redials); Err means the index writer is gone.
 async fn pump(
     mut stream: UnixStream,
-    sender: &SyncSender<IndexWrite>,
+    senders: &IndexSenders,
     writer: &mut EventWriter,
     feed: &mut FeedHealth,
     clock: &(impl Fn() -> i64 + Send + Sync),
@@ -656,7 +639,7 @@ async fn pump(
                 match read {
                     Ok(0) => return Ok(()),
                     Ok(size) => {
-                        forward_lines(sender, writer, feed, &mut splitter, &chunk[..size], clock())?;
+                        forward_lines(senders, writer, feed, &mut splitter, &chunk[..size], clock())?;
                         if splitter.exceeds_line_limit() {
                             log_event("events", "track-events-line", "line exceeds the size limit; redialing");
                             return Ok(());
@@ -669,7 +652,8 @@ async fn pump(
                 }
             }
             _ = ticker.tick() => {
-                if forward(sender, writer.sweep(clock())).is_disconnected() {
+                let now_ms = clock();
+                if forward(senders, writer.sweep(now_ms), now_ms).is_disconnected() {
                     return Err(());
                 }
             }
@@ -679,10 +663,10 @@ async fn pump(
 
 /// The consumer task: dial the detection service's subscriber socket and persist track lines until the index writer is gone.
 ///
-/// Logs `open_events` once as the restart recovery line (nothing is closed at startup), then dials `socket` forever with `backoff` between attempts, applying each decoded line's writes to `sender`; it requires that index writer and returns when it is gone.
+/// Logs `open_events` once as the restart recovery line (nothing is closed at startup), then dials `socket` forever with `backoff` between attempts, applying each decoded line's writes to `senders`; it requires that index writer and returns when it is gone.
 pub async fn run(
     socket: PathBuf,
-    sender: SyncSender<IndexWrite>,
+    senders: IndexSenders,
     mut writer: EventWriter,
     coverage: Coverage,
     open_events: i64,
@@ -709,7 +693,7 @@ pub async fn run(
                     format_args!("connected path={}", socket.display()),
                 );
                 feed.mark_all_lost(clock());
-                if pump(stream, &sender, &mut writer, &mut feed, &clock)
+                if pump(stream, &senders, &mut writer, &mut feed, &clock)
                     .await
                     .is_err()
                 {
@@ -736,7 +720,7 @@ pub enum StreamOutcome {
 fn drain_chunks(
     pending: &mut Vec<u8>,
     splitter: &mut LineSplitter,
-    sender: &SyncSender<IndexWrite>,
+    senders: &IndexSenders,
     writer: &mut EventWriter,
     feed: &mut FeedHealth,
     clock: &(impl Fn() -> i64 + Send + Sync),
@@ -745,7 +729,7 @@ fn drain_chunks(
         match take_chunk(pending) {
             ChunkEvent::NeedMore => return None,
             ChunkEvent::Payload(payload) => {
-                if forward_lines(sender, writer, feed, splitter, &payload, clock()).is_err() {
+                if forward_lines(senders, writer, feed, splitter, &payload, clock()).is_err() {
                     return Some(StreamOutcome::WriterGone);
                 }
                 if splitter.exceeds_line_limit() {
@@ -771,7 +755,7 @@ fn drain_chunks(
 /// The write half stays open for as long as the stream is wanted: no bytes are sent after the request and nothing is half-closed.
 pub async fn pump_events_http(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
-    sender: &SyncSender<IndexWrite>,
+    senders: &IndexSenders,
     writer: &mut EventWriter,
     feed: &mut FeedHealth,
     clock: &(impl Fn() -> i64 + Send + Sync),
@@ -794,7 +778,7 @@ pub async fn pump_events_http(
     let mut splitter = LineSplitter::new();
     let mut chunk = [0u8; EVENT_READ_CHUNK];
     let mut ticker = tokio::time::interval(EVENT_SWEEP_INTERVAL);
-    if let Some(outcome) = drain_chunks(&mut pending, &mut splitter, sender, writer, feed, clock) {
+    if let Some(outcome) = drain_chunks(&mut pending, &mut splitter, senders, writer, feed, clock) {
         return outcome;
     }
     loop {
@@ -807,7 +791,7 @@ pub async fn pump_events_http(
                     }
                     Ok(size) => {
                         pending.extend_from_slice(&chunk[..size]);
-                        if let Some(outcome) = drain_chunks(&mut pending, &mut splitter, sender, writer, feed, clock) {
+                        if let Some(outcome) = drain_chunks(&mut pending, &mut splitter, senders, writer, feed, clock) {
                             return outcome;
                         }
                     }
@@ -818,7 +802,8 @@ pub async fn pump_events_http(
                 }
             }
             _ = ticker.tick() => {
-                if forward(sender, writer.sweep(clock())).is_disconnected() {
+                let now_ms = clock();
+                if forward(senders, writer.sweep(now_ms), now_ms).is_disconnected() {
                     return StreamOutcome::WriterGone;
                 }
             }
@@ -829,7 +814,7 @@ pub async fn pump_events_http(
 /// The HTTP consumer task: dials the ipc socket forever, requests the events stream and persists its lines; the open-track map in `writer` survives every redial and the backoff between streams is this loop's `backoff`, mirroring [`run`].
 pub async fn run_http(
     socket: PathBuf,
-    sender: SyncSender<IndexWrite>,
+    senders: IndexSenders,
     mut writer: EventWriter,
     coverage: Coverage,
     open_events: i64,
@@ -856,7 +841,7 @@ pub async fn run_http(
                     format_args!("connected path={}", socket.display()),
                 );
                 feed.mark_all_lost(clock());
-                match pump_events_http(stream, &sender, &mut writer, &mut feed, &clock).await {
+                match pump_events_http(stream, &senders, &mut writer, &mut feed, &clock).await {
                     StreamOutcome::Ended => log_event(
                         "events",
                         "events-disconnected",
@@ -876,7 +861,7 @@ mod tests {
     use crate::index::{Index, PIECE_CHANNEL_CAPACITY, apply_write};
     use corvette_detect_proto::{AliveLine, AliveState, encode_alive_line, encode_track_line};
     use corvette_log::{Component, Level};
-    use std::sync::mpsc::{Receiver, TryRecvError};
+    use std::sync::mpsc::{Receiver, TryRecvError, TrySendError};
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixListener;
 
@@ -885,11 +870,14 @@ mod tests {
 
     /// One window serves the whole events family, so the tests that fault in it take turns.
     static FAULT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// Drops while the queue is full log episode lines into the process-wide capture, so these tests take turns.
+    static QUEUE_DROPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     struct Rig {
         socket: PathBuf,
-        sender: SyncSender<IndexWrite>,
+        senders: IndexSenders,
         receiver: Receiver<IndexWrite>,
+        guaranteed: Receiver<IndexWrite>,
         coverage: Coverage,
         index: Index,
     }
@@ -907,11 +895,13 @@ mod tests {
         std::fs::create_dir_all(&root).expect("temp root created");
         let index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
             .expect("index opens");
-        let (sender, receiver) = std::sync::mpsc::sync_channel(PIECE_CHANNEL_CAPACITY);
+        let (droppable, receiver) = std::sync::mpsc::sync_channel(PIECE_CHANNEL_CAPACITY);
+        let (guaranteed, guaranteed_rx) = std::sync::mpsc::channel();
         Rig {
             socket: root.join("feed.sock"),
-            sender,
+            senders: IndexSenders::from_parts(droppable, guaranteed),
             receiver,
+            guaranteed: guaranteed_rx,
             coverage: Coverage::new(),
             index,
         }
@@ -920,7 +910,7 @@ mod tests {
     fn start_consumer(rig: &Rig) {
         tokio::spawn(run(
             rig.socket.clone(),
-            rig.sender.clone(),
+            rig.senders.clone(),
             EventWriter::new(review_all()),
             rig.coverage.clone(),
             0,
@@ -968,9 +958,15 @@ mod tests {
         )
     }
 
-    fn take_write(receiver: &Receiver<IndexWrite>) -> Option<IndexWrite> {
+    /// The next write the consumer queued: the guaranteed lane first, sweeps on the droppable lane skipped.
+    fn take_write(rig: &Rig) -> Option<IndexWrite> {
         loop {
-            match receiver.try_recv() {
+            match rig.guaranteed.try_recv() {
+                Ok(write) => return Some(write),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => panic!("the writer channel is gone"),
+            }
+            match rig.receiver.try_recv() {
                 Ok(IndexWrite::Sweep { .. }) => {}
                 Ok(write) => return Some(write),
                 Err(TryRecvError::Empty) => return None,
@@ -982,7 +978,7 @@ mod tests {
     fn fill_queue(rig: &Rig) {
         let mut second = 0_i64;
         loop {
-            match rig.sender.try_send(IndexWrite::Motion {
+            match rig.senders.droppable.try_send(IndexWrite::Motion {
                 camera: "other".to_owned(),
                 second,
             }) {
@@ -995,13 +991,14 @@ mod tests {
 
     fn drain_queue(rig: &Rig) {
         while rig.receiver.try_recv().is_ok() {}
+        while rig.guaranteed.try_recv().is_ok() {}
     }
 
     macro_rules! wait_write {
         ($rig:expr) => {{
             let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
             loop {
-                if let Some(write) = take_write(&$rig.receiver) {
+                if let Some(write) = take_write(&$rig) {
                     break write;
                 }
                 if tokio::time::Instant::now() > deadline {
@@ -1041,6 +1038,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_sequence_gap_marks_the_span_uncovered_while_the_queue_is_full() {
+        let _turn = QUEUE_DROPS.lock().await;
         let mut rig = rig("gap");
         let listener = UnixListener::bind(&rig.socket).expect("listener binds");
         start_consumer(&rig);
@@ -1160,7 +1158,7 @@ mod tests {
         let advance = wait_write!(rig);
         assert!(
             matches!(advance, IndexWrite::CoverageAdvance { .. }),
-            "the advance travels behind the Open write in the queue"
+            "the advance still waits behind the review write on the droppable lane"
         );
         assert!(
             !rig.coverage.is_covered("front", 60_000, 61_000),
@@ -1192,6 +1190,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dropped_advance_leaves_coverage_open_and_marks_no_loss() {
+        let _turn = QUEUE_DROPS.lock().await;
         let mut rig = rig("dropadvance");
         let listener = UnixListener::bind(&rig.socket).expect("listener binds");
         start_consumer(&rig);
@@ -1219,8 +1218,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_queue_full_dropped_event_write_marks_the_camera_lost() {
-        let mut rig = rig("fullevent");
+    async fn a_dropped_review_line_leaves_nothing_lost_and_the_open_still_arrives() {
+        let _turn = QUEUE_DROPS.lock().await;
+        let mut rig = rig("droppable");
         let listener = UnixListener::bind(&rig.socket).expect("listener binds");
         start_consumer(&rig);
         let mut stream = cover_first_second!(rig, listener);
@@ -1234,6 +1234,12 @@ mod tests {
             .await
             .expect("alive line written");
         tokio::time::sleep(Duration::from_millis(5)).await;
+        let open = wait_write!(rig);
+        assert!(
+            matches!(open, IndexWrite::Event(EventWrite::Open { .. })),
+            "the open crossed the full droppable lane on the guaranteed lane"
+        );
+        apply_write(&mut rig.index, &rig.coverage, open);
         drain_queue(&rig);
         stream
             .write_all(&alive_line(62, 4))
@@ -1241,8 +1247,33 @@ mod tests {
             .expect("alive line written");
         apply_until_advance!(rig, 62_000);
         assert!(
-            !rig.coverage.is_covered("front", 60_000, 62_000),
-            "the dropped event write ended the interval directly"
+            rig.coverage.is_covered("front", 60_000, 62_000),
+            "the dropped review line and advance left nothing to mark; the following advance bridges the window"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_motion_tick_marks_the_camera_lost() {
+        let _turn = QUEUE_DROPS.lock().await;
+        let mut rig = rig("dropmotion");
+        let listener = UnixListener::bind(&rig.socket).expect("listener binds");
+        start_consumer(&rig);
+        let mut stream = cover_first_second!(rig, listener);
+        fill_queue(&rig);
+        stream
+            .write_all(&motion_line(2))
+            .await
+            .expect("motion line written");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        drain_queue(&rig);
+        stream
+            .write_all(&alive_line(61, 3))
+            .await
+            .expect("alive line written");
+        apply_until_advance!(rig, 61_000);
+        assert!(
+            !rig.coverage.is_covered("front", 60_000, 61_000),
+            "a dropped motion second is not repaired by the following advance"
         );
     }
 
@@ -1258,7 +1289,7 @@ mod tests {
             close_faults_at(corvette_log::now_epoch_seconds() + 61);
             for _ in 0..412 {
                 forward_lines(
-                    &rig.sender,
+                    &rig.senders,
                     &mut writer,
                     &mut feed,
                     &mut splitter,
@@ -1294,6 +1325,137 @@ mod tests {
         assert!(
             captured.contains(&summary),
             "the closed window counts the burst with no camera prefix: {captured:?}"
+        );
+    }
+
+    fn bookend_open() -> IndexWrite {
+        IndexWrite::Event(EventWrite::Open {
+            camera: "front".to_owned(),
+            track_id: "t".to_owned(),
+            label: "person".to_owned(),
+            start_ts: 60_000,
+            first_motion_ts: 60_000,
+            last_motion_ts: 60_500,
+            box_json: "[]".to_owned(),
+            zones_json: "[]".to_owned(),
+        })
+    }
+
+    fn bookend_close() -> IndexWrite {
+        IndexWrite::Event(EventWrite::Close {
+            camera: "front".to_owned(),
+            track_id: "t".to_owned(),
+            start_ts: 60_000,
+            end_ts: 61_000,
+        })
+    }
+
+    fn motion_tick() -> IndexWrite {
+        IndexWrite::Motion {
+            camera: "front".to_owned(),
+            second: 60,
+        }
+    }
+
+    #[tokio::test]
+    async fn opens_and_closes_cross_a_full_queue_and_drops_log_one_line_per_window() {
+        let _turn = FAULT_TESTS.lock().await;
+        let _drops_turn = QUEUE_DROPS.lock().await;
+        let (droppable, droppable_rx) =
+            std::sync::mpsc::sync_channel::<IndexWrite>(PIECE_CHANNEL_CAPACITY);
+        let (guaranteed, guaranteed_rx) = std::sync::mpsc::channel();
+        let senders = IndexSenders::from_parts(droppable, guaranteed);
+        let mut filler = 0_i64;
+        while senders
+            .droppable
+            .try_send(IndexWrite::Motion {
+                camera: "other".to_owned(),
+                second: filler,
+            })
+            .is_ok()
+        {
+            filler += 1;
+        }
+        let base_ms: i64 = 1_700_000_000_000;
+        let ((), captured) = crate::supervise::captured_during(|| {
+            for _ in 0..5_000 {
+                assert!(
+                    matches!(forward(&senders, bookend_open(), base_ms), Forwarded::Sent),
+                    "an open is never turned away"
+                );
+                assert!(
+                    matches!(forward(&senders, bookend_close(), base_ms), Forwarded::Sent),
+                    "a close is never turned away"
+                );
+            }
+            for _ in 0..1_000 {
+                assert!(
+                    matches!(forward(&senders, motion_tick(), base_ms), Forwarded::Full),
+                    "the filled lane turns every motion tick away"
+                );
+            }
+            assert!(
+                matches!(
+                    forward(
+                        &senders,
+                        motion_tick(),
+                        base_ms + crate::index::DROP_LINE_INTERVAL_MS + 1
+                    ),
+                    Forwarded::Full
+                ),
+                "the next window's first drop is also a drop"
+            );
+        });
+        let mut crossed = 0;
+        while let Ok(write) = guaranteed_rx.try_recv() {
+            assert!(
+                matches!(
+                    write,
+                    IndexWrite::Event(EventWrite::Open { .. } | EventWrite::Close { .. })
+                ),
+                "only opens and closes ride the guaranteed lane"
+            );
+            crossed += 1;
+        }
+        assert_eq!(
+            crossed, 10_000,
+            "every open and close queued while the droppable lane was full"
+        );
+        let mut queued = 0;
+        while droppable_rx.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(
+            queued, PIECE_CHANNEL_CAPACITY,
+            "the droppable lane holds exactly its capacity"
+        );
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
+        );
+        let lines: Vec<&String> = captured
+            .iter()
+            .filter(|(level, component, sentence)| {
+                *level == Level::Warn
+                    && *component == Component::Events
+                    && sentence.starts_with("track-events-queue")
+            })
+            .map(|(_, _, sentence)| sentence)
+            .collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "one line opens the episode and the next window reopens it: {captured:?}"
+        );
+        assert!(
+            lines[0].contains("1 write dropped: motion"),
+            "the first drop logs at once: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("1000 writes dropped: motion"),
+            "the reopened window carries the count since the last line: {}",
+            lines[1]
         );
     }
 

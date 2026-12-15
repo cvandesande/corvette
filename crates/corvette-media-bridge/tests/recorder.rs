@@ -1,7 +1,7 @@
 //! What the recorder owes the recording tree: `.part`-then-rename pieces with
 //! contiguous rows, and recovery-compatible cleanup when a piece never closes.
 
-use corvette_media_bridge::index::{Index, IndexWrite, PieceRow};
+use corvette_media_bridge::index::{Index, IndexSenders, IndexWrite, PieceRow};
 use corvette_media_bridge::piece_walk;
 use corvette_media_bridge::recorder::{PieceRecorder, RecorderSettings};
 use corvette_media_bridge::recovery;
@@ -58,7 +58,9 @@ fn rig(
     .expect("index opens");
     let seqs = index.allocator();
     drop(index);
-    let (sender, rows) = sync_channel(channel_capacity);
+    let (droppable, rows) = sync_channel(channel_capacity);
+    let (guaranteed, _guaranteed_rx) = std::sync::mpsc::channel();
+    let sender = IndexSenders::from_parts(droppable, guaranteed);
     let clock = AtomicI64::new(CLOCK_BASE);
     let recorder = PieceRecorder::new(
         RecorderSettings {
@@ -398,8 +400,12 @@ fn two_cameras_sharing_an_allocator_never_repeat_a_pair() {
     .expect("index opens");
     let seqs = index.allocator();
 
-    let (alpha_tx, alpha_rows) = sync_channel(4);
-    let (beta_tx, beta_rows) = sync_channel(4);
+    let (alpha_droppable, alpha_rows) = sync_channel(4);
+    let (beta_droppable, beta_rows) = sync_channel(4);
+    let (alpha_guaranteed, _alpha_guaranteed_rx) = std::sync::mpsc::channel();
+    let (beta_guaranteed, _beta_guaranteed_rx) = std::sync::mpsc::channel();
+    let alpha_tx = IndexSenders::from_parts(alpha_droppable, alpha_guaranteed);
+    let beta_tx = IndexSenders::from_parts(beta_droppable, beta_guaranteed);
     let mut alpha = PieceRecorder::new(
         RecorderSettings {
             camera: "alpha".to_owned(),
@@ -715,7 +721,9 @@ fn staging_rig(
     std::fs::create_dir_all(&staging).expect("staging created");
     let index =
         Index::open(&base.join("index.sqlite"), &[(camera.to_owned(), 4)]).expect("index opens");
-    let (sender, rows) = sync_channel(8);
+    let (droppable, rows) = sync_channel(8);
+    let (guaranteed, _guaranteed_rx) = std::sync::mpsc::channel();
+    let sender = IndexSenders::from_parts(droppable, guaranteed);
     let clock = AtomicI64::new(CLOCK_BASE);
     let recorder = PieceRecorder::new(
         RecorderSettings {

@@ -10,6 +10,7 @@ use corvette_log::Component;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub const PIECE_CHANNEL_CAPACITY: usize = 64;
@@ -174,6 +175,191 @@ pub enum IndexWrite {
         camera: String,
         through_ms: i64,
     },
+}
+
+pub(crate) const DROP_LINE_INTERVAL_MS: i64 = 60_000;
+
+/// A droppable kind the write queue turns away, one bit each, named in plain words in the drop line.
+#[derive(Clone, Copy)]
+enum DroppedKind {
+    Refresh,
+    Review,
+    Motion,
+    Coverage,
+    Sweep,
+}
+
+const DROPPED_KINDS: [DroppedKind; 5] = [
+    DroppedKind::Refresh,
+    DroppedKind::Review,
+    DroppedKind::Motion,
+    DroppedKind::Coverage,
+    DroppedKind::Sweep,
+];
+
+impl DroppedKind {
+    /// The kind counted for a turned-away write; lane-guaranteed writes and recorder pieces count nowhere here.
+    const fn of(write: &IndexWrite) -> Option<Self> {
+        match write {
+            IndexWrite::Event(EventWrite::Refresh { .. }) => Some(Self::Refresh),
+            IndexWrite::Review(_) => Some(Self::Review),
+            IndexWrite::Motion { .. } => Some(Self::Motion),
+            IndexWrite::CoverageAdvance { .. } => Some(Self::Coverage),
+            IndexWrite::Sweep { .. } => Some(Self::Sweep),
+            IndexWrite::Piece(_)
+            | IndexWrite::Event(EventWrite::Open { .. } | EventWrite::Close { .. })
+            | IndexWrite::CloseCameraReviews { .. } => None,
+        }
+    }
+
+    const fn bit(self) -> u64 {
+        match self {
+            Self::Refresh => 1,
+            Self::Review => 2,
+            Self::Motion => 4,
+            Self::Coverage => 8,
+            Self::Sweep => 16,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Refresh => "refresh",
+            Self::Review => "review",
+            Self::Motion => "motion",
+            Self::Coverage => "coverage",
+            Self::Sweep => "sweep",
+        }
+    }
+}
+
+/// Counts droppable writes the full queue turned away and spends one warn line per episode: the drop that opens the reporting window logs at once, later drops count quietly, and the first drop after the window logs the count and kinds since the last line.
+#[derive(Debug)]
+pub(crate) struct DropEpisode {
+    pending: AtomicU64,
+    kinds: AtomicU64,
+    last_line_ms: AtomicI64,
+}
+
+impl DropEpisode {
+    const fn new() -> Self {
+        Self {
+            pending: AtomicU64::new(0),
+            kinds: AtomicU64::new(0),
+            last_line_ms: AtomicI64::new(i64::MIN),
+        }
+    }
+
+    /// Adds one turned-away write at `now_ms`; the write that opens or reopens the window emits the line.
+    fn note_drop(&self, write: &IndexWrite, now_ms: i64) {
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        if let Some(kind) = DroppedKind::of(write) {
+            self.kinds.fetch_or(kind.bit(), Ordering::Relaxed);
+        }
+        let last_line_ms = self.last_line_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last_line_ms) < DROP_LINE_INTERVAL_MS
+            || self
+                .last_line_ms
+                .compare_exchange(last_line_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let count = self.pending.swap(0, Ordering::Relaxed);
+        let kinds = self.kinds.swap(0, Ordering::Relaxed);
+        let mut names = String::new();
+        for kind in DROPPED_KINDS {
+            if kinds & kind.bit() != 0 {
+                if !names.is_empty() {
+                    names.push_str(", ");
+                }
+                names.push_str(kind.name());
+            }
+        }
+        let noun = if count == 1 { "write" } else { "writes" };
+        log_event(
+            "events",
+            "track-events-queue",
+            format!("index queue full; {count} {noun} dropped: {names}"),
+        );
+    }
+}
+
+/// Both lanes into the one index writer thread. Event opens and closes ride a lane that is never full and never discards, so every window gets its bookend; everything the following lines repair rides a bounded lane that discards under pressure.
+#[derive(Clone, Debug)]
+pub struct IndexSenders {
+    /// Refreshes, review activity, motion ticks, coverage advances and sweeps: a turn-away is counted in the drop episode.
+    pub droppable: std::sync::mpsc::SyncSender<IndexWrite>,
+    /// Opens, closes and switch-off review closes: never blocks and never discards.
+    pub guaranteed: std::sync::mpsc::Sender<IndexWrite>,
+    episode: Arc<DropEpisode>,
+}
+
+/// What came back from handing one write to the writer lanes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Submission {
+    Sent,
+    Full,
+    Disconnected,
+}
+
+impl IndexSenders {
+    /// Assembles a handle from the two lane halves; a writer loop reading both with [`next_batch`] applies what arrives on them.
+    #[must_use]
+    pub fn from_parts(
+        droppable: std::sync::mpsc::SyncSender<IndexWrite>,
+        guaranteed: std::sync::mpsc::Sender<IndexWrite>,
+    ) -> Self {
+        Self {
+            droppable,
+            guaranteed,
+            episode: Arc::new(DropEpisode::new()),
+        }
+    }
+
+    const fn is_guaranteed(write: &IndexWrite) -> bool {
+        matches!(
+            write,
+            IndexWrite::Event(EventWrite::Open { .. } | EventWrite::Close { .. })
+                | IndexWrite::CloseCameraReviews { .. }
+        )
+    }
+
+    const fn is_open(write: &IndexWrite) -> bool {
+        matches!(write, IndexWrite::Event(EventWrite::Open { .. }))
+    }
+
+    /// Queues one write, blocking while the droppable lane is full.
+    ///
+    /// # Errors
+    /// Returns [`Submission::Disconnected`] when the writer thread is gone.
+    pub fn send(&self, write: IndexWrite) -> Result<(), Submission> {
+        if Self::is_guaranteed(&write) {
+            self.guaranteed.send(write)
+        } else {
+            self.droppable.send(write)
+        }
+        .map_err(|_| Submission::Disconnected)
+    }
+
+    /// Queues one write without blocking. A droppable write the full lane turns away is counted into the drop episode at `now_ms`; the guaranteed lane discards nothing.
+    pub(crate) fn submit(&self, write: IndexWrite, now_ms: i64) -> Submission {
+        if Self::is_guaranteed(&write) {
+            return if self.guaranteed.send(write).is_ok() {
+                Submission::Sent
+            } else {
+                Submission::Disconnected
+            };
+        }
+        match self.droppable.try_send(write) {
+            Ok(()) => Submission::Sent,
+            Err(std::sync::mpsc::TrySendError::Full(write)) => {
+                self.episode.note_drop(&write, now_ms);
+                Submission::Full
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Submission::Disconnected,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -431,7 +617,7 @@ impl SeqAllocator {
 }
 
 /// The `(labels, zones, window end)` an open review last handed to the sink; an Update is sent when severity upgrades or any part differs.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct ReviewWindowSummary {
     labels: Vec<String>,
     zones: Vec<String>,
@@ -444,6 +630,13 @@ pub struct Index {
     review_sink: Option<ReviewSink>,
     // Last summary handed to the sink per open review id, so a refresh that changes nothing sends nothing.
     review_window_labels: HashMap<i64, ReviewWindowSummary>,
+    // Some only while a batch transaction is open: transitions wait here until the batch commits.
+    pending_transitions: Option<Vec<ReviewTransition>>,
+    #[cfg(test)]
+    // Transaction endings this index issued: one per committed batch, one per applied write on the per-write fallback.
+    commit_count: std::cell::Cell<u32>,
+    #[cfg(test)]
+    fail_next_commit: std::cell::Cell<bool>,
 }
 
 impl std::fmt::Debug for Index {
@@ -516,12 +709,29 @@ impl Index {
             last_seq: Arc::new(Mutex::new(last_seq)),
             review_sink: None,
             review_window_labels: HashMap::new(),
+            pending_transitions: None,
+            #[cfg(test)]
+            commit_count: std::cell::Cell::new(0),
+            #[cfg(test)]
+            fail_next_commit: std::cell::Cell::new(false),
         })
     }
 
     /// Gives this index a sink for review-row transitions; with no sink the writer's behaviour is unchanged.
     pub fn attach_review_sink(&mut self, sink: ReviewSink) {
         self.review_sink = Some(sink);
+    }
+
+    /// Ends the open batch transaction; a test can arm the next end to fail with the transaction still open, as storage can reject a commit.
+    fn end_batch_transaction(&self) -> Result<(), rusqlite::Error> {
+        #[cfg(test)]
+        if self.fail_next_commit.take() {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                Some("injected commit failure".to_owned()),
+            ));
+        }
+        self.conn.execute_batch("COMMIT")
     }
 
     fn review_overlaps(
@@ -540,10 +750,21 @@ impl Index {
             })
     }
 
-    fn emit_review_new(&mut self, id: i64, camera: &str, severity: &str, start_ms: i64) {
-        let Some(sink) = self.review_sink.clone() else {
+    /// Delivers one transition to the sink now, or holds it while a batch transaction is open so a message never names a row a reader cannot find yet.
+    fn deliver_transition(&mut self, transition: ReviewTransition) {
+        if let Some(pending) = &mut self.pending_transitions {
+            pending.push(transition);
             return;
-        };
+        }
+        if let Some(sink) = &self.review_sink {
+            sink.try_emit(transition);
+        }
+    }
+
+    fn emit_review_new(&mut self, id: i64, camera: &str, severity: &str, start_ms: i64) {
+        if self.review_sink.is_none() {
+            return;
+        }
         let (labels, zones) = self.review_overlaps(camera, start_ms, None);
         self.review_window_labels.insert(
             id,
@@ -553,7 +774,7 @@ impl Index {
                 window_end: start_ms,
             },
         );
-        sink.try_emit(ReviewTransition {
+        self.deliver_transition(ReviewTransition {
             kind: ReviewChange::New,
             id,
             camera: camera.to_owned(),
@@ -574,9 +795,9 @@ impl Index {
         window_end: i64,
         upgraded: bool,
     ) {
-        let Some(sink) = self.review_sink.clone() else {
+        if self.review_sink.is_none() {
             return;
-        };
+        }
         let (labels, zones) = self.review_overlaps(camera, start_ms, Some(window_end));
         let summary = ReviewWindowSummary {
             labels: labels.clone(),
@@ -597,7 +818,7 @@ impl Index {
         } else {
             current_severity
         };
-        sink.try_emit(ReviewTransition {
+        self.deliver_transition(ReviewTransition {
             kind: ReviewChange::Update,
             id,
             camera: camera.to_owned(),
@@ -617,12 +838,12 @@ impl Index {
         start_ms: i64,
         end_ms: i64,
     ) {
-        let Some(sink) = self.review_sink.clone() else {
+        if self.review_sink.is_none() {
             return;
-        };
+        }
         let (labels, zones) = self.review_overlaps(camera, start_ms, Some(end_ms));
         self.review_window_labels.remove(&id);
-        sink.try_emit(ReviewTransition {
+        self.deliver_transition(ReviewTransition {
             kind: ReviewChange::End,
             id,
             camera: camera.to_owned(),
@@ -653,7 +874,7 @@ impl Index {
         let size_sql = sql_int("insert", &row.camera, row.size_bytes)?;
         let tx = self
             .conn
-            .transaction()
+            .savepoint()
             .map_err(|source| query("insert", &row.camera, source))?;
         tx.execute(
             "INSERT INTO pieces (camera, seq, start_ts, end_ts, duration_s, path, size_bytes, codec)
@@ -1153,7 +1374,7 @@ impl Index {
                     reviews::AggregationAction::CloseThenOpen { closed_end_ts } => {
                         let tx = self
                             .conn
-                            .transaction()
+                            .savepoint()
                             .map_err(|source| query("review split", &activity.camera, source))?;
                         tx.execute(
                             "UPDATE reviews SET end_ts = ?2 WHERE id = ?1 AND end_ts IS NULL",
@@ -1355,8 +1576,8 @@ impl Index {
     }
 }
 
-/// A failed write ends the writing camera's coverage at the write's own time.
-pub(crate) fn apply_write(index: &mut Index, coverage: &Coverage, write: IndexWrite) {
+/// A failed write ends the writing camera's coverage at the write's own time. Returns whether the write reached the database.
+pub(crate) fn apply_write(index: &mut Index, coverage: &Coverage, write: IndexWrite) -> bool {
     match write {
         IndexWrite::Piece(row) => {
             if index.insert(&row).is_err() {
@@ -1365,6 +1586,7 @@ pub(crate) fn apply_write(index: &mut Index, coverage: &Coverage, write: IndexWr
                     format_args!("index insert failed camera={} seq={}", row.camera, row.seq),
                 );
                 coverage.mark_lost(&row.camera, row.end_ms);
+                return false;
             }
         }
         IndexWrite::Event(event) => {
@@ -1384,6 +1606,7 @@ pub(crate) fn apply_write(index: &mut Index, coverage: &Coverage, write: IndexWr
                     } => coverage.mark_lost(camera, *last_motion_ts),
                     EventWrite::Close { camera, end_ts, .. } => coverage.mark_lost(camera, *end_ts),
                 }
+                return false;
             }
         }
         IndexWrite::Review(activity) => {
@@ -1393,6 +1616,7 @@ pub(crate) fn apply_write(index: &mut Index, coverage: &Coverage, write: IndexWr
                     format_args!("review write failed: {source}"),
                 );
                 coverage.mark_lost(&activity.camera, activity.activity_ts);
+                return false;
             }
         }
         IndexWrite::Motion { camera, second } => {
@@ -1402,6 +1626,7 @@ pub(crate) fn apply_write(index: &mut Index, coverage: &Coverage, write: IndexWr
                     format_args!("motion tick failed: {source}"),
                 );
                 coverage.mark_lost(&camera, second.saturating_mul(1000));
+                return false;
             }
         }
         IndexWrite::CoverageAdvance { camera, through_ms } => coverage.advance(&camera, through_ms),
@@ -1440,26 +1665,149 @@ pub(crate) fn apply_write(index: &mut Index, coverage: &Coverage, write: IndexWr
             }
         }
     }
+    true
 }
 
-/// Hands the index to a writer thread fed by the returned sender; it returns the index once the sender is dropped and the channel drains. The thread owns the only application of `coverage` advances and marks `coverage` lost whenever a write fails.
+/// Everything waiting on both lanes as one batch: queued opens first, then the received write and the rest of the droppable queue in order, then the closes, so each write sees the rows the earlier lines created.
+pub(crate) fn next_batch(
+    first: Option<IndexWrite>,
+    droppable: &std::sync::mpsc::Receiver<IndexWrite>,
+    guaranteed: &std::sync::mpsc::Receiver<IndexWrite>,
+) -> Vec<IndexWrite> {
+    let mut batch = Vec::with_capacity(PIECE_CHANNEL_CAPACITY + 1);
+    let mut closes = Vec::new();
+    for write in guaranteed.try_iter() {
+        if IndexSenders::is_open(&write) {
+            batch.push(write);
+        } else {
+            closes.push(write);
+        }
+    }
+    if let Some(write) = first {
+        batch.push(write);
+    }
+    batch.extend(droppable.try_iter().take(PIECE_CHANNEL_CAPACITY));
+    batch.extend(closes);
+    batch
+}
+
+/// Applies the writes in one `BEGIN IMMEDIATE` transaction so a burst costs one fsync. Each write runs in its own savepoint: a write that fails reverts alone, its transition messages go with it, and the others commit. A batch whose transaction cannot open applies each write on its own. A batch whose commit fails rolls its transaction back and is lost as a unit, and the in-memory state it had updated is restored to what the committed index holds.
+pub(crate) fn apply_batch(index: &mut Index, coverage: &Coverage, writes: Vec<IndexWrite>) {
+    if writes.is_empty() {
+        return;
+    }
+    if let Err(source) = index.conn.execute_batch("BEGIN IMMEDIATE") {
+        corvette_log::error(
+            Component::Index,
+            format!("index batch could not begin: {source}; applying writes one at a time"),
+        );
+        for write in writes {
+            if apply_write(index, coverage, write) {
+                #[cfg(test)]
+                index.commit_count.set(index.commit_count.get() + 1);
+            }
+        }
+        return;
+    }
+    index.pending_transitions = Some(Vec::new());
+    let labels_before = index.review_window_labels.clone();
+    let seq_before = index
+        .last_seq
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    for (number, write) in writes.into_iter().enumerate() {
+        let savepoint = format!("write_{number}");
+        let mark = index.pending_transitions.as_ref().map_or(0, Vec::len);
+        let reverted = |index: &mut Index| {
+            if let Some(pending) = &mut index.pending_transitions {
+                pending.truncate(mark);
+            }
+        };
+        if index
+            .conn
+            .execute_batch(&format!("SAVEPOINT {savepoint}"))
+            .is_err()
+        {
+            if !apply_write(index, coverage, write) {
+                reverted(index);
+            }
+            continue;
+        }
+        if apply_write(index, coverage, write) {
+            if let Err(source) = index.conn.execute_batch(&format!("RELEASE {savepoint}")) {
+                corvette_log::error(
+                    Component::Index,
+                    format!("index write {number} could not release: {source}"),
+                );
+            }
+        } else {
+            if let Err(source) = index
+                .conn
+                .execute_batch(&format!("ROLLBACK TO {savepoint}; RELEASE {savepoint}"))
+            {
+                corvette_log::error(
+                    Component::Index,
+                    format!("index write {number} could not revert: {source}"),
+                );
+            }
+            reverted(index);
+        }
+    }
+    let pending = index.pending_transitions.take().unwrap_or_default();
+    match index.end_batch_transaction() {
+        Ok(()) => {
+            #[cfg(test)]
+            index.commit_count.set(index.commit_count.get() + 1);
+            if let Some(sink) = &index.review_sink {
+                for transition in pending {
+                    sink.try_emit(transition);
+                }
+            }
+        }
+        Err(source) => {
+            corvette_log::error(
+                Component::Index,
+                format!("index batch commit failed: {source}; its writes are not in the index"),
+            );
+            if let Err(source) = index.conn.execute_batch("ROLLBACK") {
+                corvette_log::error(
+                    Component::Index,
+                    format!("index batch rollback failed: {source}"),
+                );
+            }
+            index.review_window_labels = labels_before;
+            *index
+                .last_seq
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = seq_before;
+        }
+    }
+}
+
+/// Hands the index to a writer thread fed by the returned [`IndexSenders`]; it returns the index once the senders are dropped and both lanes drain. The thread owns the only application of `coverage` advances and marks `coverage` lost whenever a write fails.
 pub fn spawn_writer(
     index: Index,
     capacity: usize,
     coverage: Coverage,
-) -> (
-    std::sync::mpsc::SyncSender<IndexWrite>,
-    std::thread::JoinHandle<Index>,
-) {
-    let (sender, receiver) = std::sync::mpsc::sync_channel(capacity);
+) -> (IndexSenders, std::thread::JoinHandle<Index>) {
+    let (droppable, droppable_rx) = std::sync::mpsc::sync_channel(capacity);
+    let (guaranteed, guaranteed_rx) = std::sync::mpsc::channel();
+    let senders = IndexSenders::from_parts(droppable, guaranteed);
     let handle = std::thread::spawn(move || {
         let mut index = index;
-        while let Ok(write) = receiver.recv() {
-            apply_write(&mut index, &coverage, write);
+        while let Ok(first) = droppable_rx.recv() {
+            let batch = next_batch(Some(first), &droppable_rx, &guaranteed_rx);
+            apply_batch(&mut index, &coverage, batch);
         }
+        apply_batch(
+            &mut index,
+            &coverage,
+            next_batch(None, &droppable_rx, &guaranteed_rx),
+        );
         index
     });
-    (sender, handle)
+    (senders, handle)
 }
 
 pub const EXPIRY_PASS_INTERVAL_MS: i64 = 3_600_000;
@@ -1520,10 +1868,7 @@ pub fn spawn_writer_with_expiry(
     capacity: usize,
     wiring: ExpiryWiring,
     coverage: Coverage,
-) -> (
-    std::sync::mpsc::SyncSender<IndexWrite>,
-    std::thread::JoinHandle<Index>,
-) {
+) -> (IndexSenders, std::thread::JoinHandle<Index>) {
     crate::gate_pass::spawn_writer_with_gating(
         index,
         capacity,
@@ -1769,6 +2114,189 @@ mod tests {
             Some(true),
             "the unlink point runs before the row delete"
         );
+        std::fs::remove_dir_all(&root).expect("temp root removed");
+    }
+
+    #[test]
+    fn a_batch_costs_one_commit_and_a_rejected_write_reverts_alone() {
+        let (root, mut index) = temp_index("batch");
+        let coverage = Coverage::new();
+        let observer =
+            rusqlite::Connection::open(root.join("index.sqlite")).expect("observer opens");
+        let data_version = |observer: &rusqlite::Connection| -> i64 {
+            observer
+                .query_row("PRAGMA data_version", [], |row| row.get(0))
+                .expect("data version readable")
+        };
+        apply_batch(
+            &mut index,
+            &coverage,
+            vec![IndexWrite::Motion {
+                camera: "front".to_owned(),
+                second: NOW_MS / 1000,
+            }],
+        );
+        let before = data_version(&observer);
+        let commits_before = index.commit_count.get();
+        apply_batch(
+            &mut index,
+            &coverage,
+            vec![
+                IndexWrite::Motion {
+                    camera: "front".to_owned(),
+                    second: NOW_MS / 1000 + 1,
+                },
+                IndexWrite::Piece(piece("front", 3, NOW_MS, NOW_MS + 4_000)),
+                IndexWrite::Piece(piece("front", 3, NOW_MS, NOW_MS + 4_000)),
+                IndexWrite::Piece(piece("front", 4, NOW_MS + 4_000, NOW_MS + 8_000)),
+            ],
+        );
+        assert_eq!(
+            data_version(&observer) - before,
+            1,
+            "the batch of four writes cost one commit"
+        );
+        assert_eq!(
+            index.commit_count.get() - commits_before,
+            1,
+            "one transaction ended the burst, and the rejected write did not end one of its own"
+        );
+        let pieces: i64 = index
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pieces WHERE camera = 'front' AND seq IN (3, 4)",
+                [],
+                |row| row.get(0),
+            )
+            .expect("pieces readable");
+        assert_eq!(
+            pieces, 2,
+            "the neighbours of the rejected piece committed and the rejected row is absent"
+        );
+        let motions: i64 = index
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM motion WHERE camera = 'front'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("motion readable");
+        assert_eq!(motions, 2, "the motion writes on either side committed");
+        std::fs::remove_dir_all(&root).expect("temp root removed");
+    }
+
+    fn memory_seq(index: &Index) -> u64 {
+        index
+            .last_seq
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get("front")
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn stored_seq(observer: &rusqlite::Connection) -> u64 {
+        observer
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'last_seq:front'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .expect("meta readable")
+            .map_or(0, |text| text.parse().expect("numeric stored seq"))
+    }
+
+    fn committed_seqs(observer: &rusqlite::Connection) -> Vec<u64> {
+        observer
+            .query_row(
+                "SELECT group_concat(seq) FROM pieces WHERE camera = 'front'",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .expect("pieces readable")
+            .map_or_else(Vec::new, |joined| {
+                joined
+                    .split(',')
+                    .map(|seq| seq.parse().expect("numeric seq"))
+                    .collect()
+            })
+    }
+
+    #[test]
+    fn a_failed_batch_commit_leaves_the_connection_clean_and_memory_accurate() {
+        let (root, mut index) = temp_index("commit-failure");
+        let coverage = Coverage::new();
+        let observer =
+            rusqlite::Connection::open(root.join("index.sqlite")).expect("observer opens");
+        let (sink, receiver) = review_transitions::review_channel();
+        index.attach_review_sink(sink);
+        let review = |activity_ts| {
+            IndexWrite::Review(ReviewActivity {
+                camera: "front".to_owned(),
+                activity_ts,
+                is_alert: false,
+                cutoffs: ReviewCutoffs::DEFAULT,
+            })
+        };
+        apply_batch(&mut index, &coverage, vec![review(NOW_MS)]);
+        assert_eq!(
+            receiver.queue().try_iter().count(),
+            1,
+            "the committed open reached the sink"
+        );
+        index.fail_next_commit.set(true);
+        apply_batch(
+            &mut index,
+            &coverage,
+            vec![
+                IndexWrite::Piece(piece("front", 100, NOW_MS, NOW_MS + 4_000)),
+                review(NOW_MS + 5_000),
+            ],
+        );
+        assert_eq!(
+            committed_seqs(&observer),
+            Vec::<u64>::new(),
+            "the lost batch stays invisible to a second connection"
+        );
+        assert_eq!(
+            memory_seq(&index),
+            stored_seq(&observer),
+            "the lost batch left no sequence in memory"
+        );
+        assert_eq!(
+            receiver.queue().try_iter().count(),
+            0,
+            "the discarded batch emits no transition"
+        );
+        apply_batch(
+            &mut index,
+            &coverage,
+            vec![
+                IndexWrite::Piece(piece("front", 7, NOW_MS + 5_000, NOW_MS + 9_000)),
+                review(NOW_MS + 5_000),
+            ],
+        );
+        assert_eq!(
+            committed_seqs(&observer),
+            vec![7],
+            "the next batch commits on the same connection"
+        );
+        assert!(
+            receiver
+                .queue()
+                .try_iter()
+                .any(|item| matches!(item.kind, ReviewChange::Update)),
+            "the retried update re-emits instead of being skipped as already sent"
+        );
+        assert_eq!(
+            memory_seq(&index),
+            stored_seq(&observer),
+            "memory and the committed index agree on the newest sequence"
+        );
+        index
+            .remove("front", 7)
+            .expect("a later delete opens its transaction cleanly");
         std::fs::remove_dir_all(&root).expect("temp root removed");
     }
 
