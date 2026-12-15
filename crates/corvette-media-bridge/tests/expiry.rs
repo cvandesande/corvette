@@ -607,7 +607,7 @@ fn the_enforce_deletion_log_line_parses_with_the_documented_fields() {
 }
 
 #[test]
-fn the_writer_thread_runs_the_expiry_pass_when_the_clock_passes_the_hour() {
+fn the_maintenance_thread_runs_the_expiry_pass_when_the_clock_passes_the_hour() {
     let root = fresh_root("writer-hourly");
     let clock_start = 10 * DAY;
     let mut index = open_index(&root);
@@ -625,10 +625,11 @@ fn the_writer_thread_runs_the_expiry_pass_when_the_clock_passes_the_hour() {
         free_space: Box::new(|_root| Ok(u64::MAX)),
     };
     // capacity 0: the first send returns only once the writer thread has
-    // started, so the clock advance below always follows the thread's own
-    // first clock read.
-    let (sender, writer) = corvette_media_bridge::index::spawn_writer_with_expiry(
+    // started, and the pass schedule baselines inside the spawn call, so the
+    // clock advance below follows both threads' first clock read.
+    let (sender, threads) = corvette_media_bridge::index::spawn_writer_with_expiry(
         index,
+        Index::open_secondary(&root.join("index.sqlite")).expect("the companion connection opens"),
         0,
         wiring,
         corvette_media_bridge::coverage::Coverage::new(),
@@ -670,10 +671,14 @@ fn the_writer_thread_runs_the_expiry_pass_when_the_clock_passes_the_hour() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     drop(sender);
-    let index = writer.join().expect("the writer thread joins");
+    let index = threads.writer.join().expect("the writer thread joins");
+    threads
+        .maintenance
+        .join()
+        .expect("the maintenance thread joins");
     assert!(
         !file_present(&root, DAY, 1) && !file_present(&root, 2 * DAY, 2),
-        "the hourly pass removed the expired pieces on the writer thread"
+        "the hourly pass removed the expired pieces on the maintenance thread"
     );
     assert!(
         file_present(&root, 9 * DAY, 3),

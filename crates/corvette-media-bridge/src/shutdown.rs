@@ -93,7 +93,8 @@ pub(crate) async fn stop_running_camera(camera: RunningCamera) {
 }
 
 /// The clean-stop body: each camera settles through [`stop_running_camera`], then dropping
-/// the runtime releases the last index-row senders so the writer thread commits and joins.
+/// the runtime releases the last index-row senders so the writer thread commits and joins and
+/// the maintenance thread wakes on the stop-channel close and is joined after it.
 pub(crate) async fn drain_for_stop(
     cameras: Vec<RunningCamera>,
     recording: Option<Arc<RecordingRuntime>>,
@@ -110,7 +111,7 @@ pub(crate) async fn drain_for_stop(
     let Some(runtime) = recording else {
         return;
     };
-    let Some(runtime) = Arc::into_inner(runtime) else {
+    let Some(mut runtime) = Arc::into_inner(runtime) else {
         log_event(
             "index",
             "runtime-still-shared",
@@ -118,11 +119,21 @@ pub(crate) async fn drain_for_stop(
         );
         return;
     };
+    let maintenance = runtime.take_maintenance();
     let writer = runtime.into_writer();
     match tokio::task::spawn_blocking(move || writer.join()).await {
         Ok(Ok(_index)) => {}
         Ok(Err(_panic)) => log_event("index", "writer-panic", "index writer thread panicked"),
         Err(join_error) => log_event("index", "writer-join", join_error),
+    }
+    if let Some(maintenance) = maintenance {
+        match tokio::task::spawn_blocking(move || maintenance.join()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => corvette_log::warn(
+                corvette_log::Component::Index,
+                "index maintenance did not end cleanly on stop",
+            ),
+        }
     }
 }
 
@@ -226,5 +237,31 @@ mod tests {
             )),
             "the lost record role is named under the process it ran in: {captured:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_stop_drain_waits_for_the_maintenance_thread_to_finish() {
+        let root = std::env::temp_dir().join(format!("corvette-stop-join-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp root created");
+        let index =
+            crate::index::Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
+                .expect("index opens");
+        let seqs = index.allocator();
+        let writer = std::thread::spawn(move || index);
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let maintenance_flag = Arc::clone(&stopped);
+        let maintenance = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            maintenance_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let runtime =
+            crate::record_role::RecordingRuntime::with_threads_for_tests(seqs, writer, maintenance);
+        drain_for_stop(Vec::new(), Some(Arc::new(runtime)), None).await;
+        assert!(
+            stopped.load(std::sync::atomic::Ordering::SeqCst),
+            "the drain returned while the maintenance thread was still running",
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

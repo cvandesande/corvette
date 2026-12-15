@@ -396,7 +396,6 @@ fn row_present(root: &Path, seq: u64) -> bool {
 fn the_writer_thread_lands_an_insert_within_the_budget_while_the_backlog_drains() {
     let root = fresh_root("writer-drain");
     let t0: i64 = 400 * DAY;
-    let due_at = t0 + index::EXPIRY_PASS_INTERVAL_MS;
     let mut index = open_index(&root);
     for seq in 1..=12u64 {
         seed_piece(&root, &mut index, seq, t0 - 30 * DAY, t0 - 30 * DAY + 1000);
@@ -404,32 +403,40 @@ fn the_writer_thread_lands_an_insert_within_the_budget_while_the_backlog_drains(
     for seq in 1000..=1004u64 {
         seed_piece(&root, &mut index, seq, t0, t0 + 1000);
     }
-    let clock_cell = std::cell::Cell::new(t0);
+    // The fake clock runs 1 000 times real time: the hourly deadline arrives after about 3.6 s, and the 5 s pass budget then covers about 5 ms of deleting, so one budget pass takes a few pieces and the rest wait for the short retry cadence.
+    let clock_started = Instant::now();
     let wiring = index::ExpiryWiring {
         root: root.clone(),
         class_days: class_uniform(&[("front", 7)]),
         enforce: true,
         clock: Box::new(move || {
-            let read = clock_cell.get();
-            if read < due_at {
-                clock_cell.set(due_at + 1);
-            } else {
-                clock_cell.set(read + 1_600);
-            }
-            read
+            t0.saturating_add(
+                i64::try_from(clock_started.elapsed().as_millis()).expect("elapsed fits") * 1_000,
+            )
         }),
         recording_cameras: 1,
         free_space: Box::new(|_root| Ok(u64::MAX)),
     };
-    let (sender, writer) = index::spawn_writer_with_expiry(index, 64, wiring, Coverage::new());
+    let (sender, threads) = index::spawn_writer_with_expiry(
+        index,
+        Index::open_secondary(&root.join("index.sqlite")).expect("the companion connection opens"),
+        64,
+        wiring,
+        Coverage::new(),
+    );
 
     let mut wake = 0u64;
     let mut expired = expired_rows_in_writer_db(&root, t0);
-    while expired > 10 && wake < 150 {
+    let first_pass_wait = Instant::now();
+    while expired > 10 && first_pass_wait.elapsed() < Duration::from_secs(15) {
         wake += 1;
-        sender
-            .send(insert_write(20_000 + wake, t0 + 2_000_000))
-            .expect("wake accepted");
+        if wake <= 200 {
+            sender
+                .send(insert_write(20_000 + wake, t0 + 2_000_000))
+                .expect("wake accepted");
+        }
+        // An unpaced storm of wake rows commits thousands of them between passes, and a pass over that table spends its budget before its first delete; the pacing keeps the table at the size the budget is sized for.
+        std::thread::sleep(Duration::from_millis(5));
         expired = expired_rows_in_writer_db(&root, t0);
     }
     assert!(
@@ -455,11 +462,15 @@ fn the_writer_thread_lands_an_insert_within_the_budget_while_the_backlog_drains(
         "the insert landed while expired pieces were still queued for later passes"
     );
 
-    while expired_rows_in_writer_db(&root, t0) > 0 && wake < 400 {
+    let drain_wait = Instant::now();
+    while expired_rows_in_writer_db(&root, t0) > 0 && drain_wait.elapsed() < Duration::from_secs(30)
+    {
         wake += 1;
-        sender
-            .send(insert_write(20_000 + wake, t0 + 2_000_000))
-            .expect("wake accepted");
+        if wake < 800 {
+            sender
+                .send(insert_write(20_000 + wake, t0 + 2_000_000))
+                .expect("wake accepted");
+        }
         // One writer turn costs one batch now, so each wake is paced to land as its own turn.
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -469,7 +480,11 @@ fn the_writer_thread_lands_an_insert_within_the_budget_while_the_backlog_drains(
         "re-passes at the short cadence finished the backlog"
     );
     drop(sender);
-    let _index = writer.join().expect("the writer thread joins");
+    let _index = threads.writer.join().expect("the writer thread joins");
+    threads
+        .maintenance
+        .join()
+        .expect("the maintenance thread joins");
     for seq in 1..=12u64 {
         assert!(
             !root.join(piece_relative_path(t0 - 30 * DAY, seq)).exists(),

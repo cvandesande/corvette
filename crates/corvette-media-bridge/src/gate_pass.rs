@@ -1,4 +1,4 @@
-//! Runs the gating decisions on the index-writer thread: the 5 s pass over the staging directory, the start-up leftover move, the captured-bytes counter the pressure sizing reads, and the swap warning that guards the memory staging mount.
+//! Runs the gating decisions on the index maintenance thread: the 5 s pass over the staging directory, the start-up leftover move, the captured-bytes counter the pressure sizing reads, and the swap warning that guards the memory staging mount.
 
 use crate::coverage::Coverage;
 use crate::expiry::PassReport;
@@ -15,7 +15,7 @@ use crate::supervise::log_event;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -25,7 +25,7 @@ const GATE_TICK_MS: i64 = 5_000;
 const PRESSURE_TICK_MS: i64 = 60_000;
 const HOUR_MS: i64 = 3_600_000;
 
-/// Runs the writer loop's panic notice on the process: the writer owns every move and drop, so a dead writer would stall recording without ending the process for the platform to restart.
+/// Runs an index thread's panic notice on the process: a writer thread that died silently would stall recording and a maintenance thread that died silently would stall retention, in both cases without ending the process for the platform to restart.
 pub struct WriterDeath(Box<dyn FnOnce() + Send>);
 
 impl std::fmt::Debug for WriterDeath {
@@ -41,16 +41,34 @@ impl WriterDeath {
         Self(Box::new(hook))
     }
 
+    /// Ends the process after `notice` has written its line: nonzero so the platform restarts it.
+    fn exiting_after(notice: impl FnOnce() + Send + 'static) -> Self {
+        Self::new(move || {
+            notice();
+            std::process::exit(1);
+        })
+    }
+
     /// Builds the production notice: log and exit nonzero so the platform restarts the process.
     #[must_use]
     pub fn exit_process() -> Self {
-        Self::new(|| {
+        Self::exiting_after(|| {
             log_event(
                 "index",
                 "writer-panic-exit",
                 "index writer panicked; exiting",
             );
-            std::process::exit(1);
+        })
+    }
+
+    /// Builds the production notice for the maintenance thread: log and exit nonzero so the platform restarts the process.
+    #[must_use]
+    pub fn exit_process_maintenance() -> Self {
+        Self::exiting_after(|| {
+            corvette_log::error(
+                corvette_log::Component::Index,
+                "index maintenance panicked; exiting",
+            );
         })
     }
 }
@@ -460,7 +478,7 @@ fn parse_staged_name(camera: &str, name: &str) -> Option<StagedPiece> {
     })
 }
 
-// The index writer thread and the start-up leftover move are the only callers, so only that thread ever inserts a piece row here.
+// The index thread pair and the start-up leftover move are the only callers, so no other thread ever inserts a piece row here.
 fn move_to_disk(
     index: &mut Index,
     block_root: &Path,
@@ -496,31 +514,61 @@ fn review_match(
         })
 }
 
-/// Runs [`crate::index::spawn_writer_with_expiry`]'s loop with the gating pass and a panic notice for the writer thread; `gate: None` keeps the ungated expiry-and-pressure loop byte for byte.
+/// Join handles for the index thread pair: `writer` receives and commits index writes, `maintenance` runs the passes on its own connection.
+#[derive(Debug)]
+pub struct IndexThreads {
+    pub writer: JoinHandle<Index>,
+    pub maintenance: JoinHandle<()>,
+}
+
+/// Spawns the index thread pair. The writer thread runs only [`crate::index`]'s receive loop and batch application on `index` and hands it back when its channels disconnect.
+///
+/// The maintenance thread, named `index-maintenance`, runs the expiry, strip-expiry, gate and disk-pressure passes on `maintenance`'s own connection to the same database. It stops when the writer's channels disconnect: the writer drops the stop sender when it exits and the maintenance wait wakes on that close; a stop landing while a pass runs is noticed after that pass finishes. `gate: None` keeps the ungated expiry-and-pressure loop byte for byte.
+///
+/// # Panics
+/// Panics when the maintenance thread cannot start. A thread's own failure is reported by the death notice its caller supplied.
 #[must_use]
 pub fn spawn_writer_with_gating(
     index: Index,
+    maintenance: Index,
     capacity: usize,
     wiring: ExpiryWiring,
     coverage: Coverage,
     gate: Option<GatePass>,
     writer_death: WriterDeath,
-) -> (IndexSenders, JoinHandle<Index>) {
+) -> (IndexSenders, IndexThreads) {
     let (droppable, droppable_rx) = sync_channel(capacity);
     let (guaranteed, guaranteed_rx) = channel();
     let senders = IndexSenders::from_parts(droppable, guaranteed);
-    let handle = std::thread::spawn(move || {
+    // The schedule baseline is read here, not in the maintenance thread, so it always precedes any send the caller makes after this call returns, as it did when one thread ran both loops.
+    let boot_ms = (wiring.clock)();
+    let (stop_tx, stop_rx) = channel();
+    let maintenance_coverage = coverage.clone();
+    let maintenance_thread = std::thread::Builder::new()
+        .name("index-maintenance".to_owned())
+        .spawn(move || {
+            let _death = WriterDeath::exit_process_maintenance();
+            maintenance_loop(
+                maintenance,
+                &wiring,
+                &maintenance_coverage,
+                gate.as_ref(),
+                stop_rx,
+                boot_ms,
+            );
+        })
+        .unwrap_or_else(|source| panic!("index maintenance thread could not start: {source}"));
+    let writer = std::thread::spawn(move || {
         let _death = writer_death;
-        writer_loop(
-            index,
-            &droppable_rx,
-            &guaranteed_rx,
-            &wiring,
-            &coverage,
-            gate.as_ref(),
-        )
+        writer_loop(index, &droppable_rx, &guaranteed_rx, &coverage, stop_tx)
     });
-    (senders, handle)
+    (
+        senders,
+        IndexThreads {
+            writer,
+            maintenance: maintenance_thread,
+        },
+    )
 }
 
 /// Cadence until the writer thread's next expiry pass: an enforcing pass that stopped on its budget retries at the pressure tick; a completed pass, a failed pass and a dry-run stop keep [`crate::index::EXPIRY_PASS_INTERVAL_MS`], because a dry run never drains and its retries would only repeat one hour of logging every minute.
@@ -537,16 +585,9 @@ fn writer_loop(
     mut index: Index,
     droppable: &Receiver<IndexWrite>,
     guaranteed: &Receiver<IndexWrite>,
-    wiring: &ExpiryWiring,
     coverage: &Coverage,
-    gate: Option<&GatePass>,
+    stop_signal: Sender<()>,
 ) -> Index {
-    let mut next_pass_ms = (wiring.clock)().saturating_add(EXPIRY_PASS_INTERVAL_MS);
-    let mut next_strip_ms = (wiring.clock)();
-    let mut strip_shapes: HashSet<String> = HashSet::new();
-    let mut next_pressure_ms = (wiring.clock)();
-    let mut next_gate_ms = (wiring.clock)();
-    let mut free_unreadable = false;
     loop {
         let first = match droppable.recv_timeout(WRITER_TICK) {
             Ok(write) => Some(write),
@@ -559,6 +600,29 @@ fn writer_loop(
         };
         let batch = index::next_batch(first, droppable, guaranteed);
         index::apply_batch(&mut index, coverage, batch);
+    }
+    drop(stop_signal); // the maintenance thread wakes on this close and ends
+    index
+}
+
+/// How long one maintenance turn waits for the writer to disconnect before re-checking the pass schedules; a pass never starts later than this tick past its schedule, and the stop itself arrives on the channel close, not on this tick.
+const MAINTENANCE_TICK: Duration = Duration::from_secs(1);
+
+fn maintenance_loop(
+    mut index: Index,
+    wiring: &ExpiryWiring,
+    coverage: &Coverage,
+    gate: Option<&GatePass>,
+    stop: Receiver<()>,
+    boot_ms: i64,
+) {
+    let mut next_pass_ms = boot_ms.saturating_add(EXPIRY_PASS_INTERVAL_MS);
+    let mut next_strip_ms = boot_ms;
+    let mut strip_shapes: HashSet<String> = HashSet::new();
+    let mut next_pressure_ms = boot_ms;
+    let mut next_gate_ms = boot_ms;
+    let mut free_unreadable = false;
+    loop {
         let now_ms = (wiring.clock)();
         if now_ms >= next_pass_ms {
             let outcome = crate::expiry::run_pass(
@@ -630,8 +694,12 @@ fn writer_loop(
                 }
             }
         }
+        match stop.recv_timeout(MAINTENANCE_TICK) {
+            Err(RecvTimeoutError::Disconnected) => break,
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+        }
     }
-    index
+    drop(stop); // both halves of the stop channel are gone when this thread ends
 }
 
 /// One pressure pass with gating: the floor reserves captured event bytes, the recording cameras' ended-rows hour and the picture bytes of the last picture hour.
@@ -770,6 +838,134 @@ mod tests {
         .join()
         .expect("the thread ends normally");
         assert!(!calm.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_stalled_maintenance_pass_does_not_delay_index_writes() {
+        let root =
+            std::env::temp_dir().join(format!("corvette-writer-split-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("temp root created");
+        let path = root.join("index.sqlite");
+        let index = Index::open(&path, &[("front".to_owned(), 4u32)]).expect("index opens");
+        let maintenance = Index::open_secondary(&path).expect("the companion connection opens");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let wiring = ExpiryWiring {
+            root: root.clone(),
+            class_days: HashMap::new(),
+            enforce: false,
+            clock: Box::new(crate::recorder::PieceRecorder::wall_clock_ms),
+            recording_cameras: 0,
+            free_space: Box::new(move |_| {
+                started_tx.send(()).expect("the test waits on this signal");
+                std::thread::sleep(Duration::from_secs(2));
+                Ok(u64::MAX)
+            }),
+        };
+        let (rows, threads) = spawn_writer_with_gating(
+            index,
+            maintenance,
+            64,
+            wiring,
+            Coverage::new(),
+            None,
+            WriterDeath::new(|| {}),
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the pressure pass starts on the maintenance thread");
+        let write_start = std::time::Instant::now();
+        rows.send(IndexWrite::Piece(PieceRow {
+            camera: "front".to_owned(),
+            seq: 1,
+            start_ms: 1_780_000_000_000,
+            end_ms: 1_780_000_004_000,
+            duration_s: 4.0,
+            path: "recordings/front/1780000000000-1.mp4".to_owned(),
+            size_bytes: 10,
+            codec: "h264".to_owned(),
+        }))
+        .expect("the writer thread takes the piece while the pass sleeps");
+        let observer = rusqlite::Connection::open(&path).expect("observer connection opens");
+        let mut committed_ms = u128::MAX;
+        loop {
+            let count: i64 = observer
+                .query_row(
+                    "SELECT COUNT(*) FROM pieces WHERE camera = 'front'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("pieces readable while the writer commits");
+            if count > 0 {
+                committed_ms = write_start.elapsed().as_millis();
+                break;
+            }
+            if write_start.elapsed() >= Duration::from_millis(500) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            committed_ms < 500,
+            "the piece committed after {committed_ms} ms; the writer thread must not wait for the maintenance pass",
+        );
+        drop(rows);
+        threads
+            .writer
+            .join()
+            .expect("the writer thread ends cleanly");
+        threads
+            .maintenance
+            .join()
+            .expect("the maintenance thread ends cleanly");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dropping_the_senders_stops_and_joins_both_index_threads() {
+        let root =
+            std::env::temp_dir().join(format!("corvette-writer-stop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("temp root created");
+        let path = root.join("index.sqlite");
+        let index = Index::open(&path, &[("front".to_owned(), 4u32)]).expect("index opens");
+        let maintenance = Index::open_secondary(&path).expect("the companion connection opens");
+        let wiring = ExpiryWiring {
+            root: root.clone(),
+            class_days: HashMap::new(),
+            enforce: false,
+            clock: Box::new(crate::recorder::PieceRecorder::wall_clock_ms),
+            recording_cameras: 0,
+            free_space: Box::new(|_| Ok(u64::MAX)),
+        };
+        let (rows, threads) = spawn_writer_with_gating(
+            index,
+            maintenance,
+            8,
+            wiring,
+            Coverage::new(),
+            None,
+            WriterDeath::new(|| {}),
+        );
+        drop(rows);
+        threads
+            .writer
+            .join()
+            .expect("the writer thread ends cleanly");
+        // The join gets its own deadline so a stop that never arrives fails this test instead of hanging the suite.
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+        let maintenance = threads.maintenance;
+        std::thread::spawn(move || {
+            let ended_ok = maintenance.join().is_ok();
+            let _ = ended_tx.send(ended_ok);
+        });
+        assert!(
+            ended_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the maintenance thread ends after the writer's senders drop"),
+            "the maintenance thread ends cleanly"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

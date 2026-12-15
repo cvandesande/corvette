@@ -648,9 +648,8 @@ impl std::fmt::Debug for Index {
 }
 
 impl Index {
-    /// # Errors
-    /// Returns an error when the file cannot be opened or set up, a WAL or synchronous setting did not take effect, or its recorded schema version is neither this build's version nor the version that upgrades to it.
-    pub fn open(path: &Path, cameras: &[(String, u32)]) -> Result<Self, IndexError> {
+    /// Opens the file, sets the pragmas every connection carries and verifies them, and creates any table the schema batch lacks.
+    fn open_storage(path: &Path) -> Result<Connection, IndexError> {
         let conn = Connection::open(path).map_err(|source| IndexError::Open { source })?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(|source| setup("pragmas", source))?;
@@ -672,7 +671,15 @@ impl Index {
         }
         conn.execute_batch(SCHEMA)
             .map_err(|source| setup("schema", source))?;
+        Ok(conn)
+    }
 
+    /// Opens the writer connection: [`Self::open_storage`] plus the version gate, the piece-seconds rows and the sequence seeding.
+    ///
+    /// # Errors
+    /// Returns an error when the file cannot be opened or set up, a WAL or synchronous setting did not take effect, or its recorded schema version is neither this build's version nor the version that upgrades to it.
+    pub fn open(path: &Path, cameras: &[(String, u32)]) -> Result<Self, IndexError> {
+        let conn = Self::open_storage(path)?;
         let stored_version = read_meta(&conn, "schema_version", "schema version")?;
         match stored_version.as_deref() {
             Some(SCHEMA_VERSION) => {}
@@ -702,9 +709,24 @@ impl Index {
             let key = last_seq_key(camera);
             let stored = read_meta(&conn, &key, "last seq")?;
             let value = parse_meta_u64(stored, &key)?;
-            last_seq.insert(camera.clone(), value);
+            let committed: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(seq), 0) FROM pieces WHERE camera = ?1",
+                    params![camera],
+                    |row| row.get(0),
+                )
+                .map_err(|source| setup("last seq", source))?;
+            // A number allocated past the newest row lives only in a stored meta value an older build wrote; one past both must never be reused.
+            last_seq.insert(
+                camera.clone(),
+                value.max(u64::try_from(committed).unwrap_or(0)),
+            );
         }
-        Ok(Self {
+        Ok(Self::from_connection(conn, last_seq))
+    }
+
+    fn from_connection(conn: Connection, last_seq: HashMap<String, u64>) -> Self {
+        Self {
             conn,
             last_seq: Arc::new(Mutex::new(last_seq)),
             review_sink: None,
@@ -714,7 +736,16 @@ impl Index {
             commit_count: std::cell::Cell::new(0),
             #[cfg(test)]
             fail_next_commit: std::cell::Cell::new(false),
-        })
+        }
+    }
+
+    /// Opens a companion connection to a database whose writer connection [`Self::open`] already holds: the same pragmas and schema batch, but no version gate, no meta writes and no sequence seeding.
+    ///
+    /// # Errors
+    /// Returns an error when the file cannot be opened or the WAL or synchronous setting did not take effect.
+    pub fn open_secondary(path: &Path) -> Result<Self, IndexError> {
+        let conn = Self::open_storage(path)?;
+        Ok(Self::from_connection(conn, HashMap::new()))
     }
 
     /// Gives this index a sink for review-row transitions; with no sink the writer's behaviour is unchanged.
@@ -892,23 +923,6 @@ impl Index {
         )
         .map_err(|source| query("insert", &row.camera, source))?;
 
-        let key = last_seq_key(&row.camera);
-        let stored: Option<String> = tx
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![key],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|source| query("insert", &row.camera, source))?;
-        let stored_seq = match stored {
-            None => 0,
-            Some(text) => text
-                .parse::<u64>()
-                .map_err(|_| IndexError::MetaValue { key: key.clone() })?,
-        };
-        let newest = stored_seq.max(row.seq);
-        upsert_meta(&tx, &key, &newest.to_string(), "insert")?;
         tx.commit()
             .map_err(|source| query("insert", &row.camera, source))?;
 
@@ -920,7 +934,7 @@ impl Index {
     }
 
     /// # Errors
-    /// Returns an error when the row is not present or cannot be deleted; the `last_seq` meta is not lowered.
+    /// Returns an error when the row is not present or cannot be deleted.
     pub fn remove(&mut self, camera: &str, seq: u64) -> Result<(), IndexError> {
         let seq_sql = sql_int("remove", camera, seq)?;
         let tx = self
@@ -1862,15 +1876,17 @@ impl std::fmt::Debug for ExpiryWiring {
     }
 }
 
-/// Runs [`spawn_writer`]'s loop on one thread and additionally runs [`crate::expiry::run_pass`] hourly — or, while an enforcing pass stopped on its time budget, at [`gate_pass`](crate::gate_pass)'s pressure cadence — and [`crate::pressure::run_pressure_pass`] at the pressure cadence there, so inserts and passes never overlap; `wiring.clock` is the passes' only clock read.
+/// Runs [`spawn_writer`]'s loop on the writer thread and the passes on a maintenance thread of the same pair, each on its own connection to the same database: [`crate::expiry::run_pass`] hourly — or, while an enforcing pass stopped on its time budget, at [`gate_pass`](crate::gate_pass)'s pressure cadence — and [`crate::pressure::run_pressure_pass`] at the pressure cadence there; `wiring.clock` is the passes' only clock read.
 pub fn spawn_writer_with_expiry(
     index: Index,
+    maintenance: Index,
     capacity: usize,
     wiring: ExpiryWiring,
     coverage: Coverage,
-) -> (IndexSenders, std::thread::JoinHandle<Index>) {
+) -> (IndexSenders, crate::gate_pass::IndexThreads) {
     crate::gate_pass::spawn_writer_with_gating(
         index,
+        maintenance,
         capacity,
         wiring,
         coverage,
@@ -2195,18 +2211,6 @@ mod tests {
             .unwrap_or(0)
     }
 
-    fn stored_seq(observer: &rusqlite::Connection) -> u64 {
-        observer
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'last_seq:front'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .expect("meta readable")
-            .map_or(0, |text| text.parse().expect("numeric stored seq"))
-    }
-
     fn committed_seqs(observer: &rusqlite::Connection) -> Vec<u64> {
         observer
             .query_row(
@@ -2261,8 +2265,8 @@ mod tests {
         );
         assert_eq!(
             memory_seq(&index),
-            stored_seq(&observer),
-            "the lost batch left no sequence in memory"
+            0,
+            "the lost batch left no sequence in memory; reissuing its writes from memory must succeed"
         );
         assert_eq!(
             receiver.queue().try_iter().count(),
@@ -2291,12 +2295,56 @@ mod tests {
         );
         assert_eq!(
             memory_seq(&index),
-            stored_seq(&observer),
-            "memory and the committed index agree on the newest sequence"
+            7,
+            "memory holds the newest committed sequence"
         );
         index
             .remove("front", 7)
             .expect("a later delete opens its transaction cleanly");
+        std::fs::remove_dir_all(&root).expect("temp root removed");
+    }
+
+    #[test]
+    fn a_reopened_database_never_reuses_a_stored_sequence_number() {
+        let (root, index) = temp_index("seq-meta");
+        index
+            .conn
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('last_seq:front', '40')",
+                [],
+            )
+            .expect("stored meta written");
+        drop(index);
+        let mut reopened = Index::open(
+            &root.join("index.sqlite"),
+            &[("front".to_owned(), 4u32), ("back".to_owned(), 4u32)],
+        )
+        .expect("index reopens");
+        assert_eq!(
+            reopened.next_seq("front").expect("seq allocated"),
+            41,
+            "the stored number is never handed out again even with no rows above it"
+        );
+        std::fs::remove_dir_all(&root).expect("temp root removed");
+    }
+
+    #[test]
+    fn the_allocator_continues_after_the_highest_committed_sequence() {
+        let (root, mut index) = temp_index("seq-max");
+        index
+            .insert(&piece("front", 7, NOW_MS, NOW_MS + 4_000))
+            .expect("piece committed");
+        drop(index);
+        let mut reopened = Index::open(
+            &root.join("index.sqlite"),
+            &[("front".to_owned(), 4u32), ("back".to_owned(), 4u32)],
+        )
+        .expect("index reopens");
+        assert_eq!(
+            reopened.next_seq("front").expect("seq allocated"),
+            8,
+            "allocation continues after the highest committed row with no stored meta"
+        );
         std::fs::remove_dir_all(&root).expect("temp root removed");
     }
 

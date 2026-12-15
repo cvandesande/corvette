@@ -222,8 +222,9 @@ fn free_above_the_floor_keeps_everything_across_pressure_ticks() {
         recording_cameras: 1,
         free_space: Box::new(|_root| Ok(u64::MAX)),
     };
-    let (sender, writer) = corvette_media_bridge::index::spawn_writer_with_expiry(
+    let (sender, threads) = corvette_media_bridge::index::spawn_writer_with_expiry(
         index,
+        Index::open_secondary(&root.join("index.sqlite")).expect("the companion index opens"),
         0,
         wiring,
         corvette_media_bridge::coverage::Coverage::new(),
@@ -240,7 +241,11 @@ fn free_above_the_floor_keeps_everything_across_pressure_ticks() {
         .send(wake_row(102))
         .expect("the third wake row is accepted");
     drop(sender);
-    let index = writer.join().expect("the writer thread joins");
+    let index = threads.writer.join().expect("the writer thread joins");
+    threads
+        .maintenance
+        .join()
+        .expect("the maintenance thread joins");
     assert!(
         file_present(&root, 2 * DAY - 1000, 1),
         "an expired piece survives"
@@ -298,8 +303,9 @@ fn below_the_floor_the_first_pressure_tick_deletes_expired_pieces_oldest_first_a
             }
         }),
     };
-    let (sender, writer) = corvette_media_bridge::index::spawn_writer_with_expiry(
+    let (sender, threads) = corvette_media_bridge::index::spawn_writer_with_expiry(
         index,
+        Index::open_secondary(&root.join("index.sqlite")).expect("the companion index opens"),
         0,
         wiring,
         corvette_media_bridge::coverage::Coverage::new(),
@@ -324,7 +330,11 @@ fn below_the_floor_the_first_pressure_tick_deletes_expired_pieces_oldest_first_a
         free_calls.load(Ordering::SeqCst) == 2
     });
     drop(sender);
-    let index = writer.join().expect("the writer thread joins");
+    let index = threads.writer.join().expect("the writer thread joins");
+    threads
+        .maintenance
+        .join()
+        .expect("the maintenance thread joins");
     assert!(
         !file_present(&root, DAY - 1000, 2) && !file_present(&root, 2 * DAY - 1000, 1),
         "the first tick took both expired pieces"
@@ -383,8 +393,9 @@ fn a_dry_run_monitor_tick_deletes_nothing_and_logs_each_would_delete_line() {
                 }
             }),
         };
-        let (sender, writer) = corvette_media_bridge::index::spawn_writer_with_expiry(
+        let (sender, threads) = corvette_media_bridge::index::spawn_writer_with_expiry(
             index,
+            Index::open_secondary(&root.join("index.sqlite")).expect("the companion index opens"),
             0,
             wiring,
             corvette_media_bridge::coverage::Coverage::new(),
@@ -403,7 +414,11 @@ fn a_dry_run_monitor_tick_deletes_nothing_and_logs_each_would_delete_line() {
             free_calls.load(Ordering::SeqCst) == 2
         });
         drop(sender);
-        let index = writer.join().expect("the writer thread joins");
+        let index = threads.writer.join().expect("the writer thread joins");
+        threads
+            .maintenance
+            .join()
+            .expect("the maintenance thread joins");
         assert_eq!(
             snapshot(&root),
             before,
@@ -470,8 +485,9 @@ fn an_unreadable_free_figure_is_logged_once_per_failure_streak_and_recovers_once
                 }
             }),
         };
-        let (sender, writer) = corvette_media_bridge::index::spawn_writer_with_expiry(
+        let (sender, threads) = corvette_media_bridge::index::spawn_writer_with_expiry(
             index,
+            Index::open_secondary(&root.join("index.sqlite")).expect("the companion index opens"),
             0,
             wiring,
             corvette_media_bridge::coverage::Coverage::new(),
@@ -504,7 +520,11 @@ fn an_unreadable_free_figure_is_logged_once_per_failure_streak_and_recovers_once
             free_calls.load(Ordering::SeqCst) == 4
         });
         drop(sender);
-        let index = writer.join().expect("the writer thread joins");
+        let index = threads.writer.join().expect("the writer thread joins");
+        threads
+            .maintenance
+            .join()
+            .expect("the maintenance thread joins");
         assert!(
             file_present(&root, 2 * DAY - 1000, 1),
             "the unreadable ticks deleted nothing and the recovered tick saw free space above the floor"
@@ -562,8 +582,9 @@ fn pressure_ticks_do_not_run_the_expiry_pass_early_and_the_hourly_expiry_still_f
         recording_cameras: 1,
         free_space: Box::new(|_root| Ok(u64::MAX)),
     };
-    let (sender, writer) = corvette_media_bridge::index::spawn_writer_with_expiry(
+    let (sender, threads) = corvette_media_bridge::index::spawn_writer_with_expiry(
         index,
+        Index::open_secondary(&root.join("index.sqlite")).expect("the companion index opens"),
         0,
         wiring,
         corvette_media_bridge::coverage::Coverage::new(),
@@ -600,7 +621,11 @@ fn pressure_ticks_do_not_run_the_expiry_pass_early_and_the_hourly_expiry_still_f
         !file_present(&root, 2 * DAY - 1000, 1)
     });
     drop(sender);
-    let index = writer.join().expect("the writer thread joins");
+    let index = threads.writer.join().expect("the writer thread joins");
+    threads
+        .maintenance
+        .join()
+        .expect("the maintenance thread joins");
     assert_eq!(
         row_set(&index),
         vec![
@@ -633,8 +658,9 @@ fn dropping_the_sender_returns_the_index_after_pressure_wiring() {
         recording_cameras: 1,
         free_space: Box::new(|_root| Ok(u64::MAX)),
     };
-    let (sender, writer) = corvette_media_bridge::index::spawn_writer_with_expiry(
+    let (sender, threads) = corvette_media_bridge::index::spawn_writer_with_expiry(
         index,
+        Index::open_secondary(&root.join("index.sqlite")).expect("the companion index opens"),
         4,
         wiring,
         corvette_media_bridge::coverage::Coverage::new(),
@@ -646,7 +672,11 @@ fn dropping_the_sender_returns_the_index_after_pressure_wiring() {
         .send(wake_row(101))
         .expect("the buffered wake row is accepted");
     drop(sender);
-    let index = writer.join().expect("the writer thread joins");
+    let index = threads.writer.join().expect("the writer thread joins");
+    threads
+        .maintenance
+        .join()
+        .expect("the maintenance thread joins");
     assert_eq!(
         row_set(&index),
         vec![

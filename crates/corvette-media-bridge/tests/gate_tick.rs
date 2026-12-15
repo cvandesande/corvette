@@ -1,4 +1,4 @@
-//! The gated writer tick: decisions move or drop staged pieces on the writer path, start-up leftovers land before new sequences, and the pressure reserve sizes from captured bytes.
+//! The gated maintenance tick: decisions move or drop staged pieces on the maintenance thread, start-up leftovers land before new sequences, and the pressure reserve sizes from captured bytes.
 
 use bytes::Bytes;
 use corvette_media_bridge::coverage::Coverage;
@@ -588,7 +588,7 @@ fn swap_enabled_without_noswap_on_the_staging_mount_warns() {
 }
 
 #[test]
-fn the_writer_thread_runs_the_gating_tick() {
+fn the_maintenance_thread_runs_the_gating_tick() {
     let f = field("loop");
     let path = f.staged(1, START, END);
     let mut f = f;
@@ -611,8 +611,9 @@ fn the_writer_thread_runs_the_gating_tick() {
         u64::MAX,
         CapturedBytes::default(),
     );
-    let (rows, writer) = gate_pass::spawn_writer_with_gating(
+    let (rows, threads) = gate_pass::spawn_writer_with_gating(
         index,
+        Index::open_secondary(&root.join("index.sqlite")).expect("the companion connection opens"),
         16,
         index::ExpiryWiring {
             root: block,
@@ -635,9 +636,19 @@ fn the_writer_thread_runs_the_gating_tick() {
     while path.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(!path.exists(), "the writer-thread tick moved the piece");
+    assert!(
+        !path.exists(),
+        "the maintenance-thread tick moved the piece"
+    );
     drop(rows);
-    let finished = writer.join().expect("the writer thread ends cleanly");
+    let finished = threads
+        .writer
+        .join()
+        .expect("the writer thread ends cleanly");
+    threads
+        .maintenance
+        .join()
+        .expect("the maintenance thread ends cleanly");
     assert_eq!(finished.all_pieces().expect("rows read").len(), 1);
     let _ = fs::remove_dir_all(&root);
 }

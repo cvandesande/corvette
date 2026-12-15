@@ -260,6 +260,72 @@ fn the_bridge_process_exits_zero_on_sigterm_with_recording_configured() {
     std::fs::remove_dir_all(&dir).expect("temp dir removed");
 }
 
+const PANIC_CHILD_ENV: &str = "CORVETTE_SHUTDOWN_PANIC_CHILD";
+const PANIC_TOKEN: &str = "maintenance-panic-child";
+const PANIC_TEST: &str =
+    "a_maintenance_thread_panic_exits_the_process_with_the_notice_and_code_one";
+
+/// A maintenance thread that dies silently would stall retention without a restart; the death notice must write its grammar line and exit nonzero.
+#[test]
+fn a_maintenance_thread_panic_exits_the_process_with_the_notice_and_code_one() {
+    if std::env::var(PANIC_CHILD_ENV).unwrap_or_default() == PANIC_TOKEN {
+        let root = temp_root("panic-child");
+        let path = root.join("index.sqlite");
+        let index = corvette_media_bridge::index::Index::open(&path, &[("front".to_owned(), 4u32)])
+            .expect("index opens");
+        let maintenance = corvette_media_bridge::index::Index::open_secondary(&path)
+            .expect("the companion connection opens");
+        let wiring = corvette_media_bridge::index::ExpiryWiring {
+            root,
+            class_days: std::collections::HashMap::new(),
+            enforce: false,
+            clock: Box::new(corvette_media_bridge::recorder::PieceRecorder::wall_clock_ms),
+            recording_cameras: 0,
+            free_space: Box::new(|_root| panic!("the maintenance thread hits its seam")),
+        };
+        let (_rows, threads) = corvette_media_bridge::gate_pass::spawn_writer_with_gating(
+            index,
+            maintenance,
+            8,
+            wiring,
+            corvette_media_bridge::coverage::Coverage::new(),
+            None,
+            corvette_media_bridge::gate_pass::WriterDeath::exit_process_maintenance(),
+        );
+        threads.maintenance.join().expect(
+            "the panic must end the process; returning from the join means the death notice did not exit it",
+        );
+        std::process::exit(0);
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .arg("--exact")
+        .arg(PANIC_TEST)
+        .arg("--nocapture")
+        .env_remove(PANIC_CHILD_ENV)
+        .env(PANIC_CHILD_ENV, PANIC_TOKEN)
+        .output()
+        .expect("the child test runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.trim().is_empty(),
+        "the child wrote nothing to stderr; the line check below would be vacuous"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the process exits nonzero so the platform restarts it\n{stderr}"
+    );
+    assert!(
+        stderr.lines().any(|line| {
+            line.get(9..14) == Some("ERROR")
+                && line
+                    .get(15..)
+                    .is_some_and(|rest| rest.contains("index maintenance panicked; exiting"))
+        }),
+        "the panic is announced through the one-line grammar: {stderr}"
+    );
+}
+
 /// The running process writes its stderr only through the one-line grammar, startup and stop lines alike.
 #[test]
 fn every_line_the_bridge_process_writes_has_the_one_line_shape() {

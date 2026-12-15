@@ -125,6 +125,7 @@ pub struct RecordingRuntime {
     seqs: SeqAllocator,
     rows: IndexSenders,
     writer: JoinHandle<Index>,
+    maintenance: Option<JoinHandle<()>>,
     root: PathBuf,
     staging_dirs: HashMap<String, PathBuf>,
     piece_seconds: HashMap<String, u32>,
@@ -278,6 +279,38 @@ impl RecordingRuntime {
     #[must_use]
     pub fn into_writer(self) -> JoinHandle<Index> {
         self.writer
+    }
+
+    /// Takes the maintenance thread's join handle once; a second call yields `None`.
+    #[must_use]
+    pub const fn take_maintenance(&mut self) -> Option<JoinHandle<()>> {
+        self.maintenance.take()
+    }
+
+    /// Assembles a runtime around caller-supplied thread handles with empty camera state; tests drive the shutdown drain through the real handle types.
+    #[cfg(test)]
+    pub(crate) fn with_threads_for_tests(
+        seqs: SeqAllocator,
+        writer: JoinHandle<Index>,
+        maintenance: JoinHandle<()>,
+    ) -> Self {
+        let (droppable, _droppable_rx) = std::sync::mpsc::sync_channel(0);
+        let (guaranteed, _guaranteed_rx) = std::sync::mpsc::channel();
+        Self {
+            seqs,
+            rows: IndexSenders::from_parts(droppable, guaranteed),
+            writer,
+            maintenance: Some(maintenance),
+            root: PathBuf::new(),
+            staging_dirs: HashMap::new(),
+            piece_seconds: HashMap::new(),
+            review: HashMap::new(),
+            open_events: 0,
+            review_transitions: Mutex::new(None),
+            coverage: Coverage::new(),
+            captured: None,
+            strip_enabled: HashSet::new(),
+        }
     }
 
     /// Takes the receiver of committed review-row transitions, once per runtime; a second call and a runtime whose writer got no sink both give `None`.
@@ -472,8 +505,11 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         .map(|camera| camera.name.clone())
         .collect();
     let gate = start_up_gate(record, &staging_dirs, &root, &mut index, &seqs, &captured);
-    let (rows, writer) = gate_pass::spawn_writer_with_gating(
+    let maintenance =
+        Index::open_secondary(&index_path).map_err(|source| RecordSetupError::Index { source })?;
+    let (rows, threads) = gate_pass::spawn_writer_with_gating(
         index,
+        maintenance,
         PIECE_CHANNEL_CAPACITY,
         index::ExpiryWiring {
             root: root.clone(),
@@ -491,7 +527,8 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
     Ok(Some(RecordingRuntime {
         seqs,
         rows,
-        writer,
+        writer: threads.writer,
+        maintenance: Some(threads.maintenance),
         root,
         staging_dirs,
         piece_seconds: cameras.into_iter().collect(),
