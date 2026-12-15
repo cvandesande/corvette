@@ -2286,28 +2286,49 @@ Figures leave in base units: bytes for memory, seconds for times, ratios in `0..
 cores. A figure whose source is off or whose value is absent is omitted; an absent figure
 never appears as `0`. Metrics, each prefixed `corvette_`:
 
-- `nvr_heap_in_use_bytes` — memory the NVR process allocator has handed out.
-- `nvr_heap_free_held_bytes` — memory freed into the allocator and kept from the system.
-- `nvr_memory_bytes` — working-set memory of the NVR container.
-- `nvr_memory_limit_bytes` — the NVR container's memory limit, when it carries one.
-- `nvr_cpu_limit_cores` — the NVR container's CPU limit in cores, when it carries one.
-- `nvr_cpu_cores` — CPU cores the NVR container used, averaged over the interval.
-- `worker_cpu_cores` — CPU cores the worker used, averaged over the interval.
-- `worker_memory_bytes` — working-set memory of the worker.
-- `worker_memory_limit_bytes` — the worker's memory limit, when it carries one.
-- `gpu_load_ratio` — share of the interval the card was busy.
-- `gpu_memory_bytes` — video memory the card holds in use.
-- `gpu_memory_total_bytes` — the card's total video memory, when the driver reports it.
-- `detector_load_ratio` — share of the interval the detector spent inside requests.
-- `inference_request_seconds` — mean worker time of one inference request in the interval.
-- `inference_request_max_seconds` — worker time of the slowest request in the interval.
-- `frames_dropped` — frames dropped across all cameras in the interval.
-- `camera_load_ratio{camera}` — share of the interval this camera kept the detector busy.
-- `camera_requests_per_second{camera}` — frames this camera received per second.
-- `camera_frames_done_per_second{camera}` — frames this camera processed per second.
-- `camera_frames_dropped{camera}` — frames this camera dropped in the interval.
-- `sample_age_seconds` — seconds since the newest sample was taken; a growing figure says
-  the sampler stalled.
+| Metric | Type | Unit | Shape | Source | Present when | OpenTelemetry equivalent |
+| --- | --- | --- | --- | --- | --- | --- |
+| corvette_nvr_heap_in_use_bytes | gauge | bytes | instant reading at the tick | the NVR process's C allocator report (glibc `mallinfo2`), held in whole MiB | when the allocator reports figures | none; custom name `corvette.nvr.heap.in.use`, unit `By` |
+| corvette_nvr_heap_free_held_bytes | gauge | bytes | instant reading at the tick | allocator memory freed back and held from the system, same report | when the allocator reports figures | none; custom name `corvette.nvr.heap.free.held`, unit `By` |
+| corvette_nvr_memory_bytes | gauge | bytes | instant reading at the tick | `memory.current` minus `inactive_file` from the NVR container's cgroup v2 files, held in whole MiB | when both cgroup figures are readable | `container.memory.working_set` (UpDownCounter, `By`) |
+| corvette_nvr_memory_limit_bytes | gauge | bytes | instant reading of a set figure | `memory.max` from the NVR container's cgroup | when `memory.max` holds a number | `k8s.container.memory.limit.current` (UpDownCounter, `By`) |
+| corvette_nvr_cpu_limit_cores | gauge | cores | instant reading of a set figure | `cpu.max` quota divided by its period; when the quota is open, the online core count from `/proc/stat` | when `cpu.max` is readable with a quota, or open with a core count | `k8s.container.cpu.limit.current` (UpDownCounter, `{cpu}`) |
+| corvette_nvr_cpu_cores | gauge | cores | mean over the 10 s interval | the interval's delta of `usage_usec` in the container's `cpu.stat`, divided by the interval | when `cpu.stat` answers at this tick and the last; the start reads the baseline, so the first tick carries a figure too | `container.cpu.usage` (Gauge, `{cpu}`) measures cores the same way; `container.cpu.time` (Counter, `s`) is the cumulative form, counting CPU seconds over the interval |
+| corvette_worker_cpu_cores | gauge | cores | mean over the 10 s interval | the worker's own CPU time from `/proc/self/stat`, carried in its health reply, delta divided by the interval | when the worker answers the health request with a CPU figure; its first reply after start carries `0` | `process.cpu.time` (Counter, `s`) counts cumulative CPU seconds; `process.cpu.utilization` (Gauge, `1`) reports the same delta per available CPU |
+| corvette_worker_memory_bytes | gauge | bytes | instant reading at the tick | the worker's health reply `mem_current`: `memory.current` minus `inactive_file` from the cgroup of the reporting process, held in whole MiB. The worker answers from the NVR container's cgroup, so today this metric carries the same container figure as `corvette_nvr_memory_bytes` | when the worker answers the health request with a memory figure | `process.memory.usage` (UpDownCounter, `By`); the figure measures the shared container's `container.memory.working_set` |
+| corvette_worker_memory_limit_bytes | gauge | bytes | instant reading of a set figure | `memory.max` of the worker's cgroup, carried in its health reply, held in whole MiB | when the worker answers health and its `memory.max` holds a number | `k8s.container.memory.limit.current` (UpDownCounter, `By`) |
+| corvette_gpu_load_ratio | gauge | ratio 0..1 | mean over the 10 s interval | the once-a-second reads of the amdgpu driver's `gpu_busy_percent` for the largest card, averaged over the interval | when the driver answered at least one read in the interval | `hw.gpu.utilization` (Gauge, `1`) split by an `hw.gpu.task` attribute; Corvette's figure covers the whole card |
+| corvette_gpu_memory_bytes | gauge | bytes | instant reading, the interval's newest driver read | `mem_info_vram_used` of the largest card under `/sys/class/drm`, held in whole MiB | when the driver reported used video memory since the last sample | `hw.gpu.memory.usage` (UpDownCounter, `By`) |
+| corvette_gpu_memory_total_bytes | gauge | bytes | instant reading, the interval's newest driver read | `mem_info_vram_total` of the largest card, held in whole MiB | when the driver reported total video memory since the last sample | `hw.gpu.memory.limit` (UpDownCounter, `By`) |
+| corvette_detector_load_ratio | gauge | ratio 0..1 | total over the 10 s interval, as a share of it | the interval's summed inference request round-trip times across all cameras, divided by the interval and capped at `1` | always with a sample | none; custom name `corvette.detector.load`, unit `1` |
+| corvette_inference_request_seconds | gauge | seconds | mean over the 10 s interval | the interval's summed worker times divided by its request count | when the interval carried at least one request | none; custom name `corvette.inference.request`, unit `s` |
+| corvette_inference_request_max_seconds | gauge | seconds | max over the 10 s interval | the largest single worker time recorded in the interval | when the interval carried at least one request | none; custom name `corvette.inference.request.max`, unit `s` |
+| corvette_frames_dropped | gauge | frames | total over the 10 s interval | the cameras' dropped-frame deltas summed across cameras | always with a sample, `0` when nothing dropped | none; custom name `corvette.frames.dropped`, unit `{frame}` |
+| corvette_camera_load_ratio{camera} | gauge | ratio 0..1 | total over the 10 s interval, as a share of it | that camera's request round-trip sum divided by the interval | one line per live camera; no line while no camera is live | none; custom name `corvette.camera.load`, unit `1` |
+| corvette_camera_requests_per_second{camera} | gauge | frames per second | instant reading | the camera runner's status watch: frames received per second | one line per live camera; no line while no camera is live | none; custom name `corvette.camera.requests`, unit `{frame}/s` |
+| corvette_camera_frames_done_per_second{camera} | gauge | frames per second | instant reading | the camera runner's status watch: frames processed per second | one line per live camera; no line while no camera is live | none; custom name `corvette.camera.frames.done`, unit `{frame}/s` |
+| corvette_camera_frames_dropped{camera} | gauge | frames | total over the 10 s interval | that camera's dropped counter delta since the last sample; a counter that restarted with its camera counts the new run from `0` | one line per live camera; no line while no camera is live | none; custom name `corvette.camera.frames.dropped`, unit `{frame}` |
+| corvette_sample_age_seconds | gauge | seconds | instant reading at request time | the span from the ring's newest sample to the request | always once the ring holds a sample; the figure growing says the sampler stalled | none; custom name `corvette.sample.age`, unit `s` |
+
+Every metric is a gauge in a base unit: the sampler publishes interval figures from a
+10 s ring, and a mean, max or total over one interval reads as a gauge. `camera` is
+the only label, and its value is the camera name from the configuration. A collector
+that wants rates reads the interval figures as given. Memory figures travel through
+the sampler's whole-MiB storage, so byte metrics land on multiples of 1 MiB. The
+OpenTelemetry mapping renames each figure at the collector; the measurement itself is
+unchanged, and the Shape and OpenTelemetry columns note where a standard instrument
+counts cumulatively over what Corvette reports per interval.
+
+A name maps by replacing each underscore with a dot and moving the unit suffix into
+the unit metadata: `corvette_nvr_memory_bytes` becomes `corvette.nvr.memory` with
+unit `By`. The custom names above follow the same rule.
+
+Every standard name in the table is read from one of these pages:
+
+- https://opentelemetry.io/docs/specs/semconv/system/container-metrics/ (`container.*`)
+- https://opentelemetry.io/docs/specs/semconv/system/process-metrics/ (`process.*`)
+- https://opentelemetry.io/docs/specs/semconv/system/k8s-metrics/ (`k8s.container.*`)
+- https://opentelemetry.io/docs/specs/semconv/hardware/gpu/ (`hw.gpu.*`)
 
 ## The detection service streams an event feed
 
