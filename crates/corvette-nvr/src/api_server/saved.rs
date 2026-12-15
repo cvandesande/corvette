@@ -135,9 +135,9 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    pub(crate) fn new(storage_root: &Path, max_percent: u64, warn_percent: u64) -> Self {
+    pub(crate) fn new(media_root: &Path, max_percent: u64, warn_percent: u64) -> Self {
         Self {
-            dir: storage_root.join("saved"),
+            dir: media_root.join("saved"),
             catalog: OnceLock::new(),
             max_percent,
             warn_percent,
@@ -205,14 +205,19 @@ pub(crate) async fn handle(
     request: &Request,
     target: SavedTarget<'_>,
     user: &str,
-    config: &ConfigSource,
-    index_path: &Path,
-    clock: &Clock,
-    store: &Store,
+    context: &crate::api_server::ConnectionContext,
 ) -> Response {
+    let crate::api_server::ConnectionContext {
+        config,
+        index_path,
+        media_root,
+        clock,
+        saved: store,
+        ..
+    } = context;
     match target {
         SavedTarget::Collection => match request.method.as_str() {
-            "POST" => save(request, user, config, index_path, clock, store).await,
+            "POST" => save(request, user, config, index_path, media_root, clock, store).await,
             _ => list(request, config, store).await,
         },
         SavedTarget::Entry { id, file } => entry(request, id, file, config, store).await,
@@ -357,6 +362,7 @@ async fn save(
     user: &str,
     config: &ConfigSource,
     index_path: &Path,
+    media_root: &Path,
     clock: &Clock,
     store: &Store,
 ) -> Response {
@@ -384,7 +390,7 @@ async fn save(
     }
     let start_ms = floor_millis(save.start);
     let end_ms = floor_millis(save.end);
-    let plan = match plan_for_save(index_path, &save.camera, start_ms, end_ms).await {
+    let plan = match plan_for_save(index_path, media_root, &save.camera, start_ms, end_ms).await {
         Ok(plan) => plan,
         Err(response) => return response,
     };
@@ -466,14 +472,22 @@ async fn save(
 
 async fn plan_for_save(
     index_path: &Path,
+    media_root: &Path,
     camera: &str,
     start_ms: i64,
     end_ms: i64,
 ) -> Result<Plan, Response> {
     let blocking_index = index_path.to_path_buf();
+    let blocking_root = media_root.to_path_buf();
     let blocking_camera = camera.to_owned();
     let planned = tokio::task::spawn_blocking(move || {
-        playlist::plan_blocking(&blocking_index, &blocking_camera, start_ms, end_ms)
+        playlist::plan_blocking(
+            &blocking_index,
+            &blocking_root,
+            &blocking_camera,
+            start_ms,
+            end_ms,
+        )
     })
     .await;
     match planned {

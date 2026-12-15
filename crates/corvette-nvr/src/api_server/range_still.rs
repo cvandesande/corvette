@@ -4,8 +4,6 @@ use crate::api_server::activity::{
     MAX_RANGE_SECONDS, parse_parameters, parse_timestamp, percent_decode,
 };
 use crate::api_server::camera_enabled;
-use crate::api_server::config::ConfigSource;
-use crate::api_server::detection::Relay;
 use crate::api_server::download::camera_name_is_plain;
 use crate::api_server::playlist::piece_relative_path;
 use crate::api_server::recordings::to_millis;
@@ -217,12 +215,17 @@ fn frame_unavailable() -> Response {
 /// The answer to one range-still request: the frame at the midpoint of the range.
 pub(crate) async fn handle(
     request: &Request,
-    config: &ConfigSource,
-    detection: &Relay,
-    index_path: &Path,
     media: RangeStillPath<'_>,
-    stills: &RangeStills,
+    context: &crate::api_server::ConnectionContext,
 ) -> Response {
+    let crate::api_server::ConnectionContext {
+        config,
+        detection,
+        index_path,
+        media_root,
+        range_stills: stills,
+        ..
+    } = context;
     let camera = match percent_decode(media.camera) {
         Ok(camera) => camera,
         Err(reason) => return bad_request(&reason),
@@ -278,7 +281,7 @@ pub(crate) async fn handle(
     if let Some(frame) = stills.lookup(&key) {
         return Response::jpeg(frame);
     }
-    let frame = match frame_of(&key, index_path, height, &stills.program).await {
+    let frame = match frame_of(&key, index_path, media_root, height, &stills.program).await {
         Ok(frame) => frame,
         Err(failure) => {
             drop(permit);
@@ -293,20 +296,25 @@ pub(crate) async fn handle(
 async fn frame_of(
     key: &CacheKey,
     index_path: &Path,
+    media_root: &Path,
     height: u32,
     program: &Path,
 ) -> Result<Vec<u8>, FrameFailure> {
     let index_path = index_path.to_path_buf();
+    let media_root = media_root.to_path_buf();
     let camera = key.camera.clone();
     let at_ms = key.at_ms;
-    let piece = tokio::task::spawn_blocking(move || covering_piece(&index_path, &camera, at_ms))
-        .await
-        .map_err(|_| FrameFailure::IndexUnreadable)??;
+    let piece = tokio::task::spawn_blocking(move || {
+        covering_piece(&index_path, &media_root, &camera, at_ms)
+    })
+    .await
+    .map_err(|_| FrameFailure::IndexUnreadable)??;
     decode_frame(program, &piece, height).await
 }
 
 fn covering_piece(
     index_path: &Path,
+    media_root: &Path,
     camera: &str,
     at_ms: i64,
 ) -> Result<CoveringPiece, FrameFailure> {
@@ -331,10 +339,7 @@ fn covering_piece(
     };
     let relative =
         piece_relative_path(&stored, camera).ok_or(FrameFailure::PieceUnreadable { seq })?;
-    let root = index_path
-        .parent()
-        .map_or_else(PathBuf::new, Path::to_path_buf);
-    let path = root.join(relative);
+    let path = media_root.join(relative);
     File::open(&path).map_err(|_| FrameFailure::PieceUnreadable { seq })?;
     // The covering predicate makes `start_ts` at most `at_ms`, so the seek is never negative.
     let seek_millis = at_ms - start_ts;

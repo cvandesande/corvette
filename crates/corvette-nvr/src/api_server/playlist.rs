@@ -155,17 +155,27 @@ pub(crate) async fn handle(
     request: &Request,
     config: &ConfigSource,
     index_path: &Path,
+    media_root: &Path,
     media: MediaPath<'_>,
 ) -> Response {
     if media.file == MediaFile::Download {
-        return crate::api_server::download::handle(request, config, index_path, media).await;
+        return crate::api_server::download::handle(request, config, index_path, media_root, media)
+            .await;
     }
     let (camera, start, end) = match validated_bounds(request, config, &media).await {
         Ok(bounds) => bounds,
         Err(response) => return response,
     };
     let range = request.range.clone();
-    let answer = match read_plan(index_path, &camera, to_millis(start), to_millis(end)).await {
+    let answer = match read_plan(
+        index_path,
+        media_root,
+        &camera,
+        to_millis(start),
+        to_millis(end),
+    )
+    .await
+    {
         Err(PlanError::TooManyPieces) => Answer::NotFound,
         Err(PlanError::IndexUnreadable) => Answer::IndexUnreadable,
         Err(PlanError::PieceUnreadable { seq }) => Answer::PieceUnreadable { seq },
@@ -201,29 +211,31 @@ pub(crate) async fn validated_bounds(
 
 pub(crate) async fn read_plan(
     index_path: &Path,
+    media_root: &Path,
     camera: &str,
     start_ms: i64,
     end_ms: i64,
 ) -> Result<Plan, PlanError> {
     let index_path = index_path.to_path_buf();
+    let media_root = media_root.to_path_buf();
     let camera = camera.to_owned();
-    tokio::task::spawn_blocking(move || plan_blocking(&index_path, &camera, start_ms, end_ms))
-        .await
-        .map_err(|_| PlanError::IndexUnreadable)?
+    tokio::task::spawn_blocking(move || {
+        plan_blocking(&index_path, &media_root, &camera, start_ms, end_ms)
+    })
+    .await
+    .map_err(|_| PlanError::IndexUnreadable)?
 }
 
 pub(crate) fn plan_blocking(
     index_path: &Path,
+    media_root: &Path,
     camera: &str,
     start_ms: i64,
     end_ms: i64,
 ) -> Result<Plan, PlanError> {
-    let root = index_path
-        .parent()
-        .map_or_else(PathBuf::new, Path::to_path_buf);
     let connection = crate::api_server::database::open_read_only(index_path)
         .map_err(|_| PlanError::IndexUnreadable)?;
-    plan_range(&connection, &root, camera, start_ms, end_ms)
+    plan_range(&connection, media_root, camera, start_ms, end_ms)
 }
 
 pub(crate) fn answer_response(answer: Answer, camera: &str) -> Response {
@@ -400,7 +412,7 @@ fn read_row(row: &Row<'_>) -> rusqlite::Result<PieceRow> {
 }
 
 /// The `pieces.path` layout the bridge writes — `recordings/<camera>/<date>/<hour>/<name>.mp4`
-/// — as a path safe to join onto the storage root, mirroring the bridge's own check.
+/// — as a path safe to join onto the media root, mirroring the bridge's own check.
 pub(crate) fn piece_relative_path<'a>(stored: &'a str, camera: &str) -> Option<&'a str> {
     let parts = Path::new(stored).components().collect::<Vec<_>>();
     let [

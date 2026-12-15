@@ -256,7 +256,7 @@ pub struct ApiServer {
     config: Arc<ConfigSource>,
     db_path: PathBuf,
     index_path: PathBuf,
-    media_root: PathBuf,
+    media_root: Option<PathBuf>,
     clock: Clock,
     status_state: Arc<StatusState>,
     detection: detection::Relay,
@@ -310,7 +310,7 @@ impl ApiServer {
             config,
             db_path: db_path.to_path_buf(),
             index_path: PathBuf::from(recordings::DEFAULT_INDEX_PATH),
-            media_root: PathBuf::from(activity::DEFAULT_MEDIA_ROOT),
+            media_root: None,
             clock: Arc::new(system_clock),
             status_state: Arc::new(StatusState::default()),
             detection: detection::Relay::default(),
@@ -343,9 +343,10 @@ impl ApiServer {
         self
     }
 
+    /// The media directory holding `saved/`, `reviews/`, `recordings/` and strips; unset, the index path's parent.
     #[must_use]
     pub fn with_media_root(mut self, media_root: &Path) -> Self {
-        self.media_root = media_root.to_path_buf();
+        self.media_root = Some(media_root.to_path_buf());
         self
     }
 
@@ -426,11 +427,13 @@ impl ApiServer {
             saved_max_percent,
             saved_warn_percent,
         } = self;
-        let storage_root = index_path
-            .parent()
-            .map_or_else(PathBuf::new, Path::to_path_buf);
+        let media_root = media_root.unwrap_or_else(|| {
+            index_path
+                .parent()
+                .map_or_else(PathBuf::new, Path::to_path_buf)
+        });
         let saved = Arc::new(saved::Store::new(
-            &storage_root,
+            &media_root,
             saved_max_percent,
             saved_warn_percent,
         ));
@@ -1027,10 +1030,8 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
         media_root,
         clock,
         status_state: state,
-        range_stills,
         window_stills: stills,
         scrub_chunks: chunks,
-        saved,
         ..
     } = context;
     if context.identity.mode() != auth::identity::IdentityMode::Headers
@@ -1056,11 +1057,10 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
         return detection::objects(request, config, segment, detection).await;
     }
     if let Some(still_range) = range_still::still_parts(&request.path) {
-        return range_still::handle(request, config, detection, index, still_range, range_stills)
-            .await;
+        return range_still::handle(request, still_range, context).await;
     }
     if let Some(media) = playlist::media_parts(&request.path) {
-        return playlist::handle(request, config, index, media).await;
+        return playlist::handle(request, config, index, media_root, media).await;
     }
     if let Some(address) = scrub::chunk_parts(&request.path) {
         return scrub::handle(request, config, detection, media_root, address, chunks).await;
@@ -1075,7 +1075,7 @@ async fn dispatch(request: &Request, user: &str, context: &ConnectionContext) ->
         return event_detail(request, config, index, media_root, segment, clock).await;
     }
     if let Some(target) = saved::route_parts(&request.path) {
-        return saved::handle(request, target, user, config, index, clock, saved).await;
+        return saved::handle(request, target, user, context).await;
     }
     let Some(route) = Route::ALL
         .into_iter()
@@ -1223,7 +1223,7 @@ async fn events_list(
     request: &Request,
     config: &ConfigSource,
     index_path: &Path,
-    storage_root: &Path,
+    media_root: &Path,
     clock: &Clock,
 ) -> Response {
     let query = match events::EventsQuery::parse(&request.query) {
@@ -1242,10 +1242,10 @@ async fn events_list(
     }
     let now = clock();
     let index_path = index_path.to_path_buf();
-    let storage_root = storage_root.to_path_buf();
+    let media_root = media_root.to_path_buf();
     let read = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<u8>> {
         let connection = database::open_read_only(&index_path)?;
-        events::list_body(&connection, &storage_root, &query, &cameras, now)
+        events::list_body(&connection, &media_root, &query, &cameras, now)
     })
     .await;
     match read {
@@ -1258,7 +1258,7 @@ async fn event_detail(
     request: &Request,
     config: &ConfigSource,
     index_path: &Path,
-    storage_root: &Path,
+    media_root: &Path,
     segment: &str,
     clock: &Clock,
 ) -> Response {
@@ -1274,10 +1274,10 @@ async fn event_detail(
     };
     let now = clock();
     let index_path = index_path.to_path_buf();
-    let storage_root = storage_root.to_path_buf();
+    let media_root = media_root.to_path_buf();
     let read = tokio::task::spawn_blocking(move || -> rusqlite::Result<Option<Vec<u8>>> {
         let connection = database::open_read_only(&index_path)?;
-        events::detail_body(&connection, &storage_root, id, &cameras, now)
+        events::detail_body(&connection, &media_root, id, &cameras, now)
     })
     .await;
     match read {
@@ -1300,7 +1300,7 @@ async fn event_picture(
     request: &Request,
     config: &ConfigSource,
     index_path: &Path,
-    storage_root: &Path,
+    media_root: &Path,
     segment: &str,
 ) -> Response {
     if let Err(reason) = activity::parse_parameters(&request.query, &[]) {
@@ -1314,7 +1314,7 @@ async fn event_picture(
         Err(err) => return config_unavailable(&err),
     };
     let index_path = index_path.to_path_buf();
-    let storage_root = storage_root.to_path_buf();
+    let media_root = media_root.to_path_buf();
     let answer = tokio::task::spawn_blocking(move || -> PictureAnswer {
         let Ok(connection) = database::open_read_only(&index_path) else {
             return PictureAnswer::Unreadable;
@@ -1325,7 +1325,7 @@ async fn event_picture(
         let Some((camera, start_ms)) = row.filter(|(camera, _)| cameras.contains(camera)) else {
             return PictureAnswer::ReviewNotFound;
         };
-        match review_picture::read(&storage_root, &camera, start_ms, id) {
+        match review_picture::read(&media_root, &camera, start_ms, id) {
             Ok(Some(bytes)) => PictureAnswer::Picture(bytes),
             Ok(None) => PictureAnswer::NoPicture,
             Err(_reason) => PictureAnswer::Unreadable,
@@ -1387,7 +1387,7 @@ async fn activity(
     request: &Request,
     config: &ConfigSource,
     index_path: &Path,
-    storage_root: &Path,
+    media_root: &Path,
     clock: &Clock,
 ) -> Response {
     let now = clock();
@@ -1406,10 +1406,10 @@ async fn activity(
         activity::empty_body(&query)
     } else {
         let index_path = index_path.to_path_buf();
-        let storage_root = storage_root.to_path_buf();
+        let media_root = media_root.to_path_buf();
         let read = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<u8>> {
             let connection = database::open_read_only(&index_path)?;
-            activity::corvette_body(&connection, &storage_root, &query, &cameras, now)
+            activity::corvette_body(&connection, &media_root, &query, &cameras, now)
         })
         .await;
         match read {

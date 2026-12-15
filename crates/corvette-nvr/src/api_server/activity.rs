@@ -13,8 +13,6 @@ pub const MOTION_BUCKET_SECONDS: u32 = 30;
 
 pub const MEDIA_ROOT_ENV: &str = "CORVETTE_API_MEDIA_ROOT";
 
-pub const DEFAULT_MEDIA_ROOT: &str = "/media/frigate";
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActivityQuery {
     pub after: f64,
@@ -247,7 +245,7 @@ fn sorted_cameras(mut bucket: MotionBucket) -> MotionBucket {
 /// review read and motion buckets from the `motion` table.
 pub(crate) fn corvette_body(
     connection: &Connection,
-    storage_root: &Path,
+    media_root: &Path,
     query: &ActivityQuery,
     cameras: &[String],
     now: f64,
@@ -255,7 +253,7 @@ pub(crate) fn corvette_body(
     let reviews = if query.include_reviews {
         crate::api_server::events::reviews_in_range(
             connection,
-            storage_root,
+            media_root,
             cameras,
             query.after,
             query.before,

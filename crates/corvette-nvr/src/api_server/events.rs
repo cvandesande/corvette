@@ -184,8 +184,8 @@ fn clip_value(
 }
 
 /// `media.snapshot`: the stored picture's URL exactly when that file is there, else null.
-fn snapshot_value(storage_root: &Path, camera: &str, start_ms: i64, id: i64) -> Value {
-    if review_picture::exists(storage_root, camera, start_ms, id) {
+fn snapshot_value(media_root: &Path, camera: &str, start_ms: i64, id: i64) -> Value {
+    if review_picture::exists(media_root, camera, start_ms, id) {
         json!({"url": picture_url(id)})
     } else {
         Value::Null
@@ -194,7 +194,7 @@ fn snapshot_value(storage_root: &Path, camera: &str, start_ms: i64, id: i64) -> 
 
 fn review_value(
     connection: &Connection,
-    storage_root: &Path,
+    media_root: &Path,
     review: &Review,
     labels: &BTreeSet<String>,
     now_seconds: f64,
@@ -215,7 +215,7 @@ fn review_value(
                 now_seconds,
             )?,
             "snapshot": snapshot_value(
-                storage_root,
+                media_root,
                 &review.camera,
                 review.start_ms,
                 review.id,
@@ -263,14 +263,14 @@ fn stored_json(column: usize, text: &str) -> rusqlite::Result<Value> {
 /// error is a read failure or a corrupt stored JSON column.
 pub(crate) fn list_body(
     connection: &Connection,
-    storage_root: &Path,
+    media_root: &Path,
     query: &EventsQuery,
     cameras: &[String],
     now_seconds: f64,
 ) -> rusqlite::Result<Vec<u8>> {
     let reviews = reviews_values(
         connection,
-        storage_root,
+        media_root,
         cameras,
         query.after,
         query.before,
@@ -282,7 +282,7 @@ pub(crate) fn list_body(
 
 fn reviews_values(
     connection: &Connection,
-    storage_root: &Path,
+    media_root: &Path,
     cameras: &[String],
     after_seconds: f64,
     before_seconds: f64,
@@ -335,7 +335,7 @@ fn reviews_values(
         .map(|review| {
             review_value(
                 connection,
-                storage_root,
+                media_root,
                 review,
                 labels.get(&review.id).unwrap_or(&EMPTY_LABELS),
                 now_seconds,
@@ -346,7 +346,7 @@ fn reviews_values(
 
 pub(crate) fn reviews_in_range(
     connection: &Connection,
-    storage_root: &Path,
+    media_root: &Path,
     cameras: &[String],
     after_seconds: f64,
     before_seconds: f64,
@@ -354,7 +354,7 @@ pub(crate) fn reviews_in_range(
 ) -> rusqlite::Result<Vec<Value>> {
     reviews_values(
         connection,
-        storage_root,
+        media_root,
         cameras,
         after_seconds,
         before_seconds,
@@ -375,7 +375,7 @@ fn body_with(key: &str, entries: &[Value]) -> Vec<u8> {
 /// times rather than a stored link; `None` is not-found, the error a read or corrupt-JSON failure.
 pub(crate) fn detail_body(
     connection: &Connection,
-    storage_root: &Path,
+    media_root: &Path,
     id: i64,
     cameras: &[String],
     now_seconds: f64,
@@ -414,7 +414,7 @@ pub(crate) fn detail_body(
         }));
         labels.insert(label.clone());
     }
-    let mut review = review_value(connection, storage_root, &review, &labels, now_seconds)?;
+    let mut review = review_value(connection, media_root, &review, &labels, now_seconds)?;
     review["events"] = Value::Array(events);
     Ok(Some(
         serde_json::to_vec(&review).expect("review detail serializes"),

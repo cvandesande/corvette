@@ -1,6 +1,6 @@
 //! Entrypoint: binds the Unix socket named by `CORVETTE_API_SOCKET` and serves until termination. The `reset-password` and `list-users` subcommands act before serving.
 
-use corvette_nvr::api_server::activity::{DEFAULT_MEDIA_ROOT, MEDIA_ROOT_ENV};
+use corvette_nvr::api_server::activity::MEDIA_ROOT_ENV;
 use corvette_nvr::api_server::auth::wiring::{IdentitySetup, operator_subcommand};
 use corvette_nvr::api_server::config::{
     CONFIG_ADDR_ENV, ConfigSource, DEFAULT_CACHE_TTL, DEFAULT_CONFIG_ADDR,
@@ -30,8 +30,7 @@ async fn main() -> std::process::ExitCode {
     let db_path = std::env::var(DB_PATH_ENV).unwrap_or_else(|_| DEFAULT_DB_PATH.to_owned());
     let index_path =
         std::env::var(INDEX_PATH_ENV).unwrap_or_else(|_| DEFAULT_INDEX_PATH.to_owned());
-    let media_root =
-        std::env::var(MEDIA_ROOT_ENV).unwrap_or_else(|_| DEFAULT_MEDIA_ROOT.to_owned());
+    let media_root = std::env::var(MEDIA_ROOT_ENV).ok();
     let setup = match IdentitySetup::from_env() {
         Ok(setup) => setup,
         Err(reason) => {
@@ -56,10 +55,13 @@ async fn main() -> std::process::ExitCode {
     ) {
         Ok(server) => {
             let server = server
-                .with_media_root(Path::new(&media_root))
                 .with_index_path(Path::new(&index_path))
                 .with_identity(setup.identity)
                 .with_proxy_depth(setup.proxy_depth);
+            let server = match &media_root {
+                Some(root) => server.with_media_root(Path::new(root)),
+                None => server,
+            };
             match std::env::var(DETECTION_SOCKET_ENV) {
                 Ok(path) => server.with_detection_socket(PathBuf::from(path)),
                 Err(_env_not_set) => server,

@@ -3,7 +3,7 @@
 
 use corvette_log::Component;
 use corvette_media_bridge::record_role::RecordingRuntime;
-use corvette_nvr::api_server::activity::{DEFAULT_MEDIA_ROOT, MEDIA_ROOT_ENV};
+use corvette_nvr::api_server::activity::MEDIA_ROOT_ENV;
 use corvette_nvr::api_server::auth::wiring::{IdentitySetup, operator_subcommand};
 use corvette_nvr::api_server::config::{CONFIG_ADDR_ENV, ConfigSource, DEFAULT_CONFIG_ADDR};
 use corvette_nvr::api_server::database::{DB_PATH_ENV, DEFAULT_DB_PATH};
@@ -265,18 +265,15 @@ fn camera_file_record(text: &str) -> Option<corvette_media_bridge::record_config
     }
 }
 
-/// The directory the API reads media from: the environment value, else the camera file's block path, else the default; the second value names the supplying source.
+/// The directory the API reads media from and its supplying source: the environment value, else the camera file's block path; `None` leaves the server default, the index path's parent.
 fn media_root_choice(
     env_value: Option<String>,
     block_path: Option<&Path>,
-) -> (PathBuf, &'static str) {
+) -> Option<(PathBuf, &'static str)> {
     if let Some(root) = env_value {
-        return (PathBuf::from(root), MEDIA_ROOT_ENV);
+        return Some((PathBuf::from(root), MEDIA_ROOT_ENV));
     }
-    if let Some(root) = block_path {
-        return (root.to_owned(), "storage.block.path");
-    }
-    (PathBuf::from(DEFAULT_MEDIA_ROOT), "default")
+    block_path.map(|root| (root.to_owned(), "storage.block.path"))
 }
 
 /// The still source for the live window: one decode arm per camera, the bridge store as
@@ -333,14 +330,13 @@ fn api_server(
             |record| record.saved,
         )
     };
-    let (media_root, media_root_source) = media_root_choice(env_media_root, block_path.as_deref());
-    corvette_log::info(
-        Component::Nvr,
-        format_args!(
-            "media root {} supplied by {media_root_source}",
-            media_root.display()
-        ),
-    );
+    let media_root = media_root_choice(env_media_root, block_path.as_deref());
+    if let Some((root, source)) = &media_root {
+        corvette_log::info(
+            Component::Nvr,
+            format_args!("media root {} supplied by {source}", root.display()),
+        );
+    }
     let setup = match IdentitySetup::from_env() {
         Ok(setup) => setup,
         Err(reason) => {
@@ -360,13 +356,18 @@ fn api_server(
         config,
         Path::new(&db_path),
     ) {
-        Ok(server) => server
-            .with_media_root(Path::new(&media_root))
-            .with_index_path(index_path)
-            .with_identity(setup.identity)
-            .with_proxy_depth(setup.proxy_depth)
-            .with_saved_shares(u64::from(saved.max_percent), u64::from(saved.warn_percent))
-            .with_window_stills(window_stills),
+        Ok(server) => {
+            let server = server
+                .with_index_path(index_path)
+                .with_identity(setup.identity)
+                .with_proxy_depth(setup.proxy_depth)
+                .with_saved_shares(u64::from(saved.max_percent), u64::from(saved.warn_percent))
+                .with_window_stills(window_stills);
+            match media_root {
+                Some((root, _source)) => server.with_media_root(&root),
+                None => server,
+            }
+        }
         Err(err) => {
             corvette_log::error(
                 Component::Api,
@@ -433,28 +434,29 @@ mod tests {
         let (root, source) = media_root_choice(
             Some("/env/media".to_owned()),
             Some(Path::new("/media/corvette")),
-        );
+        )
+        .expect("environment value supplied");
         assert_eq!(root, PathBuf::from("/env/media"));
         assert_eq!(source, MEDIA_ROOT_ENV);
     }
 
     #[test]
     fn the_camera_file_block_path_is_used_when_the_environment_is_unset() {
-        let (root, source) = media_root_choice(None, Some(Path::new("/media/corvette")));
+        let (root, source) =
+            media_root_choice(None, Some(Path::new("/media/corvette"))).expect("block path");
         assert_eq!(root, PathBuf::from("/media/corvette"));
         assert_eq!(source, "storage.block.path");
     }
 
     #[test]
-    fn the_default_media_root_is_used_when_neither_is_set() {
-        let (root, source) = media_root_choice(None, None);
-        assert_eq!(root, PathBuf::from(DEFAULT_MEDIA_ROOT));
-        assert_eq!(source, "default");
+    fn neither_source_leaves_the_media_directory_to_the_server_default() {
+        assert!(media_root_choice(None, None).is_none());
     }
 
     #[test]
     fn a_block_path_with_a_trailing_slash_is_kept_as_written() {
-        let (root, source) = media_root_choice(None, Some(Path::new("/media/corvette/")));
+        let (root, source) =
+            media_root_choice(None, Some(Path::new("/media/corvette/"))).expect("block path");
         assert_eq!(root.display().to_string(), "/media/corvette/");
         assert_eq!(source, "storage.block.path");
     }

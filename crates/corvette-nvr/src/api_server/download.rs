@@ -93,6 +93,7 @@ pub(crate) async fn handle(
     request: &Request,
     config: &ConfigSource,
     index_path: &Path,
+    media_root: &Path,
     media: MediaPath<'_>,
 ) -> Response {
     let (camera, start, end) = match playlist::validated_bounds(request, config, &media).await {
@@ -103,11 +104,18 @@ pub(crate) async fn handle(
         return playlist::answer_response(Answer::NotFound, &camera);
     }
     let blocking_index = index_path.to_path_buf();
+    let blocking_root = media_root.to_path_buf();
     let blocking_camera = camera.clone();
     let start_ms = to_millis(start);
     let end_ms = to_millis(end);
     let prepared = tokio::task::spawn_blocking(move || {
-        prepare(&blocking_index, &blocking_camera, start_ms, end_ms)
+        prepare(
+            &blocking_index,
+            &blocking_root,
+            &blocking_camera,
+            start_ms,
+            end_ms,
+        )
     })
     .await;
     let prepared = match prepared {
@@ -154,17 +162,19 @@ struct Prepared {
 /// first piece's readability and rebase at offset zero.
 fn prepare(
     index_path: &Path,
+    media_root: &Path,
     camera: &str,
     start_ms: i64,
     end_ms: i64,
 ) -> Result<Prepared, Answer> {
-    let plan =
-        playlist::plan_blocking(index_path, camera, start_ms, end_ms).map_err(|err| match err {
+    let plan = playlist::plan_blocking(index_path, media_root, camera, start_ms, end_ms).map_err(
+        |err| match err {
             PlanError::IndexUnreadable => Answer::IndexUnreadable,
             PlanError::TooManyPieces => Answer::NotFound,
             PlanError::PieceUnreadable { seq } => Answer::PieceUnreadable { seq },
             PlanError::PieceMalformed { seq } => Answer::PieceMalformed { seq },
-        })?;
+        },
+    )?;
     if plan.pieces.is_empty() {
         return Err(Answer::NotFound);
     }
