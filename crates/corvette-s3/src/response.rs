@@ -49,7 +49,10 @@ pub fn parse_head(bytes: &[u8]) -> Result<ResponseHead, HeadError> {
     } else {
         HeadError::Incomplete
     })?;
-    let head = bytes.get(..end + 4).ok_or(HeadError::Incomplete)?;
+    let head = end
+        .checked_add(4)
+        .and_then(|stop| bytes.get(..stop))
+        .ok_or(HeadError::Incomplete)?;
     let mut slots = [EMPTY_HEADER; MAX_HEADER_FIELDS];
     let mut response = Response::new(&mut slots);
     match response.parse(head) {

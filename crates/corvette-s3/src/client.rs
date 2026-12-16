@@ -167,7 +167,9 @@ impl Client {
         };
         let tls_host = self.tls_host();
         let port = self.endpoint.port.unwrap_or(DEFAULT_PORT);
-        let deadline = tokio::time::Instant::now() + self.timeouts.request;
+        let Some(deadline) = tokio::time::Instant::now().checked_add(self.timeouts.request) else {
+            return Outcome::Transport(TransportKind::Io);
+        };
         let connect = tokio::time::timeout(
             phase_bound(self.timeouts.connect, deadline),
             TcpStream::connect((tls_host.as_str(), port)),
@@ -323,14 +325,17 @@ async fn read_head(tls: &mut RustlsStream) -> Result<(ResponseHead, Vec<u8>), Ou
                     .windows(4)
                     .position(|w| w == b"\r\n\r\n")
                     .ok_or(Outcome::Transport(TransportKind::ResponseRefused))?;
-                return Ok((response, head_bytes.split_off(end + 4)));
+                let Some(header_end) = end.checked_add(4) else {
+                    return Err(Outcome::Transport(TransportKind::ResponseRefused));
+                };
+                return Ok((response, head_bytes.split_off(header_end)));
             }
             Err(HeadError::Incomplete) => {}
             Err(_other) => return Err(Outcome::Transport(TransportKind::ResponseRefused)),
         }
         match tls.read(&mut chunk).await {
             Ok(0) | Err(_) => return Err(Outcome::Transport(TransportKind::Io)),
-            Ok(n) => head_bytes.extend_from_slice(&chunk[..n]),
+            Ok(n) => head_bytes.extend_from_slice(chunk.get(..n).unwrap_or_default()),
         }
     }
 }
@@ -352,10 +357,10 @@ async fn read_code(
     tail.clear();
     let mut chunk = [0u8; 4096];
     while body.len() < limit {
-        let want = (limit - body.len()).min(chunk.len());
-        match tls.read(&mut chunk[..want]).await {
+        let want = limit.saturating_sub(body.len()).min(chunk.len());
+        match tls.read(chunk.get_mut(..want).unwrap_or(&mut [])).await {
             Ok(0) | Err(_) => break,
-            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Ok(n) => body.extend_from_slice(chunk.get(..n).unwrap_or_default()),
         }
     }
     let parsed = parse_error_body(&body).ok().and_then(|body| body.code)?;

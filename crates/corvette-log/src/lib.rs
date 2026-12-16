@@ -1,5 +1,17 @@
 //! Writes every Corvette log line in one grammar: `HH:MM:SS LEVEL component sentence`.
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::missing_asserts_for_indexing,
+    clippy::let_underscore_must_use
+)]
 
 use std::fmt::{self, Display};
 use std::io::Write as _;
@@ -150,7 +162,9 @@ static EFFECTIVE: [AtomicU8; COMPONENT_COUNT] =
     [const { AtomicU8::new(Level::Info.byte()) }; COMPONENT_COUNT];
 
 pub fn set_level(component: Component, level: Level) {
-    EFFECTIVE[component.slot()].store(level.byte(), Ordering::Relaxed);
+    if let Some(cell) = EFFECTIVE.get(component.slot()) {
+        cell.store(level.byte(), Ordering::Relaxed);
+    }
 }
 
 pub fn set_all_levels(level: Level) {
@@ -350,9 +364,9 @@ impl Line {
         }
     }
 
-    const fn push(&mut self, byte: u8) {
-        if self.held < LINE_CAPACITY {
-            self.bytes[self.held] = byte;
+    fn push(&mut self, byte: u8) {
+        if let Some(slot) = self.bytes.get_mut(self.held) {
+            *slot = byte;
             self.held += 1;
         }
         self.written += 1;
@@ -370,8 +384,12 @@ impl Line {
     }
 
     fn push_digit(&mut self, digit: u64) {
-        let slot = usize::try_from(digit).expect("a decimal digit fits in a byte index");
-        self.push(DIGITS[slot]);
+        if let Some(byte) = usize::try_from(digit)
+            .ok()
+            .and_then(|slot| DIGITS.get(slot))
+        {
+            self.push(*byte);
+        }
     }
 
     fn push_amount(&mut self, value: usize) {
@@ -380,13 +398,15 @@ impl Line {
         let mut rest = value;
         loop {
             first -= 1;
-            digits[first] = DIGITS[rest % 10];
+            if let (Some(slot), Some(byte)) = (digits.get_mut(first), DIGITS.get(rest % 10)) {
+                *slot = *byte;
+            }
             rest /= 10;
             if rest == 0 {
                 break;
             }
         }
-        for digit in &digits[first..] {
+        for digit in digits.get(first..).unwrap_or(&[]) {
             self.push(*digit);
         }
     }
@@ -398,18 +418,18 @@ impl Line {
         }
         let probe = start + CUT_LAST_WORD_AT;
         let mut cut = probe;
-        while cut > start && self.bytes[cut] != b' ' {
+        while cut > start && self.bytes.get(cut) != Some(&b' ') {
             cut -= 1;
         }
-        let kept = if self.bytes[cut] == b' ' {
+        let kept = if self.bytes.get(cut) == Some(&b' ') {
             cut - start
         } else {
             // One word spans byte 280: keep it whole, only when it ends at or before byte 280.
             let mut edge = probe;
-            while edge > start && self.bytes[edge] & 0xC0 == 0x80 {
+            while edge > start && self.bytes.get(edge).is_some_and(|byte| byte & 0xC0 == 0x80) {
                 edge -= 1;
             }
-            let char_bytes = utf8_char_bytes(self.bytes[edge]);
+            let char_bytes = utf8_char_bytes(self.bytes.get(edge).copied().unwrap_or(0));
             if edge + char_bytes <= probe + 1 {
                 edge - start + char_bytes
             } else {
@@ -424,7 +444,7 @@ impl Line {
     }
 
     fn filled(&self) -> &[u8] {
-        &self.bytes[..self.held]
+        self.bytes.get(..self.held).unwrap_or(&[])
     }
 
     #[cfg(feature = "capture")]
@@ -452,7 +472,10 @@ impl fmt::Write for Line {
 }
 
 fn emit(level: Level, component: Component, message: impl Display) {
-    if level.byte() > EFFECTIVE[component.slot()].load(Ordering::Relaxed) {
+    if EFFECTIVE
+        .get(component.slot())
+        .is_none_or(|cell| level.byte() > cell.load(Ordering::Relaxed))
+    {
         return;
     }
     let when = utc_time(now_epoch_seconds());

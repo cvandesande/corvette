@@ -156,10 +156,14 @@ impl AsyncRead for RustlsStream {
         loop {
             let mut chunk = [0u8; READ_CHUNK];
             let want = buf.remaining().min(READ_CHUNK);
-            match me.conn.reader().read(&mut chunk[..want]) {
+            match me
+                .conn
+                .reader()
+                .read(chunk.get_mut(..want).unwrap_or(&mut []))
+            {
                 Ok(0) => return Poll::Ready(Ok(())),
                 Ok(n) => {
-                    buf.put_slice(&chunk[..n]);
+                    buf.put_slice(chunk.get(..n).unwrap_or_default());
                     return Poll::Ready(Ok(()));
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
@@ -198,7 +202,7 @@ impl AsyncWrite for RustlsStream {
         }
         let take = data.len().min(WRITE_CHUNK);
         // rustls's plaintext writer copies into its own queue and never blocks here.
-        match me.conn.writer().write(&data[..take]) {
+        match me.conn.writer().write(data.get(..take).unwrap_or_default()) {
             Ok(n) => {
                 if let Poll::Ready(Err(err)) = me.pump_writes(cx) {
                     return Poll::Ready(Err(err));

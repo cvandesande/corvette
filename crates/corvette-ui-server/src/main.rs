@@ -1,4 +1,16 @@
 //! Launches nginx with the development routes required by the Corvette UI.
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::missing_asserts_for_indexing,
+    clippy::let_underscore_must_use
+)]
 
 use std::{
     env, fs, io,
@@ -27,16 +39,20 @@ fn main() -> io::Result<()> {
         &frigate_address,
         &go2rtc_address,
         &pid_path,
-    );
+    )?;
     fs::write(&config_path, config)?;
 
+    let Some(config_arg) = config_path.to_str() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "start nginx on config {}: the path is not valid UTF-8",
+                config_path.display()
+            ),
+        ));
+    };
     let error = Command::new("nginx")
-        .args([
-            "-e",
-            "stderr",
-            "-c",
-            config_path.to_str().expect("temporary path is UTF-8"),
-        ])
+        .args(["-e", "stderr", "-c", config_arg])
         .exec();
     Err(error)
 }
@@ -78,8 +94,26 @@ fn nginx_config(
     frigate_address: &str,
     go2rtc_address: &str,
     pid_path: &Path,
-) -> String {
-    format!(
+) -> io::Result<String> {
+    let Some(shell_name) = shell_path.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "serve the development shell {}: the path has no file name",
+                shell_path.display()
+            ),
+        ));
+    };
+    let Some(shell_root) = shell_path.parent() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "serve the development shell {}: the path has no parent directory",
+                shell_path.display()
+            ),
+        ));
+    };
+    Ok(format!(
         r#"worker_processes 1;
 daemon off;
 pid "{pid_path}";
@@ -145,16 +179,10 @@ http {{
 }}
 "#,
         pid_path = pid_path.display(),
-        shell_name = shell_path
-            .file_name()
-            .expect("development shell path has a file name")
-            .to_string_lossy(),
-        shell_root = shell_path
-            .parent()
-            .expect("development shell path has a parent")
-            .display(),
+        shell_name = shell_name.to_string_lossy(),
+        shell_root = shell_root.display(),
         site_root = site_root.display(),
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -162,7 +190,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_preserves_proxy_paths_and_static_fallback() {
+    fn config_preserves_proxy_paths_and_static_fallback() -> io::Result<()> {
         let config = nginx_config(
             "127.0.0.1:8080",
             Path::new("/tmp/corvette-site"),
@@ -170,12 +198,33 @@ mod tests {
             "127.0.0.1:5000",
             "127.0.0.1:11984",
             Path::new("/tmp/corvette-nginx.pid"),
-        );
+        )?;
 
         assert!(config.contains("location /api/"));
         assert!(config.contains("location /clips/"));
         assert!(config.contains("location = /go2rtc/api/ws"));
         assert!(config.contains("proxy_pass http://127.0.0.1:11984/api/ws"));
         assert!(config.contains("try_files $uri @application_shell"));
+        Ok(())
+    }
+
+    #[test]
+    fn config_refuses_a_shell_path_without_a_file_name() {
+        let refused = nginx_config(
+            "127.0.0.1:8080",
+            Path::new("/tmp/corvette-site"),
+            Path::new("/tmp/.."),
+            "127.0.0.1:5000",
+            "127.0.0.1:11984",
+            Path::new("/tmp/corvette-nginx.pid"),
+        );
+        assert!(
+            refused
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.kind() == io::ErrorKind::InvalidInput
+                    && error.to_string().contains("no file name")),
+            "shell path /tmp/.. carries no file name: nginx_config must refuse it, got {refused:?}"
+        );
     }
 }

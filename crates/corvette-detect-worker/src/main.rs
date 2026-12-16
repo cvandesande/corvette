@@ -1,5 +1,18 @@
 //! The worker binary: command line and serve mode.
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::missing_asserts_for_indexing,
+    clippy::let_underscore_must_use,
+    clippy::arithmetic_side_effects
+)]
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -62,7 +75,7 @@ impl FlagSlots {
             "param" => self.param.replace(PathBuf::from(value)),
             "bin" => self.bin.replace(PathBuf::from(value)),
             "socket" => self.socket.replace(PathBuf::from(value)),
-            other => unreachable!("set_path has no {other} slot"),
+            other => return Err(format!("flag --{other} has no path slot")),
         };
         Self::reject(name, previous.as_ref())
     }
@@ -111,7 +124,7 @@ impl FlagSlots {
             "param" => &self.param,
             "bin" => &self.bin,
             "socket" => &self.socket,
-            other => unreachable!("required_path has no {other} slot"),
+            other => return Err(format!("flag --{other} has no path slot")),
         };
         slot.clone()
             .ok_or_else(|| format!("missing required flag --{name}"))
@@ -123,7 +136,7 @@ fn main() -> ExitCode {
     match parse(&args) {
         Err(message) => usage_error(&message),
         Ok(Command::Help) => {
-            let _ = std::io::stdout().write_all(USAGE.as_bytes());
+            std::io::stdout().write_all(USAGE.as_bytes()).ok();
             ExitCode::SUCCESS
         }
         Ok(Command::Serve(config)) => {
@@ -134,8 +147,9 @@ fn main() -> ExitCode {
 }
 
 fn usage_error(message: &str) -> ExitCode {
-    let _ = writeln!(std::io::stderr(), "corvette-detect-worker: {message}");
-    let _ = std::io::stderr().write_all(USAGE.as_bytes());
+    // stderr is the only channel a usage error has: a failed write has nowhere else to go.
+    writeln!(std::io::stderr(), "corvette-detect-worker: {message}").ok();
+    std::io::stderr().write_all(USAGE.as_bytes()).ok();
     ExitCode::from(EXIT_USAGE)
 }
 
@@ -145,32 +159,32 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
     }
     let mut slots = FlagSlots::default();
     let mut index = 0;
-    while index < args.len() {
-        let flag = text(&args[index]);
+    while let Some(arg) = args.get(index) {
+        let flag = text(arg);
         match flag.as_str() {
             "--param" => {
                 slots.set_path("param", argument(args, index, &flag)?)?;
-                index += 2;
+                index = index.saturating_add(2);
             }
             "--bin" => {
                 slots.set_path("bin", argument(args, index, &flag)?)?;
-                index += 2;
+                index = index.saturating_add(2);
             }
             "--socket" => {
                 slots.set_path("socket", argument(args, index, &flag)?)?;
-                index += 2;
+                index = index.saturating_add(2);
             }
             "--max-deadline-ms" => {
                 slots.set_deadline(argument(args, index, &flag)?)?;
-                index += 2;
+                index = index.saturating_add(2);
             }
             "--device" => {
                 slots.set_device(argument(args, index, &flag)?)?;
-                index += 2;
+                index = index.saturating_add(2);
             }
             "--log-level" => {
                 slots.set_log_level(argument(args, index, &flag)?)?;
-                index += 2;
+                index = index.saturating_add(2);
             }
             other => return Err(format!("unknown argument {other}")),
         }
@@ -188,7 +202,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
 }
 
 fn argument<'a>(args: &'a [OsString], at: usize, flag: &str) -> Result<&'a OsStr, String> {
-    args.get(at + 1)
+    args.get(at.saturating_add(1))
         .map(OsString::as_os_str)
         .ok_or_else(|| format!("flag {flag} needs a value"))
 }
@@ -337,7 +351,7 @@ fn claim_socket(path: &Path) -> Result<UnixListener, String> {
     // Chmod after bind as the service ipc socket does; both containers run
     // as one uid, and the deployment owns the socket directory's mode.
     if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
-        let _ = fs::remove_file(path); // leave no socket behind the refused mode
+        fs::remove_file(path).ok(); // leave no socket behind the refused mode
         return Err(format!("{} chmod failed: {error}", path.display()));
     }
     Ok(listener)
@@ -402,7 +416,7 @@ mod tests {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            fs::remove_dir_all(&self.0).ok();
         }
     }
 

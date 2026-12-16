@@ -98,37 +98,41 @@ async fn start_stub(v6: bool, cert: &'static [u8], key: &'static [u8], behavior:
             Behavior::Reply(response) => {
                 let request = read_request(&mut stream).await;
                 *sink.lock().expect("capture") = request;
-                let _ = stream.write_all(&response).await;
-                let _ = stream.flush().await;
+                stream.write_all(&response).await.ok();
+                stream.flush().await.ok();
             }
             Behavior::SilentAfterTls => {
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
             Behavior::PartialHead => {
-                let _ = stream
+                stream
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n")
-                    .await;
+                    .await
+                    .ok();
             }
             Behavior::ClosedAfterPartialHead => {
-                let _ = stream
+                stream
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n")
-                    .await;
-                let _ = stream.shutdown().await;
+                    .await
+                    .ok();
+                stream.shutdown().await.ok();
             }
             Behavior::SlowHandshakeThenPartialHead(_delay) => {
-                let _ = stream
+                stream
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n")
-                    .await;
+                    .await
+                    .ok();
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
             Behavior::BigHead => {
                 let mut filler = b"HTTP/1.1 200 OK\r\nX-Filler: ".to_vec();
                 filler.resize(20 * 1024, b'a');
                 filler.extend(b"\r\n\r\n");
-                let _ = stream.write_all(&filler).await;
-                let _ = stream.flush().await;
+                stream.write_all(&filler).await.ok();
+                stream.flush().await.ok();
             }
-            Behavior::NoTls => unreachable!("no-tls path returns above"),
+            // The early return at the top of this task already served the no-tls run.
+            Behavior::NoTls => {}
         }
     });
     Stub {
@@ -143,14 +147,15 @@ async fn read_request<S: AsyncReadExt + Unpin>(stream: &mut S) -> Vec<u8> {
     let mut chunk = [0u8; 8192];
     loop {
         if let Some(pos) = head_end_of(&bytes) {
-            let need = content_length(&bytes[..pos + 4]).unwrap_or(0);
-            if bytes.len() >= pos + 4 + need {
+            let header_end = pos.saturating_add(4);
+            let need = content_length(bytes.get(..header_end).unwrap_or_default()).unwrap_or(0);
+            if bytes.len() >= header_end.saturating_add(need) {
                 return bytes;
             }
         }
         match stream.read(&mut chunk).await {
             Ok(0) | Err(_) => return bytes,
-            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Ok(n) => bytes.extend_from_slice(chunk.get(..n).unwrap_or_default()),
         }
     }
 }
@@ -583,6 +588,40 @@ fn a_stalled_peer_after_the_handshake_hits_the_request_timeout() {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "timeout overshoot"
+        );
+    });
+}
+
+#[test]
+fn a_request_timeout_too_large_for_the_clock_is_refused_without_panicking() {
+    let rt = runtime();
+    rt.block_on(async {
+        let client = Client::new(Config {
+            endpoint: Endpoint {
+                host: "localhost".to_owned(),
+                port: Some(1),
+                region: REGION.to_owned(),
+                bucket: BUCKET.to_owned(),
+                addressing: Addressing::Path,
+            },
+            credentials: Credentials::with(AKID.to_owned(), SECRET.to_owned()),
+            trust: roots(CA),
+            timeouts: Timeouts {
+                connect: Duration::from_secs(5),
+                handshake: Duration::from_secs(5),
+                request: Duration::MAX,
+            },
+        })
+        .expect("client config");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.put_object("cam1/1.mp4", b"x", now()),
+        )
+        .await
+        .expect("the refusal returns without waiting for a peer");
+        assert!(
+            matches!(outcome, Outcome::Transport(TransportKind::Io)),
+            "wrong outcome: {outcome}"
         );
     });
 }

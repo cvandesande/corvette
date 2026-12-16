@@ -1,4 +1,4 @@
-use std::fmt::{self, Write};
+use std::fmt;
 
 use aws_lc_rs::digest;
 use aws_lc_rs::hmac;
@@ -268,10 +268,16 @@ fn hmac_bytes(key: &[u8], msg: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
+const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
+
 fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::new();
     for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
+        for nibble in [byte >> 4, byte & 0xF] {
+            if let Some(digit) = HEX_DIGITS.get(usize::from(nibble)) {
+                out.push(char::from(*digit));
+            }
+        }
     }
     out
 }

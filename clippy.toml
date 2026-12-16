@@ -10,3 +10,9 @@
 # panics rather than fails silently. No other workspace crate calls this
 # method today (confirmed by grep before adding this file).
 disallowed-methods = ["std::net::TcpStream::connect"]
+# Crash-path lints exempt inside #[test] functions only: a plain helper function in a
+# test file is production-shaped code and keeps the production rules.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true

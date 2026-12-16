@@ -101,26 +101,26 @@ fn overlap(a: &Rect, b: &Rect) -> f32 {
 /// Reproduces the double (`Rect2d`) overload of `OpenCV` 4.11.0 `NMSBoxes`: `nms.inl.hpp` and `nms.cpp` in `modules/dnn/src`.
 #[must_use]
 pub fn nms_boxes(candidates: &[Candidate], score_threshold: f32, nms_threshold: f32) -> Vec<usize> {
-    let mut scored: Vec<(f32, usize)> = candidates
+    let mut scored: Vec<(f32, usize, &Rect)> = candidates
         .iter()
         .enumerate()
         .filter(|(_, candidate)| candidate.score > score_threshold)
-        .map(|(index, candidate)| (candidate.score, index))
+        .map(|(index, candidate)| (candidate.score, index, &candidate.rect))
         .collect();
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
-    let mut kept: Vec<usize> = Vec::new();
-    for &(_, index) in &scored {
+    let mut kept: Vec<(usize, &Rect)> = Vec::new();
+    for &(_, index, current) in &scored {
         let mut keep = true;
-        for &kept_index in &kept {
-            let overlap = overlap(&candidates[index].rect, &candidates[kept_index].rect);
+        for &(_, kept_rect) in &kept {
+            let overlap = overlap(current, kept_rect);
             keep = overlap <= nms_threshold;
             if !keep {
                 break;
             }
         }
         if keep {
-            kept.push(index);
+            kept.push((index, current));
         }
     }
-    kept
+    kept.into_iter().map(|(index, _)| index).collect()
 }

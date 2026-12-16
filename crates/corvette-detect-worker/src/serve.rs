@@ -99,16 +99,11 @@ fn serve_connection<E: Engine>(
             return ConnectionEnd::Closed;
         }
         let Ok(header) = parse_header(&header_bytes) else {
-            write_reply(
-                &stream,
-                &Reply::Error {
-                    id: 0,
-                    code: ErrorCode::BadRequest,
-                },
-            );
+            bad_request(&stream, 0);
             return ConnectionEnd::Closed;
         };
-        let mut frame = vec![0u8; HEADER_LEN + header.body_len];
+        let frame_len = HEADER_LEN.saturating_add(header.body_len);
+        let mut frame = vec![0u8; frame_len];
         let Some((header_slot, body)) = frame.split_at_mut_checked(HEADER_LEN) else {
             return ConnectionEnd::Closed;
         };
@@ -358,7 +353,8 @@ impl Watchdog {
                         );
                         fatal(terminator, FatalReason::DeadlineOverrun, &detail);
                     } else {
-                        state = match self.wake.wait_timeout(state, armed.deadline - now) {
+                        let wait = armed.deadline.saturating_duration_since(now);
+                        state = match self.wake.wait_timeout(state, wait) {
                             Ok((guard, _timed_out)) => guard,
                             Err(poisoned) => PoisonError::into_inner(poisoned).0,
                         };

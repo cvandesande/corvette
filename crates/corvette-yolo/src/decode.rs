@@ -28,12 +28,12 @@ pub struct Detection {
     pub x_max: f32,
 }
 
-fn corners(raw: &[f32; RAW_LEN], anchor: usize) -> [f32; 4] {
-    let cx = raw[ROW_CX * ANCHORS + anchor];
-    let cy = raw[ROW_CY * ANCHORS + anchor];
-    let w = raw[ROW_W * ANCHORS + anchor];
-    let h = raw[ROW_H * ANCHORS + anchor];
-    [cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0]
+fn corners(raw: &[f32; RAW_LEN], anchor: usize) -> Option<[f32; 4]> {
+    let cx = raw.get(ROW_CX * ANCHORS + anchor).copied()?;
+    let cy = raw.get(ROW_CY * ANCHORS + anchor).copied()?;
+    let w = raw.get(ROW_W * ANCHORS + anchor).copied()?;
+    let h = raw.get(ROW_H * ANCHORS + anchor).copied()?;
+    Some([cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0])
 }
 
 /// Up to `MAX_DETECTIONS` rows, best score first, corners as fractions of the input.
@@ -43,51 +43,57 @@ pub fn decode(raw: &[f32; RAW_LEN], score_threshold: f32, nms_threshold: f32) ->
     let mut class_of = vec![0u32; ANCHORS];
     for (class, scores) in raw[BOX_ROWS * ANCHORS..].chunks_exact(ANCHORS).enumerate() {
         let class_id = u32::try_from(class).unwrap_or(u32::MAX);
-        for (anchor, &score) in scores.iter().enumerate() {
-            if best[anchor].is_nan() {
+        for ((&score, best_slot), class_slot) in scores.iter().zip(&mut best).zip(&mut class_of) {
+            if best_slot.is_nan() {
                 continue;
             }
             if score.is_nan() {
-                best[anchor] = f32::NAN;
-            } else if score > best[anchor] {
-                best[anchor] = score;
-                class_of[anchor] = class_id;
+                *best_slot = f32::NAN;
+            } else if score > *best_slot {
+                *best_slot = score;
+                *class_slot = class_id;
             }
         }
     }
-    let anchors: Vec<usize> = (0..ANCHORS)
-        .filter(|&anchor| best[anchor] > score_threshold)
+    let anchors: Vec<(usize, f32, u32)> = best
+        .into_iter()
+        .zip(class_of)
+        .enumerate()
+        .filter(|(_, (score, _))| *score > score_threshold)
+        .map(|(anchor, (score, class_id))| (anchor, score, class_id))
         .collect();
     // The suppression call receives the corners (x1, y1, x2, y2) in the x, y, width, height fields because Frigate does.
-    let candidates: Vec<Candidate> = anchors
-        .iter()
-        .map(|&anchor| {
-            let [x1, y1, x2, y2] = corners(raw, anchor);
-            Candidate {
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut kept_by: Vec<(usize, u32)> = Vec::new();
+    for &(anchor, score, class_id) in &anchors {
+        if let Some([x1, y1, x2, y2]) = corners(raw, anchor) {
+            candidates.push(Candidate {
                 rect: Rect {
                     x: f64::from(x1),
                     y: f64::from(y1),
                     width: f64::from(x2),
                     height: f64::from(y2),
                 },
-                score: best[anchor],
-            }
-        })
-        .collect();
+                score,
+            });
+            kept_by.push((anchor, class_id));
+        }
+    }
     let kept = nms_boxes(&candidates, score_threshold, nms_threshold);
     kept.iter()
         .take(MAX_DETECTIONS)
-        .map(|&kept_index| {
-            let anchor = anchors[kept_index];
-            let [x1, y1, x2, y2] = corners(raw, anchor);
-            Detection {
-                class_id: class_of[anchor],
-                score: best[anchor],
+        .filter_map(|&kept_index| {
+            let score = candidates.get(kept_index)?.score;
+            let (anchor, class_id) = *kept_by.get(kept_index)?;
+            let [x1, y1, x2, y2] = corners(raw, anchor)?;
+            Some(Detection {
+                class_id,
+                score,
                 y_min: y1 / INPUT_PX,
                 x_min: x1 / INPUT_PX,
                 y_max: y2 / INPUT_PX,
                 x_max: x2 / INPUT_PX,
-            }
+            })
         })
         .collect()
 }

@@ -70,9 +70,10 @@ pub fn parse_error_body(bytes: &[u8]) -> Result<ProviderErrorBody, ErrorBodyErro
             _ => chunk.iter().position(|byte| *byte == b'>').map_or_else(
                 || (chunk, b"".as_slice()),
                 |at| {
+                    let after = at.checked_add(1).and_then(|next| chunk.get(next..));
                     (
                         chunk.get(..at).unwrap_or_default(),
-                        chunk.get(at + 1..).unwrap_or_default(),
+                        after.unwrap_or_default(),
                     )
                 },
             ),
@@ -145,11 +146,14 @@ fn append_text(out: &mut String, text: &[u8]) {
     while let Some(ch) = chars.get(at) {
         if *ch != '&' {
             out.push(*ch);
-            at += 1;
+            at = at.saturating_add(1);
             continue;
         }
         // A decodable name's `;` is within ENTITY_NAME_MAX bytes; scanning on would rescan the body per `&`.
-        let rest = chars.get(at + 1..).unwrap_or_default();
+        let rest = at
+            .checked_add(1)
+            .and_then(|next| chars.get(next..))
+            .unwrap_or_default();
         let entity: String = match rest
             .iter()
             .take(ENTITY_NAME_MAX + 2)
@@ -160,7 +164,7 @@ fn append_text(out: &mut String, text: &[u8]) {
         };
         if entity.is_empty() {
             out.push('&');
-            at += 1;
+            at = at.saturating_add(1);
             continue;
         }
         let decoded = FIVE_ENTITIES
@@ -175,10 +179,10 @@ fn append_text(out: &mut String, text: &[u8]) {
             });
         if let Some(text) = decoded {
             out.push_str(&text);
-            at += entity.len() + 2;
+            at = at.saturating_add(entity.len()).saturating_add(2);
         } else {
             out.push('&');
-            at += 1;
+            at = at.saturating_add(1);
         }
     }
 }

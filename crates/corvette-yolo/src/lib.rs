@@ -1,5 +1,17 @@
 //! Detection-model support for the Corvette worker: input normalisation and a port of `OpenCV`'s non-maximum suppression.
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::missing_asserts_for_indexing,
+    clippy::let_underscore_must_use
+)]
 
 pub const WIDTH: usize = 640;
 pub const HEIGHT: usize = 640;
@@ -15,7 +27,9 @@ pub fn normalize(rgb: &[u8; RGB_BYTES]) -> Vec<f32> {
     let mut tensor = vec![0.0; TENSOR_ELEMENTS];
     for (pixel, pixel_rgb) in rgb.chunks_exact(CHANNELS).enumerate() {
         for (channel, &byte) in pixel_rgb.iter().enumerate() {
-            tensor[channel * plane + pixel] = f32::from(byte) / SCALE;
+            if let Some(slot) = tensor.get_mut(channel * plane + pixel) {
+                *slot = f32::from(byte) / SCALE;
+            }
         }
     }
     tensor
