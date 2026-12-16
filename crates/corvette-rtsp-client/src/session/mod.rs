@@ -1,15 +1,6 @@
-//! RTSP session/protocol layer.
+//! RTSP session layer for one camera.
 //!
-//! Connects to one camera, performs the Digest-authenticated
-//! `DESCRIBE`/`SETUP`/`PLAY` handshake, schedules keep-alives at a real
-//! margin against the camera's own declared timeout, and demuxes the
-//! resulting interleaved RTP/RTCP frames from any RTSP control traffic
-//! sharing the same socket.
-//!
-//! This module hands callers raw, per-track RTP payloads
-//! ([`RtpPacket`]) -- it does not depacketize them into codec access units.
-//! That is a later item's job; see `docs/design/api-contracts.md` for the
-//! overall RTSP camera contract this module implements.
+//! Digest-authenticated `DESCRIBE`/`SETUP`/`PLAY` handshake, keep-alives at a real margin against the declared timeout, and demux of interleaved RTP/RTCP from control traffic sharing the socket; callers get raw per-track RTP payloads ([`RtpPacket`]) and depacketize them themselves, per `docs/design/api-contracts.md`.
 
 mod digest;
 mod keepalive;
@@ -29,11 +20,7 @@ use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::{Interval, MissedTickBehavior};
 
-/// A camera's Digest credentials.
-///
-/// `Debug` deliberately redacts `password` -- callers may log a `Credentials`
-/// value (e.g. alongside connection config) without printing a camera's
-/// plaintext password.
+/// `Debug` deliberately redacts `password`: callers may log a `Credentials` value.
 #[derive(Clone)]
 pub struct Credentials {
     pub username: String,
@@ -59,43 +46,25 @@ impl Credentials {
     }
 }
 
-/// One demuxed RTP or RTCP packet read off the interleaved binary channel a
-/// camera's `SETUP` response granted.
-///
-/// `channel` is the interleaved channel byte from the `$`-prefixed frame
-/// (RTP and RTCP for one track occupy adjacent channels, e.g. `0`/`1`);
-/// `payload` is the frame's raw bytes, undepacketized.
+/// `channel` is the interleaved frame's channel byte -- one track's RTP and RTCP occupy adjacent channels; `payload` is raw and undepacketized.
 #[derive(Debug, Clone)]
 pub struct RtpPacket {
     pub channel: u8,
     pub payload: bytes::Bytes,
 }
 
-/// Errors from establishing or running an RTSP session.
 #[derive(Debug)]
 pub enum SessionError {
     Io(std::io::Error),
-    /// The connection closed or a message failed to parse; see the message
-    /// for detail (kept as text rather than an internal type this crate
-    /// does not want to commit to as public API).
     Stream(String),
     Write(rtsp_types::WriteError),
     InvalidUrl,
     Sdp(SdpError),
-    /// The camera's `WWW-Authenticate` challenge could not be used; see the
-    /// message for detail.
     Challenge(String),
     HeaderParse(headers::HeaderParseError),
-    /// The camera returned `401 Unauthorized` without a `WWW-Authenticate`
-    /// header to challenge against.
     MissingAuthChallenge,
-    /// The camera rejected the Digest response computed from its own
-    /// challenge.
     AuthenticationFailed,
-    /// `SETUP` succeeded but the response carried no `Session` header.
     MissingSessionHeader,
-    /// A request other than the expected next one arrived (a camera should
-    /// never send an RTSP *request* to this client).
     UnexpectedRequestFromServer,
     UnexpectedStatus {
         method: &'static str,
@@ -151,19 +120,9 @@ impl From<StreamError> for SessionError {
     }
 }
 
-/// Establishes an authenticated RTSP session against a camera at `addr`,
-/// requesting the stream at `path` (e.g. `"/stream/"`).
-///
-/// Performs the full handshake -- Digest challenge/response, `DESCRIBE` and
-/// video-track resolution, TCP-interleaved `SETUP`, and `PLAY` -- and
-/// returns the resolved [`TrackDescription`] alongside a [`PlayingSession`]
-/// ready to yield demuxed RTP packets.
-///
 /// # Errors
 ///
-/// Returns an error if the TCP connection fails, any handshake step
-/// receives a non-2xx response, Digest authentication is rejected, or the
-/// `DESCRIBE` response's SDP body has no resolvable video track.
+/// TCP failure, any handshake step non-2xx, rejected Digest auth, or no resolvable video track in the SDP.
 pub async fn connect(
     addr: SocketAddr,
     path: &str,
@@ -213,11 +172,7 @@ pub async fn connect(
         .typed_header::<headers::Session>()
         .map_err(SessionError::HeaderParse)?
         .ok_or(SessionError::MissingSessionHeader)?;
-    // A `timeout=0` is not distinguishable from "no usable timeout was
-    // declared" -- RTSP's `Session` header carries whole seconds only, and
-    // no real camera declares an instantly-expiring session -- so it is
-    // treated the same as an omitted `timeout=` (see `keepalive` module
-    // docs for why 60 seconds is the applied default).
+    // timeout=0 cannot be told from an absent timeout (whole-second Session header; no camera declares instant expiry), so it takes the same default.
     let declared_timeout = session_header
         .1
         .filter(|&timeout| timeout > 0)
@@ -259,32 +214,17 @@ fn expect_ok(
     }
 }
 
-/// The raw request/response half of an RTSP connection: request
-/// construction, Digest authentication, and reading back the matching
-/// response. Shared by the handshake in [`connect`] and by
-/// [`PlayingSession`]'s keep-alive sends.
 struct Connection {
     reader: MessageStream<OwnedReadHalf>,
     writer: OwnedWriteHalf,
     cseq: u32,
     digest: Option<DigestAuth>,
     credentials: Credentials,
-    /// RTP/RTCP data frames read while awaiting a response in
-    /// [`Connection::send_and_receive`]. Some cameras start streaming on the
-    /// interleaved channel immediately around a handshake request (observed
-    /// directly around `PLAY`, and not provably bounded to that one request),
-    /// racing that request's own text response on the same socket. Such a
-    /// frame is real camera data, not noise, so it is buffered here rather
-    /// than discarded; [`PlayingSession::next_packet`] drains it before
-    /// reading fresh messages off the socket.
+    /// Data frames read while awaiting a response: some cameras stream around a handshake request; real data, buffered until `next_packet` drains them.
     pending_data: VecDeque<RtpPacket>,
 }
 
 impl Connection {
-    /// Sends `method` to `uri` and returns the response, transparently
-    /// handling a `401` Digest challenge on the first request of the
-    /// connection (or a re-challenge, if the camera ever issues a fresh
-    /// nonce mid-session).
     async fn request_authenticated(
         &mut self,
         method: Method,
@@ -324,11 +264,6 @@ impl Connection {
         Ok(retried)
     }
 
-    /// Sends `method` and reads messages off the connection until the
-    /// matching `Response` arrives, buffering any RTP/RTCP data frame that
-    /// arrives first rather than treating it as an error -- a camera is free
-    /// to start streaming on the interleaved channel before its own response
-    /// to this request lands on the same socket.
     async fn send_and_receive(
         &mut self,
         method: Method,
@@ -356,7 +291,7 @@ impl Connection {
         session_id: Option<&str>,
         extra_headers: &[(rtsp_types::HeaderName, String)],
     ) -> Result<(), SessionError> {
-        self.cseq += 1;
+        self.cseq = self.cseq.wrapping_add(1);
         let method_str: &str = (&method).into();
         let auth_header = self
             .digest
@@ -384,9 +319,6 @@ impl Connection {
     }
 }
 
-/// An RTSP session past `PLAY`, yielding demuxed RTP packets while
-/// transparently sending keep-alives at a real margin against the camera's
-/// declared timeout (INV-3).
 #[derive(Debug)]
 pub struct PlayingSession {
     conn: Connection,
@@ -394,10 +326,7 @@ pub struct PlayingSession {
     session_id: String,
     declared_timeout: Duration,
     scheduler: KeepAliveScheduler,
-    /// The method most recently sent as a keep-alive. There is only ever
-    /// one keep-alive in flight at a time (the schedule interval is far
-    /// larger than one round trip), so the next `Response` read off the
-    /// connection is assumed to answer it.
+    /// One keep-alive is in flight at a time (interval >> round trip), so the next Response read is assumed to answer it.
     last_keep_alive_method: KeepAliveMethod,
     ticker: Interval,
 }
@@ -412,30 +341,19 @@ impl std::fmt::Debug for Connection {
 }
 
 impl PlayingSession {
-    /// The camera's own declared `SETUP` timeout (INV-3's basis value).
     #[must_use]
     pub const fn declared_timeout(&self) -> Duration {
         self.declared_timeout
     }
 
-    /// The keep-alive send interval computed from [`Self::declared_timeout`]
-    /// (INV-3): strictly less than it, never closer than half.
     #[must_use]
     pub const fn keep_alive_interval(&self) -> Duration {
         self.scheduler.interval()
     }
 
-    /// Reads the next demuxed RTP/RTCP packet, sending keep-alives on
-    /// schedule in the background of the same read loop.
-    ///
-    /// Drains any frame the handshake buffered while racing a request's
-    /// response first, in the order it arrived, before reading fresh
-    /// messages off the socket -- such a frame must not be lost.
-    ///
     /// # Errors
     ///
-    /// Returns an error if the connection closes, a message fails to parse,
-    /// or the camera sends something other than a response or a data frame.
+    /// Connection close, parse failure, or a request from the camera.
     pub async fn next_packet(&mut self) -> Result<RtpPacket, SessionError> {
         if let Some(packet) = self.conn.pending_data.pop_front() {
             return Ok(packet);
@@ -477,12 +395,9 @@ impl PlayingSession {
             .await
     }
 
-    /// Sends `TEARDOWN` and consumes the session.
-    ///
     /// # Errors
     ///
-    /// Returns an error if the request fails to send or the camera responds
-    /// with anything other than `200 OK`.
+    /// Request send failure or a non-200 camera response.
     pub async fn teardown(mut self) -> Result<(), SessionError> {
         let response = self
             .conn
@@ -495,6 +410,19 @@ impl PlayingSession {
             .await?;
         expect_ok("TEARDOWN", &response)
     }
+}
+
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const DIGITS: [u8; 16] = *b"0123456789abcdef";
+    let mut out = String::new();
+    for byte in bytes {
+        for nibble in [byte >> 4, byte & 0xF] {
+            if let Some(digit) = DIGITS.get(usize::from(nibble)) {
+                out.push(char::from(*digit));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

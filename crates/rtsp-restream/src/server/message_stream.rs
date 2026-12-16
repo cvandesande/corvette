@@ -1,46 +1,20 @@
-//! Reads whole RTSP messages -- text requests and `$`-prefixed binary
-//! interleaved frames alike -- off one accepted connection's async byte
-//! stream.
-//!
-//! `rtsp_types::Message::parse` already implements the RFC 2326 §10.12
-//! grammar that distinguishes a `$`-prefixed binary frame from a plain-text
-//! request by its leading byte, incrementally (it reports
-//! [`rtsp_types::ParseError::Incomplete`] rather than failing when the
-//! buffer holds a partial message). This type is the thin async-read loop
-//! around that parser: accumulate bytes, retry the parse, hand back
-//! whichever message completed.
-//!
-//! This is this crate's own server-side counterpart to issue #18's own RTSP
-//! client crate's private client-side message-stream module (which reads
-//! responses/data off a camera connection); the read-loop shape is the
-//! same, but this crate is never in a position to reuse that module
-//! directly -- it is private to a sibling crate this crate depends on only
-//! as a dev-dependency (test-only correctness oracle, not a runtime
-//! dependency; see this crate's own `Cargo.toml`) -- so this crate carries
-//! its own copy.
+//! Reads whole RTSP messages (text requests and `$` interleaved frames) off one
+//! connection, retrying the incremental `rtsp_types` parser until one completes.
 
 use rtsp_types::{Message, ParseError};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-/// Bytes read per socket read call while accumulating a message. One RTSP
-/// control message or one RTP frame are both far under this; it just bounds
-/// how many read syscalls a large burst needs.
+/// Bounds read syscalls per burst; single messages are far smaller.
 const READ_CHUNK: usize = 4096;
 
-/// Wraps an [`AsyncRead`] half of an RTSP connection, buffering partial
-/// reads until a complete [`Message`] is available.
 pub(super) struct MessageStream<R> {
     reader: R,
     buffer: Vec<u8>,
 }
 
-/// Errors from reading the next message off the stream.
 #[derive(Debug)]
 pub(super) enum StreamError {
-    /// The peer closed the connection (a clean EOF) before a full message
-    /// arrived.
     ConnectionClosed,
-    /// The bytes on the wire do not parse as any known RTSP message shape.
     Malformed,
     Io(std::io::Error),
 }
@@ -80,9 +54,6 @@ impl<R: AsyncRead + Unpin> MessageStream<R> {
         }
     }
 
-    /// Reads and returns the next complete message, which may be a
-    /// `Request`, a `Response`, or a binary `Data` frame -- reading more
-    /// bytes off the underlying stream as needed.
     pub(super) async fn read_message(&mut self) -> Result<Message<Vec<u8>>, StreamError> {
         loop {
             match Message::<Vec<u8>>::parse(&self.buffer) {
@@ -96,7 +67,9 @@ impl<R: AsyncRead + Unpin> MessageStream<R> {
                     if read == 0 {
                         return Err(StreamError::ConnectionClosed);
                     }
-                    self.buffer.extend_from_slice(&chunk[..read]);
+                    // read() returns at most chunk.len(), so get is always Some.
+                    self.buffer
+                        .extend_from_slice(chunk.get(..read).unwrap_or_default());
                 }
                 Err(ParseError::Error) => return Err(StreamError::Malformed),
             }
@@ -162,5 +135,34 @@ mod tests {
 
         let err = stream.read_message().await.expect_err("no bytes at all");
         assert!(matches!(err, StreamError::ConnectionClosed));
+    }
+
+    #[tokio::test]
+    async fn every_prefix_of_a_valid_request_ends_in_a_declared_error_not_a_panic() {
+        let valid = b"OPTIONS rtsp://127.0.0.1/cam RTSP/1.0\r\nCSeq: 1\r\n\r\n".to_vec();
+        for len in 0..valid.len() {
+            let mut stream = MessageStream::new(Cursor::new(valid[..len].to_vec()));
+            let err = stream
+                .read_message()
+                .await
+                .expect_err("a prefix cannot complete a message");
+            assert!(
+                matches!(err, StreamError::ConnectionClosed | StreamError::Malformed),
+                "prefix of {len}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interleaved_frame_header_claiming_more_bytes_than_arrive_is_an_error() {
+        let mut framed = vec![b'$', 0, 255, 255]; // declares 65535 payload bytes
+        framed.extend_from_slice(&[1, 2, 3]); // only 3 arrive
+        let mut stream = MessageStream::new(Cursor::new(framed));
+
+        let err = stream
+            .read_message()
+            .await
+            .expect_err("the declared frame never completes");
+        assert!(matches!(err, StreamError::ConnectionClosed), "{err}");
     }
 }

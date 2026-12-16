@@ -107,7 +107,10 @@ async fn handle_connection(stream: TcpStream, provider: Arc<dyn StreamProvider>)
             && response.status() == StatusCode::Ok
             && let Some(setup) = session.setup_track()
         {
-            let track = setup.stream.tracks[setup.track_index].clone();
+            // handle_setup checked the index; the break is a safe close.
+            let Some(track) = setup.stream.tracks.get(setup.track_index).cloned() else {
+                break;
+            };
             let new_task = spawn_play_task(
                 Arc::clone(&provider),
                 Arc::clone(&write_half),
@@ -137,14 +140,24 @@ async fn write_response(
     writer.write_all(&buffer).await
 }
 
-fn interleave(channel: u8, payload: &[u8]) -> Vec<u8> {
-    let len = u16::try_from(payload.len()).expect("one RTP packet fits in a u16 length");
-    let mut framed = Vec::with_capacity(4 + payload.len());
+fn interleave(channel: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
+    let len = u16::try_from(payload.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "channel {channel} carries {} payload bytes, more than the {} an RTSP \
+                 interleaved frame's 16-bit length can declare",
+                payload.len(),
+                u16::MAX,
+            ),
+        )
+    })?;
+    let mut framed = Vec::with_capacity(payload.len().saturating_add(4));
     framed.push(b'$');
     framed.push(channel);
     framed.extend_from_slice(&len.to_be_bytes());
     framed.extend_from_slice(payload);
-    framed
+    Ok(framed)
 }
 
 static NEXT_SSRC: AtomicU32 = AtomicU32::new(1);
@@ -196,12 +209,17 @@ fn spawn_play_task(
         let mut packetizer = Packetizer::new(&track, payload_type, ssrc);
 
         loop {
-            let (frame, returned_receiver) = tokio::task::spawn_blocking(move || {
+            let blocking = tokio::task::spawn_blocking(move || {
                 let frame = receiver.recv();
                 (frame, receiver)
-            })
-            .await
-            .expect("frame-receive task panicked");
+            });
+            let (frame, returned_receiver) = match blocking.await {
+                Ok(delivered) => delivered,
+                Err(err) => {
+                    log_event("frame receive", &err);
+                    return;
+                }
+            };
             receiver = returned_receiver;
 
             let Some(frame) = frame else {
@@ -221,7 +239,13 @@ fn spawn_play_task(
 
             let mut writer = write_half.lock().await;
             for packet in &packets {
-                let framed = interleave(rtp_channel, packet);
+                let framed = match interleave(rtp_channel, packet) {
+                    Ok(framed) => framed,
+                    Err(err) => {
+                        log_event("interleave", &err);
+                        return;
+                    }
+                };
                 if writer.write_all(&framed).await.is_err() {
                     return;
                 }
@@ -234,6 +258,14 @@ fn spawn_play_task(
 #[cfg(test)]
 mod tests {
     use corvette_log::{Component, Level, captured, install_capture, now_epoch_seconds, set_level};
+
+    #[test]
+    fn interleave_refuses_a_payload_too_large_for_the_16_bit_length_field() {
+        let payload = vec![0_u8; usize::from(u16::MAX) + 1];
+        let err = super::interleave(0, &payload).expect_err("65536 bytes cannot be framed");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("65535"), "{err}");
+    }
 
     #[test]
     fn a_packetize_fault_burst_warns_once_then_closes_without_a_camera() {

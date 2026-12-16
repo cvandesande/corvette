@@ -1,21 +1,18 @@
-//! RTSP client for dialing physical IP cameras.
-//!
-//! `session` is the protocol layer: it performs the Digest-authenticated
-//! `DESCRIBE`/`SETUP`/`PLAY` handshake, schedules keep-alives at a real
-//! margin against each camera's own declared timeout, and demuxes the
-//! resulting interleaved RTP frames. It hands raw per-track RTP payloads to
-//! `depacketize`; it does not decode them itself.
-//!
-//! `depacketize` turns those raw RTP payloads into Annex-B-framed
-//! H.264/H.265 access units and raw, non-ADTS AAC access units -- no
-//! container format anywhere in this crate.
-//!
-//! `client` ties the two together: one supervised background task per
-//! camera runs the session and depacketizer, publishing frames onto a
-//! broadcast channel every subscriber gets its own receiver of.
-//!
-//! `mock_camera` is a test double this crate's own test suites dial against
-//! in place of a real camera; it is never a production dependency.
+//! RTSP client for dialing physical IP cameras: `session` speaks the protocol, `depacketize` yields codec access units, `client` supervises one task per camera.
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::missing_asserts_for_indexing,
+    clippy::let_underscore_must_use,
+    clippy::arithmetic_side_effects
+)]
 
 pub mod client;
 pub mod depacketize;

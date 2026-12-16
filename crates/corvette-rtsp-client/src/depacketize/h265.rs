@@ -1,5 +1,4 @@
-//! H.265 (RFC 7798) RTP depacketization: single-NAL, FU fragmented, and AP
-//! aggregated packets, reassembled into Annex-B NAL units.
+//! H.265 (RFC 7798) RTP depacketization: single-NAL, FU and AP packets reassembled into Annex-B NAL units.
 
 use super::rtp_header::parse as parse_rtp_header;
 use super::{Codec, DepacketizeError, Frame, annex_b_frame};
@@ -9,11 +8,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 const NAL_TYPE_AP: u8 = 48;
 const NAL_TYPE_FU: u8 = 49;
 
-/// One track's SDP `sprop-vps`/`sprop-sps`/`sprop-pps` `a=fmtp` values (RFC
-/// 7798 §7.1), each a comma-separated list of base64-encoded NAL units.
-///
-/// Grouped into one type rather than three adjacent `&str` parameters so a
-/// caller cannot accidentally pass them in the wrong order.
+/// One track's SDP `sprop-vps`/`sprop-sps`/`sprop-pps` values (RFC 7798 §7.1), one type so callers cannot pass them out of order.
 #[derive(Debug, Clone, Copy)]
 pub struct SpropParameterSets<'a> {
     pub vps: &'a str,
@@ -21,12 +16,7 @@ pub struct SpropParameterSets<'a> {
     pub pps: &'a str,
 }
 
-/// Reassembles one H.265 track's RTP payloads into Annex-B NAL units.
-///
-/// Constructed from that track's [`SpropParameterSets`]; call
-/// [`Self::depacketize`] with each RTP payload in arrival order. Holds
-/// the in-progress state of at most one FU fragmentation at a time -- RFC
-/// 7798 never interleaves fragments of different NAL units on one track.
+/// Reassembles one H.265 track's RTP payloads into Annex-B NAL units, holding at most one FU fragment in progress -- RFC 7798 never interleaves them.
 #[derive(Debug)]
 pub struct H265Depacketizer {
     pending_parameter_sets: Option<Vec<bytes::Bytes>>,
@@ -40,13 +30,11 @@ struct Fragment {
 }
 
 impl H265Depacketizer {
-    /// Builds a depacketizer whose stream begins with the VPS, SPS, and PPS
-    /// NAL units decoded from `sprop`, emitted in that order.
+    /// Builds a depacketizer whose stream begins with `sprop`'s VPS, SPS and PPS NAL units, in that order.
     ///
     /// # Errors
     ///
-    /// Returns an error if any comma-separated part does not decode as
-    /// base64.
+    /// Any comma-separated part failing base64 decode.
     pub fn new(sprop: SpropParameterSets<'_>) -> Result<Self, DepacketizeError> {
         Ok(Self {
             pending_parameter_sets: Some(decode_all_parameter_sets(sprop)?),
@@ -54,40 +42,37 @@ impl H265Depacketizer {
         })
     }
 
-    /// Re-decodes `sprop` and schedules the VPS/SPS/PPS NAL units to be
-    /// emitted before the next produced frame, per D-9's "insert at stream
-    /// start and on any renegotiation" requirement.
+    /// Re-decodes `sprop` and re-emits the parameter sets before the next frame, on any renegotiation.
     ///
     /// # Errors
     ///
-    /// Returns an error if any comma-separated part does not decode as
-    /// base64.
+    /// Any comma-separated part failing base64 decode.
     pub fn renegotiate(&mut self, sprop: SpropParameterSets<'_>) -> Result<(), DepacketizeError> {
         self.pending_parameter_sets = Some(decode_all_parameter_sets(sprop)?);
         Ok(())
     }
 
-    /// Depacketizes one RTP payload, returning the zero or more Annex-B
-    /// frames it completed.
+    /// Depacketizes one RTP payload, returning the zero or more Annex-B frames it completed; a non-final FU fragment returns none while its NAL unit is reassembled.
     ///
     /// # Errors
     ///
-    /// Returns an error if the RTP header is malformed, the payload is too
-    /// short to hold an H.265 NAL header, an AP packet's declared sizes run
-    /// past its payload, an FU continuation arrives with no fragment in
-    /// progress, or the payload declares an H.265 NAL unit type this
-    /// depacketizer does not implement (anything other than single-NAL, FU,
-    /// or AP).
+    /// Malformed header, payload too short for a NAL header, AP sizes past the payload, a fragment without its start fragment, or an unimplemented NAL unit type.
     pub fn depacketize(&mut self, rtp_packet: &[u8]) -> Result<Vec<Frame>, DepacketizeError> {
         let header = parse_rtp_header(rtp_packet)?;
         let mut frames = self.take_pending_parameter_sets(header.timestamp);
 
-        if header.payload.len() < 2 {
+        let [first_octet, _, ..] = header.payload else {
             return Err(DepacketizeError::EmptyPayload);
-        }
-        let nal_type = (header.payload[0] >> 1) & 0x3F;
+        };
+        let nal_type = (first_octet >> 1) & 0x3F;
         match nal_type {
-            NAL_TYPE_AP => split_ap(header.payload, header.timestamp, &mut frames)?,
+            NAL_TYPE_AP => super::split_aggregation(
+                header.payload,
+                2,
+                Codec::H265,
+                header.timestamp,
+                &mut frames,
+            )?,
             NAL_TYPE_FU => {
                 if let Some(frame) = self.reassemble_fu(header.payload, header.timestamp)? {
                     frames.push(frame);
@@ -113,24 +98,17 @@ impl H265Depacketizer {
         payload: &[u8],
         timestamp: u32,
     ) -> Result<Option<Frame>, DepacketizeError> {
-        if payload.len() < 3 {
+        let [octet0, octet1, fu_header, fragment_data @ ..] = payload else {
             return Err(DepacketizeError::TruncatedFragmentationUnit);
-        }
-        let payload_header = [payload[0], payload[1]];
-        let fu_header = payload[2];
+        };
         let is_start = fu_header & 0x80 != 0;
         let is_end = fu_header & 0x40 != 0;
         let fu_type = fu_header & 0x3F;
-        // Reconstructed byte0: forbidden_zero_bit and layer-id-high bit come
-        // from the FU payload header unchanged; nal_unit_type is replaced by
-        // the FU header's own type field.
-        let reconstructed_byte0 = (payload_header[0] & 0b1000_0001) | (fu_type << 1);
-        let fragment_data = &payload[3..];
+        // Reconstructed byte0: bits from the FU payload header, nal_unit_type from the FU header.
+        let reconstructed_byte0 = (octet0 & 0b1000_0001) | (fu_type << 1);
 
         if is_start {
-            let mut data = Vec::with_capacity(fragment_data.len() + 2);
-            data.push(reconstructed_byte0);
-            data.push(payload_header[1]);
+            let mut data = vec![reconstructed_byte0, *octet1];
             data.extend_from_slice(fragment_data);
             self.fragment = Some(Fragment { data, timestamp });
         } else {
@@ -181,27 +159,6 @@ fn decode_parameter_sets(
         .collect()
 }
 
-fn split_ap(
-    payload: &[u8],
-    timestamp: u32,
-    frames: &mut Vec<Frame>,
-) -> Result<(), DepacketizeError> {
-    let mut offset = 2; // skip the 2-byte AP NAL header
-    while offset < payload.len() {
-        let size_bytes = payload
-            .get(offset..offset + 2)
-            .ok_or(DepacketizeError::TruncatedAggregationUnit)?;
-        let size = usize::from(u16::from_be_bytes([size_bytes[0], size_bytes[1]]));
-        offset += 2;
-        let nal = payload
-            .get(offset..offset + size)
-            .ok_or(DepacketizeError::TruncatedAggregationUnit)?;
-        frames.push(annex_b_frame(Codec::H265, timestamp, nal));
-        offset += size;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,9 +171,6 @@ mod tests {
         packet
     }
 
-    /// Owned base64 `sprop-*` values, so a test can hand out a borrowed
-    /// [`SpropParameterSets`] without the base64 `String`s being dropped
-    /// first.
     struct FabricatedSprop {
         vps: String,
         sps: String,
@@ -233,9 +187,6 @@ mod tests {
         }
     }
 
-    /// Fabricated VPS/SPS/PPS bytes plus their base64 `sprop-*` values,
-    /// computed rather than hand-encoded so expectations stay obviously
-    /// correct.
     fn sprop_parameter_sets() -> (FabricatedSprop, Vec<u8>, Vec<u8>, Vec<u8>) {
         let vps = vec![0x40, 0x01, 0x0C];
         let sps = vec![0x42, 0x01, 0x01];
@@ -286,7 +237,6 @@ mod tests {
             .depacketize(&rtp_packet(1000, &[0x26, 0x01, 0x00]))
             .expect("consumes the initial parameter-set emission");
 
-        // Original NAL header [0x26, 0x01]: type=19, layer-id=0, tid=1.
         let nal_payload = b"ABCDEFGHIJ";
         let fu_payload_header = [0x62u8, 0x01u8]; // type replaced with 49 (FU)
 
@@ -377,9 +327,6 @@ mod tests {
 
     #[test]
     fn every_emitted_frame_begins_with_a_start_code_never_a_length_prefix() {
-        // INV-1's own unit-test enforcement point. Covers all three
-        // packetization modes -- single-NAL, AP, and FU -- since a
-        // regression could plausibly hit only one of their code paths.
         let (sprop, ..) = sprop_parameter_sets();
         let mut depacketizer = H265Depacketizer::new(sprop.as_sprop()).expect("decodes");
         let mut frames = Vec::new();
@@ -462,12 +409,34 @@ mod tests {
             .depacketize(&rtp_packet(1000, &[0x26, 0x01, 0x00]))
             .expect("consumes the initial parameter-set emission");
 
-        // Type 50 (PACI) is reserved/unimplemented per this crate's scope.
         let result = depacketizer.depacketize(&rtp_packet(2000, &[50 << 1, 0x01]));
 
         assert!(matches!(
             result,
             Err(DepacketizeError::UnsupportedNalUnitType(50))
+        ));
+    }
+
+    #[test]
+    fn every_truncation_of_an_ap_packet_is_rejected_or_carries_no_nal() {
+        let (sprop, ..) = sprop_parameter_sets();
+        let mut depacketizer = H265Depacketizer::new(sprop.as_sprop()).expect("decodes");
+        depacketizer
+            .depacketize(&rtp_packet(1000, &[0x26, 0x01, 0x00]))
+            .expect("consumes the initial parameter-set emission");
+        let full = rtp_packet(3000, &[0x60, 0x01, 0, 3, 0x40, 0x01, 0x11]);
+        for cut in 0..full.len() {
+            let outcome = depacketizer.depacketize(full.get(..cut).unwrap_or(&[]));
+            assert!(
+                outcome.is_err() || outcome.is_ok_and(|frames| frames.is_empty()),
+                "a {cut}-byte prefix must be rejected or yield no frames"
+            );
+        }
+        let lying_size = rtp_packet(4000, &[0x60, 0x01, 0xFF, 0xFF, 0x40]);
+        let result = depacketizer.depacketize(&lying_size);
+        assert!(matches!(
+            result,
+            Err(DepacketizeError::TruncatedAggregationUnit)
         ));
     }
 }

@@ -22,7 +22,6 @@ const TICK_SEQ_FIELDS: usize = TICK_FIELDS + 1;
 const ALIVE_FIELDS: usize = 9;
 const STATE_OK: &str = "ok";
 const STATE_UNAVAILABLE: &str = "unavailable";
-const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrackInfo {
@@ -169,51 +168,39 @@ pub fn encode_alive_line(alive: &AliveLine) -> Vec<u8> {
 /// # Errors
 /// `LineError` on a wrong version or kind byte, a line short of its fields, a field that is not a number, or a broken percent escape; fields after the sequence number are ignored, so a later field cannot break this reader.
 pub fn decode_track_line(line: &[u8]) -> Result<TrackFrame, LineError> {
-    let head = head_of(line)?;
-    if head[0] != LINE_VERSION {
-        return Err(LineError::Version(head[0]));
-    }
-    if head[1] != SEP || head[3] != SEP {
-        return Err(LineError::Shape);
-    }
-    let fields: Vec<&[u8]> = line[4..].split(|byte| *byte == SEP).collect();
-    match head[2] {
-        KIND_START => {
-            let frame = decode_info(&fields)?;
-            validate_sequence(&fields, INFO_FIELDS)?;
-            Ok(TrackFrame::Start(frame))
-        }
-        KIND_UPDATE => {
-            let frame = decode_info(&fields)?;
-            validate_sequence(&fields, INFO_FIELDS)?;
-            Ok(TrackFrame::Update(frame))
-        }
+    let (kind, field_bytes) = read_head(line)?;
+    let fields: Vec<&[u8]> = field_bytes.split(|byte| *byte == SEP).collect();
+    match kind {
+        KIND_START => Ok(TrackFrame::Start(decode_info(&fields)?)),
+        KIND_UPDATE => Ok(TrackFrame::Update(decode_info(&fields)?)),
         KIND_END => {
-            if fields.len() < END_SEQ_FIELDS {
-                return Err(LineError::Fields {
-                    wanted: END_SEQ_FIELDS,
-                    found: fields.len(),
-                });
-            }
+            let [camera, track_id, sequence] =
+                fields
+                    .first_chunk::<END_SEQ_FIELDS>()
+                    .ok_or(LineError::Fields {
+                        wanted: END_SEQ_FIELDS,
+                        found: fields.len(),
+                    })?;
             let frame = TrackFrame::End {
-                camera: unescape(fields[0])?,
-                track_id: unescape(fields[1])?,
+                camera: unescape(camera)?,
+                track_id: unescape(track_id)?,
             };
-            validate_sequence(&fields, END_FIELDS)?;
+            whole_seconds("sequence", sequence)?;
             Ok(frame)
         }
         KIND_MOTION => {
-            if fields.len() < TICK_SEQ_FIELDS {
-                return Err(LineError::Fields {
-                    wanted: TICK_SEQ_FIELDS,
-                    found: fields.len(),
-                });
-            }
+            let [camera, second, sequence] =
+                fields
+                    .first_chunk::<TICK_SEQ_FIELDS>()
+                    .ok_or(LineError::Fields {
+                        wanted: TICK_SEQ_FIELDS,
+                        found: fields.len(),
+                    })?;
             let frame = TrackFrame::Motion {
-                camera: unescape(fields[0])?,
-                second: whole_seconds("second", fields[1])?,
+                camera: unescape(camera)?,
+                second: whole_seconds("second", second)?,
             };
-            validate_sequence(&fields, TICK_FIELDS)?;
+            whole_seconds("sequence", sequence)?;
             Ok(frame)
         }
         other => Err(LineError::Kind(other)),
@@ -225,38 +212,42 @@ pub fn decode_track_line(line: &[u8]) -> Result<TrackFrame, LineError> {
 /// # Errors
 /// `LineError` on a wrong version or kind byte, a line short of its fields, a field that is not a whole number, or a state that is neither `ok` nor `unavailable`.
 pub fn decode_alive_line(line: &[u8]) -> Result<AliveLine, LineError> {
-    let head = head_of(line)?;
-    if head[0] != LINE_VERSION {
-        return Err(LineError::Version(head[0]));
+    let (kind, field_bytes) = read_head(line)?;
+    if kind != KIND_ALIVE {
+        return Err(LineError::Kind(kind));
     }
-    if head[1] != SEP || head[3] != SEP {
-        return Err(LineError::Shape);
-    }
-    let fields: Vec<&[u8]> = line[4..].split(|byte| *byte == SEP).collect();
-    if head[2] != KIND_ALIVE {
-        return Err(LineError::Kind(head[2]));
-    }
-    if fields.len() < ALIVE_FIELDS {
-        return Err(LineError::Fields {
+    let fields: Vec<&[u8]> = field_bytes.split(|byte| *byte == SEP).collect();
+    let [
+        camera,
+        second,
+        produced_through,
+        processed_through,
+        processed_in_second,
+        skipped_from_ms,
+        skipped_to_ms,
+        state_word,
+        sequence,
+    ] = fields
+        .first_chunk::<ALIVE_FIELDS>()
+        .ok_or(LineError::Fields {
             wanted: ALIVE_FIELDS,
             found: fields.len(),
-        });
-    }
-    let state = match fields[7] {
+        })?;
+    let state = match *state_word {
         b"ok" => AliveState::Ok,
         b"unavailable" => AliveState::Unavailable,
         _ => return Err(LineError::State("state")),
     };
     Ok(AliveLine {
-        camera: unescape(fields[0])?,
-        second: whole_seconds("second", fields[1])?,
-        produced_through: whole_seconds("produced_through", fields[2])?,
-        processed_through: whole_seconds("processed_through", fields[3])?,
-        processed_in_second: whole_seconds("processed_in_second", fields[4])?,
-        skipped_from_ms: whole_seconds("skipped_from_ms", fields[5])?,
-        skipped_to_ms: whole_seconds("skipped_to_ms", fields[6])?,
+        camera: unescape(camera)?,
+        second: whole_seconds("second", second)?,
+        produced_through: whole_seconds("produced_through", produced_through)?,
+        processed_through: whole_seconds("processed_through", processed_through)?,
+        processed_in_second: whole_seconds("processed_in_second", processed_in_second)?,
+        skipped_from_ms: whole_seconds("skipped_from_ms", skipped_from_ms)?,
+        skipped_to_ms: whole_seconds("skipped_to_ms", skipped_to_ms)?,
         state,
-        sequence: whole_seconds("sequence", fields[8])?,
+        sequence: whole_seconds("sequence", sequence)?,
     })
 }
 
@@ -267,36 +258,28 @@ pub fn track_line_sequence(line: &[u8]) -> Option<u64> {
         Some((b'\n', rest)) => rest,
         _ => line,
     };
-    let head = head_of(body).ok()?;
-    if head[0] != LINE_VERSION || head[1] != SEP || head[3] != SEP {
-        return None;
-    }
-    let fields: Vec<&[u8]> = body[4..].split(|byte| *byte == SEP).collect();
-    let index = match head[2] {
+    let (kind, field_bytes) = read_head(body).ok()?;
+    let index = match kind {
         KIND_START | KIND_UPDATE => INFO_FIELDS,
         KIND_END | KIND_MOTION => END_FIELDS,
         KIND_ALIVE => ALIVE_FIELDS - 1,
         _ => return None,
     };
-    fields
-        .get(index)
-        .copied()
-        .and_then(|field| std::str::from_utf8(field).ok())
-        .and_then(|text| text.parse::<u64>().ok())
+    let sequence = field_bytes.split(|byte| *byte == SEP).nth(index)?;
+    std::str::from_utf8(sequence).ok()?.parse::<u64>().ok()
 }
 
-fn head_of(line: &[u8]) -> Result<&[u8], LineError> {
-    line.get(..4).ok_or(LineError::Empty)
-}
-
-fn validate_sequence(fields: &[&[u8]], position: usize) -> Result<(), LineError> {
-    if fields.len() <= position {
-        return Err(LineError::Fields {
-            wanted: position + 1,
-            found: fields.len(),
-        });
+fn read_head(line: &[u8]) -> Result<(u8, &[u8]), LineError> {
+    let &[version, sep1, kind, sep2, ref field_bytes @ ..] = line else {
+        return Err(LineError::Empty);
+    };
+    if version != LINE_VERSION {
+        return Err(LineError::Version(version));
     }
-    whole_seconds("sequence", fields[position]).map(|_| ())
+    if sep1 != SEP || sep2 != SEP {
+        return Err(LineError::Shape);
+    }
+    Ok((kind, field_bytes))
 }
 
 fn push_info(info: &TrackInfo, line: &mut Vec<u8>) {
@@ -313,7 +296,6 @@ fn push_info(info: &TrackInfo, line: &mut Vec<u8>) {
         }
         escaped(zone.as_bytes(), &mut zones);
     }
-    // The zones buffer is already escaped, so this separator is written directly instead of re-escaping.
     line.push(SEP);
     line.extend_from_slice(&zones);
     match info.first_motion {
@@ -324,30 +306,44 @@ fn push_info(info: &TrackInfo, line: &mut Vec<u8>) {
 }
 
 fn decode_info(fields: &[&[u8]]) -> Result<TrackInfo, LineError> {
-    if fields.len() < INFO_SEQ_FIELDS {
-        return Err(LineError::Fields {
+    let [
+        camera,
+        track_id,
+        label,
+        x1,
+        y1,
+        x2,
+        y2,
+        zones,
+        first_motion,
+        last_seen,
+        sequence,
+    ] = fields
+        .first_chunk::<INFO_SEQ_FIELDS>()
+        .ok_or(LineError::Fields {
             wanted: INFO_SEQ_FIELDS,
             found: fields.len(),
-        });
-    }
-    Ok(TrackInfo {
-        camera: unescape(fields[0])?,
-        track_id: unescape(fields[1])?,
-        label: unescape(fields[2])?,
+        })?;
+    let info = TrackInfo {
+        camera: unescape(camera)?,
+        track_id: unescape(track_id)?,
+        label: unescape(label)?,
         bounds: [
-            number("x1", fields[3])?,
-            number("y1", fields[4])?,
-            number("x2", fields[5])?,
-            number("y2", fields[6])?,
+            number("x1", x1)?,
+            number("y1", y1)?,
+            number("x2", x2)?,
+            number("y2", y2)?,
         ],
-        zones: decode_zones(fields[7])?,
-        first_motion: if fields[8] == NO_VALUE.as_bytes() {
+        zones: decode_zones(zones)?,
+        first_motion: if *first_motion == NO_VALUE.as_bytes() {
             None
         } else {
-            Some(number("first_motion", fields[8])?)
+            Some(number("first_motion", first_motion)?)
         },
-        last_seen: number("last_seen", fields[9])?,
-    })
+        last_seen: number("last_seen", last_seen)?,
+    };
+    whole_seconds("sequence", sequence)?;
+    Ok(info)
 }
 
 fn decode_zones(field: &[u8]) -> Result<Vec<String>, LineError> {
@@ -390,30 +386,36 @@ fn escaped(field: &[u8], out: &mut Vec<u8>) {
             0x20..=0x7e => out.push(byte),
             other => {
                 out.push(b'%');
-                out.push(HEX[usize::from(other >> 4)]);
-                out.push(HEX[usize::from(other & 0x0f)]);
+                out.push(hex_digit(other >> 4));
+                out.push(hex_digit(other & 0x0f));
             }
         }
     }
 }
 
+fn hex_digit(nibble: u8) -> u8 {
+    // nibble < 16, so no digit is ever saturated away; 7 is the ASCII gap between '9' and 'A'.
+    b'0'.saturating_add(nibble)
+        .saturating_add(u8::from(nibble > 9).saturating_mul(7))
+}
+
 fn unescape(field: &[u8]) -> Result<String, LineError> {
     let mut bytes = Vec::with_capacity(field.len());
-    let mut index = 0;
-    while index < field.len() {
-        if !(0x20..=0x7e).contains(&field[index]) {
-            return Err(LineError::Control(field[index]));
+    let mut rest = field;
+    while let Some((byte, tail)) = rest.split_first() {
+        if !(0x20..=0x7e).contains(byte) {
+            return Err(LineError::Control(*byte));
         }
-        if field[index] != b'%' {
-            bytes.push(field[index]);
-            index += 1;
+        if *byte != b'%' {
+            bytes.push(*byte);
+            rest = tail;
             continue;
         }
-        let hex = field.get(index + 1..index + 3).ok_or(LineError::Escape)?;
+        let (hex, next) = tail.split_at_checked(2).ok_or(LineError::Escape)?;
         let hex = std::str::from_utf8(hex).map_err(|_| LineError::Escape)?;
         let byte = u8::from_str_radix(hex, 16).map_err(|_| LineError::Escape)?;
         bytes.push(byte);
-        index += 3;
+        rest = next;
     }
     String::from_utf8(bytes).map_err(|_| LineError::Escape)
 }

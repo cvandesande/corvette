@@ -1,10 +1,5 @@
-//! Builds the fixed 12-byte RTP header (RFC 3550 §5.1) common to every
-//! packetization mode this module emits -- the codec-specific logic in
-//! sibling modules only ever appends its own payload bytes after this
-//! header. Never a CSRC list, extension header, or padding: nothing this
-//! crate produces needs any of them.
+//! Builds the fixed 12-byte RTP header (RFC 3550 §5.1) that every packet here starts with.
 
-/// Fields needed to build one RTP packet's fixed header.
 pub(super) struct RtpHeaderFields {
     pub(super) sequence_number: u16,
     pub(super) timestamp: u32,
@@ -13,9 +8,8 @@ pub(super) struct RtpHeaderFields {
     pub(super) payload_type: u8,
 }
 
-/// Builds one RTP packet: the fixed 12-byte header followed by `payload`.
 pub(super) fn build_packet(fields: &RtpHeaderFields, payload: &[u8]) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(12 + payload.len());
+    let mut packet = Vec::with_capacity(payload.len().saturating_add(12));
     packet.push(0x80); // V=2, P=0, X=0, CC=0
     packet.push((u8::from(fields.marker) << 7) | (fields.payload_type & 0x7F));
     packet.extend_from_slice(&fields.sequence_number.to_be_bytes());
@@ -25,21 +19,12 @@ pub(super) fn build_packet(fields: &RtpHeaderFields, payload: &[u8]) -> Vec<u8> 
     packet
 }
 
-/// Scales a presentation timestamp, relative to the start of the stream,
-/// into the codec's own RTP clock, wrapping at 32 bits the way RFC 3550's
-/// own rolling RTP timestamp does.
+/// Scales a stream-relative timestamp into the codec's RTP clock, wrapping at 32 bits like a rolling RTP timestamp.
 ///
-/// Integer arithmetic (nanoseconds times the clock rate, divided back down)
-/// keeps this exact for every duration this crate will ever see, including
-/// ones long enough that scaling through `f64` would start losing whole
-/// ticks. The final mask-and-`try_from` step (rather than an `as u32`
-/// truncating cast) keeps the wraparound explicit and provably infallible,
-/// rather than relying on a lossy cast clippy would otherwise have to be
-/// told to ignore.
+/// The u128 product cannot overflow and the mask makes the conversion exact.
 pub(super) fn scale_timestamp(pts: std::time::Duration, clock_rate_hz: u32) -> u32 {
-    let ticks = pts.as_nanos() * u128::from(clock_rate_hz) / 1_000_000_000;
-    let wrapped = ticks & u128::from(u32::MAX);
-    u32::try_from(wrapped).expect("masked to the low 32 bits of `ticks`")
+    let ticks = pts.as_nanos().saturating_mul(u128::from(clock_rate_hz)) / 1_000_000_000;
+    u32::try_from(ticks & u128::from(u32::MAX)).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -113,9 +98,6 @@ mod tests {
 
     #[test]
     fn scales_a_sub_second_duration_without_rounding_to_zero() {
-        // Half a second at 90 kHz is a whole number of ticks (45,000): a
-        // duration well under one second must still scale correctly, not
-        // be truncated away to 0.
         assert_eq!(
             scale_timestamp(Duration::from_millis(500), 90_000),
             45_000,
@@ -125,9 +107,6 @@ mod tests {
 
     #[test]
     fn wraps_at_32_bits_like_a_real_rtp_clock() {
-        // A 1 GHz clock rate makes ticks equal nanoseconds exactly, with no
-        // fractional-tick rounding to reason about, isolating the
-        // wraparound behavior this test actually targets.
         let clock_rate_hz = 1_000_000_000;
         let just_under_wrap = Duration::from_nanos(u64::from(u32::MAX));
         let one_tick = Duration::from_nanos(1);

@@ -83,9 +83,52 @@ impl From<RtpHeaderError> for DepacketizeError {
     }
 }
 
+/// A forward-only cursor whose every read bounds-checks: short or lying input yields `None`, never a panic.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+    const fn skip(&mut self, n: usize) {
+        self.pos = self.pos.saturating_add(n);
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let out = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(out)
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_be_bytes(self.take(2)?.try_into().ok()?))
+    }
+}
+
+const TRUNCATED_AGGREGATION_UNIT: DepacketizeError = DepacketizeError::TruncatedAggregationUnit;
+
+fn split_aggregation(
+    payload: &[u8],
+    header_len: usize,
+    codec: Codec,
+    timestamp: u32,
+    frames: &mut Vec<Frame>,
+) -> Result<(), DepacketizeError> {
+    let mut reader = Reader::new(payload);
+    reader.skip(header_len);
+    while reader.pos < reader.bytes.len() {
+        let size = usize::from(reader.u16().ok_or(TRUNCATED_AGGREGATION_UNIT)?);
+        let nal = reader.take(size).ok_or(TRUNCATED_AGGREGATION_UNIT)?;
+        frames.push(annex_b_frame(codec, timestamp, nal));
+    }
+    Ok(())
+}
+
 /// The crate's one Annex-B framing point: every emitted H.264/H.265 frame gets its start code here.
 fn annex_b_frame(codec: Codec, timestamp: u32, nal: &[u8]) -> Frame {
-    let mut payload = bytes::BytesMut::with_capacity(nal.len() + 4);
+    let mut payload = bytes::BytesMut::with_capacity(nal.len().saturating_add(4));
     payload.extend_from_slice(&[0, 0, 0, 1]);
     payload.extend_from_slice(nal);
     Frame {

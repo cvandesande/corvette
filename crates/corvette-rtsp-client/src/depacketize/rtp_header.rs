@@ -1,25 +1,16 @@
-//! Parses the fixed RTP header (RFC 3550 §5.1) common to every
-//! packetization mode this crate depacketizes -- the codec-specific logic in
-//! sibling modules only ever sees the payload past this header.
+//! Parses the fixed RTP header (RFC 3550 §5.1); codec modules see only the payload past it.
 
-/// One RTP packet's header fields relevant to depacketization, plus the
-/// payload bytes that follow (any CSRC list, extension header, and padding
-/// already excluded).
 #[derive(Debug)]
 pub(super) struct RtpHeader<'a> {
     pub(super) timestamp: u32,
     pub(super) payload: &'a [u8],
 }
 
-/// Errors parsing an RTP packet's fixed header.
 #[derive(Debug)]
 pub(super) enum RtpHeaderError {
-    /// The packet is shorter than the 12-byte fixed RTP header, or shorter
-    /// than the header plus its own declared CSRC list, extension, or
-    /// padding.
+    /// Shorter than the 12-byte fixed header, or than the header plus its own declared CSRC, extension, or padding.
     TooShort,
-    /// The packet's RTP version field is not 2, the only version this crate
-    /// or any camera it targets speaks.
+    /// The version field is not 2, the only RTP version this crate or any camera it targets speaks.
     UnsupportedVersion(u8),
 }
 
@@ -36,38 +27,33 @@ impl std::fmt::Display for RtpHeaderError {
 
 impl std::error::Error for RtpHeaderError {}
 
-const FIXED_HEADER_LEN: usize = 12;
-
-/// Parses `packet`'s fixed RTP header and returns its timestamp and payload
-/// slice, with any CSRC list, extension header, and padding already
-/// excluded.
+/// Parses `packet`'s fixed header; the returned payload has any CSRC list, extension header, and padding already excluded.
 pub(super) fn parse(packet: &[u8]) -> Result<RtpHeader<'_>, RtpHeaderError> {
-    if packet.len() < FIXED_HEADER_LEN {
+    let mut reader = super::Reader::new(packet);
+    let Some([first, _, _, _, ts0, ts1, ts2, ts3, ..]) = reader.take(12) else {
         return Err(RtpHeaderError::TooShort);
-    }
-    let version = packet[0] >> 6;
+    };
+    let version = first >> 6;
     if version != 2 {
         return Err(RtpHeaderError::UnsupportedVersion(version));
     }
-    let has_padding = packet[0] & 0x20 != 0;
-    let has_extension = packet[0] & 0x10 != 0;
-    let csrc_count = usize::from(packet[0] & 0x0F);
-    let timestamp = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
-
-    let mut offset = FIXED_HEADER_LEN + 4 * csrc_count;
-    if packet.len() < offset {
-        return Err(RtpHeaderError::TooShort);
-    }
+    let has_padding = first & 0x20 != 0;
+    let has_extension = first & 0x10 != 0;
+    let csrc_count = first & 0x0F;
+    let timestamp = u32::from_be_bytes([*ts0, *ts1, *ts2, *ts3]);
+    let csrc_bytes = usize::from(csrc_count)
+        .checked_mul(4)
+        .ok_or(RtpHeaderError::TooShort)?;
+    reader.skip(csrc_bytes);
     if has_extension {
-        if packet.len() < offset + 4 {
-            return Err(RtpHeaderError::TooShort);
-        }
-        let extension_words =
-            usize::from(u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]));
-        offset += 4 + extension_words * 4;
-        if packet.len() < offset {
-            return Err(RtpHeaderError::TooShort);
-        }
+        reader.skip(2);
+        let extension_words = usize::from(reader.u16().ok_or(RtpHeaderError::TooShort)?);
+        let extension_bytes = extension_words
+            .checked_mul(4)
+            .ok_or(RtpHeaderError::TooShort)?;
+        reader
+            .take(extension_bytes)
+            .ok_or(RtpHeaderError::TooShort)?;
     }
 
     let mut end = packet.len();
@@ -77,13 +63,15 @@ pub(super) fn parse(packet: &[u8]) -> Result<RtpHeader<'_>, RtpHeaderError> {
             .checked_sub(padding_len)
             .ok_or(RtpHeaderError::TooShort)?;
     }
-    if end < offset {
+    if end < reader.pos {
         return Err(RtpHeaderError::TooShort);
     }
 
     Ok(RtpHeader {
         timestamp,
-        payload: &packet[offset..end],
+        payload: packet
+            .get(reader.pos..end)
+            .ok_or(RtpHeaderError::TooShort)?,
     })
 }
 

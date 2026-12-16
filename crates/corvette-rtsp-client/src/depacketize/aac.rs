@@ -1,21 +1,13 @@
-//! AAC (RFC 3640, `mpeg4-generic`) RTP depacketization: extracts each raw
-//! access unit an RTP payload's AU-header section declares, with no ADTS
-//! header added (D-9).
+//! AAC (RFC 3640, `mpeg4-generic`) RTP depacketization: raw access units exactly as declared, no ADTS header added.
 
 use super::rtp_header::parse as parse_rtp_header;
-use super::{Codec, DepacketizeError, Frame};
+use super::{Codec, DepacketizeError, Frame, Reader};
 
-/// RFC 3640's own typical `aac-hbr` mode defaults, used for any parameter a
-/// camera's SDP `a=fmtp` omits.
+/// RFC 3640's `aac-hbr` defaults, used for any `a=fmtp` parameter a camera's SDP omits.
 const DEFAULT_SIZE_LENGTH_BITS: u8 = 13;
 const DEFAULT_INDEX_LENGTH_BITS: u8 = 3;
 const DEFAULT_INDEX_DELTA_LENGTH_BITS: u8 = 3;
 
-/// Extracts raw AAC access units from one track's `mpeg4-generic` RTP
-/// payloads. Stateless between calls: each RTP payload's own AU-headers
-/// section fully describes the access unit(s) it carries.
-/// Bit widths of an RFC 3640 AU-header's fields, from that RFC's own
-/// §4.1 `sizelength`/`indexlength`/`indexdeltalength` `a=fmtp` parameters.
 #[derive(Debug, Clone, Copy)]
 struct AuHeaderBitWidths {
     size: u8,
@@ -23,16 +15,13 @@ struct AuHeaderBitWidths {
     index_delta: u8,
 }
 
+/// Extracts raw AAC access units from one track's `mpeg4-generic` RTP payloads; stateless between calls.
 #[derive(Debug)]
 pub struct AacDepacketizer {
     bit_widths: AuHeaderBitWidths,
 }
 
 impl AacDepacketizer {
-    /// Builds a depacketizer from the track's SDP `a=fmtp` parameters,
-    /// reading `sizelength`/`indexlength`/`indexdeltalength` (RFC 3640
-    /// §4.1) and falling back to that RFC's own `aac-hbr` defaults
-    /// (13/3/3 bits) for any parameter a camera's SDP omits.
     #[must_use]
     pub fn new(format_params: &[(String, Option<String>)]) -> Self {
         Self {
@@ -47,49 +36,37 @@ impl AacDepacketizer {
         }
     }
 
-    /// Depacketizes one RTP payload into its raw access unit(s), in the
-    /// order their AU-headers declare them.
+    /// Depacketizes one RTP payload into its raw access unit(s), in AU-header order.
     ///
     /// # Errors
     ///
-    /// Returns an error if the RTP header is malformed, the AU-headers
-    /// section is truncated, or a declared access-unit size runs past the
-    /// remaining payload.
+    /// Malformed RTP header, truncated AU-headers section, or a declared size past the payload end.
     pub fn depacketize(&self, rtp_packet: &[u8]) -> Result<Vec<Frame>, DepacketizeError> {
         let header = parse_rtp_header(rtp_packet)?;
-        let payload = header.payload;
-        if payload.len() < 2 {
-            return Err(DepacketizeError::TruncatedAccessUnit);
-        }
-        let au_headers_length_bits = usize::from(u16::from_be_bytes([payload[0], payload[1]]));
+        let mut reader = Reader::new(header.payload);
+        let au_headers_length_bits =
+            usize::from(reader.u16().ok_or(DepacketizeError::TruncatedAccessUnit)?);
         let au_header_bytes = au_headers_length_bits.div_ceil(8);
-        let headers_end = 2 + au_header_bytes;
-        let header_bytes = payload
-            .get(2..headers_end)
+        let header_bytes = reader
+            .take(au_header_bytes)
             .ok_or(DepacketizeError::TruncatedAccessUnit)?;
 
         let sizes = self.read_access_unit_sizes(header_bytes, au_headers_length_bits)?;
 
-        let mut offset = headers_end;
         let mut frames = Vec::with_capacity(sizes.len());
         for size in sizes {
-            let access_unit = payload
-                .get(offset..offset + size)
+            let access_unit = reader
+                .take(size)
                 .ok_or(DepacketizeError::TruncatedAccessUnit)?;
             frames.push(Frame {
                 codec: Codec::Aac,
                 timestamp: header.timestamp,
                 payload: bytes::Bytes::copy_from_slice(access_unit),
             });
-            offset += size;
         }
         Ok(frames)
     }
 
-    /// Reads each AU-header's size field out of `header_bytes` (the
-    /// AU-headers section, per RFC 3640 §3.3.1): the first header's index
-    /// field is `indexlength` bits wide, every subsequent header's is
-    /// `indexdeltalength` bits wide.
     fn read_access_unit_sizes(
         &self,
         header_bytes: &[u8],
@@ -97,8 +74,7 @@ impl AacDepacketizer {
     ) -> Result<Vec<usize>, DepacketizeError> {
         let mut reader = BitReader::new(header_bytes);
         let mut sizes = Vec::new();
-        let mut consumed_bits = 0;
-        while consumed_bits < au_headers_length_bits {
+        while reader.bit_pos < au_headers_length_bits {
             let size = reader.read_bits(self.bit_widths.size)?;
             let index_bits = if sizes.is_empty() {
                 self.bit_widths.index
@@ -106,7 +82,6 @@ impl AacDepacketizer {
                 self.bit_widths.index_delta
             };
             reader.read_bits(index_bits)?;
-            consumed_bits += usize::from(self.bit_widths.size) + usize::from(index_bits);
             sizes.push(size);
         }
         Ok(sizes)
@@ -133,17 +108,19 @@ impl<'a> BitReader<'a> {
     }
 
     fn read_bits(&mut self, count: u8) -> Result<usize, DepacketizeError> {
+        let end = self
+            .bit_pos
+            .checked_add(usize::from(count))
+            .ok_or(DepacketizeError::TruncatedAccessUnit)?;
         let mut value = 0usize;
-        for _ in 0..count {
-            let byte_index = self.bit_pos / 8;
-            let bit_index = 7 - (self.bit_pos % 8);
+        for pos in self.bit_pos..end {
             let byte = *self
                 .bytes
-                .get(byte_index)
+                .get(pos >> 3)
                 .ok_or(DepacketizeError::TruncatedAccessUnit)?;
-            value = (value << 1) | usize::from((byte >> bit_index) & 1);
-            self.bit_pos += 1;
+            value = (value << 1) | usize::from((byte >> ((pos & 7) ^ 7)) & 1);
         }
+        self.bit_pos = end;
         Ok(value)
     }
 }
@@ -160,11 +137,6 @@ mod tests {
         packet
     }
 
-    /// Builds an RFC 3640 AU-header section for a single access unit under
-    /// the RFC's own `aac-hbr` defaults (sizelength=13, indexlength=3):
-    /// AU-headers-length (2 bytes, in bits) then one 16-bit AU-header
-    /// (13-bit size, 3-bit index -- together filling the 16-bit word
-    /// exactly).
     fn single_au_payload(access_unit: &[u8]) -> Vec<u8> {
         let size = u16::try_from(access_unit.len()).expect("fits in 13 bits");
         let au_header: u16 = size << 3; // index = 0
@@ -232,10 +204,6 @@ mod tests {
         let format_params = vec![("sizelength".to_string(), Some("8".to_string()))];
         let depacketizer = AacDepacketizer::new(&format_params);
         let access_unit = [0x11, 0x22, 0x33];
-        // AU-headers-length = 8 (custom sizelength) + 3 (default
-        // indexlength) = 11 bits, MSB-aligned in the 2-byte AU-header
-        // field: size in bits 15..8, index (0) in bits 7..5, remaining bits
-        // unused padding.
         let size = u16::try_from(access_unit.len()).unwrap();
         let au_header_bits: u16 = size << 8;
         let mut payload = 11u16.to_be_bytes().to_vec();
@@ -260,5 +228,15 @@ mod tests {
         let result = depacketizer.depacketize(&rtp_packet(3000, &payload));
 
         assert!(matches!(result, Err(DepacketizeError::TruncatedAccessUnit)));
+    }
+
+    #[test]
+    fn every_truncation_of_an_aac_packet_is_rejected() {
+        let depacketizer = AacDepacketizer::new(&[]);
+        let full = rtp_packet(1000, &single_au_payload(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE]));
+        for cut in 0..full.len() {
+            let outcome = depacketizer.depacketize(full.get(..cut).unwrap_or(&[]));
+            assert!(outcome.is_err(), "a {cut}-byte prefix must be rejected");
+        }
     }
 }

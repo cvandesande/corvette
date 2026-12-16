@@ -1,5 +1,4 @@
-//! H.264 (RFC 6184) RTP depacketization: single-NAL, FU-A fragmented, and
-//! STAP-A aggregated packets, reassembled into Annex-B NAL units.
+//! H.264 (RFC 6184) RTP depacketization: single-NAL, FU-A and STAP-A packets reassembled into Annex-B NAL units.
 
 use super::rtp_header::parse as parse_rtp_header;
 use super::{Codec, DepacketizeError, Frame, annex_b_frame};
@@ -9,12 +8,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 const NAL_TYPE_STAP_A: u8 = 24;
 const NAL_TYPE_FU_A: u8 = 28;
 
-/// Reassembles one H.264 track's RTP payloads into Annex-B NAL units.
-///
-/// Constructed from that track's SDP `sprop-parameter-sets`; call
-/// [`Self::depacketize`] with each RTP payload in arrival order. Holds the
-/// in-progress state of at most one FU-A fragmentation at a time -- RFC 6184
-/// never interleaves fragments of different NAL units on one track.
+/// Reassembles one H.264 track's RTP payloads into Annex-B NAL units, holding at most one FU-A fragment in progress -- RFC 6184 never interleaves them.
 #[derive(Debug)]
 pub struct H264Depacketizer {
     pending_parameter_sets: Option<Vec<bytes::Bytes>>,
@@ -28,15 +22,11 @@ struct Fragment {
 }
 
 impl H264Depacketizer {
-    /// Builds a depacketizer whose stream begins with the SPS/PPS NAL units
-    /// decoded from `sprop_parameter_sets` (the SDP `a=fmtp` value: a
-    /// comma-separated list of base64-encoded NAL units, per RFC 6184
-    /// §8.1).
+    /// Builds a depacketizer whose stream begins with the SPS/PPS NAL units decoded from the SDP `sprop-parameter-sets` (RFC 6184 §8.1).
     ///
     /// # Errors
     ///
-    /// Returns an error if any comma-separated part does not decode as
-    /// base64.
+    /// Any comma-separated part failing base64 decode.
     pub fn new(sprop_parameter_sets: &str) -> Result<Self, DepacketizeError> {
         Ok(Self {
             pending_parameter_sets: Some(decode_parameter_sets(sprop_parameter_sets)?),
@@ -44,31 +34,21 @@ impl H264Depacketizer {
         })
     }
 
-    /// Re-decodes `sprop_parameter_sets` and schedules the new SPS/PPS NAL
-    /// units to be emitted before the next produced frame, per D-9's
-    /// "insert at stream start and on any renegotiation" requirement.
+    /// Re-decodes `sprop_parameter_sets` and re-emits the parameter sets before the next frame, on any renegotiation.
     ///
     /// # Errors
     ///
-    /// Returns an error if any comma-separated part does not decode as
-    /// base64.
+    /// Any comma-separated part failing base64 decode.
     pub fn renegotiate(&mut self, sprop_parameter_sets: &str) -> Result<(), DepacketizeError> {
         self.pending_parameter_sets = Some(decode_parameter_sets(sprop_parameter_sets)?);
         Ok(())
     }
 
-    /// Depacketizes one RTP payload, returning the zero or more Annex-B
-    /// frames it completed. A single-NAL or STAP-A packet completes
-    /// immediately; a non-final FU-A fragment returns an empty vector while
-    /// its NAL unit is reassembled.
+    /// Depacketizes one RTP payload, returning the zero or more Annex-B frames it completed; a non-final FU-A fragment returns none while its NAL unit is reassembled.
     ///
     /// # Errors
     ///
-    /// Returns an error if the RTP header is malformed, the payload is
-    /// empty, a STAP-A packet's declared sizes run past its payload, an
-    /// FU-A continuation arrives with no fragment in progress, or the
-    /// payload declares an H.264 NAL unit type this depacketizer does not
-    /// implement (anything other than single-NAL, FU-A, or STAP-A).
+    /// Malformed header, empty payload, STAP-A sizes past the payload, a fragment without its start fragment, or an unimplemented NAL unit type.
     pub fn depacketize(&mut self, rtp_packet: &[u8]) -> Result<Vec<Frame>, DepacketizeError> {
         let header = parse_rtp_header(rtp_packet)?;
         let mut frames = self.take_pending_parameter_sets(header.timestamp);
@@ -80,7 +60,13 @@ impl H264Depacketizer {
         let nal_type = nal_header & 0x1F;
         match nal_type {
             1..=23 => frames.push(annex_b_frame(Codec::H264, header.timestamp, header.payload)),
-            NAL_TYPE_STAP_A => split_stap_a(header.payload, header.timestamp, &mut frames)?,
+            NAL_TYPE_STAP_A => super::split_aggregation(
+                header.payload,
+                1,
+                Codec::H264,
+                header.timestamp,
+                &mut frames,
+            )?,
             NAL_TYPE_FU_A => {
                 if let Some(frame) = self.reassemble_fu_a(header.payload, header.timestamp)? {
                     frames.push(frame);
@@ -105,19 +91,15 @@ impl H264Depacketizer {
         payload: &[u8],
         timestamp: u32,
     ) -> Result<Option<Frame>, DepacketizeError> {
-        if payload.len() < 2 {
+        let [indicator, fu_header, fragment_data @ ..] = payload else {
             return Err(DepacketizeError::TruncatedFragmentationUnit);
-        }
-        let indicator = payload[0];
-        let fu_header = payload[1];
+        };
         let is_start = fu_header & 0x80 != 0;
         let is_end = fu_header & 0x40 != 0;
         let reconstructed_nal_header = (indicator & 0xE0) | (fu_header & 0x1F);
-        let fragment_data = &payload[2..];
 
         if is_start {
-            let mut data = Vec::with_capacity(fragment_data.len() + 1);
-            data.push(reconstructed_nal_header);
+            let mut data = vec![reconstructed_nal_header];
             data.extend_from_slice(fragment_data);
             self.fragment = Some(Fragment { data, timestamp });
         } else {
@@ -161,27 +143,6 @@ fn decode_parameter_sets(
         .collect()
 }
 
-fn split_stap_a(
-    payload: &[u8],
-    timestamp: u32,
-    frames: &mut Vec<Frame>,
-) -> Result<(), DepacketizeError> {
-    let mut offset = 1; // skip the STAP-A NAL header byte itself
-    while offset < payload.len() {
-        let size_bytes = payload
-            .get(offset..offset + 2)
-            .ok_or(DepacketizeError::TruncatedAggregationUnit)?;
-        let size = usize::from(u16::from_be_bytes([size_bytes[0], size_bytes[1]]));
-        offset += 2;
-        let nal = payload
-            .get(offset..offset + size)
-            .ok_or(DepacketizeError::TruncatedAggregationUnit)?;
-        frames.push(annex_b_frame(Codec::H264, timestamp, nal));
-        offset += size;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,9 +155,6 @@ mod tests {
         packet
     }
 
-    /// Builds a `sprop-parameter-sets` string from fabricated SPS/PPS bytes,
-    /// returning it alongside the raw bytes so tests can assert the exact
-    /// Annex-B framing expected -- without hand-computing base64.
     fn sprop_parameter_sets() -> (String, Vec<u8>, Vec<u8>) {
         let sps = vec![0x67, 0x42, 0x00, 0x1E];
         let pps = vec![0x68, 0xCE, 0x3C, 0x80];
@@ -278,8 +236,6 @@ mod tests {
             .depacketize(&rtp_packet(2000, &[0x65]))
             .expect("consumes the initial parameter-set emission");
 
-        // A fabricated NAL unit: header 0x65 (nal_ref_idc=3, type=5 IDR),
-        // payload "ABCDEFGHIJ" (10 bytes), split into three FU-A fragments.
         let original_nal_header = 0x65u8;
         let nal_payload = b"ABCDEFGHIJ";
         let fu_indicator = 0x60 | 0x1C; // NRI preserved from the original header, type=FU-A (28)
@@ -372,9 +328,6 @@ mod tests {
 
     #[test]
     fn every_emitted_frame_begins_with_a_start_code_never_a_length_prefix() {
-        // INV-1's own unit-test enforcement point. Covers all three
-        // packetization modes -- single-NAL, STAP-A, and FU-A -- since a
-        // regression could plausibly hit only one of their code paths.
         let (sprop, _sps, _pps) = sprop_parameter_sets();
         let mut depacketizer = H264Depacketizer::new(&sprop).expect("decodes");
         let mut frames = Vec::new();
@@ -447,6 +400,29 @@ mod tests {
         assert!(matches!(
             result,
             Err(DepacketizeError::UnsupportedNalUnitType(29))
+        ));
+    }
+
+    #[test]
+    fn every_truncation_of_a_stap_a_packet_is_rejected_or_carries_no_nal() {
+        let (sprop, _sps, _pps) = sprop_parameter_sets();
+        let mut depacketizer = H264Depacketizer::new(&sprop).expect("decodes");
+        depacketizer
+            .depacketize(&rtp_packet(1000, &[0x65]))
+            .expect("consumes the initial parameter-set emission");
+        let full = rtp_packet(5000, &[NAL_TYPE_STAP_A, 0, 3, 0x67, 0x11, 0x22]);
+        for cut in 0..full.len() {
+            let outcome = depacketizer.depacketize(full.get(..cut).unwrap_or(&[]));
+            assert!(
+                outcome.is_err() || outcome.is_ok_and(|frames| frames.is_empty()),
+                "a {cut}-byte prefix must be rejected or yield no frames"
+            );
+        }
+        let lying_size = rtp_packet(6000, &[NAL_TYPE_STAP_A, 0xFF, 0xFF, 0x67]);
+        let result = depacketizer.depacketize(&lying_size);
+        assert!(matches!(
+            result,
+            Err(DepacketizeError::TruncatedAggregationUnit)
         ));
     }
 }

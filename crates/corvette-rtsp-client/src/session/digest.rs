@@ -1,32 +1,18 @@
-//! Client-side RFC 2617 Digest authentication.
-//!
-//! Every camera this project has tested (real Reolink hardware, and the
-//! `mock_camera` test double built to match it) issues an unqualified
-//! challenge: a `realm` and a `nonce`, no `qop`. This module implements only
-//! that form. A camera whose challenge carries `qop` is rejected with a clear
-//! error rather than silently computing a response against the wrong
-//! algorithm -- nothing in this project's own testing has exercised `qop`,
-//! so there is no way to validate an implementation of it.
+//! Client-side RFC 2617 Digest auth, unqualified form only: every camera tested (Reolink hardware and the mock built to match it) issues no `qop`, so a `qop` challenge is rejected rather than computed against an unvalidated algorithm.
 
+use super::hex_encode;
 use md5::{Digest as _, Md5};
-use std::fmt::Write as _;
 
-/// A parsed `WWW-Authenticate: Digest ...` challenge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Challenge {
     pub realm: String,
     pub nonce: String,
 }
 
-/// Errors from parsing a `WWW-Authenticate` header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ChallengeError {
-    /// The header did not use the `Digest` scheme at all (e.g. `Basic`).
     NotDigest,
-    /// The challenge is missing `realm` or `nonce`.
     MissingField(&'static str),
-    /// The challenge declares `qop`, which this implementation does not
-    /// support (see module docs).
     UnsupportedQop,
 }
 
@@ -46,7 +32,6 @@ impl std::fmt::Display for ChallengeError {
 
 impl std::error::Error for ChallengeError {}
 
-/// Parses a `WWW-Authenticate` header value into a [`Challenge`].
 pub(super) fn parse_challenge(header_value: &str) -> Result<Challenge, ChallengeError> {
     let rest = header_value
         .trim()
@@ -80,10 +65,7 @@ pub(super) fn parse_challenge(header_value: &str) -> Result<Challenge, Challenge
     })
 }
 
-/// Credentials for a camera, plus the challenge most recently accepted on
-/// this connection. Recomputes a fresh `response=` value (HA2 depends on the
-/// method and URI) for every request; the `nonce` and `realm` are reused
-/// as-is until the camera issues a new challenge.
+/// Camera credentials plus the challenge most recently accepted on this connection.
 ///
 /// `Debug` deliberately redacts `password`.
 #[derive(Clone)]
@@ -112,14 +94,10 @@ impl DigestAuth {
         }
     }
 
-    /// Replaces the accepted challenge, e.g. after the camera issues a fresh
-    /// nonce.
     pub(super) fn set_challenge(&mut self, challenge: Challenge) {
         self.challenge = challenge;
     }
 
-    /// Builds an `Authorization: Digest ...` header value for `method` and
-    /// `uri`.
     pub(super) fn authorization_header(&self, method: &str, uri: &str) -> String {
         let ha1 = hex_md5(format!(
             "{}:{}:{}",
@@ -136,12 +114,7 @@ impl DigestAuth {
 }
 
 fn hex_md5(input: impl AsRef<[u8]>) -> String {
-    let digest = Md5::digest(input);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _: std::fmt::Result = write!(out, "{byte:02x}");
-    }
-    out
+    hex_encode(&Md5::digest(input))
 }
 
 #[cfg(test)]
@@ -174,9 +147,6 @@ mod tests {
 
     #[test]
     fn computes_the_documented_rfc_2617_response() {
-        // Cross-checked against the independent implementation in
-        // `mock_camera::digest` (server side): both compute
-        // MD5(MD5(user:realm:pass):nonce:MD5(method:uri)).
         let auth = DigestAuth::new(
             "admin".to_string(),
             "test-password-not-real".to_string(),

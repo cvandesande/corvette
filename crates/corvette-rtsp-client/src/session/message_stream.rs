@@ -1,40 +1,21 @@
-//! Reads whole RTSP messages -- text requests/responses and `$`-prefixed
-//! binary interleaved frames alike -- off one async byte stream.
-//!
-//! `rtsp_types::Message::parse` already implements the RFC 2326 §10.12
-//! grammar that distinguishes a `$`-prefixed binary frame from a plain-text
-//! response by its leading byte, incrementally (it reports
-//! [`rtsp_types::ParseError::Incomplete`] rather than failing when the
-//! buffer holds a partial message). This type is the thin async-read loop
-//! around that parser: accumulate bytes, retry the parse, hand back
-//! whichever message completed. Because both shapes go through the same
-//! parse call on the same buffer, arrival order between a keep-alive's text
-//! reply and the RTP frames flowing around it cannot desynchronize the
-//! parser (INV-6).
+//! Reads whole RTSP messages -- text and `$`-prefixed binary frames -- off one async byte stream via `rtsp_types`' incremental RFC 2326 §10.12 parser.
+//! Both message shapes go through the same parse call on one buffer, so arrival order between a keep-alive's reply and interleaved RTP frames cannot desynchronize the parser (INV-6).
 
 use rtsp_types::{Message, ParseError};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-/// Bytes read per socket read call while accumulating a message. RTSP
-/// control messages and one RTP frame are both far under this; it just
-/// bounds how many read syscalls a large burst needs.
+/// RTSP control messages and one RTP frame are both far under this; it just bounds read syscalls per burst.
 const READ_CHUNK: usize = 4096;
 
-/// Wraps an [`AsyncRead`] half of an RTSP connection, buffering partial
-/// reads until a complete [`Message`] is available.
 #[derive(Debug)]
 pub(super) struct MessageStream<R> {
     reader: R,
     buffer: Vec<u8>,
 }
 
-/// Errors from reading the next message off the stream.
 #[derive(Debug)]
 pub(super) enum StreamError {
-    /// The peer closed the connection (a clean EOF) before a full message
-    /// arrived.
     ConnectionClosed,
-    /// The bytes on the wire do not parse as any known RTSP message shape.
     Malformed,
     Io(std::io::Error),
 }
@@ -74,9 +55,6 @@ impl<R: AsyncRead + Unpin> MessageStream<R> {
         }
     }
 
-    /// Reads and returns the next complete message, which may be a
-    /// `Request`, a `Response`, or a binary `Data` frame -- reading more
-    /// bytes off the underlying stream as needed.
     pub(super) async fn read_message(&mut self) -> Result<Message<Vec<u8>>, StreamError> {
         loop {
             match Message::<Vec<u8>>::parse(&self.buffer) {
@@ -90,7 +68,8 @@ impl<R: AsyncRead + Unpin> MessageStream<R> {
                     if read == 0 {
                         return Err(StreamError::ConnectionClosed);
                     }
-                    self.buffer.extend_from_slice(&chunk[..read]);
+                    self.buffer
+                        .extend_from_slice(chunk.get(..read).unwrap_or(&[]));
                 }
                 Err(ParseError::Error) => return Err(StreamError::Malformed),
             }
@@ -128,10 +107,6 @@ mod tests {
 
     #[tokio::test]
     async fn demuxes_a_binary_frame_followed_by_a_text_response_regardless_of_order() {
-        // INV-6: a keep-alive's text reply and RTP frames share one stream.
-        // Build one buffer with a binary frame, then a text response, and
-        // confirm each is read out correctly and in order -- neither
-        // conflates with the other.
         let mut buffer = vec![b'$', 0, 0, 3];
         buffer.extend_from_slice(&[9, 9, 9]);
         buffer.extend_from_slice(b"RTSP/1.0 200 OK\r\nCSeq: 7\r\n\r\n");
@@ -151,7 +126,6 @@ mod tests {
 
     #[tokio::test]
     async fn demuxes_a_text_response_followed_by_a_binary_frame() {
-        // Same property, reversed arrival order.
         let mut buffer = b"RTSP/1.0 200 OK\r\nCSeq: 7\r\n\r\n".to_vec();
         buffer.extend_from_slice(&[b'$', 1, 0, 2, 5, 6]);
         let mut stream = MessageStream::new(Cursor::new(buffer));
@@ -171,9 +145,6 @@ mod tests {
 
     #[tokio::test]
     async fn accumulates_a_message_split_across_many_small_reads() {
-        // Exercises the ParseError::Incomplete retry path directly, rather
-        // than relying on a real socket happening to deliver bytes in
-        // dribbles.
         struct OneByteAtATime(std::vec::IntoIter<u8>);
 
         impl AsyncRead for OneByteAtATime {

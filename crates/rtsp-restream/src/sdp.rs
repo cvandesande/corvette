@@ -1,53 +1,38 @@
-//! Builds a `DESCRIBE` response's SDP body from a [`StreamInfo`]
-//! (`RESEARCH-rtsp-restream-server.md` F-13's per-codec fmtp shapes for
-//! H.264/H.265/AAC).
+//! Builds a `DESCRIBE` response's SDP body from a [`StreamInfo`].
 
 use crate::provider::{StreamInfo, TrackInfo};
 use base64::Engine as _;
 use sdp_types::{Connection, Media, MediaType, Origin, Session, TransportProto};
 use std::net::Ipv4Addr;
 
-/// The RTP clock rate H.264 and H.265 both use, fixed by RFC 6184 §5.1 /
-/// RFC 7798 §5.1 (not negotiable per-stream, unlike AAC's sample rate).
+/// Fixed by RFC 6184 §5.1 / RFC 7798 §5.1, not negotiable per stream.
 const VIDEO_CLOCK_RATE_HZ: u32 = 90_000;
 
-/// The first RTP payload type this crate assigns. RFC 3551 §3 reserves
-/// 96-127 for dynamic per-session assignment; nothing here needs to match a
-/// caller's own numbering since the payload type only has to agree between
-/// this crate's own `DESCRIBE` and `SETUP`/`PLAY` handling, both in
-/// `session.rs`.
+/// RFC 3551 §3 reserves payload types 96-127 for dynamic assignment.
 const FIRST_DYNAMIC_PAYLOAD_TYPE: u8 = 96;
 
-/// The RTP payload type this crate assigns to the track at `index` in a
-/// stream's declared track order -- the same numbering [`build_sdp`] embeds
-/// in the `DESCRIBE` response's `m=`/`a=rtpmap` lines. An embedder's own
-/// async I/O layer (issue #12 item X3) calls this to build a packetizer
-/// with the exact payload type value the client already learned from
-/// `DESCRIBE`, without duplicating this crate's own numbering scheme.
-///
+const MAX_TRACKS_PER_STREAM: usize = 128 - FIRST_DYNAMIC_PAYLOAD_TYPE as usize;
+const LAST_DYNAMIC_PAYLOAD_TYPE: usize =
+    FIRST_DYNAMIC_PAYLOAD_TYPE as usize + MAX_TRACKS_PER_STREAM - 1;
+
 /// # Panics
 ///
 /// Panics if `index` is 32 or higher, matching [`build_sdp`]'s own limit.
 #[must_use]
 pub(crate) fn payload_type_for_track(index: usize) -> u8 {
-    FIRST_DYNAMIC_PAYLOAD_TYPE
-        .checked_add(u8::try_from(index).expect("fewer than 32 tracks per stream"))
-        .expect("fewer than 32 tracks per stream")
+    assert!(
+        index < MAX_TRACKS_PER_STREAM,
+        "track index {index} is outside the range the dynamic payload types \
+         {FIRST_DYNAMIC_PAYLOAD_TYPE}-{LAST_DYNAMIC_PAYLOAD_TYPE} can assign",
+    );
+    FIRST_DYNAMIC_PAYLOAD_TYPE.saturating_add(u8::try_from(index).unwrap_or_default())
 }
 
 /// Builds the SDP body a `DESCRIBE` response returns for `stream`.
 ///
-/// Each track is assigned a payload type starting at 96, in declaration
-/// order, and an `a=control:trackID=<index>` attribute using the same
-/// `trackID=<index>` convention `session::parse_track_index` parses back
-/// out of a `SETUP` request's URI.
-///
 /// # Panics
 ///
-/// Panics if `stream` has more than 32 tracks (payload types would run
-/// past the dynamic range) or if an H.264/H.265 parameter set is too short
-/// to contain the bytes its fmtp template needs -- both indicate a caller
-/// bug upstream of this crate, not malformed network input.
+/// Panics on >32 tracks or a parameter set too short for its fmtp template: caller bugs.
 #[must_use]
 pub fn build_sdp(stream: &StreamInfo) -> Vec<u8> {
     let origin = Origin::with_ip_addr("0", 0, Ipv4Addr::UNSPECIFIED);
@@ -62,9 +47,7 @@ pub fn build_sdp(stream: &StreamInfo) -> Vec<u8> {
     }
 
     let mut body = Vec::new();
-    session
-        .write(&mut body)
-        .expect("writing SDP to an in-memory Vec<u8> never fails");
+    session.write(&mut body).ok(); // a Vec<u8> sink never fails a write
     body
 }
 
@@ -119,8 +102,6 @@ fn build_media(payload_type: u8, track: &TrackInfo) -> Media {
     }
 }
 
-/// `packetization-mode=1;profile-level-id=<hex 3-byte>;sprop-parameter-sets=<b64
-/// SPS>,<b64 PPS>` (RFC 6184).
 fn h264_fmtp(payload_type: u8, sps: &[u8], pps: &[u8]) -> String {
     assert!(
         sps.len() >= 4,
@@ -128,7 +109,7 @@ fn h264_fmtp(payload_type: u8, sps: &[u8], pps: &[u8]) -> String {
          constraint_flags + level_idc); got {} bytes",
         sps.len()
     );
-    let profile_level_id = to_hex(&sps[1..4]);
+    let profile_level_id = to_hex(sps.get(1..4).unwrap_or_default());
     format!(
         "{payload_type} packetization-mode=1;profile-level-id={profile_level_id};\
          sprop-parameter-sets={},{}",
@@ -137,8 +118,6 @@ fn h264_fmtp(payload_type: u8, sps: &[u8], pps: &[u8]) -> String {
     )
 }
 
-/// `sprop-vps=<b64>;sprop-sps=<b64>;sprop-pps=<b64>` (RFC 7798-style,
-/// minimal form -- no `profile-level-id`).
 fn h265_fmtp(payload_type: u8, vps: &[u8], sps: &[u8], pps: &[u8]) -> String {
     format!(
         "{payload_type} sprop-vps={};sprop-sps={};sprop-pps={}",
@@ -148,9 +127,6 @@ fn h265_fmtp(payload_type: u8, vps: &[u8], sps: &[u8], pps: &[u8]) -> String {
     )
 }
 
-/// `streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;
-/// indexdeltalength=3;config=<hex AudioSpecificConfig>` (RFC 3640-style
-/// MPEG4-GENERIC).
 fn aac_fmtp(payload_type: u8, audio_specific_config: &[u8]) -> String {
     format!(
         "{payload_type} streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;\
@@ -166,10 +142,11 @@ fn base64_encode(bytes: &[u8]) -> String {
 fn to_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
 
-    bytes.iter().fold(String::new(), |mut hex, byte| {
-        write!(hex, "{byte:02X}").expect("writing to a String never fails");
-        hex
-    })
+    let mut hex = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        hex.write_fmt(format_args!("{byte:02X}")).ok(); // a String sink never fails a write
+    }
+    hex
 }
 
 #[cfg(test)]
@@ -287,6 +264,14 @@ mod tests {
                 pps: vec![0x68],
             }],
         };
-        let _ = build_sdp(&stream);
+        std::mem::drop(build_sdp(&stream));
+    }
+
+    #[test]
+    #[should_panic(expected = "outside the range the dynamic payload types")]
+    fn panics_on_a_track_index_past_the_dynamic_payload_range() {
+        assert!(
+            usize::from(payload_type_for_track(MAX_TRACKS_PER_STREAM)) <= LAST_DYNAMIC_PAYLOAD_TYPE
+        );
     }
 }

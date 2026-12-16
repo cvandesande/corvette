@@ -1,30 +1,14 @@
-//! AAC (RFC 3640, `mpeg4-generic`) RTP packetization: wraps each raw access
-//! unit with the AU-header framing `mpeg4-generic` mode requires, one
-//! access unit per RTP packet -- matching [`crate::provider::Frame`]'s own
-//! shape, where a single AAC frame is already exactly one access unit.
+//! AAC (RFC 3640 `mpeg4-generic`) packetization: one access unit per packet, clocked at the sample rate.
 
 use super::PacketizeError;
 use super::rtp_header::{RtpHeaderFields, build_packet, scale_timestamp};
 use crate::provider::Frame;
 
-/// This crate's fixed choice of RFC 3640 `aac-hbr` AU-header bit widths --
-/// matching `sdp::aac_fmtp`'s own `sizelength=13;indexlength=3;
-/// indexdeltalength=3` template exactly, so a real client parses this
-/// packetizer's output the same way it parses the SDP that describes it.
-/// One access unit per RTP packet needs only the size field (its index is
-/// always 0); `indexdeltalength` is never used because this packetizer
-/// never aggregates more than one access unit into a single packet.
+/// These AU-header bit widths must match `sdp::aac_fmtp`'s sizelength/indexlength template.
 const SIZE_LENGTH_BITS: u32 = 13;
 const MAX_ACCESS_UNIT_SIZE: usize = (1 << SIZE_LENGTH_BITS) - 1; // 8191 bytes
 const AU_HEADERS_LENGTH_BITS: u16 = 16; // one 16-bit AU-header: 13-bit size + 3-bit index
 
-/// Packetizes one AAC track's raw access units into RTP payloads.
-///
-/// Construct one instance per track with that track's negotiated RTP
-/// payload type, SSRC, and sample rate (AAC's RTP clock rate is its own
-/// sample rate -- RFC 3640 does not resample to a fixed rate, unlike
-/// H.264/H.265's fixed 90 kHz); call [`Self::packetize`] with each of that
-/// track's [`Frame`]s, in timestamp order.
 #[derive(Debug)]
 pub struct AacPacketizer {
     payload_type: u8,
@@ -44,35 +28,25 @@ impl AacPacketizer {
         }
     }
 
-    /// Packetizes one raw access unit into the single RTP packet that
-    /// carries it. The RTP marker bit is always set: every packet this
-    /// packetizer emits already carries one complete, unfragmented access
-    /// unit, so every packet is an access-unit boundary.
+    /// Packetizes one access unit into one RTP packet; marker always set.
     ///
     /// # Errors
     ///
-    /// Returns [`PacketizeError::AacAccessUnitTooLarge`] if `frame`'s
-    /// payload is longer than 8191 bytes -- the largest size this crate's
-    /// fixed 13-bit AU-header `sizelength` can declare.
-    ///
-    /// # Panics
-    ///
-    /// Never panics: the one `expect` below is unreachable because the
-    /// length check just above it already rejects every input that would
-    /// make it fail.
+    /// [`PacketizeError::AacAccessUnitTooLarge`] above 8191 bytes, the 13-bit size cap.
     pub fn packetize(&mut self, frame: &Frame) -> Result<Vec<u8>, PacketizeError> {
         let access_unit = &frame.payload;
-        if access_unit.len() > MAX_ACCESS_UNIT_SIZE {
-            return Err(PacketizeError::AacAccessUnitTooLarge {
-                size: access_unit.len(),
-                max: MAX_ACCESS_UNIT_SIZE,
-            });
-        }
-        let size = u16::try_from(access_unit.len())
-            .expect("checked above: access_unit.len() <= MAX_ACCESS_UNIT_SIZE < u16::MAX");
+        let size = match u16::try_from(access_unit.len()) {
+            Ok(size) if usize::from(size) <= MAX_ACCESS_UNIT_SIZE => size,
+            _ => {
+                return Err(PacketizeError::AacAccessUnitTooLarge {
+                    size: access_unit.len(),
+                    max: MAX_ACCESS_UNIT_SIZE,
+                });
+            }
+        };
         let au_header: u16 = size << 3; // index = 0, in the low 3 bits
 
-        let mut payload = Vec::with_capacity(4 + access_unit.len());
+        let mut payload = Vec::with_capacity(access_unit.len().saturating_add(4));
         payload.extend_from_slice(&AU_HEADERS_LENGTH_BITS.to_be_bytes());
         payload.extend_from_slice(&au_header.to_be_bytes());
         payload.extend_from_slice(access_unit);
@@ -111,6 +85,10 @@ mod tests {
         let packet = packetizer.packetize(&frame).expect("packetizes");
 
         let payload = &packet[12..];
+        assert!(
+            payload.len() >= 4,
+            "two AU-header fields precede the access unit"
+        );
         assert_eq!(
             u16::from_be_bytes([payload[0], payload[1]]),
             16,
@@ -176,5 +154,25 @@ mod tests {
         };
 
         assert!(packetizer.packetize(&frame).is_ok());
+    }
+
+    #[test]
+    fn every_length_up_to_and_past_the_limit_is_a_packet_or_the_declared_error() {
+        let access_unit = vec![0xAA_u8; MAX_ACCESS_UNIT_SIZE + 1];
+        for len in 0..=access_unit.len() {
+            let mut packetizer = AacPacketizer::new(97, 1, 16_000);
+            let frame = Frame {
+                track_index: 0,
+                timestamp: Duration::ZERO,
+                payload: access_unit[..len].to_vec(),
+            };
+            match packetizer.packetize(&frame) {
+                Ok(_) => assert!(len <= MAX_ACCESS_UNIT_SIZE, "len {len} accepted"),
+                Err(PacketizeError::AacAccessUnitTooLarge { size, max }) => {
+                    assert_eq!((size, max), (len, MAX_ACCESS_UNIT_SIZE));
+                }
+                Err(other) => panic!("len {len}: unexpected error {other:?}"),
+            }
+        }
     }
 }

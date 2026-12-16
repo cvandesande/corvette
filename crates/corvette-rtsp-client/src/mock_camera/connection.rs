@@ -64,10 +64,8 @@ async fn drive_handshake(
         };
 
         if !authenticated(&request, config, &mut last_nonce) {
-            let nonce = last_nonce
-                .as_deref()
-                .expect("authenticated() always assigns a fresh nonce on failure");
-            if send(writer, &rtsp_message::unauthorized(&request, nonce))
+            let nonce = last_nonce.get_or_insert_with(digest::fresh_token).clone();
+            if send(writer, &rtsp_message::unauthorized(&request, &nonce))
                 .await
                 .is_err()
             {
@@ -109,7 +107,10 @@ async fn drive_handshake(
             }
             "PLAY" => {
                 let Some(id) = session_id.clone() else {
-                    let _ = send(writer, &rtsp_message::bad_request(&request)).await;
+                    // the reply is best-effort: the connection ends either way
+                    send(writer, &rtsp_message::bad_request(&request))
+                        .await
+                        .ok();
                     return;
                 };
                 if config.stream_before_play_response {
@@ -129,7 +130,9 @@ async fn drive_handshake(
                 return;
             }
             "TEARDOWN" => {
-                let _ = send(writer, &rtsp_message::ok(&request, session_id.as_deref())).await;
+                send(writer, &rtsp_message::ok(&request, session_id.as_deref()))
+                    .await
+                    .ok();
                 return;
             }
             _ => {
@@ -175,7 +178,7 @@ async fn stream_frames(
                     return;
                 }
                 sequence_number = sequence_number.wrapping_add(1);
-                frame_index += 1;
+                frame_index = frame_index.wrapping_add(1);
                 let timestamp = u32::from(sequence_number).wrapping_mul(3000);
                 let packet = rtp::fabricate_h264_packet(sequence_number, timestamp, SSRC, frame_index);
                 let framed = rtp::interleave(RTP_CHANNEL, &packet);

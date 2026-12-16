@@ -1,14 +1,8 @@
-//! Fabricated RTP packets and RTSP interleaved-frame ($-prefixed) framing.
-//!
-//! Content need not be decodable video: only structurally valid RTP framing
-//! matters here, since this crate's own future depacketizer is what a later
-//! item tests against these bytes, not a real decoder.
+//! Fabricated RTP packets and RTSP interleaved-frame ($-prefixed) framing; only structural validity matters here.
 
 const RTP_VERSION_2_NO_PADDING_NO_EXTENSION: u8 = 0x80;
 const MARKER_SET_PAYLOAD_TYPE_96: u8 = 0xE0;
 
-/// Builds one RTP packet carrying a single fabricated H.264 NAL unit
-/// (reported as an IDR slice so a real parser treats it as a keyframe).
 pub(super) fn fabricate_h264_packet(
     sequence_number: u16,
     timestamp: u32,
@@ -27,16 +21,10 @@ pub(super) fn fabricate_h264_packet(
     packet
 }
 
-/// Wraps `payload` in an RTSP `$`-prefixed interleaved frame: channel byte
-/// plus a big-endian 16-bit length, per RFC 2326 section 10.12.
-///
-/// # Panics
-///
-/// Panics if `payload` is longer than [`u16::MAX`] bytes; every payload this
-/// mock produces is a small fabricated packet, far under that bound.
+/// Lengths longer than [`u16::MAX`] bytes clamp to that bound, never a panic.
 pub(super) fn interleave(channel: u8, payload: &[u8]) -> Vec<u8> {
-    let len = u16::try_from(payload.len()).expect("fabricated RTP payload fits in a u16 length");
-    let mut framed = Vec::with_capacity(4 + payload.len());
+    let len = u16::try_from(payload.len()).unwrap_or(u16::MAX);
+    let mut framed = Vec::with_capacity(payload.len().saturating_add(4));
     framed.push(b'$');
     framed.push(channel);
     framed.extend_from_slice(&len.to_be_bytes());

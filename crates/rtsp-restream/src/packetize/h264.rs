@@ -1,6 +1,4 @@
-//! H.264 (RFC 6184) RTP packetization: splits each Annex-B access unit into
-//! NAL units, emitting a single-NAL RTP packet for a small NAL and
-//! FU-A-fragmenting a large one.
+//! H.264 (RFC 6184) RTP packetization: one RTP packet per small NAL, FU-A fragments for large ones.
 
 use super::annex_b::split_nal_units;
 use super::rtp_header::{RtpHeaderFields, build_packet, scale_timestamp};
@@ -9,18 +7,10 @@ use crate::provider::Frame;
 
 const NAL_TYPE_FU_A: u8 = 28;
 
-/// The RTP clock rate H.264 uses, fixed by RFC 6184 §5.1 (not negotiable
-/// per-stream, matching `sdp::VIDEO_CLOCK_RATE_HZ`).
+/// Fixed by RFC 6184 §5.1, matching `sdp::VIDEO_CLOCK_RATE_HZ`.
 const CLOCK_RATE_HZ: u32 = 90_000;
 
-/// Packetizes one H.264 track's Annex-B access units into RTP payloads.
-///
-/// Construct one instance per track with that track's negotiated RTP
-/// payload type and SSRC; call [`Self::packetize`] with each of that
-/// track's [`Frame`]s, in timestamp order. Sequence numbers increment
-/// across every RTP packet this instance emits, including every FU-A
-/// fragment, matching RFC 6184's own requirement that a fragmented NAL
-/// unit's fragments carry consecutive sequence numbers.
+/// One per track; sequence numbers increment across every packet, fragments included (RFC 6184).
 #[derive(Debug)]
 pub struct H264Packetizer {
     payload_type: u8,
@@ -38,23 +28,19 @@ impl H264Packetizer {
         }
     }
 
-    /// Packetizes one access unit into the RTP packets that carry it, in
-    /// wire order. The RTP marker bit is set on the last packet of the last
-    /// NAL unit in `frame`, per RFC 6184's own access-unit-boundary
-    /// convention.
+    /// Packetizes one access unit into RTP packets in wire order, marker on the last NAL's last packet.
     ///
     /// # Errors
     ///
-    /// Returns an error if `frame`'s payload contains no Annex-B start
-    /// code, or declares a zero-length NAL unit.
+    /// Errors when the payload has no start code or a zero-length NAL unit.
     pub fn packetize(&mut self, frame: &Frame) -> Result<Vec<Vec<u8>>, PacketizeError> {
         let nal_units = split_nal_units(&frame.payload)?;
         let timestamp = scale_timestamp(frame.timestamp, CLOCK_RATE_HZ);
-        let last_nal_index = nal_units.len() - 1;
 
         let mut packets = Vec::new();
-        for (index, nal) in nal_units.into_iter().enumerate() {
-            let is_last_nal = index == last_nal_index;
+        let mut nal_iter = nal_units.into_iter().peekable();
+        while let Some(nal) = nal_iter.next() {
+            let is_last_nal = nal_iter.peek().is_none();
             if nal.len() <= MAX_SINGLE_NAL_SIZE {
                 packets.push(self.single_nal_packet(nal, timestamp, is_last_nal));
             } else {
@@ -70,11 +56,6 @@ impl H264Packetizer {
         packet
     }
 
-    /// Splits `nal` into FU-A fragments (RFC 6184 §5.8), each no larger
-    /// than [`MAX_SINGLE_NAL_SIZE`] including its own 2-byte FU
-    /// indicator/header. `marker` is this NAL's own access-unit-boundary
-    /// marker; only the fragment carrying the FU-A end bit also carries the
-    /// RTP marker bit.
     fn fragment_nal(
         &mut self,
         nal: &[u8],
@@ -82,20 +63,24 @@ impl H264Packetizer {
         marker: bool,
         packets: &mut Vec<Vec<u8>>,
     ) {
-        let nal_header = nal[0];
+        // packetize() only routes nal.len() > MAX_SINGLE_NAL_SIZE here, so reads are Some.
+        let nal_header = nal.first().copied().unwrap_or_default();
         let fu_indicator = (nal_header & 0xE0) | NAL_TYPE_FU_A;
         let nal_type = nal_header & 0x1F;
         let fragment_payload_size = MAX_SINGLE_NAL_SIZE - 2; // FU indicator + FU header
 
-        let fragments: Vec<&[u8]> = nal[1..].chunks(fragment_payload_size).collect();
-        let last_fragment_index = fragments.len() - 1;
-
-        for (index, chunk) in fragments.into_iter().enumerate() {
-            let is_start = index == 0;
-            let is_end = index == last_fragment_index;
+        let mut fragments = nal
+            .get(1..)
+            .unwrap_or_default()
+            .chunks(fragment_payload_size)
+            .peekable();
+        let mut is_start = true;
+        while let Some(chunk) = fragments.next() {
+            let is_end = fragments.peek().is_none();
             let fu_header = (u8::from(is_start) << 7) | (u8::from(is_end) << 6) | nal_type;
+            is_start = false;
 
-            let mut payload = Vec::with_capacity(2 + chunk.len());
+            let mut payload = Vec::with_capacity(chunk.len().saturating_add(2));
             payload.push(fu_indicator);
             payload.push(fu_header);
             payload.extend_from_slice(chunk);
@@ -126,6 +111,7 @@ mod tests {
     use std::time::Duration;
 
     fn header(packet: &[u8]) -> (u16, u32, bool) {
+        assert!(packet.len() >= 8, "an RTP header has 8 leading bytes");
         let sequence_number = u16::from_be_bytes([packet[2], packet[3]]);
         let timestamp = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
         let marker = packet[1] & 0x80 != 0;
@@ -203,11 +189,19 @@ mod tests {
         }
 
         let first_payload = &packets[0][12..];
+        assert!(
+            first_payload.len() >= 2,
+            "an FU-A payload has indicator + header"
+        );
         assert_eq!(first_payload[0] & 0x1F, NAL_TYPE_FU_A);
         assert_eq!(first_payload[1] & 0x80, 0x80, "S bit set on first fragment");
         assert_eq!(first_payload[1] & 0x40, 0, "E bit clear on first fragment");
 
         let last_payload = &packets[packets.len() - 1][12..];
+        assert!(
+            last_payload.len() >= 2,
+            "an FU-A payload has indicator + header"
+        );
         assert_eq!(last_payload[1] & 0x80, 0, "S bit clear on last fragment");
         assert_eq!(last_payload[1] & 0x40, 0x40, "E bit set on last fragment");
         assert!(
@@ -229,5 +223,29 @@ mod tests {
             packetizer.packetize(&frame),
             Err(PacketizeError::NoStartCode)
         ));
+    }
+
+    #[test]
+    fn every_prefix_of_a_valid_access_unit_packetizes_or_errors_without_panicking() {
+        let valid: Vec<u8> = [
+            &[0, 0, 0, 1][..],
+            &[0x65, 0xAA, 0xBB],
+            &[0, 0, 1],
+            &[0x67, 0x11],
+        ]
+        .concat();
+        for len in 0..valid.len() {
+            let mut packetizer = H264Packetizer::new(96, 1);
+            let frame = Frame {
+                track_index: 0,
+                timestamp: Duration::ZERO,
+                payload: valid[..len].to_vec(),
+            };
+            match packetizer.packetize(&frame) {
+                Ok(packets) => assert!(!packets.is_empty(), "prefix of {len} gave no packet"),
+                Err(PacketizeError::NoStartCode | PacketizeError::EmptyNalUnit) => {}
+                Err(other) => panic!("prefix of {len}: unexpected error {other:?}"),
+            }
+        }
     }
 }

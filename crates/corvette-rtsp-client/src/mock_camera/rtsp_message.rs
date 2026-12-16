@@ -1,17 +1,10 @@
-//! Minimal, hand-rolled RTSP/1.0 request parsing and response construction.
-//!
-//! This mock hand-rolls message framing rather than depending on
-//! `rtsp-types`/`sdp-types`: it needs to emit deliberately specific,
-//! sometimes non-canonical byte structures (the SDP control-URL ordering
-//! quirk below is exactly such a case) that a general-purpose message
-//! builder is not designed to produce on request.
+//! Hand-rolled RTSP/1.0 framing: the mock emits deliberately non-canonical byte structures a general-purpose message builder won't produce on request.
 
 use super::digest::REALM;
 use std::fmt::Write as _;
 use std::io;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 
-/// A parsed RTSP request.
 #[derive(Debug)]
 pub(super) struct Request {
     pub(super) method: String,
@@ -32,8 +25,7 @@ impl Request {
     }
 }
 
-/// Reads one RTSP request from `reader`, or `Ok(None)` on a clean EOF before
-/// any request line arrives.
+/// Reads one RTSP request from `reader`; `Ok(None)` only on clean EOF before any request line.
 pub(super) async fn read_request<R>(reader: &mut R) -> io::Result<Option<Request>>
 where
     R: AsyncBufRead + Unpin,
@@ -82,7 +74,6 @@ where
     }))
 }
 
-/// An RTSP response, built and serialized in one shot per reply.
 pub(super) struct Response {
     status: u16,
     reason: &'static str,
@@ -115,9 +106,9 @@ impl Response {
     pub(super) fn to_bytes(&self) -> Vec<u8> {
         let mut text = format!("RTSP/1.0 {} {}\r\n", self.status, self.reason);
         for (key, value) in &self.headers {
-            let _: std::fmt::Result = write!(text, "{key}: {value}\r\n");
+            write!(text, "{key}: {value}\r\n").ok();
         }
-        let _: std::fmt::Result = write!(text, "Content-Length: {}\r\n\r\n", self.body.len());
+        write!(text, "Content-Length: {}\r\n\r\n", self.body.len()).ok();
         let mut bytes = text.into_bytes();
         bytes.extend_from_slice(&self.body);
         bytes
@@ -147,12 +138,8 @@ pub(super) fn not_implemented(request: &Request) -> Response {
     Response::new(501, "Not Implemented", request)
 }
 
-/// Builds the `DESCRIBE` SDP body reproducing the session-vs-track
-/// `a=control` ordering quirk: a session-level `a=control:*` line appears
-/// BEFORE the `m=video` section, and a distinct, track-specific
-/// `a=control:track1` line appears INSIDE it. A parser that resolves the
-/// first `a=control` match in document order picks the wrong URL and gets a
-/// `404` on `SETUP` against a real camera exhibiting this exact structure.
+/// Reproduces a directly-tested camera's SDP control-URL ordering quirk: session
+/// `a=control:*` before `m=video`, track `a=control:track1` inside it; a parser taking the first match picks the wrong URL.
 pub(super) fn describe(request: &Request, content_base: &str) -> Response {
     let sdp = "v=0\r\n\
                o=- 0 0 IN IP4 127.0.0.1\r\n\

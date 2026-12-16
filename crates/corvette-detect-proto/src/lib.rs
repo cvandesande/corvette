@@ -1,5 +1,18 @@
 //! Byte layout, types and codecs for the frames exchanged with the Corvette inference worker.
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::missing_asserts_for_indexing,
+    clippy::let_underscore_must_use,
+    clippy::arithmetic_side_effects
+)]
 
 pub const VERSION: u8 = 3;
 pub const HEADER_LEN: usize = 6;

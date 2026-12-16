@@ -1,11 +1,5 @@
-//! The server-side RTSP session/protocol state machine (D-6/D-7):
-//! `OPTIONS`, `DESCRIBE`, `SETUP`, `PLAY`, `TEARDOWN` against a
-//! caller-supplied [`StreamProvider`].
-//!
-//! This module owns no socket or async-runtime code. It parses and builds
-//! [`rtsp_types`] messages only; this project's own async I/O layer (issue
-//! #12 item X3) owns the `TcpListener`/`accept()` loop, reads/writes bytes
-//! over the wire, and drives one [`RtspSession`] per accepted connection.
+//! The server-side RTSP state machine: `OPTIONS`, `DESCRIBE`, `SETUP`, `PLAY`, `TEARDOWN`
+//! against a [`StreamProvider`], messages only; socket I/O lives in `server.rs`.
 
 use crate::provider::{StreamInfo, StreamProvider};
 use crate::sdp::build_sdp;
@@ -16,10 +10,6 @@ use rtsp_types::{Method, Request, Response, ResponseBuilder, StatusCode, headers
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The exact method set this crate implements, advertised by `OPTIONS` --
-/// no more (go2rtc's own `OPTIONS` response advertises `PAUSE`, `ANNOUNCE`,
-/// and `RECORD` too but implements none of them; D-7 deliberately narrows
-/// this crate to only what it actually implements).
 const IMPLEMENTED_METHODS: [Method; 5] = [
     Method::Options,
     Method::Describe,
@@ -28,13 +18,8 @@ const IMPLEMENTED_METHODS: [Method; 5] = [
     Method::Teardown,
 ];
 
-/// One RTSP session's state, scoped to a single client connection.
-///
-/// A session starts in [`State::Init`]. `DESCRIBE` moves it to
-/// [`State::Described`]. A successful `SETUP` -- which this crate only
-/// accepts once a `DESCRIBE` on the same connection has named a stream --
-/// allocates a session id and moves it to [`State::Ready`]. `PLAY` moves
-/// `Ready` to [`State::Playing`]. `TEARDOWN` resets to `Init`.
+/// One RTSP session's state, scoped to a single client connection; a
+/// `SETUP` is accepted only after a `DESCRIBE` on this connection.
 #[derive(Debug, Default)]
 pub struct RtspSession {
     state: State,
@@ -64,39 +49,17 @@ enum State {
     },
 }
 
-/// The stream, track, and RTP interleaved channel a session is set up to
-/// play, once a client's `SETUP` has succeeded -- returned by
-/// [`RtspSession::setup_track`].
-///
-/// This crate performs no socket I/O of its own (see the module doc), so it
-/// never uses this itself; it exists for an embedder's own async I/O layer
-/// (issue #12 item X3) to learn, after driving a `PLAY` request through
-/// [`RtspSession::handle_request`], which named stream to subscribe to via
-/// [`StreamProvider::subscribe`], which of that stream's tracks to
-/// packetize, and which interleaved channel to write that track's RTP
-/// payloads on -- all state this session already computed and tracked
-/// internally during `SETUP`, just not previously exposed.
+/// The stream, track, and interleaved channel a successful `SETUP`
+/// selected; returned by [`RtspSession::setup_track`].
 #[derive(Debug, Clone, Copy)]
 pub struct SetupTrack<'a> {
-    /// The stream name the client named in `DESCRIBE`/`SETUP`.
     pub stream_name: &'a str,
-    /// The stream's full track list, as returned by
-    /// [`StreamProvider::describe`] -- `tracks[track_index]` is the one this
-    /// session set up.
     pub stream: &'a StreamInfo,
-    /// Index into `stream.tracks` naming the track this session set up.
     pub track_index: usize,
-    /// The interleaved channel this track's RTP payloads belong on (RTCP,
-    /// which this crate does not implement, would belong on
-    /// `rtp_channel + 1`, matching the `Transport` header's own
-    /// `interleaved=` range this session already returned from `SETUP`).
     pub rtp_channel: u8,
 }
 
-/// Allocates session ids unique within this process. A plain counter, not
-/// a random token: nothing in this crate's narrowed scope (D-7: no auth,
-/// no multi-tenant isolation) needs a session id to be unguessable, only
-/// unique per connection.
+/// A plain counter: a session id only has to be unique, not unguessable.
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn allocate_session_id() -> String {
@@ -110,16 +73,9 @@ impl RtspSession {
         Self::default()
     }
 
-    /// Handles one parsed RTSP request against `provider`, returning the
-    /// response to send back.
+    /// Handles one parsed RTSP request against `provider`, returning the response to send back.
     ///
-    /// Never panics on any request content: an unrecognized method, a
-    /// missing/malformed header, an unknown stream name, or a `SETUP`
-    /// outside this crate's narrowed transport/track support all produce a
-    /// documented RTSP error response rather than propagating an error
-    /// value or aborting the connection. Whether to close the underlying
-    /// connection after a given response (e.g. after `TEARDOWN`) is this
-    /// project's own async I/O layer's decision, not this state machine's.
+    /// Never panics on request content: malformed or out-of-state requests get an error response.
     pub fn handle_request(
         &mut self,
         provider: &dyn StreamProvider,
@@ -186,7 +142,8 @@ impl RtspSession {
         }
 
         let session_id = allocate_session_id();
-        let interleaved_low = u8::try_from(track_index * 2).unwrap_or(u8::MAX);
+        // track_index < tracks.len() (checked above): the doubling is exact.
+        let interleaved_low = u8::try_from(track_index.saturating_mul(2)).unwrap_or(u8::MAX);
         let interleaved_high = interleaved_low.saturating_add(1);
         let transport =
             format!("RTP/AVP/TCP;unicast;interleaved={interleaved_low}-{interleaved_high}");
@@ -250,10 +207,7 @@ impl RtspSession {
         respond_empty(request, StatusCode::Ok)
     }
 
-    /// Returns this session's set-up stream/track/channel, once `SETUP` has
-    /// succeeded (`Ready` or `Playing` state); `None` in `Init` or
-    /// `Described` state, before a client has completed `SETUP`. See
-    /// [`SetupTrack`].
+    /// The set-up stream/track/channel once `SETUP` succeeded; `None` before.
     #[must_use]
     pub fn setup_track(&self) -> Option<SetupTrack<'_>> {
         match &self.state {
@@ -297,9 +251,7 @@ fn respond_empty(request: &Request<Vec<u8>>, status: StatusCode) -> Response<Vec
     response_builder(request, status).build(Vec::new())
 }
 
-/// Starts a response builder at `status`, echoing `request`'s own RTSP
-/// version and `CSeq` header (RFC 7826 §18.20: every response must echo
-/// the request's `CSeq`).
+/// Echoes the request's version and `CSeq`, required by RFC 7826 §18.20.
 fn response_builder(request: &Request<Vec<u8>>, status: StatusCode) -> ResponseBuilder {
     let mut builder = Response::builder(request.version(), status);
     if let Some(cseq) = request.header(&CSEQ) {
@@ -308,8 +260,7 @@ fn response_builder(request: &Request<Vec<u8>>, status: StatusCode) -> ResponseB
     builder
 }
 
-/// Resolves the stream name a `DESCRIBE` request names: the last non-empty
-/// path segment of its request URI.
+/// The stream name a request names: its URI's last non-empty path segment.
 fn stream_name_from_uri(request: &Request<Vec<u8>>) -> Option<String> {
     let uri = request.request_uri()?;
     uri.path_segments()?
@@ -317,11 +268,7 @@ fn stream_name_from_uri(request: &Request<Vec<u8>>) -> Option<String> {
         .map(std::string::ToString::to_string)
 }
 
-/// Parses the `trackID=<index>` this crate's own `DESCRIBE`/`sdp::build_sdp`
-/// assigned back out of a `SETUP` request's URI, checking the query string
-/// first and falling back to the path -- matching go2rtc's own
-/// `reqTrackID` (`pkg/rtsp/server.go`), which the same clients this crate
-/// targets are already tested against.
+/// Parses `trackID=<index>` from the query string, falling back to the path.
 fn parse_track_index(request: &Request<Vec<u8>>) -> Option<usize> {
     let uri = request.request_uri()?;
     let source = uri.query().map_or_else(|| uri.path(), |query| query);
@@ -329,12 +276,7 @@ fn parse_track_index(request: &Request<Vec<u8>>) -> Option<usize> {
     digits.parse().ok()
 }
 
-/// True if `request` carries a `Transport` header naming `RTP/AVP/TCP` --
-/// the only transport this crate accepts (D-7), matching go2rtc's own
-/// `pkg/rtsp/server.go` `MethodSetup` gate byte-for-byte (independently
-/// fact-reviewed, `.agents/issue-12/DESIGN-review-report-D6-D7.md`): a bare
-/// prefix check against the profile/lower-transport pair, not against any
-/// transport parameter.
+/// Accepts only `RTP/AVP/TCP`, matched as a profile/lower-transport prefix.
 fn requests_tcp_interleaved_transport(request: &Request<Vec<u8>>) -> bool {
     let Ok(Some(transports)) = request.typed_header::<headers::Transports>() else {
         return false;
@@ -357,10 +299,6 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    /// An in-memory `StreamProvider` test double: a fixed table of named
-    /// streams, no real frame delivery (`subscribe` returns an
-    /// already-exhausted receiver -- X1 tests the protocol/session layer
-    /// only, never frame delivery, which is X2/X3's scope).
     struct FakeProvider {
         streams: HashMap<String, StreamInfo>,
         subscribe_calls: Mutex<Vec<String>>,
@@ -575,24 +513,24 @@ mod tests {
     }
 
     #[test]
-    fn setup_rejects_an_out_of_range_track_index() {
+    fn setup_rejects_track_ids_out_of_range_or_without_parseable_digits() {
         let provider = FakeProvider::with_one_h264_stream("camera1");
-        let mut session = RtspSession::new();
-        session.handle_request(
-            &provider,
-            &request(Method::Describe, "rtsp://127.0.0.1:8554/camera1"),
-        );
-
-        let response = session.handle_request(
-            &provider,
-            &request_with_transport(
-                Method::Setup,
-                "rtsp://127.0.0.1:8554/camera1/trackID=7",
-                "RTP/AVP/TCP;unicast;interleaved=0-1",
-            ),
-        );
-
-        assert_eq!(response.status(), StatusCode::BadRequest);
+        for uri in [
+            "rtsp://127.0.0.1:8554/camera1/trackID=7",
+            "rtsp://127.0.0.1:8554/camera1/trackID=",
+            "rtsp://127.0.0.1:8554/camera1/trackID=999999999999999999999999999999",
+        ] {
+            let mut session = RtspSession::new();
+            session.handle_request(
+                &provider,
+                &request(Method::Describe, "rtsp://127.0.0.1:8554/camera1"),
+            );
+            let response = session.handle_request(
+                &provider,
+                &request_with_transport(Method::Setup, uri, "RTP/AVP/TCP;unicast;interleaved=0-1"),
+            );
+            assert_eq!(response.status(), StatusCode::BadRequest, "uri {uri}");
+        }
     }
 
     #[test]

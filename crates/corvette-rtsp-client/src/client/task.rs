@@ -123,7 +123,7 @@ async fn run_camera_once(
             now,
         ) {
             // No subscribers means the frame simply reaches no one; not this task's failure.
-            let _ = sender.send(frame);
+            sender.send(frame).ok();
         }
     }
 }
@@ -166,7 +166,7 @@ impl Backoff {
 
     fn advance(&mut self) -> Duration {
         let delay = self.next;
-        self.next = (self.next * 2).min(MAX_BACKOFF);
+        self.next = self.next.saturating_mul(2).min(MAX_BACKOFF);
         delay
     }
 
@@ -407,7 +407,7 @@ mod tests {
                 panic_after.store(0, Ordering::SeqCst);
                 panic!("deliberately injected panic for the isolation test");
             } else if remaining > 1 {
-                panic_after.store(remaining - 1, Ordering::SeqCst);
+                panic_after.store(remaining.saturating_sub(1), Ordering::SeqCst);
             }
             ticks.fetch_add(1, Ordering::SeqCst);
         }

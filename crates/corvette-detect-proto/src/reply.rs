@@ -61,6 +61,7 @@ impl std::error::Error for EncodeError {}
 const WORKER_US_LEN: usize = 4;
 const NAME_LEN: usize = 4;
 const HEALTH_HEAD_LEN: usize = ID_LEN + 3 * 8;
+const ROWS_HEAD_LEN: usize = ID_LEN + 1 + WORKER_US_LEN;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reply {
@@ -102,8 +103,9 @@ impl Reply {
                     return Err(EncodeError::RowCount(rows.len()));
                 }
                 let count = u8::try_from(rows.len()).unwrap_or(0);
-                let body_len = ID_LEN + 1 + WORKER_US_LEN + usize::from(count) * ROW_LEN;
-                let mut out = Vec::with_capacity(HEADER_LEN + body_len);
+                let body_len =
+                    ROWS_HEAD_LEN.saturating_add(usize::from(count).saturating_mul(ROW_LEN));
+                let mut out = Vec::with_capacity(HEADER_LEN.saturating_add(body_len));
                 Kind::RowsReply.push_header(body_len, &mut out);
                 out.extend_from_slice(&id.to_le_bytes());
                 out.push(count);
@@ -139,8 +141,10 @@ impl Reply {
             } => {
                 let name = model.as_bytes();
                 let device_name = device.as_bytes();
-                let body_len = HEALTH_HEAD_LEN + 2 * NAME_LEN + name.len() + device_name.len();
-                let mut out = Vec::with_capacity(HEADER_LEN + body_len);
+                let body_len = (HEALTH_HEAD_LEN + 2 * NAME_LEN)
+                    .saturating_add(name.len())
+                    .saturating_add(device_name.len());
+                let mut out = Vec::with_capacity(HEADER_LEN.saturating_add(body_len));
                 Kind::HealthReply.push_header(body_len, &mut out);
                 out.extend_from_slice(&id.to_le_bytes());
                 out.extend_from_slice(&cpu_usec.to_le_bytes());
@@ -213,8 +217,7 @@ fn decode_rows(body: &[u8]) -> Result<Reply, DecodeError> {
     if count > MAX_ROWS {
         return Err(DecodeError::RowCount(count));
     }
-    let head_len = ID_LEN + 1 + WORKER_US_LEN;
-    let required = head_len + count * ROW_LEN;
+    let required = ROWS_HEAD_LEN.saturating_add(count.saturating_mul(ROW_LEN));
     if body.len() != required {
         return Err(DecodeError::BodyLength {
             expected: required,
@@ -222,7 +225,7 @@ fn decode_rows(body: &[u8]) -> Result<Reply, DecodeError> {
         });
     }
     let elapsed_bytes = body
-        .get(ID_LEN + 1..head_len)
+        .get(ID_LEN + 1..ROWS_HEAD_LEN)
         .ok_or(DecodeError::Truncated)?;
     let worker_us = u32::from_le_bytes(
         *elapsed_bytes
@@ -230,7 +233,7 @@ fn decode_rows(body: &[u8]) -> Result<Reply, DecodeError> {
             .ok_or(DecodeError::Truncated)?,
     );
     let row_bytes = body
-        .split_at_checked(head_len)
+        .split_at_checked(ROWS_HEAD_LEN)
         .ok_or(DecodeError::Truncated)?
         .1;
     let mut rows = Vec::with_capacity(count);

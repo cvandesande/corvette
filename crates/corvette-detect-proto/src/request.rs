@@ -37,8 +37,9 @@ impl<'a> Request<'a> {
                 (Kind::HealthRequest, *id, *deadline_ms, None)
             }
         };
-        let body_len = ID_LEN + DEADLINE_LEN + if tensor.is_some() { TENSOR_BYTES } else { 0 };
-        let mut out = Vec::with_capacity(HEADER_LEN + body_len);
+        let body_len =
+            (ID_LEN + DEADLINE_LEN).saturating_add(if tensor.is_some() { TENSOR_BYTES } else { 0 });
+        let mut out = Vec::with_capacity(HEADER_LEN.saturating_add(body_len));
         kind.push_header(body_len, &mut out);
         out.extend_from_slice(&id.to_le_bytes());
         out.extend_from_slice(&deadline_ms.to_le_bytes());
