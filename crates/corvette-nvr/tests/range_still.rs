@@ -424,6 +424,17 @@ async fn a_range_no_stored_piece_covers_answers_not_found() {
 }
 
 #[tokio::test]
+async fn bounds_past_every_storable_millisecond_answer_not_found() {
+    let env = TestEnv::start("max-millis").await;
+    env.seed_piece("front", 0, BASE_MILLIS, BASE_MILLIS + 1_000, b"x");
+    // These seconds saturate `to_millis` at `i64::MAX`; no piece can end past it.
+    let bound = "9223372036854775.807";
+    let raw = env.still("admin", "front", bound, bound, "", &[]).await;
+    assert_error(&raw, "404", "not_found");
+    env.finish();
+}
+
+#[tokio::test]
 async fn a_real_piece_answers_one_jpeg_at_the_requested_height() {
     if !ffmpeg_available() {
         eprintln!("skipping: ffmpeg is not in this environment");

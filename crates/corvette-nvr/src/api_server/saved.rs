@@ -171,7 +171,7 @@ fn sweep(catalog: &Catalog) -> std::io::Result<usize> {
     let mut removed = 0_usize;
     for id in catalog.not_ready_ids().map_err(|err| through_io(&err))? {
         remove_dir_if_present(&catalog.dir.join(id.to_string()))?;
-        removed += 1;
+        removed = removed.saturating_add(1);
     }
     catalog.forget_not_ready().map_err(|err| through_io(&err))?;
     for entry in std::fs::read_dir(&catalog.dir)? {
@@ -188,7 +188,7 @@ fn sweep(catalog: &Catalog) -> std::io::Result<usize> {
             && !catalog.has_row(id).map_err(|err| through_io(&err))?
         {
             remove_dir_if_present(&entry.path())?;
-            removed += 1;
+            removed = removed.saturating_add(1);
         }
     }
     Ok(removed)
@@ -305,7 +305,7 @@ fn serve_file(request: &Request, entry: &Entry, file: &SavedFile, store: &Store)
             stream: Some(ResponseStream::File(FileRange {
                 file: handle,
                 start: start as u64,
-                length: (end - start + 1) as u64,
+                length: end.saturating_sub(start).saturating_add(1) as u64,
             })),
         },
         RangeAnswer::Unsatisfiable => {
@@ -354,7 +354,7 @@ async fn list(request: &Request, config: &ConfigSource, store: &Store) -> Respon
     };
     Response::json(
         "200 OK",
-        serde_json::to_vec(&SavedList { videos, usage }).expect("saved list serializes"),
+        serde_json::to_vec(&SavedList { videos, usage }).unwrap_or_default(),
     )
 }
 
@@ -510,7 +510,7 @@ async fn plan_for_save(
 fn entry_response(status: &'static str, entry: Entry) -> Response {
     Response::json(
         status,
-        serde_json::to_vec(&video_of(entry)).expect("saved entry serializes"),
+        serde_json::to_vec(&video_of(entry)).unwrap_or_default(),
     )
 }
 
@@ -544,7 +544,7 @@ fn put_entry(request: &Request, catalog: &Catalog, entry: &Entry) -> Response {
     match catalog.ready_entry(entry.id) {
         Ok(Some(updated)) => Response::json(
             "200 OK",
-            serde_json::to_vec(&video_of(updated)).expect("saved entry serializes"),
+            serde_json::to_vec(&video_of(updated)).unwrap_or_default(),
         ),
         _ => refused(),
     }
@@ -684,7 +684,7 @@ fn copy_plan(dir: &Path, id: i64, plan: &Plan) -> Result<CopyInfo, std::io::Erro
     let runs = download::run_bounds(plan);
     let mut bytes = 0_u64;
     for (index, (first, last)) in runs.iter().enumerate() {
-        let part = index + 1;
+        let part = index.saturating_add(1);
         let temp = entry_dir.join(format!("part-{part}.mp4.tmp"));
         let landed = entry_dir.join(format!("part-{part}.mp4"));
         let written = write_part(plan, *first, *last, &temp)?;
@@ -703,12 +703,12 @@ fn write_part(plan: &Plan, first: usize, last: usize, temp: &Path) -> Result<u64
     let mut file = std::fs::File::create(temp)?;
     let mut written = 0_u64;
     file.write_all(&head)?;
-    written += head.len() as u64;
+    written = written.saturating_add(head.len() as u64);
     for piece in &tail {
         let body =
             playlist::segment_body(&piece.path, piece.offset_ticks).map_err(|_| unreadable())?;
         file.write_all(&body)?;
-        written += body.len() as u64;
+        written = written.saturating_add(body.len() as u64);
     }
     file.sync_all()?;
     Ok(written)

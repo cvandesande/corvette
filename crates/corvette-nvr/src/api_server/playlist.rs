@@ -442,7 +442,7 @@ pub(crate) fn read_init_prefix(path: &Path) -> Result<Vec<u8>, PieceRead> {
         let total = match size {
             0 => return Err(PieceRead::Malformed),
             1 => {
-                read_exact_at(&mut file, start + 8, &mut header[8..])?;
+                read_exact_at(&mut file, start.saturating_add(8), &mut header[8..])?;
                 let large =
                     u64::from_be_bytes(header[8..16].try_into().map_err(|_| PieceRead::Malformed)?);
                 if large < 16 {
@@ -535,14 +535,20 @@ fn serve(plan: &Plan, file: MediaFile, range: Option<&str>) -> Answer {
                 return Answer::NotFound;
             };
             match segment_body(&piece.path, placed.offset_ticks) {
-                Ok(body) => match parse_range(range, body.len()) {
-                    RangeAnswer::Whole => Answer::Mp4(body),
-                    RangeAnswer::Partial { start, end } => Answer::Mp4Partial {
-                        content_range: format!("bytes {start}-{end}/{}", body.len()),
-                        body: body[start..=end].to_vec(),
-                    },
-                    RangeAnswer::Unsatisfiable => Answer::Mp4Unsatisfiable { total: body.len() },
-                },
+                Ok(body) => {
+                    let total = body.len();
+                    match parse_range(range, total) {
+                        RangeAnswer::Whole => Answer::Mp4(body),
+                        RangeAnswer::Partial { start, end } => body.get(start..=end).map_or(
+                            Answer::Mp4Unsatisfiable { total },
+                            |window| Answer::Mp4Partial {
+                                content_range: format!("bytes {start}-{end}/{total}"),
+                                body: window.to_vec(),
+                            },
+                        ),
+                        RangeAnswer::Unsatisfiable => Answer::Mp4Unsatisfiable { total },
+                    }
+                }
                 Err(PieceRead::Unreadable) => Answer::PieceUnreadable { seq: piece.seq },
                 Err(PieceRead::Malformed) => Answer::PieceMalformed { seq: piece.seq },
             }
@@ -594,7 +600,7 @@ fn index_text(plan: &Plan) -> Vec<u8> {
     let mut out = String::from(
         "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n",
     );
-    let _ = writeln!(out, "#EXT-X-TARGETDURATION:{target_duration}");
+    writeln!(out, "#EXT-X-TARGETDURATION:{target_duration}").ok();
     let mut previous_run: Option<usize> = None;
     for (number, (piece, placed)) in plan.pieces.iter().zip(plan.timeline.pieces()).enumerate() {
         let boundary = number == 0 || placed.has_discontinuity_before;
@@ -602,18 +608,19 @@ fn index_text(plan: &Plan) -> Vec<u8> {
             out.push_str("#EXT-X-DISCONTINUITY\n");
         }
         if boundary || previous_run != Some(placed.run_index) {
-            let _ = writeln!(out, "#EXT-X-MAP:URI=\"init-{}.mp4\"", placed.run_index);
+            writeln!(out, "#EXT-X-MAP:URI=\"init-{}.mp4\"", placed.run_index).ok();
         }
         if boundary {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "#EXT-X-PROGRAM-DATE-TIME:{}",
                 program_date_time(piece.start_ts)
-            );
+            )
+            .ok();
         }
         previous_run = Some(placed.run_index);
-        let _ = writeln!(out, "#EXTINF:{:.3},", piece.duration_s.max(0.0));
-        let _ = writeln!(out, "seg-{number}.m4s");
+        writeln!(out, "#EXTINF:{:.3},", piece.duration_s.max(0.0)).ok();
+        writeln!(out, "seg-{number}.m4s").ok();
     }
     out.push_str("#EXT-X-ENDLIST\n");
     out.into_bytes()
@@ -631,21 +638,34 @@ fn program_date_time(start_ms: i64) -> String {
 }
 
 /// Days since the Unix epoch to the proleptic Gregorian date (Howard Hinnant's algorithm).
+/// Every step stays inside `i64` for the day counts `program_date_time` can pass, so no
+/// saturating step ever changes a date.
 const fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let shifted = days + 719_468;
-    let era = (if shifted >= 0 {
+    // Saturating helpers, so each algorithm step keeps its own single line.
+    const fn plus(a: i64, b: i64) -> i64 {
+        a.saturating_add(b)
+    }
+    const fn minus(a: i64, b: i64) -> i64 {
+        a.saturating_sub(b)
+    }
+    const fn times(a: i64, b: i64) -> i64 {
+        a.saturating_mul(b)
+    }
+    let shifted = plus(days, 719_468);
+    let epoch_shifted = if shifted >= 0 {
         shifted
     } else {
-        shifted - 146_096
-    }) / 146_097;
-    let doe = shifted - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { year + 1 } else { year };
+        minus(shifted, 146_096)
+    };
+    let era = epoch_shifted / 146_097;
+    let doe = minus(shifted, times(era, 146_097));
+    let yoe = minus(plus(minus(doe, doe / 1460), doe / 36_524), doe / 146_096) / 365;
+    let year = plus(yoe, times(era, 400));
+    let doy = minus(doe, minus(plus(times(yoe, 365), yoe / 4), yoe / 100));
+    let mp = plus(times(doy, 5), 2) / 153;
+    let day = plus(minus(doy, plus(times(mp, 153), 2) / 5), 1);
+    let month = if mp < 10 { plus(mp, 3) } else { minus(mp, 9) };
+    let year = if month <= 2 { plus(year, 1) } else { year };
     (year, month, day)
 }
 
@@ -653,10 +673,10 @@ pub(crate) fn parse_range(header: Option<&str>, length: usize) -> RangeAnswer {
     let Some(header) = header else {
         return RangeAnswer::Whole;
     };
-    let Some(spec) = header.get(6..) else {
+    let Some((prefix, spec)) = header.split_at_checked(6) else {
         return RangeAnswer::Whole;
     };
-    if !header[..6].eq_ignore_ascii_case("bytes=") {
+    if !prefix.eq_ignore_ascii_case("bytes=") {
         return RangeAnswer::Whole;
     }
     if spec.is_empty() || spec.contains(',') {
@@ -685,7 +705,7 @@ pub(crate) fn parse_range(header: Option<&str>, length: usize) -> RangeAnswer {
         (false, true) => match plain_usize(first) {
             Some(start) if start < length => RangeAnswer::Partial {
                 start,
-                end: length - 1,
+                end: length.saturating_sub(1),
             },
             Some(_) => RangeAnswer::Unsatisfiable,
             None => RangeAnswer::Whole,
@@ -695,7 +715,7 @@ pub(crate) fn parse_range(header: Option<&str>, length: usize) -> RangeAnswer {
             (Some(start), Some(_)) if start >= length => RangeAnswer::Unsatisfiable,
             (Some(start), Some(end)) => RangeAnswer::Partial {
                 start,
-                end: end.min(length - 1),
+                end: end.min(length.saturating_sub(1)),
             },
             _ => RangeAnswer::Whole,
         },
@@ -717,8 +737,8 @@ fn plain_u64(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        InitFingerprint, MAX_CACHED_PIECE_FINGERPRINTS, PIECE_FINGERPRINTS, PieceRead,
-        cached_fingerprint, segment_body, store_fingerprint,
+        InitFingerprint, MAX_CACHED_PIECE_FINGERPRINTS, PIECE_FINGERPRINTS, PieceRead, RangeAnswer,
+        cached_fingerprint, parse_range, program_date_time, segment_body, store_fingerprint,
     };
     use std::path::PathBuf;
     use std::sync::PoisonError;
@@ -757,7 +777,7 @@ mod tests {
         let mut out = Vec::new();
         put_u32(
             &mut out,
-            u32::try_from(body.len() + 8).expect("fixture box fits u32"),
+            u32::try_from(body.len().saturating_add(8)).expect("fixture box fits u32"),
         );
         out.extend_from_slice(&kind);
         out.extend_from_slice(body);
@@ -788,7 +808,7 @@ mod tests {
         }
         traf.extend_from_slice(&mp4_box(*b"trun", &trun_body));
         let mut out = mp4_box(*b"moof", &mp4_box(*b"traf", &traf));
-        let payload = durations.len() * 8 + 4;
+        let payload = durations.len().saturating_mul(8).saturating_add(4);
         let mut mdat_body = Vec::new();
         put_u32(
             &mut mdat_body,
@@ -805,9 +825,10 @@ mod tests {
             .windows(4)
             .position(|window| window == *b"tfdt")
             .expect("fixture fragment carries a tfdt");
-        let field = marker + 8;
-        let base = u64::from_be_bytes(out[field..field + 8].try_into().expect("fixture u64"));
-        out[field..field + 8].copy_from_slice(&(base + offset).to_be_bytes());
+        let field = marker.saturating_add(8);
+        let field_end = field.saturating_add(8);
+        let base = u64::from_be_bytes(out[field..field_end].try_into().expect("fixture u64"));
+        out[field..field_end].copy_from_slice(&base.saturating_add(offset).to_be_bytes());
         out
     }
 
@@ -869,5 +890,64 @@ mod tests {
         std::fs::remove_file(&path).expect("remove fixture");
         assert!(matches!(garbage, Err(PieceRead::Malformed)));
         assert!(matches!(empty, Err(PieceRead::Malformed)));
+    }
+
+    #[test]
+    fn parse_range_answers_every_hostile_bound_without_indexing_past_anything() {
+        // The accented header's byte 6 falls inside a character, so no split may index there.
+        for header in [
+            "bytes=7-3",
+            "bytes=99999999999999999999999-",
+            "bytes=-99999999999999999999999",
+            "bytes=-",
+            "bytes\u{e9}=0-10",
+        ] {
+            assert!(
+                matches!(parse_range(Some(header), 100), RangeAnswer::Whole),
+                "{header} must answer Whole"
+            );
+        }
+        for (header, length) in [
+            ("bytes=100-120", 100_usize),
+            ("bytes=0-", 0),
+            ("bytes=-5", 0),
+        ] {
+            assert!(
+                matches!(
+                    parse_range(Some(header), length),
+                    RangeAnswer::Unsatisfiable
+                ),
+                "{header} of {length} must answer Unsatisfiable"
+            );
+        }
+        for (header, length, start, end) in [
+            ("bytes=0-0", 1, 0, 0),
+            ("bytes=1-500", 2, 1, 1),
+            ("bytes=-1", 3, 2, 2),
+        ] {
+            let answer = parse_range(Some(header), length);
+            let RangeAnswer::Partial {
+                start: got,
+                end: got_end,
+            } = answer
+            else {
+                panic!("{header} of {length} lost its window");
+            };
+            assert_eq!((got, got_end), (start, end), "{header} of {length}");
+        }
+    }
+
+    #[test]
+    fn program_date_time_formats_the_epoch_and_the_extremes_of_milliseconds() {
+        assert_eq!(program_date_time(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(program_date_time(-86_400_000), "1969-12-31T00:00:00.000Z");
+        assert_eq!(
+            program_date_time(1_700_000_000_000),
+            "2023-11-14T22:13:20.000Z"
+        );
+        let far_future = program_date_time(i64::MAX);
+        assert!(far_future.ends_with('Z'), "far future {far_future}");
+        let far_past = program_date_time(i64::MIN);
+        assert!(far_past.ends_with('Z'), "far past {far_past}");
     }
 }

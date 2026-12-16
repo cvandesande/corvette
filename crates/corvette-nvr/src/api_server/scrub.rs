@@ -88,7 +88,11 @@ impl Drop for Waiter<'_> {
             .get(&self.key)
             .is_some_and(|current| Arc::ptr_eq(current, &self.span))
         {
-            let left = self.span.waiters.fetch_sub(1, Ordering::Relaxed) - 1;
+            let left = self
+                .span
+                .waiters
+                .fetch_sub(1, Ordering::Relaxed)
+                .saturating_sub(1);
             if left == 0 || self.span.cell.get().is_some() {
                 inflight.remove(&self.key);
             }
@@ -128,7 +132,7 @@ pub(crate) async fn handle(
     if end < start {
         return bad_request("`end` must not be earlier than `start`");
     }
-    if end - start > SPAN_CAP_SECONDS {
+    if end.saturating_sub(start) > SPAN_CAP_SECONDS {
         return bad_request(&format!(
             "the span must not exceed {SPAN_CAP_SECONDS} seconds"
         ));
@@ -151,7 +155,7 @@ pub(crate) async fn handle(
     if !entry.enabled {
         return no_picture();
     }
-    let (start_ms, end_ms) = (start * 1_000, end * 1_000);
+    let (start_ms, end_ms) = (start.saturating_mul(1_000), end.saturating_mul(1_000));
     let waiter = chunks.join((camera.clone(), start, end));
     let built = Arc::clone(
         waiter
@@ -196,7 +200,7 @@ fn overlapped_span_bytes(root: &Path, camera: &str, start_ms: i64, end_ms: i64) 
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(_) => return None,
         }
-        minute += 1;
+        minute = minute.saturating_add(1);
     }
     Some(span_bytes)
 }
@@ -239,11 +243,20 @@ fn build_chunk(root: &Path, camera: &str, start_ms: i64, end_ms: i64) -> Built {
 
 fn chunk_body(start_ms: i64, pictures: &[StripRecord]) -> Option<Vec<u8>> {
     let count = u32::try_from(pictures.len()).ok()?;
-    let table_bytes = usize::try_from(count).ok()? * (size_of::<i64>() + size_of::<u32>());
+    let records = usize::try_from(count).ok()?;
+    let table_bytes = records
+        .saturating_mul(size_of::<i64>())
+        .saturating_add(records.saturating_mul(size_of::<u32>()));
     let body_bytes: usize = pictures.iter().map(|picture| picture.jpeg.len()).sum();
     // The exact final size, so the one allocation never doubles through the span.
-    let mut out =
-        Vec::with_capacity(CHUNK_MAGIC.len() + 2 * size_of::<u32>() + table_bytes + body_bytes);
+    let mut out = Vec::with_capacity(
+        CHUNK_MAGIC
+            .len()
+            .saturating_add(size_of::<u32>())
+            .saturating_add(size_of::<u32>())
+            .saturating_add(table_bytes)
+            .saturating_add(body_bytes),
+    );
     out.extend_from_slice(&CHUNK_MAGIC);
     out.extend_from_slice(&CHUNK_VERSION.to_be_bytes());
     out.extend_from_slice(&count.to_be_bytes());

@@ -4,6 +4,10 @@ use crate::api_server::activity::{
     MAX_RANGE_SECONDS, parse_parameters, parse_timestamp, percent_decode,
 };
 use crate::api_server::camera_enabled;
+use crate::api_server::decoder_pipe::{
+    DECODE_PERMITS, MAX_CACHED_TOTAL_BYTES, PipeError, exit_failure, jpeg_output_args, read_capped,
+    stderr_tail,
+};
 use crate::api_server::download::camera_name_is_plain;
 use crate::api_server::playlist::piece_relative_path;
 use crate::api_server::recordings::to_millis;
@@ -18,7 +22,6 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
-use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
@@ -27,20 +30,13 @@ pub const DEFAULT_PROGRAM: &str = "ffmpeg";
 
 pub const MAX_HEIGHT: u32 = 720;
 
-const DECODE_PERMITS: usize = 2;
-const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DECODER_DETAIL_BYTES: usize = 4096;
 const MAX_CACHED_FRAMES: usize = 64;
 const MAX_CACHED_FRAME_BYTES: usize = 1024 * 1024;
-const MAX_CACHED_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-const JPEG_QUALITY: &str = "2";
-const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 // `media.clip`'s half-open overlap check (`events.rs` `CLIP_EXISTS_SQL`) pinned to one millisecond: `at_ms` becomes `[at_ms, at_ms + 1)`.
 const COVERING_PIECE_SQL: &str = "SELECT seq, start_ts, path FROM pieces \
      WHERE camera = ?1 AND start_ts < ?2 AND end_ts > ?3 ORDER BY start_ts, seq LIMIT 1";
 
-/// The raw parts of one range-still address; `handle` validates the values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RangeStillPath<'a> {
     pub(crate) camera: &'a str,
@@ -48,7 +44,6 @@ pub(crate) struct RangeStillPath<'a> {
     pub(crate) end: &'a str,
 }
 
-/// Splits a range-still address into its camera and bounds, or `None` for any other path.
 pub(crate) fn still_parts(path: &str) -> Option<RangeStillPath<'_>> {
     let prefix = format!("{}media/", crate::api_server::API_PREFIX);
     let rest = path.strip_prefix(prefix.as_str())?;
@@ -130,20 +125,17 @@ impl RangeStills {
         }
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(superseded) = cache.frames.remove(key) {
-            cache.total_bytes -= superseded.len();
+            cache.total_bytes = cache.total_bytes.saturating_sub(superseded.len());
         }
-        while cache.frames.len() >= MAX_CACHED_FRAMES
-            || cache.total_bytes + frame.len() > MAX_CACHED_TOTAL_BYTES
+        while (cache.frames.len() >= MAX_CACHED_FRAMES
+            || cache.total_bytes.saturating_add(frame.len()) > MAX_CACHED_TOTAL_BYTES)
+            && let Some(evicted) = cache.insertion_order.pop_front()
         {
-            let evicted = cache
-                .insertion_order
-                .pop_front()
-                .expect("the eviction order holds every cached key");
-            if let Some(frame) = cache.frames.remove(&evicted) {
-                cache.total_bytes -= frame.len();
+            if let Some(evicted_frame) = cache.frames.remove(&evicted) {
+                cache.total_bytes = cache.total_bytes.saturating_sub(evicted_frame.len());
             }
         }
-        cache.total_bytes += frame.len();
+        cache.total_bytes = cache.total_bytes.saturating_add(frame.len());
         cache.insertion_order.push_back(key.clone());
         cache.frames.insert(key.clone(), frame.to_vec());
     }
@@ -272,12 +264,14 @@ pub(crate) async fn handle(
     if let Some(frame) = stills.lookup(&key) {
         return Response::jpeg(frame);
     }
-    // The semaphore is created here and never closed, so a wait can only end in a permit.
-    let permit = stills
-        .decode_permits
-        .acquire()
-        .await
-        .expect("the decode semaphore is never closed");
+    let Ok(permit) = stills.decode_permits.acquire().await else {
+        log_event(
+            "range-still",
+            "decode-slots-closed",
+            format!("camera={}", key.camera),
+        );
+        return frame_unavailable();
+    };
     if let Some(frame) = stills.lookup(&key) {
         return Response::jpeg(frame);
     }
@@ -320,10 +314,14 @@ fn covering_piece(
 ) -> Result<CoveringPiece, FrameFailure> {
     let connection = crate::api_server::database::open_read_only(index_path)
         .map_err(|_| FrameFailure::IndexUnreadable)?;
+    // Without a representable window end no piece can cover `at_ms`: its `end_ts` would need to exceed `i64::MAX`.
+    let Some(window_end) = at_ms.checked_add(1) else {
+        return Err(FrameFailure::NoPiece);
+    };
     let row = connection
         .query_row(
             COVERING_PIECE_SQL,
-            params![camera, at_ms + 1, at_ms],
+            params![camera, window_end, at_ms],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -342,15 +340,15 @@ fn covering_piece(
     let path = media_root.join(relative);
     File::open(&path).map_err(|_| FrameFailure::PieceUnreadable { seq })?;
     // The covering predicate makes `start_ts` at most `at_ms`, so the seek is never negative.
-    let seek_millis = at_ms - start_ts;
+    let seek_millis = at_ms.saturating_sub(start_ts);
     Ok(CoveringPiece {
         seek_seconds: format!("{}.{:03}", seek_millis / 1000, seek_millis % 1000),
         path,
     })
 }
 
-/// Decodes one scaled JPEG frame from `piece`, bounded to [`MAX_DECODED_BYTES`]. The child is
-/// killed and reaped when this future is dropped, which is how the connection deadline closes it.
+/// Decodes one scaled JPEG frame from `piece`, bounded to the shared decoded-bytes cap. The child
+/// is killed and reaped when this future is dropped, which is how the connection deadline closes it.
 async fn decode_frame(
     program: &Path,
     piece: &CoveringPiece,
@@ -362,15 +360,7 @@ async fn decode_frame(
     command.arg("-i").arg(&piece.path);
     command.args(["-frames:v", "1"]);
     command.arg("-vf").arg(format!("scale=-2:{height}"));
-    command.args([
-        "-f",
-        "image2",
-        "-c:v",
-        "mjpeg",
-        "-q:v",
-        JPEG_QUALITY,
-        "pipe:1",
-    ]);
+    command.args(jpeg_output_args());
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
@@ -383,70 +373,25 @@ async fn decode_frame(
     let stdout = child
         .stdout
         .take()
-        .expect("a fresh child hands out its stdout once");
+        .ok_or_else(|| FrameFailure::DecoderFailed {
+            detail: "decoder child handed out no stdout pipe".to_owned(),
+        })?;
     let stderr = child.stderr.take();
     let (frame, detail) = tokio::join!(read_capped(stdout), stderr_tail(stderr));
-    let frame = frame?;
+    let frame = frame.map_err(|err| match err {
+        PipeError::Io(detail) => FrameFailure::DecoderFailed { detail },
+        PipeError::Overflow => FrameFailure::DecoderOverflow,
+    })?;
     let status = child
         .wait()
         .await
         .map_err(|err| FrameFailure::DecoderFailed {
             detail: err.to_string(),
         })?;
-    if !status.success() {
-        return Err(FrameFailure::DecoderFailed {
-            detail: format!("decoder exit {status}: {detail}"),
-        });
-    }
-    if frame.is_empty() {
-        return Err(FrameFailure::DecoderFailed {
-            detail: "decoder answered no bytes".to_owned(),
-        });
-    }
-    if !frame.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Err(FrameFailure::DecoderFailed {
-            detail: "decoder answered a body that is not a JPEG".to_owned(),
-        });
+    if let Some(detail) = exit_failure(status, &detail, &frame) {
+        return Err(FrameFailure::DecoderFailed { detail });
     }
     Ok(frame)
-}
-
-async fn read_capped<R: AsyncRead + Unpin>(mut reader: R) -> Result<Vec<u8>, FrameFailure> {
-    let mut body = Vec::new();
-    let mut chunk = vec![0_u8; READ_CHUNK_BYTES];
-    loop {
-        let read = reader
-            .read(&mut chunk)
-            .await
-            .map_err(|err| FrameFailure::DecoderFailed {
-                detail: err.to_string(),
-            })?;
-        if read == 0 {
-            return Ok(body);
-        }
-        if body.len() + read > MAX_DECODED_BYTES {
-            return Err(FrameFailure::DecoderOverflow);
-        }
-        body.extend_from_slice(&chunk[..read]);
-    }
-}
-
-async fn stderr_tail(stderr: Option<tokio::process::ChildStderr>) -> String {
-    let Some(mut stderr) = stderr else {
-        return String::new();
-    };
-    let mut tail = Vec::new();
-    let mut chunk = vec![0_u8; 1024];
-    while tail.len() < MAX_DECODER_DETAIL_BYTES {
-        let Ok(read) = stderr.read(&mut chunk).await else {
-            break;
-        };
-        if read == 0 {
-            break;
-        }
-        tail.extend_from_slice(&chunk[..read]);
-    }
-    String::from_utf8_lossy(&tail).trim().to_owned()
 }
 
 #[cfg(test)]

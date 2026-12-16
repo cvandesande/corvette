@@ -1,5 +1,9 @@
 //! A camera's newest picture: one ffmpeg child decodes the newest keyframe; a short-lived cache shares it.
 
+use crate::api_server::decoder_pipe::{
+    DECODE_PERMITS, MAX_CACHED_TOTAL_BYTES, PipeError, exit_failure, jpeg_output_args, read_capped,
+    stderr_tail,
+};
 use crate::detect::{DEFAULT_RENDER_NODE, Decode};
 use corvette_media_bridge::hls::MultiCameraHlsStore;
 use std::collections::HashMap;
@@ -7,22 +11,15 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 pub const FRESH_WINDOW: Duration = Duration::from_secs(5);
 
-const DECODE_PERMITS: usize = 2;
-
 /// The backstop kill for one decode, above every caller's own wait (route 5 s, publisher 2 s).
 pub const DECODE_DEADLINE: Duration = Duration::from_secs(10);
-const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DECODER_DETAIL_BYTES: usize = 4096;
 const MAX_CACHED_STILLS: usize = 32;
-const MAX_CACHED_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-const JPEG_QUALITY: &str = "2";
-const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 /// The bridge's decodable bytes for one camera: init then newest finished segment, keyframe-start.
 pub type PictureBytes = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
@@ -106,7 +103,6 @@ impl WindowStills {
         }
     }
 
-    /// A JPEG of `camera`'s newest keyframe scaled to `height`; errors name an empty window or a failed decoder.
     pub(crate) async fn picture(&self, camera: &str, height: u32) -> Result<Vec<u8>, String> {
         if let Some(jpeg) = self.fresh(camera, height) {
             return Ok(jpeg);
@@ -124,7 +120,7 @@ impl WindowStills {
             .decode_permits
             .acquire()
             .await
-            .expect("the decode semaphore is never closed");
+            .map_err(|_| "the decode slots are closed")?;
         let outcome = self.capture(camera, height).await;
         if let Ok(jpeg) = &outcome {
             self.store(&key, jpeg);
@@ -157,24 +153,21 @@ impl WindowStills {
         }
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(old) = cache.entries.remove(key) {
-            cache.total_bytes -= old.jpeg.len();
+            cache.total_bytes = cache.total_bytes.saturating_sub(old.jpeg.len());
         }
-        while cache.entries.len() >= MAX_CACHED_STILLS
-            || cache.total_bytes + jpeg.len() > MAX_CACHED_TOTAL_BYTES
-        {
-            let Some(stalest) = cache
+        while (cache.entries.len() >= MAX_CACHED_STILLS
+            || cache.total_bytes.saturating_add(jpeg.len()) > MAX_CACHED_TOTAL_BYTES)
+            && let Some(stalest) = cache
                 .entries
                 .iter()
                 .min_by_key(|(_, still)| still.at)
                 .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
+        {
             if let Some(evicted) = cache.entries.remove(&stalest) {
-                cache.total_bytes -= evicted.jpeg.len();
+                cache.total_bytes = cache.total_bytes.saturating_sub(evicted.jpeg.len());
             }
         }
-        cache.total_bytes += jpeg.len();
+        cache.total_bytes = cache.total_bytes.saturating_add(jpeg.len());
         cache.entries.insert(
             key.clone(),
             CachedStill {
@@ -249,15 +242,7 @@ async fn decode_picture(
         Decode::Cpu => format!("scale=-2:{height}"),
     };
     command.arg("-vf").arg(filter);
-    command.args([
-        "-f",
-        "image2",
-        "-c:v",
-        "mjpeg",
-        "-q:v",
-        JPEG_QUALITY,
-        "pipe:1",
-    ]);
+    command.args(jpeg_output_args());
     command.stdin(Stdio::piped());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
@@ -268,11 +253,11 @@ async fn decode_picture(
     let stdin = child
         .stdin
         .take()
-        .expect("a fresh child hands out its stdin once");
+        .ok_or("the decoder child handed out no stdin pipe")?;
     let stdout = child
         .stdout
         .take()
-        .expect("a fresh child hands out its stdout once");
+        .ok_or("the decoder child handed out no stdout pipe")?;
     let stderr = child.stderr.take();
     let (fed, frame, detail) =
         tokio::join!(feed(stdin, bytes), read_capped(stdout), stderr_tail(stderr));
@@ -288,57 +273,18 @@ async fn decode_picture(
             return Err(format!("feeding the decoder failed: {err}"));
         }
     }
-    let frame = frame?;
-    if !status.success() {
-        return Err(format!("decoder exit {status}: {detail}"));
-    }
-    if frame.is_empty() {
-        return Err("decoder answered no bytes".to_owned());
-    }
-    if !frame.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Err("decoder answered a body that is not a JPEG".to_owned());
+    let frame = frame.map_err(|err| match err {
+        PipeError::Io(detail) => format!("reading the decoder failed: {detail}"),
+        PipeError::Overflow => "decoder answered more than 16 MiB".to_owned(),
+    })?;
+    if let Some(message) = exit_failure(status, &detail, &frame) {
+        return Err(message);
     }
     Ok(frame)
 }
 
 async fn feed<W: AsyncWrite + Unpin>(mut stdin: W, bytes: &[u8]) -> std::io::Result<()> {
     stdin.write_all(bytes).await
-}
-
-async fn read_capped<R: AsyncRead + Unpin>(mut reader: R) -> Result<Vec<u8>, String> {
-    let mut body = Vec::new();
-    let mut chunk = vec![0_u8; READ_CHUNK_BYTES];
-    loop {
-        let read = reader
-            .read(&mut chunk)
-            .await
-            .map_err(|err| format!("reading the decoder failed: {err}"))?;
-        if read == 0 {
-            return Ok(body);
-        }
-        if body.len() + read > MAX_DECODED_BYTES {
-            return Err("decoder answered more than 16 MiB".to_owned());
-        }
-        body.extend_from_slice(&chunk[..read]);
-    }
-}
-
-async fn stderr_tail(stderr: Option<tokio::process::ChildStderr>) -> String {
-    let Some(mut stderr) = stderr else {
-        return String::new();
-    };
-    let mut tail = Vec::new();
-    let mut chunk = vec![0_u8; 1024];
-    while tail.len() < MAX_DECODER_DETAIL_BYTES {
-        let Ok(read) = stderr.read(&mut chunk).await else {
-            break;
-        };
-        if read == 0 {
-            break;
-        }
-        tail.extend_from_slice(&chunk[..read]);
-    }
-    String::from_utf8_lossy(&tail).trim().to_owned()
 }
 
 #[cfg(test)]
@@ -364,7 +310,7 @@ mod tests {
             picture_bytes,
         );
         let outcome = stills.picture("front", 270).await;
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         let Err(message) = outcome else {
             panic!("a silent early exit must fail the capture");
         };

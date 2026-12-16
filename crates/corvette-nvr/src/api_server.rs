@@ -20,6 +20,7 @@ pub mod camera_enabled;
 pub mod clip_link;
 pub mod config;
 pub mod database;
+mod decoder_pipe;
 pub mod detection;
 pub mod detection_config;
 pub mod download;

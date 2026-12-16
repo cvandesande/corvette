@@ -32,7 +32,10 @@ pub(crate) fn run_bounds(plan: &playlist::Plan) -> Vec<(usize, usize)> {
         .iter()
         .enumerate()
         .map(|(index, &first)| {
-            let last = starts.get(index + 1).copied().unwrap_or(plan.pieces.len());
+            let last = starts
+                .get(index.saturating_add(1))
+                .copied()
+                .unwrap_or(plan.pieces.len());
             (first, last)
         })
         .collect()
@@ -185,7 +188,7 @@ fn prepare(
     let (head, tail) = stitch_run(&plan, 0, run_end)?;
     let next_start_ms = match (
         plan.timeline.run_first_pieces().get(1),
-        plan.pieces.get(run_end - 1),
+        plan.pieces.get(run_end.saturating_sub(1)),
     ) {
         (Some(&next), Some(last_included)) => plan
             .pieces
@@ -214,7 +217,7 @@ pub(crate) async fn write_streamed(
         response.status, response.content_type, response.cache_control
     );
     for (name, value) in &response.extra {
-        let _ = write!(head, "{name}: {value}\r\n");
+        write!(head, "{name}: {value}\r\n").ok();
     }
     head.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
     match write_frame(socket, head.as_bytes(), inactivity).await {
@@ -354,7 +357,7 @@ mod tests {
         let mut out = Vec::new();
         put_u32(
             &mut out,
-            u32::try_from(body.len() + 8).expect("fixture box fits u32"),
+            u32::try_from(body.len().saturating_add(8)).expect("fixture box fits u32"),
         );
         out.extend_from_slice(&kind);
         out.extend_from_slice(body);
@@ -490,7 +493,7 @@ mod tests {
         );
         assert_eq!(reads.load(Ordering::Relaxed), 39, "one read per tail piece");
         writer.await.expect("writer task").expect("stream written");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     const STALL_CHILD_ENV: &str = "CORVETTE_DOWNLOAD_STALL_CHILD";

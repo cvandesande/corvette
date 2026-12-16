@@ -19,6 +19,7 @@ const TRUN_FIRST_SAMPLE_FLAGS: u32 = 0x0000_0004;
 const TRUN_SAMPLE_DURATION: u32 = 0x0000_0100;
 const TRUN_SAMPLE_SIZE: u32 = 0x0000_0200;
 const TRUN_SAMPLE_FLAGS: u32 = 0x0000_0400;
+const TRUN_SAMPLE_FIELDS: u32 = TRUN_SAMPLE_DURATION | TRUN_SAMPLE_SIZE | TRUN_SAMPLE_FLAGS;
 const STSD_TABLE_OFFSET: usize = 8;
 const SAMPLE_ENTRY_COMMON_LEN: usize = 78;
 const SAMPLE_ENTRY_WIDTH_OFFSET: usize = 24;
@@ -31,6 +32,10 @@ pub enum RebaseError {
     Truncated,
     Malformed,
     Overflow,
+}
+
+fn after(position: usize, offset: usize, failure: RebaseError) -> Result<usize, RebaseError> {
+    position.checked_add(offset).ok_or(failure)
 }
 
 impl fmt::Display for RebaseError {
@@ -111,37 +116,51 @@ struct SequenceState {
 /// `Truncated` when a box runs past the buffer; `Malformed` when the bytes are not an init prefix with a `moov` followed by complete `moof`/`mdat` pairs.
 pub fn split_piece(bytes: &[u8]) -> Result<PieceParts, RebaseError> {
     let boxes = top_level_boxes(bytes)?;
-    let first_moof = boxes
-        .iter()
-        .position(|b| b.kind == *b"moof")
-        .ok_or(RebaseError::Malformed)?;
-    let init_prefix = &boxes[..first_moof];
-    if !init_prefix.iter().any(|b| b.kind == *b"moov")
-        || init_prefix.iter().any(|b| b.kind == *b"mdat")
-    {
+    let mut boxes_iter = boxes.iter();
+    let mut has_moov = false;
+    let mut first_moof = None;
+    for candidate in boxes_iter.by_ref() {
+        if candidate.kind == *b"moof" {
+            first_moof = Some(candidate);
+            break;
+        }
+        if candidate.kind == *b"mdat" {
+            return Err(RebaseError::Malformed);
+        }
+        if candidate.kind == *b"moov" {
+            has_moov = true;
+        }
+    }
+    let Some(first_moof) = first_moof else {
+        return Err(RebaseError::Malformed);
+    };
+    if !has_moov {
         return Err(RebaseError::Malformed);
     }
     let mut fragments = Vec::new();
-    let mut cursor = first_moof;
-    while cursor < boxes.len() {
-        if boxes[cursor].kind != *b"moof" {
-            return Err(RebaseError::Malformed);
-        }
-        let mdat = boxes.get(cursor + 1).ok_or(RebaseError::Malformed)?;
+    let mut moof = first_moof;
+    loop {
+        let mdat = boxes_iter.next().ok_or(RebaseError::Malformed)?;
         if mdat.kind != *b"mdat" {
             return Err(RebaseError::Malformed);
         }
-        let times = moof_times(bytes, boxes[cursor])?;
+        let times = moof_times(bytes, *moof)?;
         fragments.push(FragmentPart {
-            start: boxes[cursor].start,
+            start: moof.start,
             end: mdat.end,
             duration_ticks: times.duration_ticks,
             base_decode_ticks: times.base_decode_ticks,
         });
-        cursor += 2;
+        let Some(next) = boxes_iter.next() else {
+            break;
+        };
+        if next.kind != *b"moof" {
+            return Err(RebaseError::Malformed);
+        }
+        moof = next;
     }
     Ok(PieceParts {
-        init_len: boxes[first_moof].start,
+        init_len: first_moof.start,
         fragments,
     })
 }
@@ -162,13 +181,17 @@ pub fn fingerprint(init: &[u8]) -> Result<InitFingerprint, RebaseError> {
     let stbl = only_child(init, minf, *b"stbl")?.ok_or(RebaseError::Malformed)?;
     let stsd = only_child(init, stbl, *b"stsd")?.ok_or(RebaseError::Malformed)?;
     let entry = first_sample_entry(init, stsd)?;
-    let header = entry
-        .start
-        .checked_add(BOX_HEADER_LEN)
-        .ok_or(RebaseError::Malformed)?;
-    let width = read_u16(init, header + SAMPLE_ENTRY_WIDTH_OFFSET).ok_or(RebaseError::Malformed)?;
-    let height =
-        read_u16(init, header + SAMPLE_ENTRY_HEIGHT_OFFSET).ok_or(RebaseError::Malformed)?;
+    let header = after(entry.start, BOX_HEADER_LEN, RebaseError::Malformed)?;
+    let width = read_u16(
+        init,
+        after(header, SAMPLE_ENTRY_WIDTH_OFFSET, RebaseError::Malformed)?,
+    )
+    .ok_or(RebaseError::Malformed)?;
+    let height = read_u16(
+        init,
+        after(header, SAMPLE_ENTRY_HEIGHT_OFFSET, RebaseError::Malformed)?,
+    )
+    .ok_or(RebaseError::Malformed)?;
     let codec_config = codec_config_bytes(init, entry)?;
     Ok(InitFingerprint {
         sample_entry_fourcc: entry.kind,
@@ -195,10 +218,7 @@ pub fn rebase_piece(bytes: &mut [u8], offset_ticks: u64) -> Result<PieceParts, R
             .base_decode_ticks
             .checked_add(offset_ticks)
             .ok_or(RebaseError::Overflow)?;
-        let end = times
-            .tfdt_field_start
-            .checked_add(8)
-            .ok_or(RebaseError::Malformed)?;
+        let end = after(times.tfdt_field_start, 8, RebaseError::Malformed)?;
         let field = bytes
             .get_mut(times.tfdt_field_start..end)
             .ok_or(RebaseError::Malformed)?;
@@ -247,7 +267,8 @@ impl Timeline {
                     self.run_first_pieces.push(self.pieces.len());
                 }
                 (
-                    self.run_first_pieces.len() - 1,
+                    // a run entry was pushed on every earlier path, so a last index exists
+                    self.run_first_pieces.len().saturating_sub(1),
                     offset_ticks,
                     has_discontinuity_before,
                 )
@@ -305,37 +326,30 @@ fn read_u64(bytes: &[u8], at: usize) -> Option<u64> {
 }
 
 fn read_box(bytes: &[u8], start: usize, limit: usize) -> Result<BoxRef, RebaseError> {
-    let declared_size = read_u32(bytes, start).ok_or(RebaseError::Truncated)?;
-    let kind = <[u8; 4]>::try_from(
-        bytes
-            .get(start + 4..start + BOX_HEADER_LEN)
-            .ok_or(RebaseError::Truncated)?,
-    )
-    .map_err(|_| RebaseError::Truncated)?;
+    let header_end = after(start, BOX_HEADER_LEN, RebaseError::Truncated)?;
+    let header: [u8; BOX_HEADER_LEN] = bytes
+        .get(start..header_end)
+        .ok_or(RebaseError::Truncated)?
+        .try_into()
+        .map_err(|_| RebaseError::Truncated)?;
+    let declared_size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let kind = [header[4], header[5], header[6], header[7]];
     let (body_start, end) = if declared_size == BOX_TO_FILE_END {
-        let header_end = start
-            .checked_add(BOX_HEADER_LEN)
-            .ok_or(RebaseError::Truncated)?;
         (header_end, limit)
     } else if declared_size == BOX_LARGE_SIZE {
-        let large_size = read_u64(bytes, start + 8).ok_or(RebaseError::Truncated)?;
+        let large_size = read_u64(bytes, header_end).ok_or(RebaseError::Truncated)?;
         let size = usize::try_from(large_size).map_err(|_| RebaseError::Truncated)?;
         if size < LARGE_SIZE_HEADER_LEN {
             return Err(RebaseError::Malformed);
         }
-        (
-            start + LARGE_SIZE_HEADER_LEN,
-            checked_end(start, size, bytes, limit)?,
-        )
+        let body_start = after(header_end, size_of::<u64>(), RebaseError::Truncated)?;
+        (body_start, checked_end(start, size, bytes, limit)?)
     } else {
         let size = usize::try_from(declared_size).map_err(|_| RebaseError::Malformed)?;
         if size < BOX_HEADER_LEN {
             return Err(RebaseError::Malformed);
         }
-        (
-            start + BOX_HEADER_LEN,
-            checked_end(start, size, bytes, limit)?,
-        )
+        (header_end, checked_end(start, size, bytes, limit)?)
     };
     Ok(BoxRef {
         kind,
@@ -409,11 +423,12 @@ fn moof_times(bytes: &[u8], moof: BoxRef) -> Result<MoofTimes, RebaseError> {
     let tfhd = only_child(bytes, traf, *b"tfhd")?;
     let tfdt = only_child(bytes, traf, *b"tfdt")?.ok_or(RebaseError::Malformed)?;
     let trun = only_child(bytes, traf, *b"trun")?.ok_or(RebaseError::Malformed)?;
-    let tfdt_field_start = tfdt
+    let tfdt_field_start = after(tfdt.body_start, 4, RebaseError::Malformed)?;
+    if tfdt
         .body_start
-        .checked_add(4)
-        .ok_or(RebaseError::Malformed)?;
-    if tfdt.body_start + TFDT_V1_BODY_LEN > tfdt.end {
+        .checked_add(TFDT_V1_BODY_LEN)
+        .is_none_or(|body_end| body_end > tfdt.end)
+    {
         return Err(RebaseError::Malformed);
     }
     if bytes.get(tfdt.body_start).copied() != Some(EXTENDED_TIME_VERSION) {
@@ -437,10 +452,7 @@ fn tfhd_default_duration(bytes: &[u8], tfhd: Option<BoxRef>) -> Result<Option<u3
     if flags & !TFHD_KNOWN_FLAGS != 0 {
         return Err(RebaseError::Malformed);
     }
-    let mut pos = tfhd
-        .body_start
-        .checked_add(8)
-        .ok_or(RebaseError::Malformed)?;
+    let mut pos = after(tfhd.body_start, 8, RebaseError::Malformed)?;
     for (bit, field_len) in [
         (TFHD_BASE_DATA_OFFSET, 8usize),
         (TFHD_SAMPLE_DESCRIPTION_INDEX, 4),
@@ -469,20 +481,21 @@ fn trun_duration(
     default_duration: Option<u32>,
 ) -> Result<u64, RebaseError> {
     let flags = read_u32(bytes, trun.body_start).ok_or(RebaseError::Malformed)?;
-    let sample_count = read_u32(bytes, trun.body_start + 4).ok_or(RebaseError::Malformed)?;
-    let mut pos = trun.body_start + 8;
+    let count_start = after(trun.body_start, 4, RebaseError::Malformed)?;
+    let sample_count = read_u32(bytes, count_start).ok_or(RebaseError::Malformed)?;
+    let mut pos = after(trun.body_start, 8, RebaseError::Malformed)?;
     if flags & TRUN_DATA_OFFSET != 0 {
-        pos += 4;
+        pos = pos.saturating_add(4);
     }
     if flags & TRUN_FIRST_SAMPLE_FLAGS != 0 {
-        pos += 4;
+        pos = pos.saturating_add(4);
     }
-    let entry_len = usize::from(flags & TRUN_SAMPLE_DURATION != 0) * 4
-        + usize::from(flags & TRUN_SAMPLE_SIZE != 0) * 4
-        + usize::from(flags & TRUN_SAMPLE_FLAGS != 0) * 4;
+    let field_count = usize::try_from((flags & TRUN_SAMPLE_FIELDS).count_ones())
+        .map_err(|_| RebaseError::Malformed)?;
+    let entry_len = field_count.checked_mul(4).ok_or(RebaseError::Malformed)?;
     let count = usize::try_from(sample_count).map_err(|_| RebaseError::Malformed)?;
     let table_len = count.checked_mul(entry_len).ok_or(RebaseError::Malformed)?;
-    if pos > trun.end || trun.end - pos < table_len {
+    if pos > trun.end || trun.end.saturating_sub(pos) < table_len {
         return Err(RebaseError::Malformed);
     }
     if flags & TRUN_SAMPLE_DURATION != 0 {
@@ -493,7 +506,7 @@ fn trun_duration(
             sum = sum
                 .checked_add(u64::from(sample))
                 .ok_or(RebaseError::Overflow)?;
-            at += entry_len;
+            at = at.saturating_add(entry_len);
         }
         return Ok(sum);
     }
@@ -513,28 +526,27 @@ fn mdhd_timescale(bytes: &[u8], mdhd: BoxRef) -> Result<u32, RebaseError> {
         EXTENDED_TIME_VERSION => MDHD_V1_TIMESCALE_OFFSET,
         _ => return Err(RebaseError::Malformed),
     };
-    if mdhd.body_start + offset + 4 > mdhd.end {
+    let timescale_start = after(mdhd.body_start, offset, RebaseError::Malformed)?;
+    let timescale_end = after(timescale_start, 4, RebaseError::Malformed)?;
+    if timescale_end > mdhd.end {
         return Err(RebaseError::Malformed);
     }
-    read_u32(bytes, mdhd.body_start + offset).ok_or(RebaseError::Malformed)
+    read_u32(bytes, timescale_start).ok_or(RebaseError::Malformed)
 }
 
 fn first_sample_entry(bytes: &[u8], stsd: BoxRef) -> Result<BoxRef, RebaseError> {
-    let entry_count = read_u32(bytes, stsd.body_start + 4).ok_or(RebaseError::Malformed)?;
+    let count_start = after(stsd.body_start, 4, RebaseError::Malformed)?;
+    let entry_count = read_u32(bytes, count_start).ok_or(RebaseError::Malformed)?;
     if entry_count != 1 {
         return Err(RebaseError::Malformed);
     }
-    read_box(bytes, stsd.body_start + STSD_TABLE_OFFSET, stsd.end)
+    let entry_start = after(stsd.body_start, STSD_TABLE_OFFSET, RebaseError::Malformed)?;
+    read_box(bytes, entry_start, stsd.end)
 }
 
 fn codec_config_bytes(bytes: &[u8], entry: BoxRef) -> Result<Vec<u8>, RebaseError> {
-    let body = entry
-        .start
-        .checked_add(BOX_HEADER_LEN)
-        .ok_or(RebaseError::Malformed)?;
-    let cursor_start = body
-        .checked_add(SAMPLE_ENTRY_COMMON_LEN)
-        .ok_or(RebaseError::Malformed)?;
+    let body = after(entry.start, BOX_HEADER_LEN, RebaseError::Malformed)?;
+    let cursor_start = after(body, SAMPLE_ENTRY_COMMON_LEN, RebaseError::Malformed)?;
     if cursor_start >= entry.end {
         return Err(RebaseError::Malformed);
     }
