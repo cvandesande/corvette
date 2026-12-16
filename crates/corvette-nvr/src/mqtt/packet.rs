@@ -281,7 +281,7 @@ pub fn encode(packet: &Packet) -> Result<Vec<u8>, EncodeError> {
         Packet::PingResp => TYPE_PINGRESP << 4,
         Packet::Disconnect => TYPE_DISCONNECT << 4,
     };
-    let mut out = Vec::with_capacity(body.len() + 5);
+    let mut out = Vec::with_capacity(body.len().saturating_add(5));
     out.push(header);
     put_remaining_length(&mut out, body.len())?;
     out.extend(body);
@@ -302,34 +302,37 @@ pub fn decode(buf: &[u8], max_packet_len: usize) -> Result<Decoded, ProtocolErro
         let Some(&byte) = rest.get(idx) else {
             return Ok(Decoded::NeedMore);
         };
-        remaining += usize::from(byte & 0x7f) * multiplier;
+        remaining = remaining.saturating_add(usize::from(byte & 0x7f).saturating_mul(multiplier));
         if byte & 0x80 == 0 {
             if idx > 0 && byte == 0 {
                 return Err(ProtocolError::MalformedRemainingLength);
             }
             break;
         }
-        idx += 1;
+        idx = idx.saturating_add(1);
         if idx == 4 {
             return Err(ProtocolError::MalformedRemainingLength);
         }
-        multiplier *= 128;
+        multiplier = multiplier.saturating_mul(128);
     }
-    let header_len = 2 + idx;
+    let header_len = idx.saturating_add(2);
     if remaining > max_packet_len {
         return Err(ProtocolError::PacketTooLarge {
             remaining,
             max: max_packet_len,
         });
     }
-    if buf.len() < header_len + remaining {
+    let total = header_len.saturating_add(remaining);
+    if buf.len() < total {
         return Ok(Decoded::NeedMore);
     }
-    let body = &buf[header_len..header_len + remaining];
+    let body = buf
+        .get(header_len..total)
+        .ok_or(ProtocolError::TruncatedBody)?;
     let packet = parse_body(first >> 4, first & 0x0f, body)?;
     Ok(Decoded::Complete {
         packet,
-        used: header_len + remaining,
+        used: total,
     })
 }
 
@@ -458,12 +461,17 @@ impl<'a> BodyReader<'a> {
     }
 
     fn u8(&mut self) -> Result<u8, ProtocolError> {
-        Ok(self.take(1)?[0])
+        let &[byte] = self.take(1)? else {
+            return Err(ProtocolError::TruncatedBody);
+        };
+        Ok(byte)
     }
 
     fn u16(&mut self) -> Result<u16, ProtocolError> {
-        let pair = self.take(2)?;
-        Ok(u16::from_be_bytes([pair[0], pair[1]]))
+        let &[lead, trail] = self.take(2)? else {
+            return Err(ProtocolError::TruncatedBody);
+        };
+        Ok(u16::from_be_bytes([lead, trail]))
     }
 
     fn string(&mut self) -> Result<String, ProtocolError> {
@@ -478,10 +486,14 @@ impl<'a> BodyReader<'a> {
         Ok(text)
     }
 
-    fn payload(&mut self) -> Vec<u8> {
-        let rest = &self.bytes[self.pos..];
+    fn payload(&mut self) -> Result<Vec<u8>, ProtocolError> {
+        let rest = self
+            .bytes
+            .get(self.pos..)
+            .ok_or(ProtocolError::TruncatedBody)?;
+        let copied = rest.to_vec();
         self.pos = self.bytes.len();
-        rest.to_vec()
+        Ok(copied)
     }
 
     const fn expect_end(self) -> Result<(), ProtocolError> {
@@ -654,7 +666,7 @@ fn parse_publish(flags: u8, body: &[u8]) -> Result<Publish, ProtocolError> {
         return Err(ProtocolError::WildcardInPublishTopic);
     }
     let packet_id = (qos == QoS::AtLeastOnce).then(|| r.u16()).transpose()?;
-    let payload = r.payload();
+    let payload = r.payload()?;
     Ok(Publish {
         topic,
         payload,

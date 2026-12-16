@@ -21,30 +21,32 @@ pub struct StripRecord {
     pub jpeg: Vec<u8>,
 }
 
-#[must_use]
-pub fn minute_path(root: &Path, camera: &str, wall_ms: i64) -> PathBuf {
+fn minute_parts(root: &Path, camera: &str, wall_ms: i64) -> (PathBuf, String) {
     let parts = utc_parts(wall_ms);
     let minute = wall_ms.rem_euclid(MS_PER_HOUR) / MS_PER_MINUTE;
     let date = format!("{:04}-{:02}-{:02}", parts.year, parts.month, parts.day);
-    let mut path = root.join("strip").join(camera);
-    path.push(date);
-    path.push(format!("{:02}", parts.hour));
-    path.push(format!("{minute:02}.strip"));
-    path
+    let mut dir = root.join("strip").join(camera);
+    dir.push(date);
+    dir.push(format!("{:02}", parts.hour));
+    (dir, format!("{minute:02}.strip"))
+}
+
+#[must_use]
+pub fn minute_path(root: &Path, camera: &str, wall_ms: i64) -> PathBuf {
+    let (dir, name) = minute_parts(root, camera, wall_ms);
+    dir.join(name)
 }
 
 /// Appends a record to its minute file, dropping an incomplete tail record first; a record not later than the stored tail is dropped whole, leaving the file bytes identical.
 ///
 /// # Errors
 ///
-/// Any file system failure opening, reading or writing the minute file.
-///
-/// # Panics
-///
-/// If a jpeg is longer than a `u32` length prefix can carry.
+/// Any file system failure opening, reading or writing the minute file, or a jpeg
+/// too long for a `u32` length prefix.
 pub fn append(root: &Path, camera: &str, wall_ms: i64, jpeg: &[u8]) -> io::Result<AppendOutcome> {
-    let path = minute_path(root, camera, wall_ms);
-    create_dir_all(path.parent().expect("minute path has a parent"))?;
+    let (dir, name) = minute_parts(root, camera, wall_ms);
+    create_dir_all(&dir)?;
+    let path = dir.join(name);
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -55,7 +57,12 @@ pub fn append(root: &Path, camera: &str, wall_ms: i64, jpeg: &[u8]) -> io::Resul
     if stored.last().is_some_and(|last| wall_ms <= last.wall_ms) {
         return Ok(AppendOutcome::DroppedStale);
     }
-    let jpeg_len = u32::try_from(jpeg.len()).expect("a jpeg that cannot fit a record prefix");
+    let jpeg_len = u32::try_from(jpeg.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "jpeg too long for a record prefix",
+        )
+    })?;
     file.seek(SeekFrom::Start(tail_end))?;
     file.set_len(tail_end)?;
     file.write_all(&wall_ms.to_le_bytes())?;
@@ -90,7 +97,7 @@ pub fn read_range(
                 );
             }
         }
-        minute += 1;
+        minute = minute.saturating_add(1);
     }
     Ok(records)
 }
@@ -106,10 +113,10 @@ pub fn read_nearest(
     let tolerance = i64::try_from(within_ms).map_err(|_| too_large())?;
     let start = wall_ms.checked_sub(tolerance).ok_or_else(too_large)?;
     let end = wall_ms.checked_add(tolerance).ok_or_else(too_large)?;
-    let mut nearest: Option<(i64, StripRecord)> = None;
+    let mut nearest: Option<(u64, StripRecord)> = None;
     for record in read_range(root, camera, start, end)? {
-        let distance = (record.wall_ms - wall_ms).abs();
-        if distance < nearest.as_ref().map_or(i64::MAX, |(best, _)| *best) {
+        let distance = record.wall_ms.abs_diff(wall_ms);
+        if distance < nearest.as_ref().map_or(u64::MAX, |(best, _)| *best) {
             nearest = Some((distance, record));
         }
     }
@@ -122,16 +129,15 @@ fn walk(file: &mut File) -> io::Result<(u64, Vec<StripRecord>)> {
     let mut records = Vec::new();
     let mut ms_bytes = [0u8; 8];
     let mut len_bytes = [0u8; 4];
-    loop {
-        if file_len - cursor < RECORD_HEADER_LEN {
-            break;
-        }
-        let rest = file_len - cursor;
+    while let Some(body_room) = file_len
+        .saturating_sub(cursor)
+        .checked_sub(RECORD_HEADER_LEN)
+    {
         file.seek(SeekFrom::Start(cursor))?;
         file.read_exact(&mut ms_bytes)?;
         file.read_exact(&mut len_bytes)?;
         let jpeg_len = u64::from(u32::from_le_bytes(len_bytes));
-        if jpeg_len > rest - RECORD_HEADER_LEN {
+        if jpeg_len > body_room {
             break;
         }
         let Ok(body_len) = usize::try_from(jpeg_len) else {
@@ -143,7 +149,9 @@ fn walk(file: &mut File) -> io::Result<(u64, Vec<StripRecord>)> {
             wall_ms: i64::from_le_bytes(ms_bytes),
             jpeg,
         });
-        cursor += RECORD_HEADER_LEN + jpeg_len;
+        cursor = cursor
+            .saturating_add(RECORD_HEADER_LEN)
+            .saturating_add(jpeg_len);
     }
     Ok((cursor, records))
 }
@@ -269,6 +277,25 @@ mod tests {
         let same = append(&dir, "cam", minute, &[0xA7u8; 900]).unwrap();
         assert_eq!(same, AppendOutcome::DroppedStale);
         assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_dir_all(&dir).expect("leave no temp dir");
+    }
+
+    #[test]
+    fn a_jpeg_too_long_for_the_length_prefix_is_refused_and_nothing_is_written() {
+        let dir = store_dir("oversized-jpeg");
+        let minute = hour_start_ms(2026, 12, 11, 9).expect("hour start") + 30 * MS_PER_MINUTE;
+        let too_big = vec![0u8; 4_294_967_297];
+        let refused = append(&dir, "cam", minute, &too_big);
+        drop(too_big);
+        assert!(matches!(
+            refused.err().map(|err| err.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        ));
+        let path = minute_path(&dir, "cam", minute);
+        assert_eq!(
+            std::fs::metadata(&path).map(|meta| meta.len()).ok(),
+            Some(0u64)
+        );
         std::fs::remove_dir_all(&dir).expect("leave no temp dir");
     }
 }

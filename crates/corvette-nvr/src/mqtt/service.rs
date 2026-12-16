@@ -40,14 +40,18 @@ pub const MQTT_PACKET_CEILING: usize = 1024 * 1024; // the client's default max 
 /// `<prefix>/<camera>/snapshot`: header, remaining length, topic length, topic and payload.
 #[must_use]
 pub const fn snapshot_packet_len(prefix: &str, camera: &str, payload_len: usize) -> usize {
-    let remaining = 2 + prefix.len() + camera.len() + 10 + payload_len;
+    let remaining = 2usize
+        .saturating_add(prefix.len())
+        .saturating_add(camera.len())
+        .saturating_add(10)
+        .saturating_add(payload_len);
     let varint = match remaining {
         0..=127 => 1,
         128..=16_383 => 2,
         16_384..=2_097_151 => 3,
         _ => 4,
     };
-    1 + varint + remaining
+    remaining.saturating_add(1).saturating_add(varint)
 }
 
 /// Whether the whole snapshot packet fits the smaller of the key and the packet ceiling.
@@ -558,7 +562,14 @@ impl Context {
         let count = u32::try_from(loop_state.cycles.len()).unwrap_or(1).max(1);
         for (index, cycle) in loop_state.cycles.iter_mut().enumerate() {
             let place = u32::try_from(index).unwrap_or(0);
-            cycle.next_due = now + self.settings.still_interval * place / count;
+            let stagger_nanos = self
+                .settings
+                .still_interval
+                .as_nanos()
+                .saturating_mul(u128::from(place))
+                .div_euclid(u128::from(count));
+            let step = Duration::from_nanos(u64::try_from(stagger_nanos).unwrap_or(u64::MAX));
+            cycle.next_due = now.checked_add(step).unwrap_or_else(Instant::now);
         }
     }
 
@@ -575,8 +586,21 @@ impl Context {
                 continue;
             }
             let elapsed = now.saturating_duration_since(cycle.next_due);
-            let slots = u32::try_from(elapsed.as_secs() / interval_secs + 1).unwrap_or(u32::MAX);
-            cycle.next_due += interval * slots;
+            let slots = u32::try_from(
+                elapsed
+                    .as_secs()
+                    .div_euclid(interval_secs)
+                    .saturating_add(1),
+            )
+            .unwrap_or(u32::MAX);
+            let advance = Duration::from_nanos(
+                u64::try_from(interval.as_nanos().saturating_mul(u128::from(slots)))
+                    .unwrap_or(u64::MAX),
+            );
+            cycle.next_due = cycle
+                .next_due
+                .checked_add(advance)
+                .unwrap_or_else(Instant::now);
             if cycle.in_flight
                 || !self
                     .states
@@ -636,7 +660,7 @@ impl Context {
                 }
             }
             Err(detail) => {
-                cycle.failures += 1;
+                cycle.failures = cycle.failures.saturating_add(1);
                 if cycle.failures == 1 {
                     (self.still_log)(&format!(
                         "the still capture for camera {camera} is failing: {detail}"
@@ -670,7 +694,9 @@ impl Context {
         }
         self.birth.pending = true;
         let spread = (self.seed)() % (BIRTH_MAX_SPREAD_MS + 1);
-        self.birth.due = Instant::now() + Duration::from_millis(spread);
+        self.birth.due = Instant::now()
+            .checked_add(Duration::from_millis(spread))
+            .unwrap_or_else(Instant::now);
         self.birth.armed = true;
     }
 
@@ -679,10 +705,10 @@ impl Context {
         if !self.birth.pending {
             return;
         }
-        let cooldown_over = self
-            .birth
-            .last_run
-            .is_none_or(|ran| ran + BIRTH_COOLDOWN <= Instant::now());
+        let cooldown_over = self.birth.last_run.is_none_or(|ran| {
+            ran.checked_add(BIRTH_COOLDOWN)
+                .is_none_or(|due| due <= Instant::now())
+        });
         if cooldown_over {
             self.birth.pending = false;
             self.birth.last_run = Some(Instant::now());
@@ -692,7 +718,7 @@ impl Context {
         let Some(ran) = self.birth.last_run else {
             return;
         };
-        self.birth.due = ran + BIRTH_COOLDOWN;
+        self.birth.due = ran.checked_add(BIRTH_COOLDOWN).unwrap_or_else(Instant::now);
         self.birth.armed = true;
     }
 

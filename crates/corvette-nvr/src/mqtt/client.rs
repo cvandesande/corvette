@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::mqtt::packet::{self, Connect, LastWill, Packet, Publish, QoS, Subscribe, Subscription};
 
@@ -252,7 +252,7 @@ async fn run(
     let connect_bytes = match packet::encode(&Packet::Connect(connect_frame(&settings))) {
         Ok(bytes) => bytes,
         Err(err) => {
-            let _ = sinks.events.try_send(ClientEvent::Disconnected {
+            let _event_sent = sinks.events.try_send(ClientEvent::Disconnected {
                 reason: format!("settings cannot be encoded: {err}"),
             });
             return;
@@ -280,17 +280,17 @@ async fn run(
             Ok(link) => match link.drive(&mut publish_rx, &mut control_rx).await {
                 LinkEnd::Stopped => return,
                 LinkEnd::Lost { reason } => {
-                    let _ = sinks.events.try_send(ClientEvent::Disconnected { reason });
+                    let _event_sent = sinks.events.try_send(ClientEvent::Disconnected { reason });
                 }
             },
             Err(SessionEnd::Stopped) => return,
             Err(SessionEnd::Refused { return_code }) => {
-                let _ = sinks
+                let _event_sent = sinks
                     .events
                     .try_send(ClientEvent::ConnectRefused { return_code });
             }
             Err(SessionEnd::Lost { reason }) => {
-                let _ = sinks.events.try_send(ClientEvent::Disconnected { reason });
+                let _event_sent = sinks.events.try_send(ClientEvent::Disconnected { reason });
             }
         }
         let attempt = started.elapsed();
@@ -311,7 +311,7 @@ fn end_of_attempt(backoff: &mut Duration, attempt: Duration) {
     *backoff = if attempt >= STABLE_CONNECTION {
         BACKOFF_INITIAL
     } else {
-        (*backoff * 2).min(BACKOFF_MAX)
+        backoff.saturating_mul(2).min(BACKOFF_MAX)
     };
 }
 
@@ -323,7 +323,7 @@ async fn backoff_or_stop(
 ) -> bool {
     let pause = jittered_delay(delay, jitter_seed());
     tokio::select! {
-        () = sleep_until(Instant::now() + pause) => false,
+        () = sleep(pause) => false,
         Some(Control::Stop(ack_tx)) = control_rx.recv() => {
             let _done = ack_tx.send(());
             true
@@ -334,7 +334,8 @@ async fn backoff_or_stop(
 /// Spreads reconnect storms by at most a fifth of the delay.
 fn jittered_delay(delay: Duration, seed: u64) -> Duration {
     let spread = delay.as_nanos() / 5;
-    let extra = u64::try_from(u128::from(seed) % (spread + 1)).unwrap_or(u64::MAX);
+    let extra =
+        u64::try_from(u128::from(seed).rem_euclid(spread.saturating_add(1))).unwrap_or(u64::MAX);
     delay.saturating_add(Duration::from_nanos(extra))
 }
 
@@ -420,7 +421,7 @@ impl<'a> Link<'a> {
                 Ok(n) => n,
                 Err(err) => return Err(lost(format!("handshake read: {err}"))),
             };
-            body.extend_from_slice(&scratch[..read]);
+            body.extend(scratch.iter().take(read));
             match packet::decode(&body, settings.max_packet_len) {
                 Ok(packet::Decoded::NeedMore) => {}
                 Ok(packet::Decoded::Complete {
@@ -468,14 +469,20 @@ impl<'a> Link<'a> {
     ) -> LinkEnd {
         loop {
             let keepalive = Duration::from_secs(u64::from(self.settings.keepalive_secs));
+            let half_keepalive =
+                Duration::from_millis(u64::from(self.settings.keepalive_secs).saturating_mul(500));
             let ping_due = (self.settings.keepalive_secs > 0 && !self.ping_pending)
-                .then(|| self.last_activity + keepalive / 2);
-            let pong_deadline = self.ping_pending.then(|| self.ping_sent + keepalive);
+                .then(|| self.last_activity.checked_add(half_keepalive))
+                .flatten();
+            let pong_deadline = self
+                .ping_pending
+                .then(|| self.ping_sent.checked_add(keepalive))
+                .flatten();
             let retransmit_due = self
                 .inflight
                 .values()
                 .filter(|held| !held.dup_sent)
-                .map(|held| held.sent_at + PUBACK_RETRANSMIT)
+                .filter_map(|held| held.sent_at.checked_add(PUBACK_RETRANSMIT))
                 .min();
             tokio::select! {
                 read = self.stream.read(&mut self.scratch) => {
@@ -598,7 +605,7 @@ impl<'a> Link<'a> {
     }
 
     async fn on_bytes(&mut self, n: usize) -> Result<(), String> {
-        self.body.extend_from_slice(&self.scratch[..n]);
+        self.body.extend(self.scratch.iter().take(n));
         loop {
             let decoded = packet::decode(&self.body, self.settings.max_packet_len)
                 .map_err(|err| format!("protocol: {err}"))?;
@@ -749,7 +756,7 @@ fn next_packet_id(inflight: &HashMap<u16, Inflight>, counter: &mut u16) -> u16 {
         *counter = if *counter == u16::MAX {
             1
         } else {
-            *counter + 1
+            counter.saturating_add(1)
         };
         if !inflight.contains_key(counter) {
             return *counter;

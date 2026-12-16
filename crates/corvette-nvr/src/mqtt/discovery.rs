@@ -57,7 +57,7 @@ pub(crate) fn configs(
     stills: bool,
 ) -> Vec<Config> {
     let availability = quoted(&format!("{prefix}/available"));
-    let mut configs = Vec::with_capacity(cameras.len() * 5 + 1);
+    let mut configs = Vec::with_capacity(cameras.len().saturating_mul(5).saturating_add(1));
     for camera in cameras {
         let name = camera.name.as_str();
         let device = device_object(name, &format!("Corvette {}", camera.display_name));

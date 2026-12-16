@@ -46,7 +46,7 @@ fn stub_decoder() -> PathBuf {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.subsec_nanos())
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _cleaned = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("stub directory");
     let path = dir.join("stub.sh");
     std::fs::write(&path, format!("#!/bin/sh\n{PRINT_JPEG}\n")).expect("write stub");

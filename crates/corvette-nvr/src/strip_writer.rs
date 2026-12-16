@@ -155,7 +155,7 @@ fn beat(worker: &CameraWorker<'_>, state: &mut Beat, now_ms: i64) {
     let floor = match state.last_picture_second {
         None => i64::MIN,
         Some(last) if active => last,
-        Some(last) => last + QUIET_INTERVAL_S - 1,
+        Some(last) => last.saturating_add(QUIET_INTERVAL_S).saturating_sub(1),
     };
     if now_seconds <= floor {
         return;
@@ -237,18 +237,20 @@ fn encode_frame(runtime: &tokio::runtime::Handle, frame: &RingFrame) -> Result<V
 
 /// The nearest whole ratio of frame width to strip width, never below one; at this ratio a multiple of 320 lands exactly on it.
 fn shrink_divisor(width: u64) -> u32 {
-    let rounded = (width + STRIP_WIDTH_PX / 2) / STRIP_WIDTH_PX;
+    let rounded = width.saturating_add(STRIP_WIDTH_PX / 2) / STRIP_WIDTH_PX;
     u32::try_from(rounded).unwrap_or(1).max(1)
 }
 
 /// Accumulates one written record; opening a new minute closes the previous one's debug line.
 fn note_minute(camera: &str, state: &mut Beat, wall_ms: i64, jpeg_len: usize) {
-    let minute_ms = wall_ms.div_euclid(MS_PER_MINUTE) * MS_PER_MINUTE;
+    let minute_ms = wall_ms
+        .div_euclid(MS_PER_MINUTE)
+        .saturating_mul(MS_PER_MINUTE);
     if state.minute_start_ms != Some(minute_ms) {
         close_previous_minute(camera, state);
         state.minute_start_ms = Some(minute_ms);
     }
-    state.minute_pictures += 1;
+    state.minute_pictures = state.minute_pictures.saturating_add(1);
     state.minute_bytes = state.minute_bytes.saturating_add(jpeg_len as u64);
 }
 
@@ -258,7 +260,7 @@ fn close_previous_minute(camera: &str, state: &mut Beat) {
     };
     if state.minute_pictures > 0 {
         let when = corvette_log::utc_time(epoch_seconds(start));
-        let kilobytes = (state.minute_bytes + 512) / 1024;
+        let kilobytes = state.minute_bytes.saturating_add(512) / 1024;
         corvette_log::debug(
             Component::Scrub,
             format_args!(
@@ -299,7 +301,13 @@ mod tests {
     }
 
     fn test_frame(time_ms: i64, width: u32, height: u32) -> RingFrame {
-        let len = usize::try_from(u64::from(width) * u64::from(height) * 3 / 2).expect("small");
+        let len = usize::try_from(
+            u64::from(width)
+                .saturating_mul(u64::from(height))
+                .saturating_mul(3)
+                / 2,
+        )
+        .expect("small");
         RingFrame {
             time_ms,
             width,
@@ -323,12 +331,13 @@ mod tests {
 
     /// utime + stime + waited-for children, jiffies at 100 Hz: /proc/self/stat fields after the comm field.
     fn cpu_jiffies(stat: &str) -> u64 {
-        stat[stat.rfind(')').expect("comm") + 2..]
+        stat.get(stat.rfind(')').expect("comm").saturating_add(2)..)
+            .expect("past comm")
             .split(' ')
             .skip(11)
             .take(4)
             .fold(0u64, |acc, word| {
-                acc + word.parse::<u64>().expect("jiffies")
+                acc.saturating_add(word.parse::<u64>().expect("jiffies"))
             })
     }
 
@@ -381,14 +390,19 @@ mod tests {
         }
 
         fn records(&self, camera: &str) -> Vec<strip_store::StripRecord> {
-            strip_store::read_range(&self.root, camera, self.t0 - 3_600_000, self.t0 + 3_600_000)
-                .expect("store reads")
+            strip_store::read_range(
+                &self.root,
+                camera,
+                self.t0.saturating_sub(3_600_000),
+                self.t0.saturating_add(3_600_000),
+            )
+            .expect("store reads")
         }
     }
 
     impl Drop for Harness {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
+            let _cleaned = std::fs::remove_dir_all(&self.root);
         }
     }
 

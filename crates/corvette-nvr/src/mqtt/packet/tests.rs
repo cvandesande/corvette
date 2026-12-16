@@ -548,3 +548,33 @@ fn a_decode_max_below_the_body_reports_too_large() {
         })
     ));
 }
+
+#[test]
+fn a_lying_four_byte_remaining_length_refuses_before_the_body_arrives() {
+    let bytes = [0x30u8, 0xFF, 0xFF, 0xFF, 0x7F];
+    assert!(matches!(
+        decode(&bytes, 64),
+        Err(ProtocolError::PacketTooLarge {
+            remaining: 268_435_455,
+            max: 64
+        })
+    ));
+}
+
+#[test]
+fn a_topic_length_past_the_declared_body_is_refused() {
+    let bytes = [0x10u8, 0x05, 0x00, 0x10, b'a', b'b', b'c'];
+    assert!(matches!(
+        decode(&bytes, MAX_REMAINING_LENGTH),
+        Err(ProtocolError::TruncatedBody)
+    ));
+}
+
+#[test]
+fn a_publish_topic_length_past_the_declared_body_is_refused() {
+    let bytes = [0x30u8, 0x05, 0x00, 0x10, b'a', b'b', b'c'];
+    assert!(matches!(
+        decode(&bytes, MAX_REMAINING_LENGTH),
+        Err(ProtocolError::TruncatedBody)
+    ));
+}

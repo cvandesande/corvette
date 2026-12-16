@@ -292,6 +292,21 @@ async fn missing_pingresp_tears_down_and_reconnects() {
 }
 
 #[tokio::test]
+async fn an_idle_link_sends_a_pingreq_before_giving_up() {
+    let broker = FakeBroker::start().expect("bind");
+    let mut settings = settings_for(&broker);
+    settings.keepalive_secs = 2;
+    let mut client = Client::connect(settings);
+    assert_eq!(next_event(&mut client.events).await, ClientEvent::Connected);
+    sleep(Duration::from_millis(2_500)).await;
+    assert!(broker.record().pingreqs >= 1, "idle link sent no pingreq");
+    while let Ok(event) = client.events.try_recv() {
+        assert!(!matches!(event, ClientEvent::Disconnected { .. }));
+    }
+    client.handle.stop().await;
+}
+
+#[tokio::test]
 async fn a_full_queue_drops_the_newest_and_counts() {
     let (addr, guard) = silent_broker().await;
     let settings = Settings {
@@ -449,6 +464,14 @@ fn packet_id_allocation_skips_held_ids_across_the_wrap() {
     assert_eq!(next_packet_id(&held, &mut counter), 3);
     assert_eq!(next_packet_id(&held, &mut counter), 4);
     assert!(held.contains_key(&u16::MAX) && held.contains_key(&1) && held.contains_key(&2));
+}
+
+#[test]
+fn packet_ids_wrap_at_the_ceiling_and_never_reuse_zero() {
+    let inflight: HashMap<u16, Inflight> = HashMap::new();
+    let mut counter = 65_534u16;
+    assert_eq!(next_packet_id(&inflight, &mut counter), 65_535);
+    assert_eq!(next_packet_id(&inflight, &mut counter), 1);
 }
 
 #[tokio::test]
