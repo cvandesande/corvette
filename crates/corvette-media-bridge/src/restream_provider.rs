@@ -91,18 +91,19 @@ impl FrameReceiver for BroadcastFrameReceiver {
 }
 
 /// Feeds one camera's frames to the restream server until the source closes.
-///
-/// # Panics
-///
-/// Panics if `name` was never [`MultiCameraProvider::register`]ed.
 pub async fn run_restream_feed(
     name: String,
     mut client_frames: broadcast::Receiver<ClientFrame>,
     provider: Arc<MultiCameraProvider>,
 ) {
-    let camera = provider
-        .camera(&name)
-        .unwrap_or_else(|| panic!("camera {name:?} was never registered"));
+    let Some(camera) = provider.camera(&name) else {
+        log_event(
+            &name,
+            "restream-feed-unknown-camera",
+            "closing: no such camera is registered",
+        );
+        return;
+    };
     let mut parameter_sets = ParameterSetCache::default();
     let mut clock = RtpClock::video();
 
@@ -120,7 +121,7 @@ pub async fn run_restream_feed(
                     timestamp: clock.elapsed(frame.timestamp),
                     payload: frame.payload.to_vec(),
                 };
-                let _ = camera.frames.send(adapted);
+                camera.frames.send(adapted).ok();
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {}
             Err(broadcast::error::RecvError::Closed) => {
@@ -190,7 +191,7 @@ mod tests {
     use crate::parameter_sets::START_CODE_LEN;
 
     fn annex_b(nal: &[u8]) -> Bytes {
-        let mut payload = Vec::with_capacity(nal.len() + START_CODE_LEN);
+        let mut payload = Vec::with_capacity(nal.len().saturating_add(START_CODE_LEN));
         payload.extend_from_slice(&[0, 0, 0, 1]);
         payload.extend_from_slice(nal);
         Bytes::from(payload)
@@ -274,6 +275,40 @@ mod tests {
             cache
                 .observe(&frame(ClientCodec::Aac, 0, &[0xAB; 8]))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn run_restream_feed_ends_on_its_own_when_the_camera_was_never_registered() {
+        let provider = Arc::new(MultiCameraProvider::default());
+        let (_sender, receiver) = broadcast::channel(1);
+        let (outcome, captured) = crate::supervise::captured_during(|| {
+            let runtime =
+                tokio::runtime::Runtime::new().expect("a runtime for the unregistered-camera path");
+            runtime.block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    run_restream_feed("ghost".to_string(), receiver, provider),
+                )
+                .await
+            })
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the checks would be vacuous"
+        );
+        assert!(
+            outcome.is_ok(),
+            "a task for an unregistered camera must end as a logged refusal, not panic or hang"
+        );
+        let want = (
+            corvette_log::Level::Warn,
+            corvette_log::Component::Serve,
+            "ghost: restream-feed-unknown-camera closing: no such camera is registered".to_string(),
+        );
+        assert!(
+            captured.contains(&want),
+            "expected the assigned warn serve triple: {captured:?}"
         );
     }
 }

@@ -85,7 +85,8 @@ pub async fn run_fmp4_repackage(
                     camera.state.init.send_replace(Some(segment));
                 }
                 if let Some(fragment) = fragmenter.next(&frame) {
-                    let _ = camera.state.fragments.send(fragment.bytes);
+                    // a send failure only means no viewer is connected: normal between viewers
+                    camera.state.fragments.send(fragment.bytes).ok();
                 }
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -168,7 +169,7 @@ async fn handle_connection(stream: TcpStream, store: &MultiCameraFmp4Store) {
             "fmp4-ws-unknown-camera",
             "closing: no such camera is configured",
         );
-        let _ = ws_stream.close(None).await;
+        ws_stream.close(None).await.ok();
         return;
     };
 

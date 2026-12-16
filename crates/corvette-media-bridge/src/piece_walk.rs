@@ -123,11 +123,11 @@ fn read_u64(bytes: &[u8], at: usize) -> Option<u64> {
 }
 
 fn read_box(bytes: &[u8], start: usize, limit: usize) -> Result<BoxRef, WalkError> {
-    let raw_size = read_u32(bytes, start).ok_or(WalkError::Truncated)?;
-    if raw_size == 0 || raw_size == 1 {
-        return Err(WalkError::BoxSizeInvalid);
-    }
-    let size = usize::try_from(raw_size).map_err(|_| WalkError::BoxSizeInvalid)?;
+    let header = read_u64(bytes, start).ok_or(WalkError::Truncated)?;
+    let [s0, s1, s2, s3, k0, k1, k2, k3] = header.to_be_bytes();
+    let size = usize::try_from(u32::from_be_bytes([s0, s1, s2, s3]))
+        .map_err(|_| WalkError::BoxSizeInvalid)?;
+    let kind = [k0, k1, k2, k3];
     if size < BOX_HEADER_LEN {
         return Err(WalkError::BoxSizeInvalid);
     }
@@ -135,15 +135,11 @@ fn read_box(bytes: &[u8], start: usize, limit: usize) -> Result<BoxRef, WalkErro
     if end > limit || end > bytes.len() {
         return Err(WalkError::Truncated);
     }
-    let kind: [u8; 4] = bytes
-        .get(start + 4..start + 8)
-        .and_then(|window| <[u8; 4]>::try_from(window).ok())
-        .ok_or(WalkError::Truncated)?;
     Ok(BoxRef { kind, start, end })
 }
 
 fn first_child(bytes: &[u8], parent: BoxRef, wanted: [u8; 4]) -> Option<BoxRef> {
-    let mut start = parent.start.checked_add(BOX_HEADER_LEN)?;
+    let mut start = parent.start.saturating_add(BOX_HEADER_LEN);
     while start < parent.end {
         let child = read_box(bytes, start, parent.end).ok()?;
         if child.kind == wanted {
@@ -252,7 +248,7 @@ fn fragment_facts(bytes: &[u8], moof: BoxRef) -> Result<(u64, u64), WalkError> {
 
 fn trun_duration_sum(bytes: &[u8], traf: BoxRef) -> Result<u64, WalkError> {
     let mut total = 0u64;
-    let mut start = traf.start + BOX_HEADER_LEN;
+    let mut start = traf.start.saturating_add(BOX_HEADER_LEN);
     while start < traf.end {
         let child = read_box(bytes, start, traf.end).map_err(|_| WalkError::TrunMalformed)?;
         if child.kind == *b"trun" {
@@ -273,28 +269,25 @@ fn trun_durations(bytes: &[u8], trun: BoxRef) -> Result<u64, WalkError> {
 }
 
 fn trun_sample_durations(bytes: &[u8], trun: BoxRef) -> Result<Vec<u64>, WalkError> {
-    let body = trun
-        .start
-        .checked_add(BOX_HEADER_LEN)
-        .ok_or(WalkError::TrunMalformed)?;
+    let body = trun.start.saturating_add(BOX_HEADER_LEN);
     let flags = read_u32(bytes, body).ok_or(WalkError::TrunMalformed)? & 0x00FF_FFFF;
-    let sample_count = read_u32(bytes, body + 4).ok_or(WalkError::TrunMalformed)?;
-    let mut table = body + 8;
+    let sample_count = read_u32(bytes, body.saturating_add(4)).ok_or(WalkError::TrunMalformed)?;
+    let mut table = body.saturating_add(8);
     if flags & TRUN_DATA_OFFSET != 0 {
-        table += 4;
+        table = table.saturating_add(4);
     }
     if flags & TRUN_FIRST_SAMPLE_FLAGS != 0 {
-        table += 4;
+        table = table.saturating_add(4);
     }
     if flags & TRUN_SAMPLE_DURATION == 0 {
         return Ok(Vec::new());
     }
-    let mut entry_len = 4;
+    let mut entry_len = 4usize;
     if flags & TRUN_SAMPLE_SIZE != 0 {
-        entry_len += 4;
+        entry_len = entry_len.saturating_add(4);
     }
     if flags & TRUN_SAMPLE_FLAGS != 0 {
-        entry_len += 4;
+        entry_len = entry_len.saturating_add(4);
     }
     let table_len = usize::try_from(sample_count)
         .ok()
@@ -360,7 +353,7 @@ pub fn sample_times(bytes: &[u8]) -> Result<PieceSamples, WalkError> {
     for moof in layout.moofs {
         let (traf, base) = fragment_base(bytes, moof)?;
         let mut at = base;
-        let mut start = traf.start + BOX_HEADER_LEN;
+        let mut start = traf.start.saturating_add(BOX_HEADER_LEN);
         while start < traf.end {
             let child = read_box(bytes, start, traf.end).map_err(|_| WalkError::TrunMalformed)?;
             if child.kind == *b"trun" {

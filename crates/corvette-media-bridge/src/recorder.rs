@@ -106,7 +106,7 @@ impl PieceRecorder {
             return;
         };
         let step = i64::from(frame.timestamp.wrapping_sub(piece.prev_ts).cast_signed());
-        if step < 0 || step > piece.last_step + DISCONTINUOUS_TICKS {
+        if step < 0 || step > piece.last_step.saturating_add(DISCONTINUOUS_TICKS) {
             self.close_piece(piece);
             log_event(
                 &self.settings.camera,
@@ -129,8 +129,10 @@ impl PieceRecorder {
             self.note_write_failure(format_args!("write {}: {error}", part_path.display()));
             return;
         }
-        piece.ticks += u64::from(fragment.duration_ticks);
-        piece.bytes_written += fragment.bytes.len();
+        piece.ticks = piece
+            .ticks
+            .saturating_add(u64::from(fragment.duration_ticks));
+        piece.bytes_written = piece.bytes_written.saturating_add(fragment.bytes.len());
         self.open = Some(piece);
     }
 
@@ -147,7 +149,7 @@ impl PieceRecorder {
     }
 
     fn cut_ticks(&self) -> u64 {
-        u64::from(self.settings.piece_seconds) * u64::from(VIDEO_CLOCK_RATE_HZ)
+        u64::from(self.settings.piece_seconds).saturating_mul(u64::from(VIDEO_CLOCK_RATE_HZ))
     }
 
     fn maybe_start(&mut self, frame: &ClientFrame) {
@@ -198,7 +200,7 @@ impl PieceRecorder {
             seq,
             start_ms,
             ticks: u64::from(fragment.duration_ticks),
-            bytes_written: init.len() + fragment.bytes.len(),
+            bytes_written: init.len().saturating_add(fragment.bytes.len()),
             codec,
             prev_ts: frame.timestamp,
             last_step: 0,
@@ -216,30 +218,40 @@ impl PieceRecorder {
             codec,
             ..
         } = piece;
-        let span_ms = ticks.saturating_mul(1_000) / u64::from(VIDEO_CLOCK_RATE_HZ);
-        let duration_ms = i64::try_from(span_ms).expect("a piece's millisecond span fits i64");
+        let duration_ms = ticks
+            .saturating_mul(1_000)
+            .div_euclid(u64::from(VIDEO_CLOCK_RATE_HZ));
+        // dividing even the saturated span by the clock rate stays under i64::MAX
         let camera = &self.settings.camera;
-        let end_ms = start_ms.saturating_add(duration_ms);
+        let end_ms = start_ms.saturating_add(duration_ms.cast_signed());
         let parts = utc_parts(start_ms);
         let date = format!("{:04}-{:02}-{:02}", parts.year, parts.month, parts.day);
         let hour = format!("{:02}", parts.hour);
-        let block_path = self
+        let block_dir = self
             .settings
             .root
             .join("recordings")
             .join(camera)
             .join(&date)
-            .join(&hour)
-            .join(format!("{start_ms}-{seq}.mp4"));
-        let staged = self.settings.staging.as_ref().map(|dir| {
-            dir.join(camera)
-                .join(format!("{start_ms}-{seq}-{end_ms}.mp4"))
-        });
-        let (final_path, block_tree) = staged.as_ref().map_or_else(
-            || (block_path.clone(), Some((date, hour))),
-            |path| (path.clone(), None),
+            .join(&hour);
+        let (final_dir, final_name, block_tree) = self.settings.staging.as_ref().map_or_else(
+            || {
+                (
+                    block_dir,
+                    format!("{start_ms}-{seq}.mp4"),
+                    Some((date, hour)),
+                )
+            },
+            |dir| {
+                (
+                    dir.join(camera),
+                    format!("{start_ms}-{seq}-{end_ms}.mp4"),
+                    None,
+                )
+            },
         );
-        if let Err((step, error)) = close_and_move(file, &part_path, &final_path) {
+        let final_path = final_dir.join(&final_name);
+        if let Err((step, error)) = close_and_move(file, &part_path, &final_dir, &final_path) {
             abandon_part(&part_path);
             self.note_write_failure(format_args!(
                 "close {step} {} -> {}: {error}",
@@ -254,11 +266,7 @@ impl PieceRecorder {
         }
         let Some((date, hour)) = block_tree else {
             if let Some(captured) = &self.captured {
-                captured.record(
-                    camera,
-                    start_ms.saturating_add(duration_ms),
-                    u64::try_from(bytes_written).unwrap_or(u64::MAX),
-                );
+                captured.record(camera, end_ms, bytes_written as u64);
             }
             return;
         };
@@ -267,13 +275,9 @@ impl PieceRecorder {
             seq,
             start_ms,
             end_ms,
-            duration_s: Duration::from_millis(
-                u64::try_from(duration_ms).expect("a piece's duration is never negative"),
-            )
-            .as_secs_f64(),
+            duration_s: Duration::from_millis(duration_ms).as_secs_f64(),
             path: format!("recordings/{camera}/{date}/{hour}/{start_ms}-{seq}.mp4"),
-            size_bytes: u64::try_from(bytes_written)
-                .expect("a length this process could write fits u64"),
+            size_bytes: bytes_written as u64,
             codec: codec.to_owned(),
         };
         if self
@@ -297,20 +301,18 @@ impl PieceRecorder {
 
 /// Removes an abandoned piece's own part file, the only file this recorder ever deletes.
 fn abandon_part(part_path: &Path) {
-    let _ = fs::remove_file(part_path);
+    fs::remove_file(part_path).ok();
 }
 
 fn close_and_move(
     mut file: File,
     part_path: &Path,
+    final_dir: &Path,
     final_path: &Path,
 ) -> Result<(), (&'static str, std::io::Error)> {
     file.flush().map_err(|source| ("flush", source))?;
     file.sync_all().map_err(|source| ("sync", source))?;
     drop(file);
-    let final_dir = final_path
-        .parent()
-        .expect("a piece's final path always names a directory component");
     fs::create_dir_all(final_dir).map_err(|source| ("mkdir", source))?;
     fs::rename(part_path, final_path).map_err(|source| ("rename", source))
 }
@@ -321,7 +323,7 @@ fn codec_from_init(init: &[u8]) -> Option<&'static str> {
     let fourcc = init
         .windows(4)
         .position(|window| window == *b"stsd")
-        .and_then(|marker| init.get(marker + 16..marker + 20));
+        .and_then(|marker| init.get(marker.saturating_add(16)..marker.saturating_add(20)));
     match fourcc {
         Some(b"avc1") => Some("h264"),
         Some(b"hvc1" | b"hev1") => Some("h265"),
@@ -337,7 +339,7 @@ mod tests {
     use std::sync::atomic::{AtomicI64, Ordering};
 
     fn annex_b(nal: &[u8]) -> bytes::Bytes {
-        let mut payload = Vec::with_capacity(nal.len() + 4);
+        let mut payload = Vec::with_capacity(nal.len().saturating_add(4));
         payload.extend_from_slice(&[0, 0, 0, 1]);
         payload.extend_from_slice(nal);
         bytes::Bytes::from(payload)
@@ -351,6 +353,15 @@ mod tests {
         }
     }
 
+    const H265_VPS: &[u8] = &[
+        0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x02, 0x20, 0x21, 0x42, 0x01, 0xf9,
+    ];
+    const H265_SPS: &[u8] = &[
+        0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x60, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x03, 0x00, 0x78,
+    ];
+    const H265_PPS: &[u8] = &[0x44, 0x01, 0xc0, 0xf0, 0x96, 0xc5];
+
     #[test]
     fn codec_reads_the_sample_entry_the_init_segment_carries() {
         let mut tracker = InitSegmentTracker::default();
@@ -360,9 +371,9 @@ mod tests {
         assert_eq!(codec_from_init(&init), Some("h264"));
 
         let mut h265 = InitSegmentTracker::default();
-        h265.observe(&frame(Codec::H265, &[0x40, 0x01]));
-        h265.observe(&frame(Codec::H265, &[0x42, 0x01]));
-        h265.observe(&frame(Codec::H265, &[0x44, 0x01]));
+        h265.observe(&frame(Codec::H265, H265_VPS));
+        h265.observe(&frame(Codec::H265, H265_SPS));
+        h265.observe(&frame(Codec::H265, H265_PPS));
         let init = h265.current_init().expect("VPS+SPS+PPS complete the set");
         assert_eq!(codec_from_init(&init), Some("h265"));
 

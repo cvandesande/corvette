@@ -335,7 +335,9 @@ fn serve_words(unit: &str, event: &str, detail: &dyn std::fmt::Display) -> Optio
             Component::Serve,
             format!("{unit}: {event} {detail}"),
         ),
-        "fmp4-ws-unknown-camera" => Word::Sentence(
+        "fmp4-ws-unknown-camera"
+        | "hls-segment-unknown-camera"
+        | "restream-feed-unknown-camera" => Word::Sentence(
             corvette_log::Level::Warn,
             Component::Serve,
             format!("{unit}: {event} {detail}"),
@@ -623,6 +625,16 @@ mod tests {
                 .await;
 
                 log_event("attic", "fmp4-ws-viewer-disconnect", "viewer closed");
+                log_event(
+                    "attic",
+                    "hls-segment-unknown-camera",
+                    "closing: no such camera is registered",
+                );
+                log_event(
+                    "attic",
+                    "restream-feed-unknown-camera",
+                    "closing: no such camera is registered",
+                );
             });
         });
         corvette_log::set_level(corvette_log::Component::Serve, corvette_log::Level::Info);
@@ -643,6 +655,19 @@ mod tests {
                     want.to_string(),
                 )),
                 "no debug serve triple for {want}: {captured:?}"
+            );
+        }
+        for want in [
+            "attic: hls-segment-unknown-camera closing: no such camera is registered",
+            "attic: restream-feed-unknown-camera closing: no such camera is registered",
+        ] {
+            assert!(
+                captured.contains(&(
+                    corvette_log::Level::Warn,
+                    corvette_log::Component::Serve,
+                    want.to_string(),
+                )),
+                "no warn serve triple for {want}: {captured:?}"
             );
         }
     }

@@ -289,7 +289,7 @@ fn spawn_event_consumer_if_configured(
 /// Starts the camera units, the recording runtime and the three serving sockets, ending with the exit reason.
 ///
 /// `hls_store` must already hold [`hls::MultiCameraHlsStore::register`]ed entries for every
-/// camera in `config`; a camera missing from it panics its segment task.
+/// camera in `config`; a camera missing from it ends its segment task with a logged refusal.
 ///
 /// # Errors
 ///

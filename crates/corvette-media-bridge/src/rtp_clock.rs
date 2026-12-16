@@ -23,7 +23,9 @@ impl RtpClock {
     pub fn elapsed(&mut self, rtp_timestamp: u32) -> Duration {
         let first = *self.first.get_or_insert(rtp_timestamp);
         let ticks = rtp_timestamp.wrapping_sub(first);
-        let nanos = (u64::from(ticks) * 1_000_000_000) / u64::from(self.clock_rate_hz);
+        let nanos = u64::from(ticks)
+            .saturating_mul(1_000_000_000)
+            .div_euclid(u64::from(self.clock_rate_hz));
         Duration::from_nanos(nanos)
     }
 }

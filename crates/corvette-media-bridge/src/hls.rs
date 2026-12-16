@@ -52,7 +52,9 @@ impl SegmentBuilder {
         let finished = should_cut.then(|| self.cut());
 
         self.current.extend_from_slice(&fragment.bytes);
-        self.duration_ticks += u64::from(fragment.duration_ticks);
+        self.duration_ticks = self
+            .duration_ticks
+            .saturating_add(u64::from(fragment.duration_ticks));
         finished
     }
 
@@ -90,7 +92,7 @@ impl CameraHls {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let sequence = state.next_sequence;
-        state.next_sequence += 1;
+        state.next_sequence = state.next_sequence.saturating_add(1);
         state.segments.push_back(StoredSegment {
             sequence,
             duration_ticks: finished.duration_ticks,
@@ -179,13 +181,16 @@ impl CameraHls {
             playlist.push_str("#EXT-X-MAP:URI=\"init.mp4\"\n");
         }
         for (sequence, duration_ticks) in segments {
-            let millis = duration_ticks * 1000 / u64::from(VIDEO_CLOCK_RATE_HZ);
-            let _ = writeln!(
+            let millis = duration_ticks
+                .saturating_mul(1_000)
+                .div_euclid(u64::from(VIDEO_CLOCK_RATE_HZ));
+            writeln!(
                 playlist,
                 "#EXTINF:{}.{:03},\nsegment-{sequence}.m4s",
                 millis / 1000,
                 millis % 1000
-            );
+            )
+            .ok();
         }
         playlist
     }
@@ -235,17 +240,19 @@ impl MultiCameraHlsStore {
     }
 }
 
-/// # Panics
-///
-/// If `name` was never [`MultiCameraHlsStore::register`]ed -- a caller bug.
 pub async fn run_hls_segment(
     name: String,
     mut client_frames: broadcast::Receiver<ClientFrame>,
     store: Arc<MultiCameraHlsStore>,
 ) {
-    let camera = store
-        .camera(&name)
-        .unwrap_or_else(|| panic!("camera {name:?} was never registered"));
+    let Some(camera) = store.camera(&name) else {
+        log_event(
+            &name,
+            "hls-segment-unknown-camera",
+            "closing: no such camera is registered",
+        );
+        return;
+    };
     let mut init_tracker = InitSegmentTracker::default();
     let mut fragmenter = Fragmenter::default();
     let mut builder = SegmentBuilder::default();
@@ -412,7 +419,7 @@ async fn read_request_line_and_path(stream: &mut TcpStream) -> std::io::Result<S
                 "connection closed before a complete request header block arrived",
             ));
         }
-        buffer.extend_from_slice(&chunk[..read]);
+        buffer.extend_from_slice(chunk.split_at(read).0);
     }
 }
 
@@ -498,7 +505,7 @@ mod tests {
     const NON_IDR: &[u8] = &[0x41, 0x9a, 0x24, 0x6c];
 
     fn annex_b(nal: &[u8]) -> Bytes {
-        let mut payload = Vec::with_capacity(nal.len() + 4);
+        let mut payload = Vec::with_capacity(nal.len().saturating_add(4));
         payload.extend_from_slice(&[0, 0, 0, 1]);
         payload.extend_from_slice(nal);
         Bytes::from(payload)
@@ -725,6 +732,40 @@ mod tests {
         worker.abort();
     }
 
+    #[test]
+    fn run_hls_segment_ends_on_its_own_when_the_camera_was_never_registered() {
+        let store = Arc::new(MultiCameraHlsStore::default());
+        let (_sender, receiver) = broadcast::channel(1);
+        let (outcome, captured) = crate::supervise::captured_during(|| {
+            let runtime =
+                tokio::runtime::Runtime::new().expect("a runtime for the unregistered-camera path");
+            runtime.block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    run_hls_segment("ghost".to_string(), receiver, store),
+                )
+                .await
+            })
+        });
+        assert!(
+            !captured.is_empty(),
+            "capture caught nothing; the checks below would be vacuous"
+        );
+        assert!(
+            outcome.is_ok(),
+            "a task for an unregistered camera must end as a logged refusal, not panic or hang"
+        );
+        let want = (
+            corvette_log::Level::Warn,
+            corvette_log::Component::Serve,
+            "ghost: hls-segment-unknown-camera closing: no such camera is registered".to_string(),
+        );
+        assert!(
+            captured.contains(&want),
+            "expected the assigned warn serve triple: {captured:?}"
+        );
+    }
+
     #[tokio::test]
     async fn newest_picture_answers_init_and_the_newest_finished_segment() {
         let mut store = MultiCameraHlsStore::default();
@@ -820,7 +861,7 @@ mod tests {
 
         let mut request = String::from("GET /back/playlist.m3u8 HTTP/1.1\r\nHost: example\r\n");
         for i in 0..20 {
-            let _ = write!(request, "X-Extra-{i}: value\r\n");
+            write!(request, "X-Extra-{i}: value\r\n").ok();
         }
         request.push_str("\r\n");
         client.write_all(request.as_bytes()).await.unwrap();
@@ -845,7 +886,7 @@ mod tests {
 
         let mut request = String::from("GET /back/playlist.m3u8 HTTP/1.1\r\nHost: example\r\n");
         for i in 0..=MAX_REQUEST_HEADERS {
-            let _ = write!(request, "X-Extra-{i}: value\r\n");
+            write!(request, "X-Extra-{i}: value\r\n").ok();
         }
         request.push_str("\r\n");
         client.write_all(request.as_bytes()).await.unwrap();
