@@ -43,11 +43,8 @@ three on a desktop. Sections, top to bottom:
    "N cores, no limit set" when the reply carries no limit), "Worker CPU" (cores the
    worker used, a plain "N cores" figure), carrying the note "part of the container's
    CPU", "Container memory" (the container's
-   working set against its limit), then "Heap in use" carrying the note "memory the
-   program is using" and "Heap freed, still held" carrying the note "freed memory the
-   allocator has not returned to the system", then the card: "GPU load" and "GPU
-   memory". When the allocator reports no figures, the two heap rows leave the card.
-   The worker runs inside the NVR's container: its memory is the container's
+   working set against its limit), then the card: "GPU load" and "GPU
+   memory". The worker runs inside the NVR's container: its memory is the container's
    counter, so one memory row covers both, and the container's CPU already
    includes the worker, which is what the note says. Each GPU row carries the note
    "whole card, including video work": the load is the share of the interval the
@@ -114,7 +111,6 @@ dark control room alike. The full build direction is kept with the plan.
 | CPU, memory of each container | cgroup `cpu.stat` microsecond delta over the interval; `memory.current` less `inactive_file` from `memory.stat` (the working set: reclaimable page cache is removed and the memory-backed staging volume stays, since it counts against the limit) | New reads |
 | CPU limit | `cpu.max`; when it reads `max`, the online core count from `/proc/stat` | New reads |
 | Worker CPU | `/proc/self/stat`, read by the worker and returned in its health reply | New read |
-| Heap in use, heap freed held | The NVR process's own C allocator figures, `mallinfo2`: bytes handed out (`uordblks` plus `hblkhd`) and bytes freed into the allocator and kept from the system (`fordblks`), every arena included | New read |
 | GPU load | `gpu_busy_percent` from the card's own driver files under `/sys/class/drm/card*/device`, read once a second; the sample reports the mean of the interval's readings that parsed | New reads |
 | GPU memory | `mem_info_vram_used` and `mem_info_vram_total` from the same files; the sample reports the interval's last reading, in MiB rounded down | New reads |
 
@@ -125,10 +121,7 @@ set, so each container reads its own figures. In the two-container layout the wo
 returns its own CPU and memory readings and its model name in its health reply, and
 the NVR reads its own; when the NVR starts the worker as a child, the NVR container's
 figures include the worker and the page shows one row. Reads are plain file reads
-inside each process, once per sample. The two heap figures tell how much of the
-process's memory the program is using and how much is freed memory the allocator is
-holding back, so a growing figure on a healthy system says the allocator is keeping
-memory rather than the program needing it.
+inside each process, once per sample.
 
 The same figures also leave the pod on the detection service's status socket as a
 Prometheus text feed; "The detection service publishes metrics to local collectors" in

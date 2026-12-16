@@ -339,14 +339,7 @@ fn is_on_tmpfs(path: &Path) -> std::io::Result<bool> {
     use std::os::unix::ffi::OsStrExt as _;
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
-    // SAFETY: `c_path` is a valid NUL-terminated C string and `stat` is writable, aligned storage of the exact size `statfs` fills; the value is read only after the call returned zero.
-    let stat = unsafe {
-        if libc::statfs(c_path.as_ptr(), stat.as_mut_ptr()) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        stat.assume_init()
-    };
+    let stat = rustix::fs::statfs(c_path.as_c_str())?;
     Ok(u64::try_from(stat.f_type).is_ok_and(|magic| magic == TMPFS_MAGIC))
 }
 

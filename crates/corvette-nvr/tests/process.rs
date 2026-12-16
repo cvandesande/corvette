@@ -1,6 +1,7 @@
 //! Runs the real binary and proves the process's signal contract: a first stop signal drains within the budget, a second one exits with code 1 mid-drain.
 //! Every child this test starts is held by a Drop guard and the stubs carry a hard ceiling, so nothing outlives the test.
 
+use rustix::process::{Pid, Signal, kill_process};
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -148,11 +149,11 @@ impl Harness {
         self.guard.child.as_mut().expect("the child is still held")
     }
 
-    fn send_signal(&self, signal: i32) {
+    fn send_signal(&self, signal: Signal) {
         let child = self.guard.child.as_ref().expect("the child is still held");
-        // SAFETY: the pid belongs to the child process this test spawned and owns.
-        let sent = unsafe { libc::kill(child.id() as libc::pid_t, signal) };
-        assert_eq!(sent, 0, "sending the stop signal");
+        let pid =
+            Pid::from_raw(child.id().cast_signed()).expect("a spawned child has a nonzero pid");
+        kill_process(pid, signal).expect("sending the stop signal");
     }
 
     fn wait_exit(&mut self, budget: Duration) -> ExitStatus {
@@ -174,7 +175,7 @@ impl Harness {
 fn a_stop_signal_drains_every_component_and_exits_zero() {
     let mut harness = Harness::start("clean", None);
     let started = Instant::now();
-    harness.send_signal(libc::SIGTERM);
+    harness.send_signal(Signal::TERM);
     let status = harness.wait_exit(DRAIN_BUDGET);
     println!("drain took {:?}", started.elapsed());
     assert!(status.success(), "the nvr exited {status}");
@@ -197,7 +198,7 @@ fn a_stop_signal_drains_every_component_and_exits_zero() {
 fn a_second_stop_signal_during_the_drain_exits_with_code_one() {
     // The hold stops the drain after the bridge step for HOLD_MS, so the second signal lands mid-drain without racing it.
     let mut harness = Harness::start("twice", Some(HOLD_MS));
-    harness.send_signal(libc::SIGTERM);
+    harness.send_signal(Signal::TERM);
     std::thread::sleep(Duration::from_millis(HOLD_MS / 10));
     assert!(
         harness
@@ -207,7 +208,7 @@ fn a_second_stop_signal_during_the_drain_exits_with_code_one() {
             .is_none(),
         "the held drain released early"
     );
-    harness.send_signal(libc::SIGTERM);
+    harness.send_signal(Signal::TERM);
     let status = harness.wait_exit(Duration::from_secs(5));
     assert_eq!(status.code(), Some(1), "a second stop signal forces code 1");
     let _ = fs::remove_dir_all(&harness.dir);
@@ -246,9 +247,11 @@ fn the_binary_passes_worker_flags_through_so_the_worker_child_starts() {
     );
     // The stop signal drains the service, which ends the worker it supervises.
     let pid = guard.child.as_ref().expect("the child is held").id();
-    // SAFETY: the pid belongs to the child process this test spawned and owns.
-    let sent = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    assert_eq!(sent, 0, "sending the stop signal");
+    kill_process(
+        Pid::from_raw(pid.cast_signed()).expect("a spawned child has a nonzero pid"),
+        Signal::TERM,
+    )
+    .expect("sending the stop signal");
     let status = guard.wait_exit_child(Duration::from_secs(30));
     assert!(
         status.success(),
@@ -376,9 +379,11 @@ fn the_bridge_serves_the_camera_and_sub_registrations_from_the_file() {
         "an unlisted name serves nothing"
     );
     let pid = guard.child.as_ref().expect("the nvr is held").id();
-    // SAFETY: the pid belongs to the child process this test spawned and owns.
-    let sent = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    assert_eq!(sent, 0, "sending the stop signal");
+    kill_process(
+        Pid::from_raw(pid.cast_signed()).expect("a spawned child has a nonzero pid"),
+        Signal::TERM,
+    )
+    .expect("sending the stop signal");
     let status = guard.wait_exit_child(Duration::from_secs(30));
     assert!(
         status.success(),

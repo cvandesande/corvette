@@ -1,9 +1,3 @@
-# HELP corvette_nvr_heap_in_use_bytes Memory the NVR process allocator has handed out.
-# TYPE corvette_nvr_heap_in_use_bytes gauge
-corvette_nvr_heap_in_use_bytes 1887436800
-# HELP corvette_nvr_heap_free_held_bytes Memory freed into the NVR process allocator and kept from the system.
-# TYPE corvette_nvr_heap_free_held_bytes gauge
-corvette_nvr_heap_free_held_bytes 157286400
 # HELP corvette_nvr_memory_bytes Working-set memory of the NVR container.
 # TYPE corvette_nvr_memory_bytes gauge
 corvette_nvr_memory_bytes 251658240

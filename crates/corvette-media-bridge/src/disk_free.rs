@@ -9,15 +9,7 @@ use std::path::Path;
 pub fn free_bytes(root: &Path) -> std::io::Result<u64> {
     let path = CString::new(root.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
-    // SAFETY: `path` is a valid NUL-terminated C string and `stat` is writable, aligned storage
-    // of the exact size `statvfs` fills; the value is read only after the call returned zero.
-    let stat = unsafe {
-        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        stat.assume_init()
-    };
+    let stat = rustix::fs::statvfs(path.as_c_str())?;
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
@@ -26,15 +18,7 @@ pub fn free_bytes(root: &Path) -> std::io::Result<u64> {
 pub fn total_bytes(root: &Path) -> std::io::Result<u64> {
     let path = CString::new(root.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
-    // SAFETY: `path` is a valid NUL-terminated C string and `stat` is writable, aligned storage
-    // of the exact size `statvfs` fills; the value is read only after the call returned zero.
-    let stat = unsafe {
-        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        stat.assume_init()
-    };
+    let stat = rustix::fs::statvfs(path.as_c_str())?;
     Ok(stat.f_blocks.saturating_mul(stat.f_frsize))
 }
 
@@ -49,5 +33,16 @@ mod tests {
         let total = total_bytes(&dir).expect("total bytes of the temp dir");
         assert!(total >= free, "total {total} is below free {free}");
         assert!(total > 0, "total bytes is zero");
+    }
+
+    #[test]
+    fn a_missing_path_returns_the_operating_system_error() {
+        let error = free_bytes(std::path::Path::new("/corvette-disk-free-missing"))
+            .expect_err("a missing path has no free bytes");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::NotFound,
+            "the kind names the missing path"
+        );
     }
 }

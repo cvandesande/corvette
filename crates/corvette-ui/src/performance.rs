@@ -68,10 +68,6 @@ struct Sample {
     #[serde(default)]
     frames_dropped: Option<f64>,
     #[serde(default)]
-    heap_in_use_mib: Option<f64>,
-    #[serde(default)]
-    heap_free_mib: Option<f64>,
-    #[serde(default)]
     gpu: Option<GpuNow>,
     #[serde(default)]
     containers: Vec<ContainerNow>,
@@ -131,10 +127,6 @@ struct SeriesPart {
     request_max_us: Vec<Option<f64>>,
     #[serde(default)]
     frames_dropped: Vec<Option<f64>>,
-    #[serde(default)]
-    heap_in_use_mib: Vec<Option<f64>>,
-    #[serde(default)]
-    heap_free_mib: Vec<Option<f64>>,
     #[serde(default)]
     gpu_load_percent: Vec<Option<f64>>,
     #[serde(default)]
@@ -528,18 +520,6 @@ const CONTAINER_MEMORY_ROW: HostRowSpec = HostRowSpec {
     note: None,
     shows_limit: false,
 };
-const HEAP_IN_USE_ROW: HostRowSpec = HostRowSpec {
-    label: "Heap in use",
-    source: "nvr_heap",
-    note: Some("memory the program is using"),
-    shows_limit: false,
-};
-const HEAP_HELD_ROW: HostRowSpec = HostRowSpec {
-    label: "Heap freed, still held",
-    source: "nvr_heap",
-    note: Some("freed memory the allocator has not returned to the system"),
-    shows_limit: false,
-};
 const GPU_ROW_NOTE: &str = "whole card, including video work";
 const GPU_LOAD_ROW: HostRowSpec = HostRowSpec {
     label: "GPU load",
@@ -604,18 +584,6 @@ fn host_rows(
             sources,
         ));
     }
-    rows.extend(heap_row(
-        &HEAP_IN_USE_ROW,
-        sample.heap_in_use_mib,
-        &series.heap_in_use_mib,
-        sources,
-    ));
-    rows.extend(heap_row(
-        &HEAP_HELD_ROW,
-        sample.heap_free_mib,
-        &series.heap_free_mib,
-        sources,
-    ));
     rows.push(gpu_load_row(sample.gpu.as_ref(), series, sources));
     rows.push(gpu_memory_row(sample.gpu.as_ref(), series, sources));
     rows
@@ -699,28 +667,6 @@ fn mib_meter_percent(used: Option<f64>, limit: Option<f64>) -> Option<f64> {
         (Some(used), Some(limit)) if limit > 0.0 => Some((used / limit * 100.0).clamp(0.0, 100.0)),
         _ => None,
     }
-}
-
-/// One heap row; when the allocator source is off the row is left out of the card rather than shown as missing.
-fn heap_row(
-    spec: &HostRowSpec,
-    figure: Option<f64>,
-    history: &[Option<f64>],
-    sources: &BTreeMap<String, bool>,
-) -> Option<HostRowView> {
-    if !source_available(sources, spec.source) {
-        return None;
-    }
-    let (spark, spark_dot) = spark_layout(history);
-    Some(HostRowView {
-        label: spec.label.to_owned(),
-        figure: mib_figure(figure, None),
-        meter_percent: None,
-        spark,
-        spark_dot,
-        note: spec.note,
-        missing: false,
-    })
 }
 
 fn gpu_load_row(
@@ -1590,12 +1536,10 @@ mod tests {
     fn host_rows_carry_the_fixed_labels_figures_and_notes() {
         let answer = reply(
             r#"{"now":{"sample":{"gpu":{"load_percent":38,"memory_mib":142,"memory_limit_mib":4096},
-                "heap_in_use_mib":1800,"heap_free_mib":260,
                 "containers":[{"name":"nvr","cpu_usec":3000000,"memory_mib":468,
                                "cpu_limit_cores":2,"memory_limit_mib":3072},
                               {"name":"worker","cpu_usec":1000000}]}},
-             "series":{"interval_seconds":10,"gpu_load_percent":[30,38],"gpu_memory_mib":[140,142],
-                       "heap_in_use_mib":[1790,1800],"heap_free_mib":[250,260]},
+             "series":{"interval_seconds":10,"gpu_load_percent":[30,38],"gpu_memory_mib":[140,142]},
              "sources":{}}"#,
         );
         let rows = host_rows(
@@ -1610,8 +1554,6 @@ mod tests {
                 "Container CPU",
                 "Worker CPU",
                 "Container memory",
-                "Heap in use",
-                "Heap freed, still held",
                 "GPU load",
                 "GPU memory",
             ]
@@ -1621,47 +1563,13 @@ mod tests {
         assert_eq!(rows[1].note, Some("part of the container's CPU"));
         assert_eq!(rows[1].meter_percent, None);
         assert_eq!(rows[2].figure, "468 of 3072 MiB");
-        assert_eq!(rows[3].figure, "1800 MiB");
-        assert_eq!(rows[3].note, Some("memory the program is using"));
+        assert_eq!(rows[3].figure, "38 %");
+        assert_eq!(rows[3].note, Some("whole card, including video work"));
         assert!(!rows[3].spark.is_empty());
-        assert_eq!(rows[4].figure, "260 MiB");
-        assert_eq!(
-            rows[4].note,
-            Some("freed memory the allocator has not returned to the system")
-        );
+        assert_eq!(rows[4].figure, "142 of 4096 MiB");
+        assert_eq!(rows[4].note, Some("whole card, including video work"));
+        assert_eq!(rows[4].meter_percent, Some(142.0 / 4096.0 * 100.0));
         assert!(!rows[4].spark.is_empty());
-        assert_eq!(rows[5].figure, "38 %");
-        assert_eq!(rows[5].note, Some("whole card, including video work"));
-        assert_eq!(rows[6].figure, "142 of 4096 MiB");
-        assert_eq!(rows[6].note, Some("whole card, including video work"));
-        assert_eq!(rows[6].meter_percent, Some(142.0 / 4096.0 * 100.0));
-        assert!(!rows[5].spark.is_empty());
-        assert!(!rows[6].spark.is_empty());
-    }
-
-    #[test]
-    fn heap_rows_hide_when_the_allocator_source_is_off() {
-        let answer = reply(
-            r#"{"now":{"sample":{"containers":[{"name":"nvr","memory_mib":240}],
-                 "heap_in_use_mib":1800,"heap_free_mib":260}},
-             "series":{"interval_seconds":10},
-             "sources":{"nvr_heap":false}}"#,
-        );
-        let rows = host_rows(
-            reply_to_sample(&answer).into(),
-            &answer.series,
-            &answer.sources,
-        );
-        let labels: Vec<&str> = rows.iter().map(|row| row.label.as_str()).collect();
-        assert_eq!(
-            labels,
-            [
-                "Container CPU",
-                "Container memory",
-                "GPU load",
-                "GPU memory"
-            ]
-        );
     }
 
     #[test]
@@ -1715,7 +1623,7 @@ mod tests {
     fn gpu_rows_read_unavailable_on_a_host_without_the_card() {
         let answer = reply(
             r#"{"now":{"sample":{"containers":[]}},"series":{"interval_seconds":10},
-             "sources":{"nvr_heap":false,"gpu_load":false,"gpu_memory":false}}"#,
+             "sources":{"gpu_load":false,"gpu_memory":false}}"#,
         );
         let rows = host_rows(
             reply_to_sample(&answer).into(),
@@ -1771,7 +1679,7 @@ mod tests {
     fn a_gpu_object_with_only_the_load_key_leaves_the_memory_row_empty() {
         let answer = reply(
             r#"{"now":{"sample":{"gpu":{"load_percent":20}}},
-             "series":{"interval_seconds":10},"sources":{"nvr_heap":false}}"#,
+             "series":{"interval_seconds":10},"sources":{}}"#,
         );
         let rows = host_rows(
             reply_to_sample(&answer).into(),
@@ -2000,18 +1908,7 @@ mod tests {
             answer.series.gpu_memory_mib,
             vec![Some(140.0), None, Some(141.0), Some(142.0)]
         );
-        assert_eq!(sample.heap_in_use_mib, Some(1820.0));
-        assert_eq!(sample.heap_free_mib, Some(160.0));
-        assert_eq!(
-            answer.series.heap_in_use_mib,
-            vec![Some(1800.0), Some(1810.0), Some(1805.0), Some(1820.0)]
-        );
-        assert_eq!(
-            answer.series.heap_free_mib,
-            vec![Some(150.0), Some(155.0), Some(140.0), Some(160.0)]
-        );
         assert_eq!(answer.sources.get("worker_cpu"), Some(&false));
-        assert_eq!(answer.sources.get("nvr_heap"), Some(&true));
         assert_eq!(answer.sources.get("gpu_load"), Some(&true));
         assert_eq!(answer.sources.get("gpu_memory"), Some(&true));
     }

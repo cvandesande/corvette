@@ -2224,10 +2224,7 @@ The reply has three parts:
   `worker_load_tenths` is tenths of a percent of the interval the worker spent inside
   requests (1000 is full); `request_mean_us` and `request_max_us` are whole microseconds
   and are absent when no request ran in the interval; `frames_dropped` counts frames a
-  newer one replaced before the pipeline took them. `heap_in_use_mib` is the memory the
-  NVR process's C allocator has handed out and `heap_free_mib` the memory freed into it
-  and kept from the system, each in MiB rounded down; each key is present only with its
-  figure. `gpu` carries the whole card's
+  newer one replaced before the pipeline took them. `gpu` carries the whole card's
   figures: `load_percent` is the mean, in whole percent, of the card-busy readings taken
   once a second inside the interval, `memory_mib` is the video memory in use at the
   interval's last reading and `memory_limit_mib` the card's total; each key is present
@@ -2244,12 +2241,14 @@ The reply has three parts:
   switched-off camera carries `name` and `state` `off` only.
 - `series`: `interval_seconds` is the sample spacing and the arrays beside it hold one value
   per sample oldest first, all the same length, with `null` where a sample has no value. The
-  card's figures are the `gpu_load_percent` and `gpu_memory_mib` arrays, and the allocator
-  figures are the `heap_in_use_mib` and `heap_free_mib` arrays.
-- `sources`: a named source (`nvr_cpu`, `nvr_memory`, `nvr_heap`, `worker_cpu`, `worker_memory`,
+  card's figures are the `gpu_load_percent` and `gpu_memory_mib` arrays.
+- `sources`: a named source (`nvr_cpu`, `nvr_memory`, `worker_cpu`, `worker_memory`,
   `gpu_load`, `gpu_memory`) marked
   `false` says the host did not provide it and the figures it feeds are absent rather than
   zero; an absent key means available.
+
+Contract change (2026-12-16): the allocator figures `heap_in_use_mib` and `heap_free_mib`,
+their series arrays, the `nvr_heap` source and the `corvette_nvr_heap_*` metrics were removed.
 
 The route takes no query parameters; any parameter answers `400` `bad_request` naming it. The
 camera list follows the caller's role as the detection status route states: entries in config
@@ -2288,8 +2287,6 @@ never appears as `0`. Metrics, each prefixed `corvette_`:
 
 | Metric | Type | Unit | Shape | Source | Present when | OpenTelemetry equivalent |
 | --- | --- | --- | --- | --- | --- | --- |
-| corvette_nvr_heap_in_use_bytes | gauge | bytes | instant reading at the tick | the NVR process's C allocator report (glibc `mallinfo2`), held in whole MiB | when the allocator reports figures | none; custom name `corvette.nvr.heap.in.use`, unit `By` |
-| corvette_nvr_heap_free_held_bytes | gauge | bytes | instant reading at the tick | allocator memory freed back and held from the system, same report | when the allocator reports figures | none; custom name `corvette.nvr.heap.free.held`, unit `By` |
 | corvette_nvr_memory_bytes | gauge | bytes | instant reading at the tick | `memory.current` minus `inactive_file` from the NVR container's cgroup v2 files, held in whole MiB | when both cgroup figures are readable | `container.memory.working_set` (UpDownCounter, `By`) |
 | corvette_nvr_memory_limit_bytes | gauge | bytes | instant reading of a set figure | `memory.max` from the NVR container's cgroup | when `memory.max` holds a number | `k8s.container.memory.limit.current` (UpDownCounter, `By`) |
 | corvette_nvr_cpu_limit_cores | gauge | cores | instant reading of a set figure | `cpu.max` quota divided by its period; when the quota is open, the online core count from `/proc/stat` | when `cpu.max` is readable with a quota, or open with a core count | `k8s.container.cpu.limit.current` (UpDownCounter, `{cpu}`) |

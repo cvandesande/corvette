@@ -123,6 +123,7 @@ leptos_router_macro
 leptos_server
 libc
 libsqlite3-sys
+linux-raw-sys
 litemap
 log
 manyhow
@@ -176,6 +177,7 @@ rtsp-types
 rusqlite
 rustc-hash
 rustc_version
+rustix
 rustls
 rustls-native-certs
 rustls-pki-types

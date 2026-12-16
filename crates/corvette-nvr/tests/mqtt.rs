@@ -5,6 +5,7 @@ use corvette_nvr::mqtt::fake_broker::FakeBroker;
 use corvette_nvr::mqtt::fake_broker::Record;
 use corvette_nvr::mqtt::packet::QoS;
 use corvette_nvr::mqtt::service::{CameraControl, ControlError};
+use rustix::process::{Pid, Signal, kill_process};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt as _;
@@ -172,9 +173,9 @@ impl Harness {
 
     fn send_stop(&self) {
         let child = self.child.child.as_ref().expect("the child is held");
-        // SAFETY: the pid belongs to the child process this test spawned and owns.
-        let sent = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        assert_eq!(sent, 0, "sending the stop signal");
+        let pid =
+            Pid::from_raw(child.id().cast_signed()).expect("a spawned child has a nonzero pid");
+        kill_process(pid, Signal::TERM).expect("sending the stop signal");
     }
 
     fn wait_exit(&mut self, budget: Duration) -> ExitStatus {

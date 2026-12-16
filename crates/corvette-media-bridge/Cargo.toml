@@ -26,7 +26,7 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 httparse = "1.10.1"
 toml_edit = "0.25.13"
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
-libc = "0.2.189"
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "std"] } # statvfs and statfs without an unsafe block; std for the io::Error conversion
 
 [dev-dependencies]
 corvette-log = { path = "../corvette-log", features = ["capture"] }

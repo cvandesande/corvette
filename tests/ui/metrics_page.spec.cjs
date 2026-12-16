@@ -15,8 +15,6 @@ const makeReply = (overrides = {}) => ({
       request_mean_us: 12000,
       request_max_us: 30000,
       frames_dropped: 0,
-      heap_in_use_mib: 1800,
-      heap_free_mib: 260,
       gpu: { load_percent: 38, memory_mib: 142, memory_limit_mib: 4096 },
       containers: [
         { name: "nvr", cpu_usec: 12000000, memory_mib: 240, cpu_limit_cores: 2, memory_limit_mib: 2048 },
@@ -35,8 +33,6 @@ const makeReply = (overrides = {}) => ({
     request_mean_us: [11000, 11500, null, 11800, 12000],
     request_max_us: [28000, 29000, null, 29500, 52000],
     frames_dropped: [0, 0, 0, 0, 0],
-    heap_in_use_mib: [1790, 1795, null, 1800, 1800],
-    heap_free_mib: [250, 250, null, 260, 260],
     gpu_load_percent: [30, 32, null, 36, 38],
     gpu_memory_mib: [140, 141, null, 142, 142],
     containers: [
@@ -44,7 +40,7 @@ const makeReply = (overrides = {}) => ({
       { name: "worker", cpu_usec: [3000000, 3100000, 3050000, 3000000, 3800000], memory_mib: [500, 501, 501, 502, 512] },
     ],
   },
-  sources: { worker_load: true, request_times: true, nvr_cpu: true, nvr_memory: true, nvr_heap: true, worker_cpu: true, worker_memory: true, gpu_load: true, gpu_memory: true },
+  sources: { worker_load: true, request_times: true, nvr_cpu: true, nvr_memory: true, worker_cpu: true, worker_memory: true, gpu_load: true, gpu_memory: true },
   ...overrides,
 });
 
@@ -137,15 +133,13 @@ test("camera rows keep configuration order with the off camera in place", async 
   await expect(rows.nth(1).locator(".metrics-meter")).toHaveCount(0);
 });
 
-test("host rows name the container, the heap and the whole card", async ({ page }) => {
+test("host rows name the container and the whole card", async ({ page }) => {
   await stubPerformance(page, makeReply());
   await page.goto("/performance");
   await expect(page.locator(".metrics-host-label")).toHaveText([
     "Container CPU",
     "Worker CPU",
     "Container memory",
-    "Heap in use",
-    "Heap freed, still held",
     "GPU load",
     "GPU memory",
   ]);
@@ -154,23 +148,19 @@ test("host rows name the container, the heap and the whole card", async ({ page 
   await expect(workerRow).toContainText("part of the container's CPU");
   await expect(workerRow).toContainText("0.4 cores");
   await expect(workerRow).not.toContainText("no limit set");
-  await expect(page.locator(".metrics-host-row", { hasText: "Heap in use" })).toContainText("1800 MiB");
-  await expect(page.locator(".metrics-host-row", { hasText: "Heap freed, still held" })).toContainText("260 MiB");
   await expect(page.locator(".metrics-host-row", { hasText: "GPU load" })).toContainText("38 %");
   await expect(page.locator(".metrics-host-row", { hasText: "GPU memory" })).toContainText("142 of 4096 MiB");
   await expect(page.locator(".metrics-host-note")).toHaveText([
     "part of the container's CPU",
-    "memory the program is using",
-    "freed memory the allocator has not returned to the system",
     "whole card, including video work",
     "whole card, including video work",
   ]);
 });
 
-const heapRowsPlacedBelowContainerMemory = async (page) => {
+const gpuRowsPlacedBelowContainerMemory = async (page) => {
   const card = await page.locator(".metrics-host").boundingBox();
   const memory = await page.locator(".metrics-host-row", { hasText: "Container memory" }).boundingBox();
-  for (const label of ["Heap in use", "Heap freed, still held"]) {
+  for (const label of ["GPU load", "GPU memory"]) {
     const row = page.locator(".metrics-host-row", { hasText: label });
     await expect(row).toBeVisible();
     const box = await row.boundingBox();
@@ -184,29 +174,18 @@ for (const size of [
   { width: 1280, height: 800 },
   { width: 390, height: 800 },
 ]) {
-  test(`heap rows sit below Container memory inside the Host card at ${size.width}x${size.height}`, async ({ page }) => {
+  test(`gpu rows sit below Container memory inside the Host card at ${size.width}x${size.height}`, async ({ page }) => {
     await page.setViewportSize(size);
     await stubPerformance(page, makeReply());
     await page.goto("/performance");
-    await expect(page.locator(".metrics-host-label")).toHaveCount(7);
-    await heapRowsPlacedBelowContainerMemory(page);
-    const shots = process.env.HEAP_SHOTS_DIR;
+    await expect(page.locator(".metrics-host-label")).toHaveCount(5);
+    await gpuRowsPlacedBelowContainerMemory(page);
+    const shots = process.env.HOST_SHOTS_DIR;
     if (shots) {
       await page.locator(".metrics-host").screenshot({ path: `${shots}/host-${size.width}.png` });
     }
   });
 }
-
-test("a reply without the heap source shows neither heap row", async ({ page }) => {
-  const base = makeReply();
-  await stubPerformance(page, makeReply({
-    sources: { ...base.sources, nvr_heap: false },
-  }));
-  await page.goto("/performance");
-  await expect(page.getByText("Heap in use", { exact: true })).toHaveCount(0);
-  await expect(page.getByText("Heap freed, still held", { exact: true })).toHaveCount(0);
-  await expect(page.locator(".metrics-host-label")).toHaveCount(5);
-});
 
 test("a phone host row stacks the sparkline below its own meter row", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
