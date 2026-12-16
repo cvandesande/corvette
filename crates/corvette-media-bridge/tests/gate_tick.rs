@@ -626,7 +626,8 @@ fn the_maintenance_thread_runs_the_gating_tick() {
         coverage,
         Some(gate),
         gate_pass::WriterDeath::new(|| {}),
-    );
+    )
+    .expect("the index threads start");
     rows.send(IndexWrite::CoverageAdvance {
         camera: CAM.to_owned(),
         through_ms: 0,

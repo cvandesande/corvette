@@ -291,7 +291,8 @@ fn a_maintenance_thread_panic_exits_the_process_with_the_notice_and_code_one() {
             corvette_media_bridge::coverage::Coverage::new(),
             None,
             corvette_media_bridge::gate_pass::WriterDeath::exit_process_maintenance(),
-        );
+        )
+        .expect("the index threads start");
         threads.maintenance.join().expect(
             "the panic must end the process; returning from the join means the death notice did not exit it",
         );

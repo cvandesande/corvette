@@ -1837,7 +1837,6 @@ pub struct ClassDays {
 }
 
 impl ClassDays {
-    /// The interim video clock: the smallest non-zero window, `0` when all three are `0`.
     #[must_use]
     pub const fn interim_video_days(&self) -> u32 {
         let windows = [self.motion_days, self.detection_days, self.alert_days];
@@ -1876,14 +1875,15 @@ impl std::fmt::Debug for ExpiryWiring {
     }
 }
 
-/// Runs [`spawn_writer`]'s loop on the writer thread and the passes on a maintenance thread of the same pair, each on its own connection to the same database: [`crate::expiry::run_pass`] hourly — or, while an enforcing pass stopped on its time budget, at [`gate_pass`](crate::gate_pass)'s pressure cadence — and [`crate::pressure::run_pressure_pass`] at the pressure cadence there; `wiring.clock` is the passes' only clock read.
+/// Spawns the index thread pair through `gate_pass::spawn_writer_with_gating` with `gate: None`; `wiring.clock` is the passes' only clock read.
+/// # Errors
 pub fn spawn_writer_with_expiry(
     index: Index,
     maintenance: Index,
     capacity: usize,
     wiring: ExpiryWiring,
     coverage: Coverage,
-) -> (IndexSenders, crate::gate_pass::IndexThreads) {
+) -> Result<(IndexSenders, crate::gate_pass::IndexThreads), std::io::Error> {
     crate::gate_pass::spawn_writer_with_gating(
         index,
         maintenance,

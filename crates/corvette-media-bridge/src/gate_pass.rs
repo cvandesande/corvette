@@ -525,9 +525,8 @@ pub struct IndexThreads {
 ///
 /// The maintenance thread, named `index-maintenance`, runs the expiry, strip-expiry, gate and disk-pressure passes on `maintenance`'s own connection to the same database. It stops when the writer's channels disconnect: the writer drops the stop sender when it exits and the maintenance wait wakes on that close; a stop landing while a pass runs is noticed after that pass finishes. `gate: None` keeps the ungated expiry-and-pressure loop byte for byte.
 ///
-/// # Panics
-/// Panics when the maintenance thread cannot start. A thread's own failure is reported by the death notice its caller supplied.
-#[must_use]
+/// # Errors
+/// Returns the operating system's error when either index thread cannot start. A thread's own failure is reported by the death notice its caller supplied.
 pub fn spawn_writer_with_gating(
     index: Index,
     maintenance: Index,
@@ -536,39 +535,66 @@ pub fn spawn_writer_with_gating(
     coverage: Coverage,
     gate: Option<GatePass>,
     writer_death: WriterDeath,
-) -> (IndexSenders, IndexThreads) {
+) -> Result<(IndexSenders, IndexThreads), std::io::Error> {
     let (droppable, droppable_rx) = sync_channel(capacity);
     let (guaranteed, guaranteed_rx) = channel();
     let senders = IndexSenders::from_parts(droppable, guaranteed);
     // The schedule baseline is read here, not in the maintenance thread, so it always precedes any send the caller makes after this call returns, as it did when one thread ran both loops.
     let boot_ms = (wiring.clock)();
     let (stop_tx, stop_rx) = channel();
-    let maintenance_coverage = coverage.clone();
-    let maintenance_thread = std::thread::Builder::new()
-        .name("index-maintenance".to_owned())
+    let maintenance_thread = spawn_maintenance_thread(
+        maintenance,
+        wiring,
+        coverage.clone(),
+        gate,
+        stop_rx,
+        boot_ms,
+        None,
+    )?;
+    // A failed writer start drops its closure, closing the stop sender, so the maintenance thread ends and nothing else needs cleaning up.
+    let writer = std::thread::Builder::new()
+        .name("index-writer".to_owned())
         .spawn(move || {
-            let _death = WriterDeath::exit_process_maintenance();
-            maintenance_loop(
-                maintenance,
-                &wiring,
-                &maintenance_coverage,
-                gate.as_ref(),
-                stop_rx,
-                boot_ms,
-            );
-        })
-        .unwrap_or_else(|source| panic!("index maintenance thread could not start: {source}"));
-    let writer = std::thread::spawn(move || {
-        let _death = writer_death;
-        writer_loop(index, &droppable_rx, &guaranteed_rx, &coverage, stop_tx)
-    });
-    (
+            let _death = writer_death;
+            writer_loop(index, &droppable_rx, &guaranteed_rx, &coverage, stop_tx)
+        })?;
+    Ok((
         senders,
         IndexThreads {
             writer,
             maintenance: maintenance_thread,
         },
-    )
+    ))
+}
+
+/// Starts the `index-maintenance` thread running [`maintenance_loop`]; `stack` overrides the thread's stack size and exists so a start failure is reachable from tests, as production passes `None`.
+///
+/// # Errors
+/// Returns the operating system's error when the thread cannot start.
+fn spawn_maintenance_thread(
+    maintenance: Index,
+    wiring: ExpiryWiring,
+    coverage: Coverage,
+    gate: Option<GatePass>,
+    stop: Receiver<()>,
+    boot_ms: i64,
+    stack: Option<usize>,
+) -> std::io::Result<JoinHandle<()>> {
+    let mut builder = std::thread::Builder::new().name("index-maintenance".to_owned());
+    if let Some(size) = stack {
+        builder = builder.stack_size(size);
+    }
+    builder.spawn(move || {
+        let _death = WriterDeath::exit_process_maintenance();
+        maintenance_loop(
+            maintenance,
+            &wiring,
+            &coverage,
+            gate.as_ref(),
+            stop,
+            boot_ms,
+        );
+    })
 }
 
 /// Cadence until the writer thread's next expiry pass: an enforcing pass that stopped on its budget retries at the pressure tick; a completed pass, a failed pass and a dry-run stop keep [`crate::index::EXPIRY_PASS_INTERVAL_MS`], because a dry run never drains and its retries would only repeat one hour of logging every minute.
@@ -870,7 +896,8 @@ mod tests {
             Coverage::new(),
             None,
             WriterDeath::new(|| {}),
-        );
+        )
+        .expect("the index threads start");
         started_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the pressure pass starts on the maintenance thread");
@@ -946,7 +973,8 @@ mod tests {
             Coverage::new(),
             None,
             WriterDeath::new(|| {}),
-        );
+        )
+        .expect("the index threads start");
         drop(rows);
         threads
             .writer
@@ -965,6 +993,38 @@ mod tests {
                 .expect("the maintenance thread ends after the writer's senders drop"),
             "the maintenance thread ends cleanly"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_maintenance_start_failure_comes_back_as_an_error() {
+        let root =
+            std::env::temp_dir().join(format!("corvette-spawn-failure-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("temp root created");
+        let path = root.join("index.sqlite");
+        let _index = Index::open(&path, &[("front".to_owned(), 4u32)]).expect("index opens");
+        let maintenance = Index::open_secondary(&path).expect("the companion connection opens");
+        let wiring = ExpiryWiring {
+            root: root.clone(),
+            class_days: HashMap::new(),
+            enforce: false,
+            clock: Box::new(crate::recorder::PieceRecorder::wall_clock_ms),
+            recording_cameras: 0,
+            free_space: Box::new(|_| Ok(u64::MAX)),
+        };
+        let (_stop_tx, stop_rx) = channel();
+        let failure = spawn_maintenance_thread(
+            maintenance,
+            wiring,
+            Coverage::new(),
+            None,
+            stop_rx,
+            crate::recorder::PieceRecorder::wall_clock_ms(),
+            Some(usize::MAX),
+        )
+        .expect_err("a maintenance stack no thread can take fails the start");
+        assert_eq!(failure.kind(), std::io::ErrorKind::InvalidInput);
         let _ = fs::remove_dir_all(&root);
     }
 

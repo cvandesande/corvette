@@ -55,6 +55,9 @@ pub enum RecordSetupError {
     Expiry {
         source: ExpiryError,
     },
+    ThreadStart {
+        source: std::io::Error,
+    },
 }
 
 impl std::fmt::Display for RecordSetupError {
@@ -100,6 +103,9 @@ impl std::fmt::Display for RecordSetupError {
                 RecoveryError::Index { .. } => write!(f, "recording recovery scan failed"),
             },
             Self::Expiry { .. } => write!(f, "recording startup expiry pass failed"),
+            Self::ThreadStart { source } => {
+                write!(f, "index threads could not start: {source}")
+            }
         }
     }
 }
@@ -112,7 +118,8 @@ impl std::error::Error for RecordSetupError {
             }
             Self::StagingUnreachable { source, .. }
             | Self::CreateRoot { source }
-            | Self::IndexDirUnreachable { source, .. } => Some(source),
+            | Self::IndexDirUnreachable { source, .. }
+            | Self::ThreadStart { source } => Some(source),
             Self::Index { source } => Some(source),
             Self::Scan { source } => Some(source),
             Self::Expiry { source } => Some(source),
@@ -522,7 +529,8 @@ pub fn prepare(record: &RecordConfig) -> Result<Option<RecordingRuntime>, Record
         coverage.clone(),
         gate,
         WriterDeath::exit_process(),
-    );
+    )
+    .map_err(|source| RecordSetupError::ThreadStart { source })?;
     sweep_review_pictures(&root);
     Ok(Some(RecordingRuntime {
         seqs,

@@ -228,7 +228,8 @@ fn free_above_the_floor_keeps_everything_across_pressure_ticks() {
         0,
         wiring,
         corvette_media_bridge::coverage::Coverage::new(),
-    );
+    )
+    .expect("the index threads start");
     sender
         .send(wake_row(100))
         .expect("the first wake row is accepted");
@@ -309,7 +310,8 @@ fn below_the_floor_the_first_pressure_tick_deletes_expired_pieces_oldest_first_a
         0,
         wiring,
         corvette_media_bridge::coverage::Coverage::new(),
-    );
+    )
+    .expect("the index threads start");
     // Polling the pass count before advancing the clock makes each tick's clock
     // read exact: the writer cannot see a clock value until the previous pass
     // call has been observed.
@@ -399,7 +401,8 @@ fn a_dry_run_monitor_tick_deletes_nothing_and_logs_each_would_delete_line() {
             0,
             wiring,
             corvette_media_bridge::coverage::Coverage::new(),
-        );
+        )
+        .expect("the index threads start");
         sender
             .send(wake_row(100))
             .expect("the first wake row is accepted");
@@ -491,7 +494,8 @@ fn an_unreadable_free_figure_is_logged_once_per_failure_streak_and_recovers_once
             0,
             wiring,
             corvette_media_bridge::coverage::Coverage::new(),
-        );
+        )
+        .expect("the index threads start");
         sender
             .send(wake_row(100))
             .expect("the first wake row is accepted");
@@ -521,10 +525,7 @@ fn an_unreadable_free_figure_is_logged_once_per_failure_streak_and_recovers_once
         });
         drop(sender);
         let index = threads.writer.join().expect("the writer thread joins");
-        threads
-            .maintenance
-            .join()
-            .expect("the maintenance thread joins");
+        threads.maintenance.join().expect("maintenance joins");
         assert!(
             file_present(&root, 2 * DAY - 1000, 1),
             "the unreadable ticks deleted nothing and the recovered tick saw free space above the floor"
@@ -588,7 +589,8 @@ fn pressure_ticks_do_not_run_the_expiry_pass_early_and_the_hourly_expiry_still_f
         0,
         wiring,
         corvette_media_bridge::coverage::Coverage::new(),
-    );
+    )
+    .expect("the index threads start");
     // A capacity-zero send returns when the writer picks the row up, so the
     // send after a tick proves that tick's passes finished before its check.
     sender
@@ -664,7 +666,8 @@ fn dropping_the_sender_returns_the_index_after_pressure_wiring() {
         4,
         wiring,
         corvette_media_bridge::coverage::Coverage::new(),
-    );
+    )
+    .expect("the index threads start");
     sender
         .send(wake_row(100))
         .expect("the buffered wake row is accepted");

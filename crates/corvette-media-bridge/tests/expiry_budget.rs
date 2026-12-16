@@ -423,7 +423,8 @@ fn the_writer_thread_lands_an_insert_within_the_budget_while_the_backlog_drains(
         64,
         wiring,
         Coverage::new(),
-    );
+    )
+    .expect("the index threads start");
 
     let mut wake = 0u64;
     let mut expired = expired_rows_in_writer_db(&root, t0);

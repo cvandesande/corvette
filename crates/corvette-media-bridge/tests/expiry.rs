@@ -633,7 +633,8 @@ fn the_maintenance_thread_runs_the_expiry_pass_when_the_clock_passes_the_hour() 
         0,
         wiring,
         corvette_media_bridge::coverage::Coverage::new(),
-    );
+    )
+    .expect("the index threads start");
 
     sender
         .send(corvette_media_bridge::index::IndexWrite::Piece(PieceRow {
