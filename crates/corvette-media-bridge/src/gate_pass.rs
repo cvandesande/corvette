@@ -192,11 +192,11 @@ impl GatePass {
         for (camera, gating) in &self.gating {
             let (camera_report, staged) = self.run_camera(index, coverage, now_ms, camera, gating);
             remaining.extend(staged);
-            report.moved += camera_report.moved;
-            report.dropped += camera_report.dropped;
-            report.would_drop += camera_report.would_drop;
-            report.waiting += camera_report.waiting;
-            report.failed += camera_report.failed;
+            report.moved = report.moved.saturating_add(camera_report.moved);
+            report.dropped = report.dropped.saturating_add(camera_report.dropped);
+            report.would_drop = report.would_drop.saturating_add(camera_report.would_drop);
+            report.waiting = report.waiting.saturating_add(camera_report.waiting);
+            report.failed = report.failed.saturating_add(camera_report.failed);
         }
         self.enforce_cap(index, &mut report, remaining);
         report
@@ -235,7 +235,7 @@ impl GatePass {
                 .collect();
             paths.sort();
             let total = paths.len() as u64;
-            files_seen += total;
+            files_seen = files_seen.saturating_add(total);
             let mut progress =
                 startup::PassProgress::new("staging", "staging-sweep-progress", progress_interval);
             let mut highest_seq: Option<u64> = None;
@@ -313,13 +313,13 @@ impl GatePass {
                     self.act_move(index, &mut report, entry, None);
                 }
                 Decision::WouldDrop => {
-                    report.would_drop += 1;
+                    report.would_drop = report.would_drop.saturating_add(1);
                     self.act_move(index, &mut report, entry, None);
                 }
                 Decision::Drop => match fs::remove_file(&entry.path) {
-                    Ok(()) => report.dropped += 1,
+                    Ok(()) => report.dropped = report.dropped.saturating_add(1),
                     Err(error) => {
-                        report.failed += 1;
+                        report.failed = report.failed.saturating_add(1);
                         log_event(
                             camera,
                             "gate-drop-failed",
@@ -327,7 +327,7 @@ impl GatePass {
                         );
                     }
                 },
-                Decision::Wait => report.waiting += 1,
+                Decision::Wait => report.waiting = report.waiting.saturating_add(1),
             }
         }
         let remaining: Vec<StagedEntry> = staged
@@ -443,9 +443,11 @@ impl GatePass {
             );
         }
         match move_to_disk(index, &self.block_root, &entry.piece, &entry.path) {
-            Ok(MoveOutcome::Moved | MoveOutcome::AlreadyPresent) => report.moved += 1,
+            Ok(MoveOutcome::Moved | MoveOutcome::AlreadyPresent) => {
+                report.moved = report.moved.saturating_add(1);
+            }
             Err(error) => {
-                report.failed += 1;
+                report.failed = report.failed.saturating_add(1);
                 log_event(
                     &entry.piece.camera,
                     "gate-move-failed",
@@ -476,6 +478,8 @@ fn parse_staged_name(camera: &str, name: &str) -> Option<StagedPiece> {
         seq: seq.parse().ok()?,
         end_ms: end.parse().ok()?,
     })
+    // A name whose end precedes its start describes no piece; its callers skip and log it.
+    .filter(|piece| piece.start_ms <= piece.end_ms)
 }
 
 // The index thread pair and the start-up leftover move are the only callers, so no other thread ever inserts a piece row here.
@@ -669,7 +673,8 @@ fn maintenance_loop(
         }
         if now_ms >= next_strip_ms {
             next_strip_ms = now_ms.saturating_add(EXPIRY_PASS_INTERVAL_MS);
-            let _ = crate::strip_expiry::run_pass(
+            // The pass logs every refusal and failure it hits; the maintenance loop has no reader for its counts.
+            crate::strip_expiry::run_pass(
                 &wiring.root,
                 &index,
                 wiring.enforce,
@@ -821,11 +826,11 @@ fn staging_mount_options(staging: &Path, mountinfo: &str) -> Option<Vec<String>>
         let Some(sep) = fields.iter().position(|field| *field == "-") else {
             continue;
         };
-        if fields.get(sep + 1) != Some(&"tmpfs") {
+        if fields.get(sep.saturating_add(1)) != Some(&"tmpfs") {
             continue;
         }
         let mut options: Vec<String> = mount_options.split(',').map(str::to_owned).collect();
-        if let Some(super_options) = fields.get(sep + 3) {
+        if let Some(super_options) = fields.get(sep.saturating_add(3)) {
             options.extend(super_options.split(',').map(str::to_owned));
         }
         if best
@@ -870,7 +875,7 @@ mod tests {
     fn a_stalled_maintenance_pass_does_not_delay_index_writes() {
         let root =
             std::env::temp_dir().join(format!("corvette-writer-split-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root).ok();
         fs::create_dir_all(&root).expect("temp root created");
         let path = root.join("index.sqlite");
         let index = Index::open(&path, &[("front".to_owned(), 4u32)]).expect("index opens");
@@ -945,14 +950,14 @@ mod tests {
             .maintenance
             .join()
             .expect("the maintenance thread ends cleanly");
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
     fn dropping_the_senders_stops_and_joins_both_index_threads() {
         let root =
             std::env::temp_dir().join(format!("corvette-writer-stop-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root).ok();
         fs::create_dir_all(&root).expect("temp root created");
         let path = root.join("index.sqlite");
         let index = Index::open(&path, &[("front".to_owned(), 4u32)]).expect("index opens");
@@ -985,7 +990,7 @@ mod tests {
         let maintenance = threads.maintenance;
         std::thread::spawn(move || {
             let ended_ok = maintenance.join().is_ok();
-            let _ = ended_tx.send(ended_ok);
+            ended_tx.send(ended_ok).ok();
         });
         assert!(
             ended_rx
@@ -993,14 +998,14 @@ mod tests {
                 .expect("the maintenance thread ends after the writer's senders drop"),
             "the maintenance thread ends cleanly"
         );
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
     fn a_maintenance_start_failure_comes_back_as_an_error() {
         let root =
             std::env::temp_dir().join(format!("corvette-spawn-failure-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root).ok();
         fs::create_dir_all(&root).expect("temp root created");
         let path = root.join("index.sqlite");
         let _index = Index::open(&path, &[("front".to_owned(), 4u32)]).expect("index opens");
@@ -1025,7 +1030,7 @@ mod tests {
         )
         .expect_err("a maintenance stack no thread can take fails the start");
         assert_eq!(failure.kind(), std::io::ErrorKind::InvalidInput);
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1048,7 +1053,7 @@ mod tests {
     fn the_staging_sweep_logs_one_end_line_per_sweep_and_rate_limits_progress() {
         let root =
             std::env::temp_dir().join(format!("corvette-startup-gate-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root).ok();
         fs::create_dir_all(&root).expect("temp root created");
         let staging = root.join("staging");
         let cam_dir = staging.join("cam");
@@ -1134,7 +1139,7 @@ mod tests {
             "corvette-gate-nolog-{camera}-{}",
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root).ok();
         fs::create_dir_all(&root).expect("temp root created");
         let staging = root.join("staging");
         let dir = staging.join(camera);
@@ -1194,7 +1199,7 @@ mod tests {
                     && !sentence.starts_with("gate ")),
             "{triples:?}"
         );
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1205,7 +1210,7 @@ mod tests {
             "corvette-gate-nolog-{camera}-{}",
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root).ok();
         fs::create_dir_all(&root).expect("temp root created");
         let staging = root.join("staging");
         let dir = staging.join(camera);
@@ -1272,6 +1277,70 @@ mod tests {
             2,
             "one debug line per capped piece"
         );
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_backwards_staged_name_is_refused_and_left_in_staging() {
+        assert!(
+            parse_staged_name("cam", "9-1-8.mp4").is_none(),
+            "an end before its start is refused"
+        );
+        let root =
+            std::env::temp_dir().join(format!("corvette-gate-backwards-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        fs::create_dir_all(&root).expect("temp root created");
+        let staging = root.join("staging");
+        let cam_dir = staging.join("cam");
+        fs::create_dir_all(&cam_dir).expect("camera staging dir created");
+        fs::write(cam_dir.join("9-1-8.mp4"), b"x").expect("staged piece written");
+        let mut index = index::Index::open(&root.join("index.sqlite"), &[("cam".to_string(), 10)])
+            .expect("index opened");
+        let seqs = index.allocator();
+        let mut gating = HashMap::new();
+        gating.insert(
+            "cam".to_string(),
+            crate::record_config::Gating {
+                mode: crate::record_config::RecordMode::default(),
+                keep: crate::record_config::RecordKeep::default(),
+                keep_motion: false,
+                pre_roll_seconds: 0,
+                when_detection_down: crate::record_config::WhenDetectionDown::default(),
+                gate_enforce: false,
+            },
+        );
+        let pass = GatePass::new(
+            staging,
+            root.join("block"),
+            gating,
+            1 << 30,
+            CapturedBytes::default(),
+        );
+        corvette_log::set_level(corvette_log::Component::Staging, corvette_log::Level::Debug);
+        let ((), lines) = crate::supervise::captured_during(|| {
+            pass.startup_sweep_with_interval(&mut index, &seqs, Duration::from_secs(100_000));
+        });
+        corvette_log::set_level(corvette_log::Component::Staging, corvette_log::Level::Info);
+        assert!(
+            !lines.is_empty(),
+            "capture caught nothing; the counts below would be vacuous"
+        );
+        assert!(
+            lines.iter().any(
+                |(level, component, sentence)| *level == corvette_log::Level::Debug
+                    && *component == corvette_log::Component::Staging
+                    && *sentence == "cam: gate-leftover-unreadable 9-1-8.mp4"
+            ),
+            "the backwards name is refused with its skip line: {lines:?}"
+        );
+        assert!(
+            cam_dir.join("9-1-8.mp4").is_file(),
+            "the refused file stays in staging"
+        );
+        assert!(
+            index.all_pieces().expect("rows read").is_empty(),
+            "no row is stored"
+        );
+        fs::remove_dir_all(&root).expect("temp root removed");
     }
 }

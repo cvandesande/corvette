@@ -1651,3 +1651,16 @@ fn a_long_closed_review_keeps_its_first_piece_until_the_row_itself_expires() {
     );
     std::fs::remove_dir_all(&root).expect("temp root removed");
 }
+
+#[test]
+fn a_deletion_log_failure_counts_the_fourth_step() {
+    let root = fresh_root("log-fourth-step");
+    let mut index = open_index(&root);
+    seed_piece(&root, &mut index, 2, NOW - 8 * DAY, NOW - 8 * DAY + 1000);
+    seed_piece(&root, &mut index, 3, NOW - DAY, NOW);
+    std::fs::create_dir(root.join("deletions.log.jsonl")).expect("a directory holds the log path");
+    let class_days = classes(&[("front", 7)]);
+    let report =
+        expiry::run_pass(&root, &mut index, NOW, &class_days, true, &mut || 0).expect("pass runs");
+    assert_eq!(report.step_failures, [0, 0, 0, 1], "log append is fourth");
+}

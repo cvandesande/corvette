@@ -1,7 +1,6 @@
 //! Startup phase lines: one end line per slow step, and one progress line at a time while it runs.
 
 use crate::supervise::log_event;
-use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 pub const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
@@ -68,7 +67,7 @@ impl PassProgress {
             event,
             interval,
             started: now,
-            next_line: now + interval,
+            next_line: now.checked_add(interval).unwrap_or(now),
             done: 0,
         }
     }
@@ -84,19 +83,27 @@ impl PassProgress {
     }
 
     pub(crate) fn tick_at(&mut self, now: Instant, total: Option<u64>) {
-        self.done += 1;
+        self.done = self.done.saturating_add(1);
         if now < self.next_line {
             return;
         }
-        self.next_line = now + self.interval;
-        let elapsed = now - self.started;
-        let mut detail = format!("done={} elapsed_s={}", self.done, elapsed.as_secs());
-        if let Some(total) = total {
-            let _ = write!(detail, " total={total}");
-            if let Some(estimate) = remaining_estimate_s(elapsed, self.done, total) {
-                let _ = write!(detail, " remaining_estimate_s={estimate}");
-            }
-        }
+        self.next_line = now.checked_add(self.interval).unwrap_or(now);
+        let elapsed = now
+            .checked_duration_since(self.started)
+            .unwrap_or(Duration::ZERO);
+        let counted = total.map_or_else(String::new, |total| {
+            let estimate = remaining_estimate_s(elapsed, self.done, total);
+            let estimate_part = estimate.map_or_else(String::new, |estimate| {
+                format!(" remaining_estimate_s={estimate}")
+            });
+            format!(" total={total}{estimate_part}")
+        });
+        let detail = format!(
+            "done={} elapsed_s={}{}",
+            self.done,
+            elapsed.as_secs(),
+            counted
+        );
         log_event(self.unit, self.event, &detail);
     }
 }

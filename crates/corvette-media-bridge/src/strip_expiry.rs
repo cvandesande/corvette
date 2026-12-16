@@ -262,7 +262,6 @@ pub(crate) fn hour_keeps_by_class<S: BuildHasher, T: BuildHasher>(
 }
 
 /// Removes whole strip hour directories that no class still keeps over the hour's span — the shared keep-until rule through [`crate::expiry::is_expired`], with the hour touched by a class when one of its pieces is flagged by that class — keeping forever when every window is `0` and touching nothing while `enforce` is off; a pass removing more than 90 percent of a camera's hours is refused and logged so a clock jump cannot wipe the tree; cameras without class windows and names that do not parse as the layout are left alone. An unreadable index ends the pass touching nothing: membership cannot be decided without it.
-#[must_use]
 pub fn run_pass<S: BuildHasher>(
     root: &Path,
     index: &Index,
@@ -328,7 +327,7 @@ pub fn run_pass<S: BuildHasher>(
                     "{camera}: strip expiry refused: would delete {would_delete} of {total} hours"
                 ),
             );
-            report.refused_cameras += 1;
+            report.refused_cameras = report.refused_cameras.saturating_add(1);
             continue;
         }
         for (dir, _) in expired {
@@ -342,7 +341,7 @@ pub fn run_pass<S: BuildHasher>(
                             dir.display()
                         ),
                     );
-                    report.removed_hours += 1;
+                    report.removed_hours = report.removed_hours.saturating_add(1);
                 }
                 Err(source) => warn(
                     Component::Scrub,
@@ -392,7 +391,7 @@ pub fn remove_hours(root: &Path, hours: &[PictureHour]) {
     }
 }
 
-fn parse_date(name: &str) -> Option<(i32, u32, u32)> {
+fn parse_date(name: &str) -> Option<(i64, i64, i64)> {
     let mut parts = name.split('-');
     let year = parts.next()?.parse().ok()?;
     let month = parts.next()?.parse().ok()?;
@@ -400,7 +399,7 @@ fn parse_date(name: &str) -> Option<(i32, u32, u32)> {
     parts.next().is_none().then_some((year, month, day))
 }
 
-fn parse_hour(name: &str) -> Option<u32> {
+fn parse_hour(name: &str) -> Option<i64> {
     if name.is_empty() || name.len() > 2 || !name.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }

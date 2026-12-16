@@ -165,7 +165,7 @@ pub fn sweep_parts(root: &Path) -> usize {
             }
         };
         match fs::remove_file(&path) {
-            Ok(()) => removed += 1,
+            Ok(()) => removed = removed.saturating_add(1),
             Err(source) => log_event(
                 "reviews",
                 "picture-sweep",
@@ -185,7 +185,7 @@ mod tests {
             "corvette-review-picture-{name}-{}",
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).expect("temp root created");
         dir
     }

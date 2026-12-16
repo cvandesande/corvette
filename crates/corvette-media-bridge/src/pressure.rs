@@ -98,7 +98,8 @@ fn build_alerts<S: BuildHasher>(
     let mut taken: BTreeMap<&str, usize> = BTreeMap::new();
     for deletion in deletions {
         if deletion.reason == PressureReason::WithinRetention {
-            *taken.entry(deletion.row.camera.as_str()).or_default() += 1;
+            let count = taken.entry(deletion.row.camera.as_str()).or_default();
+            *count = count.saturating_add(1);
         }
     }
     let planned: BTreeSet<(&str, u64)> = deletions
@@ -488,9 +489,10 @@ pub(crate) fn run_pass_with_floor<S: BuildHasher>(
         if deletion.reason == PressureReason::WithinRetention
             && matches!(outcome, StepOutcome::Done)
         {
-            *within_deleted
+            let count = within_deleted
                 .entry(deletion.row.camera.as_str())
-                .or_default() += 1;
+                .or_default();
+            *count = count.saturating_add(1);
         }
     }
     strip_expiry::remove_hours(root, &plan.picture_hours);

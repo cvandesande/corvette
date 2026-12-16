@@ -61,7 +61,7 @@ impl Shutdown {
 
 impl ShutdownTrigger {
     pub fn trigger(&self) {
-        let _ = self.0.send(true); // an error means every receiver is gone: nothing left to stop
+        self.0.send(true).ok(); // an error means every receiver is gone: nothing left to stop
     }
 }
 
@@ -242,7 +242,7 @@ mod tests {
     #[tokio::test]
     async fn the_stop_drain_waits_for_the_maintenance_thread_to_finish() {
         let root = std::env::temp_dir().join(format!("corvette-stop-join-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        std::fs::remove_dir_all(&root).ok();
         std::fs::create_dir_all(&root).expect("temp root created");
         let index =
             crate::index::Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
@@ -262,6 +262,6 @@ mod tests {
             stopped.load(std::sync::atomic::Ordering::SeqCst),
             "the drain returned while the maintenance thread was still running",
         );
-        let _ = std::fs::remove_dir_all(&root);
+        std::fs::remove_dir_all(&root).ok();
     }
 }

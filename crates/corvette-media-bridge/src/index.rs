@@ -602,8 +602,11 @@ impl SeqAllocator {
                 camera: camera.to_owned(),
             });
         };
-        *last += 1;
-        let seq = *last;
+        let seq = last.checked_add(1).ok_or_else(|| IndexError::OutOfRange {
+            operation: "next_seq",
+            camera: camera.to_owned(),
+        })?;
+        *last = seq;
         drop(last_seq);
         Ok(seq)
     }
@@ -1316,11 +1319,16 @@ impl Index {
                 .get(&camera)
                 .map_or(ReviewCutoffs::DEFAULT, Review::cutoffs_ms)
                 .for_severity(reviews::severity_for(is_alert));
-            if now_ms - last_motion_ts > cutoff {
-                closing.push((camera, track_id, start_ts, last_motion_ts + cutoff));
+            if now_ms.saturating_sub(last_motion_ts) > cutoff {
+                closing.push((
+                    camera,
+                    track_id,
+                    start_ts,
+                    last_motion_ts.saturating_add(cutoff),
+                ));
             }
         }
-        let mut closed = 0;
+        let mut closed = 0usize;
         for (camera, track_id, start_ts, end_ts) in closing {
             self.conn
                 .execute(
@@ -1328,7 +1336,7 @@ impl Index {
                     params![camera, track_id, start_ts, end_ts],
                 )
                 .map_err(|source| query("sweep close", &camera, source))?;
-            closed += 1;
+            closed = closed.saturating_add(1);
         }
         Ok(closed)
     }
@@ -1470,15 +1478,16 @@ impl Index {
         }
         drop(rows);
         drop(statement);
-        let mut closed = 0;
+        let mut closed = 0usize;
         for (id, severity, camera, start_ts, end_ts) in closing {
-            closed += self
+            let changed = self
                 .conn
                 .execute(
                     "UPDATE reviews SET end_ts = ?2 WHERE id = ?1 AND end_ts IS NULL",
                     params![id, end_ts],
                 )
                 .map_err(|source| query("review sweep close", "", source))?;
+            closed = closed.saturating_add(changed);
             self.emit_review_end(id, &camera, &severity, start_ts, end_ts);
         }
         Ok(closed)
@@ -1512,19 +1521,20 @@ impl Index {
         for row in rows {
             let (id, severity, last_activity_ts, start_ts) =
                 row.map_err(|source| query("review off select", camera, source))?;
-            let end_ts = last_activity_ts + cutoffs.for_severity(&severity);
+            let end_ts = last_activity_ts.saturating_add(cutoffs.for_severity(&severity));
             closing.push((id, severity, end_ts, start_ts));
         }
         drop(statement);
-        let mut closed = 0;
+        let mut closed = 0usize;
         for (id, severity, end_ts, start_ts) in closing {
-            closed += self
+            let changed = self
                 .conn
                 .execute(
                     "UPDATE reviews SET end_ts = ?2 WHERE id = ?1 AND end_ts IS NULL",
                     params![id, end_ts],
                 )
                 .map_err(|source| query("review off close", camera, source))?;
+            closed = closed.saturating_add(changed);
             self.emit_review_end(id, camera, &severity, start_ts, end_ts);
         }
         Ok(closed)
@@ -1718,7 +1728,9 @@ pub(crate) fn apply_batch(index: &mut Index, coverage: &Coverage, writes: Vec<In
         for write in writes {
             if apply_write(index, coverage, write) {
                 #[cfg(test)]
-                index.commit_count.set(index.commit_count.get() + 1);
+                index
+                    .commit_count
+                    .set(index.commit_count.get().saturating_add(1));
             }
         }
         return;
@@ -1772,7 +1784,9 @@ pub(crate) fn apply_batch(index: &mut Index, coverage: &Coverage, writes: Vec<In
     match index.end_batch_transaction() {
         Ok(()) => {
             #[cfg(test)]
-            index.commit_count.set(index.commit_count.get() + 1);
+            index
+                .commit_count
+                .set(index.commit_count.get().saturating_add(1));
             if let Some(sink) = &index.review_sink {
                 for transition in pending {
                     sink.try_emit(transition);
@@ -1839,15 +1853,20 @@ pub struct ClassDays {
 impl ClassDays {
     #[must_use]
     pub const fn interim_video_days(&self) -> u32 {
-        let windows = [self.motion_days, self.detection_days, self.alert_days];
-        let mut smallest = 0;
-        let mut index = 0;
-        while index < windows.len() {
-            if windows[index] != 0 && (smallest == 0 || windows[index] < smallest) {
-                smallest = windows[index];
-            }
-            index += 1;
-        }
+        next_smallest_window(
+            next_smallest_window(
+                next_smallest_window(0, self.motion_days),
+                self.detection_days,
+            ),
+            self.alert_days,
+        )
+    }
+}
+
+const fn next_smallest_window(smallest: u32, window: u32) -> u32 {
+    if window != 0 && (smallest == 0 || window < smallest) {
+        window
+    } else {
         smallest
     }
 }
@@ -2092,7 +2111,7 @@ mod tests {
     fn prune_rows_calls_the_closure_while_the_doomed_rows_are_still_present() {
         let root =
             std::env::temp_dir().join(format!("corvette-index-prune-order-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        std::fs::remove_dir_all(&root).ok();
         std::fs::create_dir_all(&root).expect("temp root created");
         let mut index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
             .expect("index opens");
@@ -2351,7 +2370,7 @@ mod tests {
     fn temp_index(name: &str) -> (std::path::PathBuf, Index) {
         let root =
             std::env::temp_dir().join(format!("corvette-index-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        std::fs::remove_dir_all(&root).ok();
         std::fs::create_dir_all(&root).expect("temp root created");
         let index = Index::open(
             &root.join("index.sqlite"),
@@ -2402,9 +2421,52 @@ mod tests {
             .execute(
                 "INSERT INTO events (camera, track_id, label, start_ts, end_ts, last_motion_ts, box_json, zones_json)
                  VALUES ('front', ?1, 'car', ?2, ?3, ?2, '[]', '[]')",
-                params![end_ms.to_string(), end_ms - 60_000, end_ms],
+                params![end_ms.to_string(), end_ms.saturating_sub(60_000), end_ms],
             )
             .expect("closed event row");
+    }
+
+    #[test]
+    fn close_stale_events_closes_a_row_with_the_extreme_timestamp() {
+        let (root, mut index) = temp_index("stale-extremes");
+        index
+            .conn
+            .execute(
+                "INSERT INTO events (camera, track_id, label, start_ts, first_motion, last_motion_ts, box_json, zones_json)
+                 VALUES ('front', 'extreme', 'car', ?1, ?1, ?1, '[]', '[]')",
+                params![i64::MIN],
+            )
+            .expect("event row with the extreme timestamp");
+        let closed = index
+            .close_stale_events(NOW_MS, &HashMap::new())
+            .expect("stale sweep runs");
+        assert_eq!(closed, 1, "the saturated gap reads as past the cutoff");
+        let events = index.events("front").expect("events read");
+        assert_eq!(events.len(), 1);
+        assert!(events[0].end_ts.is_some(), "the extreme row is closed");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn next_seq_at_the_counter_ceiling_is_an_error() {
+        let (root, mut index) = temp_index("seq-ceiling");
+        index.allocator().raise_to("front", u64::MAX);
+        assert!(
+            matches!(index.next_seq("front"), Err(IndexError::OutOfRange { .. })),
+            "the ceiling answers with the range error, never a wrapped count"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn close_camera_reviews_closes_a_row_at_the_extreme_activity_instant() {
+        let (root, mut index) = temp_index("review-off-extreme");
+        seed_open_review(&index, "alert", NOW_MS - 60_000, i64::MAX - 10);
+        let closed = index
+            .close_camera_reviews("front", ReviewCutoffs::DEFAULT)
+            .expect("review-off close runs");
+        assert_eq!(closed, 1, "the saturated end stays a valid instant");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

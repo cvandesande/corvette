@@ -195,10 +195,7 @@ fn attempt(
     injector: &mut Injector,
 ) -> Result<MoveOutcome, MoveError> {
     let piece = staged.piece;
-    let (final_path, row_path) = block_destinations(block_root, piece);
-    let final_dir = final_path
-        .parent()
-        .expect("a piece's final path always names a directory component");
+    let (final_path, final_dir, row_path) = block_destinations(block_root, piece);
 
     if !staged.path.is_file() {
         if final_path.is_file() && row_present(index, piece)? {
@@ -216,7 +213,7 @@ fn attempt(
             source,
         })?;
         let codec = walk_codec(&bytes, &final_path)?;
-        sync_dir(final_dir, injector)?;
+        sync_dir(&final_dir, injector)?;
         let inserted = insert_row(index, piece, &row_path, &bytes, codec)?;
         stop_after(injector, Step::InsertRow)?;
         unlink_staged(&staged.path, injector)?;
@@ -244,8 +241,8 @@ fn attempt(
     })?;
     stop_after(injector, Step::Copy)?;
     sync_copy(&temp_path, injector)?;
-    fs::create_dir_all(final_dir).map_err(|source| MoveError::MakePieceDir {
-        dir: final_dir.to_path_buf(),
+    fs::create_dir_all(&final_dir).map_err(|source| MoveError::MakePieceDir {
+        dir: final_dir.clone(),
         source,
     })?;
     fs::rename(&temp_path, &final_path).map_err(|source| MoveError::Rename {
@@ -254,7 +251,7 @@ fn attempt(
         source,
     })?;
     stop_after(injector, Step::Rename)?;
-    sync_dir(final_dir, injector)?;
+    sync_dir(&final_dir, injector)?;
     let inserted = insert_row(index, piece, &row_path, &bytes, codec)?;
     stop_after(injector, Step::InsertRow)?;
     unlink_staged(&staged.path, injector)?;
@@ -266,19 +263,19 @@ fn attempt(
 }
 
 /// The tree path and the row's relative path, mirroring what the recorder builds in mode `all`.
-fn block_destinations(block_root: &Path, piece: &StagedPiece) -> (PathBuf, String) {
+fn block_destinations(block_root: &Path, piece: &StagedPiece) -> (PathBuf, PathBuf, String) {
     let parts = utc_parts(piece.start_ms);
     let date = format!("{:04}-{:02}-{:02}", parts.year, parts.month, parts.day);
     let hour = format!("{:02}", parts.hour);
     let name = format!("{}-{}.mp4", piece.start_ms, piece.seq);
-    let final_path = block_root
+    let final_dir = block_root
         .join("recordings")
         .join(&piece.camera)
         .join(&date)
-        .join(&hour)
-        .join(&name);
+        .join(&hour);
+    let final_path = final_dir.join(&name);
     let row_path = format!("recordings/{}/{}/{}/{}", piece.camera, date, hour, name);
-    (final_path, row_path)
+    (final_path, final_dir, row_path)
 }
 
 fn stop_after(injector: &mut Injector, step: Step) -> Result<(), MoveError> {
@@ -332,18 +329,14 @@ fn insert_row(
     bytes: &[u8],
     codec: &'static str,
 ) -> Result<bool, MoveError> {
-    let duration_ms = piece.end_ms.saturating_sub(piece.start_ms);
     let row = PieceRow {
         camera: piece.camera.clone(),
         seq: piece.seq,
         start_ms: piece.start_ms,
         end_ms: piece.end_ms,
-        duration_s: Duration::from_millis(
-            u64::try_from(duration_ms).expect("a piece's end never precedes its start"),
-        )
-        .as_secs_f64(),
+        duration_s: Duration::from_millis(piece.end_ms.abs_diff(piece.start_ms)).as_secs_f64(),
         path: row_path.to_owned(),
-        size_bytes: u64::try_from(bytes.len()).expect("a byte count this process read fits u64"),
+        size_bytes: bytes.len() as u64,
         codec: codec.to_owned(),
     };
     match index.insert(&row) {
@@ -406,7 +399,7 @@ mod tests {
     const DURATION_MS: i64 = 60_000;
 
     fn annex_b(nal: &[u8]) -> Bytes {
-        let mut payload = Vec::with_capacity(nal.len() + 4);
+        let mut payload = Vec::with_capacity(nal.len().saturating_add(4));
         payload.extend_from_slice(&[0, 0, 0, 1]);
         payload.extend_from_slice(nal);
         Bytes::from(payload)
@@ -453,7 +446,7 @@ mod tests {
 
     fn field(name: &str) -> Field {
         let root = std::env::temp_dir().join(format!("corvette-staging-move-{name}"));
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root).ok();
         let staging = root.join("staging");
         fs::create_dir_all(&staging).expect("staging directory created");
         let index = Index::open(&root.join("index.sqlite"), &[(CAMERA.to_owned(), 0)])
@@ -509,7 +502,7 @@ mod tests {
         let outcome =
             move_staged_piece(&staged, &f.block, &mut f.index).expect("the move completes");
         assert_eq!(outcome, MoveOutcome::Moved);
-        let (final_path, relative) = block_destinations(&f.block, &piece);
+        let (final_path, _, relative) = block_destinations(&f.block, &piece);
         assert_eq!(relative, row_values().path);
         assert_eq!(
             fs::read(&final_path).expect("final piece readable"),
@@ -527,7 +520,7 @@ mod tests {
         assert_eq!(row.size_bytes, staged_bytes.len() as u64);
         assert_eq!(row.path, row_values().path);
         assert_eq!(row.codec, "h264");
-        let _ = fs::remove_dir_all(&f.root);
+        fs::remove_dir_all(&f.root).ok();
     }
 
     #[test]
@@ -561,7 +554,7 @@ mod tests {
             .position(|step| *step == Step::Rename)
             .expect("the rename was recorded");
         assert!(sync_at < rename_at);
-        let _ = fs::remove_dir_all(&f.root);
+        fs::remove_dir_all(&f.root).ok();
     }
 
     #[test]
@@ -594,7 +587,7 @@ mod tests {
                     assert!(staged_present && final_present && rows == 0);
                 }
                 Step::InsertRow => assert!(staged_present && final_present && rows == 1),
-                Step::UnlinkStaged => unreachable!("the loop stops earlier"),
+                Step::UnlinkStaged => panic!("the loop stops earlier"),
             }
             let outcome =
                 move_staged_piece(&staged, &f.block, &mut f.index).expect("the re-run completes");
@@ -604,7 +597,7 @@ mod tests {
             ));
             assert_eq!(row_count(&f), 1);
             assert!(!staged.path.exists());
-            let _ = fs::remove_dir_all(&f.root);
+            fs::remove_dir_all(&f.root).ok();
         }
     }
 
@@ -620,7 +613,7 @@ mod tests {
         assert!(block_destinations(&f.block, &piece).0.is_file());
         assert!(!staged.path.exists());
         assert_eq!(row_count(&f), 1);
-        let _ = fs::remove_dir_all(&f.root);
+        fs::remove_dir_all(&f.root).ok();
     }
 
     #[test]
@@ -643,7 +636,7 @@ mod tests {
         assert!(matches!(error, MoveError::Index { .. }));
         assert_eq!(fs::read(&staged.path).expect("staged intact"), staged_bytes);
         assert_eq!(row_count(&f), 0);
-        let _ = fs::remove_dir_all(&f.root);
+        fs::remove_dir_all(&f.root).ok();
     }
 
     #[test]
@@ -651,7 +644,7 @@ mod tests {
         let mut f = field("final-present");
         let piece = piece();
         let staged = stage(&f, &piece);
-        let (final_path, _relative) = block_destinations(&f.block, &piece);
+        let (final_path, _, _relative) = block_destinations(&f.block, &piece);
         fs::create_dir_all(final_path.parent().expect("final directory named"))
             .expect("final directory created");
         fs::write(&final_path, piece_bytes()).expect("leftover final file written");
@@ -665,7 +658,7 @@ mod tests {
         );
         assert!(!staged.path.exists());
         assert_eq!(row_count(&f), 1);
-        let _ = fs::remove_dir_all(&f.root);
+        fs::remove_dir_all(&f.root).ok();
     }
 
     #[test]
@@ -678,7 +671,7 @@ mod tests {
             move_staged_piece(&staged, &f.block, &mut f.index).expect_err("nothing was stored");
         assert!(matches!(error, MoveError::StagedMissing { .. }));
         assert_eq!(row_count(&f), 0);
-        let _ = fs::remove_dir_all(&f.root);
+        fs::remove_dir_all(&f.root).ok();
     }
 
     #[test]
@@ -686,7 +679,7 @@ mod tests {
         let mut f = field("vanished-done");
         let piece = piece();
         let staged = stage(&f, &piece);
-        let (final_path, _relative) = block_destinations(&f.block, &piece);
+        let (final_path, _, _relative) = block_destinations(&f.block, &piece);
         fs::create_dir_all(final_path.parent().expect("final directory named"))
             .expect("final directory created");
         fs::write(&final_path, piece_bytes()).expect("final file written");
@@ -696,7 +689,7 @@ mod tests {
             .expect("the completed state is recognized");
         assert_eq!(outcome, MoveOutcome::AlreadyPresent);
         assert_eq!(row_count(&f), 1);
-        let _ = fs::remove_dir_all(&f.root);
+        fs::remove_dir_all(&f.root).ok();
     }
 
     #[test]
@@ -711,7 +704,7 @@ mod tests {
         assert!(matches!(error, MoveError::MakePartDir { .. }));
         assert_eq!(fs::read(&staged.path).expect("staged intact"), staged_bytes);
         assert_eq!(row_count(&f), 0);
-        let _ = fs::remove_dir_all(&f.root);
+        fs::remove_dir_all(&f.root).ok();
     }
 
     #[test]
@@ -733,6 +726,6 @@ mod tests {
             0
         );
         assert_eq!(row_count(&f), 0);
-        let _ = fs::remove_dir_all(&f.root);
+        fs::remove_dir_all(&f.root).ok();
     }
 }

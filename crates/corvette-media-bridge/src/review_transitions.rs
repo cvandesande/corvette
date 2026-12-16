@@ -72,11 +72,15 @@ impl ReviewSink {
     /// Hands one committed transition over without waiting: a full or disconnected channel counts the transition as dropped and logs at most one line per interval.
     pub fn try_emit(&self, transition: ReviewTransition) {
         if let Err(_lost) = self.sender.try_send(transition) {
-            let dropped = self.counters.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            let dropped = self
+                .counters
+                .dropped
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
             let now_ms = epoch_ms();
             let last_log_ms = self.counters.last_drop_log_ms.load(Ordering::Relaxed);
             // Whichever racer wins the swap owns this interval's line, so the flood logs once, not per drop.
-            if now_ms - last_log_ms >= DROP_LOG_INTERVAL_MS
+            if now_ms.saturating_sub(last_log_ms) >= DROP_LOG_INTERVAL_MS
                 && self
                     .counters
                     .last_drop_log_ms

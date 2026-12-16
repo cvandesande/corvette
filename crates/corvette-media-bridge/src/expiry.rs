@@ -4,6 +4,7 @@ use crate::index::{ClassDays, Index, IndexError, PieceRow};
 use crate::review_picture;
 use crate::supervise::log_event;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::hash::BuildHasher;
 use std::io::Write as _;
@@ -284,7 +285,7 @@ fn run_pass_at<T: BuildHasher>(
             );
             log_event(&camera.camera, "expiry-refused", &numbers);
             log_event(&camera.camera, "expiry-alert", &numbers);
-            report.refused_cameras += 1;
+            report.refused_cameras = report.refused_cameras.saturating_add(1);
             continue;
         }
         if !controls.enforce {
@@ -365,10 +366,10 @@ fn prune_event_rows<T: BuildHasher>(
 }
 
 fn unlink_review_pictures(root: &Path, camera: &str, doomed: &[(i64, i64)]) -> usize {
-    let mut removed = 0;
+    let mut removed = 0usize;
     for (id, start_ms) in doomed {
         match review_picture::remove(root, camera, *start_ms, *id) {
-            Ok(true) => removed += 1,
+            Ok(true) => removed = removed.saturating_add(1),
             Ok(false) => {}
             Err(_) => log_event(camera, "expiry-picture-failed", format!("id={id}")),
         }
@@ -402,16 +403,17 @@ pub(crate) fn delete_piece_staged(
     report: &mut PassReport,
     crash_after: u8,
 ) -> StepOutcome {
+    let [first, second, third, fourth] = &mut report.step_failures;
     let staged = match stage_piece(root, row) {
         Stage::Moved(path) => Some(path),
         Stage::AlreadyGone => None,
-        Stage::Failed => return note_step_failure(report, row, 1, words.step_event),
+        Stage::Failed => return note_step_failure(first, row, 1, words.step_event),
     };
     if crash_after == 1 {
         return StepOutcome::Crashed;
     }
     if index.remove(&row.camera, row.seq).is_err() {
-        return note_step_failure(report, row, 2, words.step_event);
+        return note_step_failure(second, row, 2, words.step_event);
     }
     if crash_after == 2 {
         return StepOutcome::Crashed;
@@ -419,22 +421,22 @@ pub(crate) fn delete_piece_staged(
     if let Some(trashed) = &staged
         && fs::remove_file(trashed).is_err()
     {
-        return note_step_failure(report, row, 3, words.step_event);
+        return note_step_failure(third, row, 3, words.step_event);
     }
     if append_deletion_log(root, row, now_ms, words.reason).is_err() {
-        return note_step_failure(report, row, 4, words.step_event);
+        return note_step_failure(fourth, row, 4, words.step_event);
     }
-    report.deleted += 1;
+    report.deleted = report.deleted.saturating_add(1);
     StepOutcome::Done
 }
 
 fn note_step_failure(
-    report: &mut PassReport,
+    counter: &mut usize,
     row: &PieceRow,
     step: usize,
     step_event: &str,
 ) -> StepOutcome {
-    report.step_failures[step - 1] += 1;
+    *counter = counter.saturating_add(1);
     log_event(&row.camera, step_event, format!("step={step}"));
     StepOutcome::Failed
 }
@@ -512,20 +514,13 @@ fn append_deletion_log(
 
 /// JSON string escaping by hand. Row writers build camera names and paths from `[A-Za-z0-9_./+-]` only (`recorder.rs`'s `close_piece`, mirrored by `recovery.rs`'s name parsing), so no value needs escaping today; this is the boundary that keeps the log well-formed if that changes.
 fn json_escape(value: &str) -> String {
-    const HEX: [char; 16] = [
-        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-    ];
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
             '"' => escaped.push_str("\\\""),
             '\\' => escaped.push_str("\\\\"),
             control if (control as u32) < 0x20 => {
-                escaped.push_str("\\u");
-                for shift in (0..4).rev() {
-                    let nibble = ((control as u32) >> (4 * shift)) & 0xF;
-                    escaped.push(HEX[nibble as usize]);
-                }
+                write!(escaped, "\\u{:04x}", u32::from(control)).ok();
             }
             plain => escaped.push(plain),
         }
@@ -547,12 +542,12 @@ mod tests {
         PieceRow {
             camera: camera.to_owned(),
             seq,
-            start_ms: end_ms - 1_000,
+            start_ms: end_ms.saturating_sub(1_000),
             end_ms,
             duration_s: 1.0,
             path: format!(
                 "recordings/{camera}/2026-11-21/00/{}-{seq}.mp4",
-                end_ms - 1_000
+                end_ms.saturating_sub(1_000)
             ),
             size_bytes: 10,
             codec: "h264".to_owned(),
@@ -577,7 +572,13 @@ mod tests {
 
     fn aged(rows: &[(u64, i64)]) -> Vec<PieceRow> {
         rows.iter()
-            .map(|(seq, days_ago)| piece("front", *seq, NOW - days_ago * DAY_MS))
+            .map(|(seq, days_ago)| {
+                piece(
+                    "front",
+                    *seq,
+                    NOW.saturating_sub(days_ago.saturating_mul(DAY_MS)),
+                )
+            })
             .collect()
     }
 
@@ -753,7 +754,7 @@ mod tests {
             "corvette-expiry-quiet-level-{}",
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root).ok();
         fs::create_dir_all(&root).expect("temp root created");
         let mut index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 10)])
             .expect("index opens");
@@ -817,5 +818,14 @@ mod tests {
             "expiry logs no held line"
         );
         fs::remove_dir_all(&root).expect("temp root removed");
+    }
+
+    #[test]
+    fn json_escape_writes_control_characters_as_four_hex_digits() {
+        assert_eq!(
+            json_escape("\u{0}\n\u{1f}\"\\a"),
+            "\\u0000\\u000a\\u001f\\\"\\\\a",
+            "each control character becomes its lowercase four-digit code"
+        );
     }
 }

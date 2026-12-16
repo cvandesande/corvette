@@ -58,9 +58,10 @@ pub fn on_open(
     cutoffs: ReviewCutoffs,
 ) -> AggregationAction {
     let cutoff = cutoffs.for_severity(&open.severity);
-    if activity_ts - open.last_activity_ts > cutoff {
+    // A stored row can name any i64 instant; a saturated gap always reads as past the cutoff.
+    if activity_ts.saturating_sub(open.last_activity_ts) > cutoff {
         AggregationAction::CloseThenOpen {
-            closed_end_ts: open.last_activity_ts + cutoff,
+            closed_end_ts: open.last_activity_ts.saturating_add(cutoff),
         }
     } else {
         AggregationAction::Extend {
@@ -72,5 +73,36 @@ pub fn on_open(
 #[must_use]
 pub fn sweep_close_ts(open: &OpenReview, now_ms: i64, cutoffs: ReviewCutoffs) -> Option<i64> {
     let cutoff = cutoffs.for_severity(&open.severity);
-    (now_ms - open.last_activity_ts > cutoff).then(|| open.last_activity_ts + cutoff)
+    (now_ms.saturating_sub(open.last_activity_ts) > cutoff)
+        .then(|| open.last_activity_ts.saturating_add(cutoff))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extreme_stored_instants_close_and_sweep_without_overflow() {
+        let cutoffs = ReviewCutoffs::DEFAULT;
+        let oldest = OpenReview {
+            id: 1,
+            severity: SEVERITY_DETECTION.to_owned(),
+            last_activity_ts: i64::MIN,
+        };
+        match on_open(&oldest, i64::MAX, false, cutoffs) {
+            AggregationAction::CloseThenOpen { closed_end_ts } => assert_eq!(
+                Some(closed_end_ts),
+                i64::MIN.checked_add(cutoffs.detection_ms)
+            ),
+            AggregationAction::Extend { .. } => {
+                panic!("a saturated gap must read as past the cutoff")
+            }
+        }
+        let newest = OpenReview {
+            id: 2,
+            severity: SEVERITY_ALERT.to_owned(),
+            last_activity_ts: i64::MAX,
+        };
+        assert_eq!(sweep_close_ts(&newest, i64::MIN, cutoffs), None);
+    }
 }

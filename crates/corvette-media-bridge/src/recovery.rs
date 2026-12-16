@@ -190,7 +190,7 @@ fn sweep(
         std::fs::remove_file(entry.path())
             .map_err(|source| io_error("remove swept file", entry.path(), source))?;
         corvette_log::debug(Component::Recorder, format_args!("recovery {outcome}"));
-        *count += 1;
+        *count = count.saturating_add(1);
     }
     Ok(())
 }
@@ -237,7 +237,7 @@ fn scan_camera_tree(
         }
         if !valid_camera_name(&camera) {
             corvette_log::debug(Component::Recorder, "recovery skipped-directory");
-            report.skipped_dirs += 1;
+            report.skipped_dirs = report.skipped_dirs.saturating_add(1);
             continue;
         }
         let place_root = PiecePlaceRoot {
@@ -322,10 +322,8 @@ fn scan_piece_file(
     let Some(end_ms) = start_ms.checked_add(facts.duration_ms) else {
         return quarantine(&place, Quarantined::Seq(seq), report);
     };
-    let duration_s = std::time::Duration::from_millis(
-        u64::try_from(facts.duration_ms).expect("a non-negative millisecond count fits u64"),
-    )
-    .as_secs_f64();
+    // piece_walk derives duration_ms from a u64 box sum, so it is never negative.
+    let duration_s = std::time::Duration::from_millis(facts.duration_ms.abs_diff(0)).as_secs_f64();
     let row = PieceRow {
         camera: place.camera.to_owned(),
         seq,
@@ -336,13 +334,12 @@ fn scan_piece_file(
             "recordings/{}/{}/{}/{}",
             place.camera, place.date, place.hour, place.name
         ),
-        size_bytes: u64::try_from(bytes.len())
-            .expect("an allocated read buffer always fits in u64"),
+        size_bytes: bytes.len() as u64,
         codec: facts.codec.to_owned(),
     };
     index.insert(&row).map_err(index_error)?;
     walked.insert(place_key);
-    report.inserted += 1;
+    report.inserted = report.inserted.saturating_add(1);
     corvette_log::debug(
         Component::Recorder,
         format_args!("recovery inserted camera={} seq={seq}", place.camera),
@@ -368,7 +365,7 @@ fn quarantine(
     let mut dup = 1u32;
     while dest.exists() {
         dest = lost_dir.join(format!("{}-{}.dup{dup}", place.camera, place.name));
-        dup += 1;
+        dup = dup.saturating_add(1);
     }
     std::fs::rename(place.path, &dest)
         .map_err(|error| io_error("quarantine move", place.path.to_path_buf(), error))?;
@@ -383,7 +380,7 @@ fn quarantine(
             );
         }
     }
-    report.quarantined += 1;
+    report.quarantined = report.quarantined.saturating_add(1);
     Ok(())
 }
 
@@ -408,7 +405,7 @@ fn drop_dangling_rows(
     for row in rows {
         progress.tick(Some(total));
         if !stored_path_is_safe(&row.path) {
-            report.rows_refused += 1;
+            report.rows_refused = report.rows_refused.saturating_add(1);
             corvette_log::warn(
                 Component::Recorder,
                 format_args!(
@@ -429,7 +426,7 @@ fn drop_dangling_rows(
             continue;
         }
         index.remove(&row.camera, row.seq).map_err(index_error)?;
-        report.rows_dropped += 1;
+        report.rows_dropped = report.rows_dropped.saturating_add(1);
         corvette_log::debug(
             Component::Recorder,
             format_args!("recovery row-dropped camera={} seq={}", row.camera, row.seq),
@@ -450,7 +447,7 @@ mod tests {
     fn temp_store(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("corvette-startup-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).expect("temp store created");
         dir
     }
@@ -461,7 +458,7 @@ mod tests {
 
     fn junk_files(dir: &Path, first: u32, count: u32) {
         std::fs::create_dir_all(dir).expect("hour dir created");
-        for i in first..first + count {
+        for i in first..first.saturating_add(count) {
             std::fs::write(dir.join(format!("junk{i}.mp4")), b"x").expect("junk file written");
         }
     }
@@ -470,7 +467,8 @@ mod tests {
         let hour_dir = root.join("recordings/cam/2026-12-07/12");
         std::fs::create_dir_all(&hour_dir).expect("hour dir created");
         for seq in 0..count {
-            let start_ms = 1_700_000_000_000 + seq.cast_signed() * 60_000;
+            let start_ms =
+                1_700_000_000_000_i64.saturating_add(seq.cast_signed().saturating_mul(60_000));
             let name = format!("{start_ms}-{seq}.mp4");
             std::fs::write(hour_dir.join(&name), b"x").expect("piece written");
             index
@@ -478,7 +476,7 @@ mod tests {
                     camera: "cam".to_owned(),
                     seq,
                     start_ms,
-                    end_ms: start_ms + 60_000,
+                    end_ms: start_ms.saturating_add(60_000),
                     duration_s: 60.0,
                     path: format!("recordings/cam/2026-12-07/12/{name}"),
                     size_bytes: 1,
