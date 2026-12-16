@@ -23,7 +23,7 @@ const IDR: &[u8] = &[
 const NON_IDR: &[u8] = &[0x41, 0x9a, 0x24, 0x6c];
 
 fn annex_b(nal: &[u8]) -> bytes::Bytes {
-    let mut payload = Vec::with_capacity(nal.len() + 4);
+    let mut payload = Vec::with_capacity(nal.len().saturating_add(4));
     payload.extend_from_slice(&[0, 0, 0, 1]);
     payload.extend_from_slice(nal);
     bytes::Bytes::from(payload)
@@ -40,7 +40,7 @@ fn frame(nal: &[u8], timestamp: u32) -> ClientFrame {
 fn temp_root(name: &str) -> PathBuf {
     let root =
         std::env::temp_dir().join(format!("corvette-shutdown-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
     std::fs::create_dir_all(&root).expect("temp root created");
     root
 }
@@ -359,8 +359,11 @@ fn every_line_the_bridge_process_writes_has_the_one_line_shape() {
     );
     for line in &lines {
         let bytes = line.as_bytes();
-        let shaped = bytes.len() > 25
-            && bytes[..2].iter().all(u8::is_ascii_digit)
+        assert!(
+            bytes.len() > 25,
+            "not `HH:MM:SS LEVEL component sentence`: {line}"
+        );
+        let shaped = bytes[..2].iter().all(u8::is_ascii_digit)
             && bytes[2] == b':'
             && bytes[3..5].iter().all(u8::is_ascii_digit)
             && bytes[5] == b':'

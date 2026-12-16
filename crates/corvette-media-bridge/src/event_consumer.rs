@@ -81,7 +81,7 @@ fn travel(from: [f64; 2], to: [f64; 2]) -> f64 {
 }
 
 fn stationary_ms(review: &Review) -> i64 {
-    i64::from(review.stationary_seconds) * 1_000
+    i64::from(review.stationary_seconds).saturating_mul(1_000)
 }
 
 /// The counted position and clock after a refresh line: `None` when the line counts as nothing
@@ -95,10 +95,10 @@ fn counted_state(
     review: &Review,
 ) -> Option<([f64; 2], i64)> {
     let moved = travel(previous.last_counted_centre, centre) > REVIEW_COUNTED_TRAVEL;
-    if !moved && last_motion_ts - previous.last_counted_ts > stationary_ms(review) {
+    if !moved && last_motion_ts.saturating_sub(previous.last_counted_ts) > stationary_ms(review) {
         return None;
     }
-    if now_ms - previous.last_write_ms < EVENT_ROW_REFRESH_MS {
+    if now_ms.saturating_sub(previous.last_write_ms) < EVENT_ROW_REFRESH_MS {
         return None;
     }
     Some((
@@ -155,7 +155,7 @@ impl EventWriter {
                 };
                 let fallback = Review::default();
                 let review = self.review.get(camera).unwrap_or(&fallback);
-                let counts = now_ms - open.last_counted_ts <= stationary_ms(review);
+                let counts = now_ms.saturating_sub(open.last_counted_ts) <= stationary_ms(review);
                 let activity = counts.then(|| ReviewActivity {
                     camera: camera.clone(),
                     activity_ts: now_ms,
@@ -343,7 +343,7 @@ impl FeedHealth {
     /// Any sequence other than the next number ends the camera's coverage at `now_ms`.
     fn note_sequence(&mut self, camera: &str, sequence: u64, now_ms: i64) {
         match self.last_sequence.get(camera) {
-            Some(last) if *last + 1 == sequence => {}
+            Some(last) if sequence.saturating_sub(*last) == 1 => {}
             Some(_) => self.coverage.mark_lost(camera, now_ms),
             None => {}
         }
@@ -436,7 +436,7 @@ fn forward_frame(
     Ok(())
 }
 
-/// Buffers stream bytes and yields whole newline-terminated lines; a partial line stays buffered until its newline or the connection ends.
+/// Buffers stream bytes and yields whole lines without their newline; a partial line stays buffered until its newline or the connection ends.
 struct LineSplitter {
     buffer: Vec<u8>,
 }
@@ -452,7 +452,9 @@ impl LineSplitter {
         self.buffer.extend_from_slice(bytes);
         let mut lines = Vec::new();
         while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
-            lines.push(self.buffer.drain(..=position).collect());
+            let mut line = self.buffer.drain(..=position).collect::<Vec<u8>>();
+            line.pop();
+            lines.push(line);
         }
         lines
     }
@@ -464,11 +466,12 @@ impl LineSplitter {
 
 /// The camera and sequence of a rejected line, readable from the framing every kind shares: camera first, per-camera sequence last. A line whose framing cannot be read, or whose camera holds an escape, attributes to no camera: the sequence gap check on that camera's next decodable line reports the loss instead.
 fn camera_and_sequence(body: &[u8]) -> Option<(String, u64)> {
-    let head = body.get(..4)?;
-    if head[0] != LINE_VERSION || head[1] != b'\t' || head[3] != b'\t' {
+    let (head, rest) = body.split_first_chunk::<4>()?;
+    let [version, first_tab, _kind, second_tab] = *head;
+    if version != LINE_VERSION || first_tab != b'\t' || second_tab != b'\t' {
         return None;
     }
-    let mut fields = body[4..].split(|byte| *byte == b'\t');
+    let mut fields = rest.split(|byte| *byte == b'\t');
     let camera = fields.next()?;
     if camera.is_empty()
         || !camera
@@ -482,7 +485,7 @@ fn camera_and_sequence(body: &[u8]) -> Option<(String, u64)> {
     Some((String::from_utf8(camera.to_vec()).ok()?, sequence))
 }
 
-/// Forwards each complete line through the splitter; the trailing newline is dropped for the codec. A line that fails to decode is accounted by its framing before it is skipped, so a skipped kind does not read as a gap.
+/// Forwards each complete line through the splitter. A line that fails to decode is accounted by its framing before it is skipped, so a skipped kind does not read as a gap.
 fn forward_lines(
     senders: &IndexSenders,
     writer: &mut EventWriter,
@@ -492,7 +495,7 @@ fn forward_lines(
     clock: i64,
 ) -> Result<(), ()> {
     for line in splitter.take_lines(bytes) {
-        let body = &line[..line.len() - 1];
+        let body = line.as_slice();
         match decode_track_line(body) {
             Ok(frame) => {
                 if let Some(sequence) = track_line_sequence(body) {
@@ -534,7 +537,7 @@ fn take_chunk(pending: &mut Vec<u8>) -> ChunkEvent {
         }
         return ChunkEvent::NeedMore;
     };
-    let size = match parse_chunk_size(&pending[..terminator]) {
+    let size = match parse_chunk_size(pending.split_at(terminator).0) {
         Ok(size) => size,
         Err(fault) => return ChunkEvent::Fault(fault),
     };
@@ -545,16 +548,17 @@ fn take_chunk(pending: &mut Vec<u8>) -> ChunkEvent {
     if size > EVENT_LINE_MAX_BYTES {
         return ChunkEvent::Fault("chunk over the line limit");
     }
-    let frame_end = terminator + 2 + size + 2;
+    let payload_start = terminator.saturating_add(2);
+    let frame_end = payload_start.saturating_add(size).saturating_add(2);
     if pending.len() < frame_end {
         return ChunkEvent::NeedMore;
     }
-    if pending[frame_end - 2..frame_end] != *b"\r\n" {
+    if !pending.split_at(frame_end).0.ends_with(b"\r\n") {
         return ChunkEvent::Fault("chunk terminator");
     }
-    let mut payload: Vec<u8> = pending.drain(terminator + 2..frame_end).collect();
+    let mut payload: Vec<u8> = pending.drain(payload_start..frame_end).collect();
     payload.truncate(size);
-    pending.drain(..terminator + 2);
+    pending.drain(..payload_start);
     ChunkEvent::Payload(payload)
 }
 
@@ -575,7 +579,7 @@ async fn read_events_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u
     let mut chunk = [0_u8; EVENT_READ_CHUNK];
     loop {
         if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-            let prefix = buffer.split_off(end + 4);
+            let prefix = buffer.split_off(end.saturating_add(4));
             buffer.truncate(end);
             return if event_head_is_ok(&buffer) {
                 Ok(prefix)
@@ -588,7 +592,7 @@ async fn read_events_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u
         }
         match stream.read(&mut chunk).await {
             Ok(0) => return Err("closed before the head"),
-            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+            Ok(read) => buffer.extend_from_slice(chunk.split_at(read).0),
             Err(_) => return Err("read failed during the head"),
         }
     }
@@ -612,7 +616,9 @@ fn event_head_is_ok(head: &[u8]) -> bool {
         };
         let (name, value) = line.split_at(colon);
         if name.eq_ignore_ascii_case(b"transfer-encoding")
-            && value[1..].trim_ascii().eq_ignore_ascii_case(b"chunked")
+            && value
+                .strip_prefix(b":")
+                .is_some_and(|value| value.trim_ascii().eq_ignore_ascii_case(b"chunked"))
         {
             transfer_chunked = true;
         }
@@ -639,7 +645,7 @@ async fn pump(
                 match read {
                     Ok(0) => return Ok(()),
                     Ok(size) => {
-                        forward_lines(senders, writer, feed, &mut splitter, &chunk[..size], clock())?;
+                        forward_lines(senders, writer, feed, &mut splitter, chunk.split_at(size).0, clock())?;
                         if splitter.exceeds_line_limit() {
                             log_event("events", "track-events-line", "line exceeds the size limit; redialing");
                             return Ok(());
@@ -790,7 +796,7 @@ pub async fn pump_events_http(
                         return StreamOutcome::Ended;
                     }
                     Ok(size) => {
-                        pending.extend_from_slice(&chunk[..size]);
+                        pending.extend_from_slice(chunk.split_at(size).0);
                         if let Some(outcome) = drain_chunks(&mut pending, &mut splitter, senders, writer, feed, clock) {
                             return outcome;
                         }
@@ -891,7 +897,7 @@ mod tests {
     fn rig(name: &str) -> Rig {
         let root =
             std::env::temp_dir().join(format!("corvette-consumer-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        std::fs::remove_dir_all(&root).ok();
         std::fs::create_dir_all(&root).expect("temp root created");
         let index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
             .expect("index opens");
@@ -982,7 +988,7 @@ mod tests {
                 camera: "other".to_owned(),
                 second,
             }) {
-                Ok(()) => second += 1,
+                Ok(()) => second = second.saturating_add(1),
                 Err(TrySendError::Full(_)) => break,
                 Err(TrySendError::Disconnected(_)) => panic!("the writer channel is gone"),
             }
@@ -996,7 +1002,9 @@ mod tests {
 
     macro_rules! wait_write {
         ($rig:expr) => {{
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            let deadline = tokio::time::Instant::now()
+                .checked_add(Duration::from_secs(4))
+                .expect("deadline inside the clock range");
             loop {
                 if let Some(write) = take_write(&$rig) {
                     break write;
@@ -1465,5 +1473,72 @@ mod tests {
             .lock()
             .expect("the fault window is never poisoned")
             .close_expired(now);
+    }
+
+    #[test]
+    fn a_sequence_number_after_the_highest_is_a_gap_not_a_wrap() {
+        let coverage = Coverage::new();
+        coverage.advance("front", 60_000);
+        let mut feed = FeedHealth::new(coverage.clone());
+        feed.note_sequence("front", u64::MAX, 60_000);
+        feed.note_sequence("front", 0, 61_000);
+        coverage.advance("front", 62_000);
+        assert!(
+            !coverage.is_covered("front", 60_000, 62_000),
+            "a sequence that restarts after the highest number ends the span instead of reading as the next number"
+        );
+    }
+
+    #[test]
+    fn a_chunk_with_a_lying_size_line_is_refused() {
+        for case in [
+            b"not-hex\r\nx".as_slice(),
+            b"ff\xff\r\nx",
+            b"4001\r\nx",
+            b"2;ext\r\nx",
+        ] {
+            let mut pending = case.to_vec();
+            assert!(
+                matches!(take_chunk(&mut pending), ChunkEvent::Fault(_)),
+                "the size line was accepted: {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_truncated_chunk_waits_and_a_misframed_terminator_is_refused() {
+        let mut truncated = b"3\r\nab".to_vec();
+        assert!(matches!(take_chunk(&mut truncated), ChunkEvent::NeedMore));
+        let mut bad_tail = b"3\r\nabcd\r".to_vec();
+        assert!(matches!(take_chunk(&mut bad_tail), ChunkEvent::Fault(_)));
+        let mut complete = b"3\r\nabc\r\nrest".to_vec();
+        assert!(
+            matches!(take_chunk(&mut complete), ChunkEvent::Payload(payload) if payload == b"abc"),
+            "the complete frame yields exactly its payload"
+        );
+        assert_eq!(complete, b"rest");
+    }
+
+    #[test]
+    fn a_rejected_line_attributes_only_from_readable_framing() {
+        assert!(camera_and_sequence(b"2").is_none());
+        assert!(camera_and_sequence(b"1\tfront").is_none());
+        assert_eq!(
+            camera_and_sequence(b"1\ta\tfront\t7"),
+            Some(("front".to_owned(), 7))
+        );
+    }
+
+    #[test]
+    fn only_a_200_chunked_head_passes_the_events_head_check() {
+        assert!(event_head_is_ok(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked"
+        ));
+        assert!(!event_head_is_ok(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip"
+        ));
+        assert!(!event_head_is_ok(
+            b"HTTP/1.1 302 Found\r\nTransfer-Encoding: chunked"
+        ));
     }
 }

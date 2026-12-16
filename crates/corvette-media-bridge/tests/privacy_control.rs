@@ -340,7 +340,7 @@ async fn a_stop_reaches_a_clean_exit_after_a_switch_off_and_with_a_boot_off_came
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_switch_off_with_a_recording_camera_settles_well_inside_the_deadline() {
     let root = std::env::temp_dir().join(format!("corvette-privacy-switch-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
     std::fs::create_dir_all(&root).expect("temp root created");
     let runtime = record_role::prepare(&recording_config(&root))
         .expect("prepare succeeds")
@@ -386,7 +386,7 @@ async fn a_switch_off_with_a_recording_camera_settles_well_inside_the_deadline()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_switch_cycle_leaves_no_record_worker_holding_the_runtime() {
     let root = std::env::temp_dir().join(format!("corvette-privacy-join-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
     std::fs::create_dir_all(&root).expect("temp root created");
     let runtime = Arc::new(
         record_role::prepare(&recording_config(&root))
@@ -445,7 +445,7 @@ const PPS: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
 const IDR: &[u8] = &[0x65, 0x88, 0x84, 0x21];
 
 fn annex_b(nal: &[u8]) -> bytes::Bytes {
-    let mut payload = Vec::with_capacity(nal.len() + 4);
+    let mut payload = Vec::with_capacity(nal.len().saturating_add(4));
     payload.extend_from_slice(&[0, 0, 0, 1]);
     payload.extend_from_slice(nal);
     bytes::Bytes::from(payload)
@@ -500,7 +500,7 @@ async fn http_get(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
         .expect("status line has a code")
         .parse()
         .expect("status code is numeric");
-    (status, response[split + 4..].to_vec())
+    (status, response[split.saturating_add(4)..].to_vec())
 }
 
 async fn playlist_at(addr: SocketAddr) -> String {
@@ -754,7 +754,7 @@ fn parts_open(part_dir: &Path) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_with_a_recording_camera_joins_the_index_writer() {
     let root = std::env::temp_dir().join(format!("corvette-privacy-writer-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
     std::fs::create_dir_all(&root).expect("temp root created");
     let mut record = recording_config(&root);
     record.cameras[0].piece_seconds = 1;
@@ -805,7 +805,7 @@ async fn a_stop_with_a_recording_camera_joins_the_index_writer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_switch_off_clears_the_window_only_after_the_open_piece_is_finalized() {
     let root = std::env::temp_dir().join(format!("corvette-privacy-order-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
     std::fs::create_dir_all(&root).expect("temp root created");
     let runtime = Arc::new(
         record_role::prepare(&recording_config(&root))
@@ -913,7 +913,7 @@ async fn a_fmp4_viewer_opened_during_the_off_waits_for_the_next_init() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_record_worker_releases_the_runtime_once_its_recorder_is_built() {
     let root = std::env::temp_dir().join(format!("corvette-privacy-park-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
     std::fs::create_dir_all(&root).expect("temp root created");
     let runtime = Arc::new(
         record_role::prepare(&recording_config(&root))
@@ -981,7 +981,7 @@ fn cam_reviews(root: &Path) -> Vec<(Option<i64>, i64)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_off_closes_the_open_review_and_the_on_does_not_reopen_it() {
     let root = std::env::temp_dir().join(format!("corvette-privacy-review-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
     std::fs::create_dir_all(&root).expect("temp root created");
     let runtime = Arc::new(
         record_role::prepare(&recording_config(&root))

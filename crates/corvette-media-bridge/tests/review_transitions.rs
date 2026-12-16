@@ -22,7 +22,7 @@ fn temp_root(name: &str) -> PathBuf {
         "corvette-transitions-{name}-{}",
         std::process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
     std::fs::create_dir_all(&root).expect("temp root created");
     root
 }

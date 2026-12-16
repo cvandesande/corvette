@@ -23,7 +23,7 @@ fn temp_root(name: &str) -> PathBuf {
         "corvette-events-http-{name}-{}",
         std::process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
     std::fs::create_dir_all(&root).expect("temp root created");
     root
 }
@@ -194,7 +194,7 @@ async fn chunked_frames_over_an_in_memory_stream_open_and_close_a_track() {
 async fn a_chunk_over_the_line_limit_faults_and_the_consumer_redials() {
     let dir = temp_root("overcap");
     let socket = dir.join("events.sock");
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
     let (root, sender, handle) = rig("overcap-index");
     tokio::spawn(event_consumer::run_http(
         socket.clone(),
@@ -312,7 +312,7 @@ async fn a_zero_padded_size_line_over_the_cap_faults_instead_of_parsing_small() 
 async fn a_close_mid_chunk_discards_the_partial_line_and_the_consumer_redials() {
     let dir = temp_root("midline");
     let socket = dir.join("events.sock");
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
     let (root, sender, handle) = rig("midline-index");
     tokio::spawn(event_consumer::run_http(
         socket.clone(),
@@ -367,7 +367,7 @@ async fn a_close_mid_chunk_discards_the_partial_line_and_the_consumer_redials() 
 async fn an_open_track_survives_a_redial_so_the_second_stream_closes_it() {
     let dir = temp_root("keepstate");
     let socket = dir.join("events.sock");
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
     let (root, sender, handle) = rig("keepstate-index");
     tokio::spawn(event_consumer::run_http(
         socket.clone(),
@@ -409,7 +409,7 @@ async fn an_open_track_survives_a_redial_so_the_second_stream_closes_it() {
 async fn the_consumer_keeps_its_write_half_open_while_the_stream_is_wanted() {
     let dir = temp_root("writehalf");
     let socket = dir.join("events.sock");
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
     let (_root, sender, handle) = rig("writehalf-index");
     tokio::spawn(event_consumer::run_http(
         socket.clone(),
@@ -450,7 +450,7 @@ async fn the_consumer_keeps_its_write_half_open_while_the_stream_is_wanted() {
 async fn the_sweep_keeps_running_while_the_stream_stalls() {
     let dir = temp_root("stall");
     let socket = dir.join("events.sock");
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
     let (droppable, rx) = std::sync::mpsc::sync_channel(64);
     let (guaranteed, _guaranteed_rx) = std::sync::mpsc::channel();
     let tx = IndexSenders::from_parts(droppable, guaranteed);
@@ -489,7 +489,7 @@ async fn the_sweep_keeps_running_while_the_stream_stalls() {
 async fn index_rows_open_and_close_across_a_server_restart_on_a_temp_directory() {
     let dir = temp_root("e2e");
     let socket = dir.join("events.sock");
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
     let (root, sender, handle) = rig("e2e-index");
     tokio::spawn(event_consumer::run_http(
         socket.clone(),
@@ -517,7 +517,7 @@ async fn index_rows_open_and_close_across_a_server_restart_on_a_temp_directory()
     );
     drop(stream);
     drop(listener);
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
     let listener = UnixListener::bind(&socket).expect("the redial rebinds");
     let mut stream = serve_stream(&listener).await;
     stream

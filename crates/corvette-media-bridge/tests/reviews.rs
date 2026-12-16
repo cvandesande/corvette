@@ -19,7 +19,7 @@ const BRIDGE_SECONDS: f64 = 1_780_000_000.0;
 
 fn temp_root(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("corvette-reviews-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
     std::fs::create_dir_all(&root).expect("temp root created");
     root
 }
@@ -94,7 +94,7 @@ fn two_events_ten_seconds_apart_share_one_open_review() {
         rows[0],
         ("front".to_owned(), "alert".to_owned(), 0, None, 10_000)
     );
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -128,7 +128,7 @@ fn two_events_sixty_seconds_apart_close_the_first_at_its_cutoff_and_open_a_secon
             60_000
         )
     );
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -147,7 +147,7 @@ fn a_detection_item_upgrades_on_an_alert_event_and_stays_alert() {
     assert_eq!(rows[0].1, "alert", "the alert event upgraded the review");
     assert_eq!(rows[0].3, None);
     assert_eq!(rows[0].4, 20_000, "the later detection event extended it");
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn an_alert_item_stays_alert_when_a_later_event_is_detection() {
     let rows = review_rows(&root);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1, "alert", "a detection event never downgrades");
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -193,7 +193,7 @@ fn the_sweep_leaves_an_alert_item_open_at_exactly_forty_seconds_and_closes_one_m
     );
     let rows = review_rows(&root);
     assert_eq!(rows[0].3, Some(40_000), "closed at the rule instant");
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -226,7 +226,7 @@ fn the_sweep_leaves_a_detection_item_open_at_exactly_thirty_seconds_and_closes_o
     );
     let rows = review_rows(&root);
     assert_eq!(rows[0].3, Some(30_000), "closed at the rule instant");
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -244,7 +244,7 @@ async fn the_consumer_leaves_a_preexisting_open_review_open_until_the_sweep_clos
         .expect("item opens");
     let dir = temp_root("startup-open-sock");
     let socket = dir.join("reviews.sock");
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
     let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY, Coverage::new());
     tokio::spawn(corvette_media_bridge::event_consumer::run(
         socket.clone(),
@@ -262,7 +262,7 @@ async fn the_consumer_leaves_a_preexisting_open_review_open_until_the_sweep_clos
         .expect("the consumer connected at startup")
         .expect("the startup connection was read");
     drop(listener);
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
 
     let listener = tokio::net::UnixListener::bind(&socket).expect("second listener binds");
     tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
@@ -315,8 +315,8 @@ async fn the_consumer_leaves_a_preexisting_open_review_open_until_the_sweep_clos
     );
     drop(sender);
     drop(handle);
-    let _ = std::fs::remove_dir_all(dir);
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(dir).ok();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -332,7 +332,7 @@ fn events_for_two_cameras_never_share_a_review() {
     assert_eq!(rows[1].0, "back");
     assert_eq!(rows[1].2, 10_000);
     assert_eq!(rows[1].3, None);
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -355,7 +355,7 @@ fn a_refresh_after_the_cutoff_closes_the_old_item_at_last_activity_plus_cutoff()
         "the new item starts at the arriving activity"
     );
     assert_eq!(rows[1].3, None);
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -408,7 +408,7 @@ fn a_reused_track_id_after_a_consumer_restart_extends_the_open_item() {
         )
         .expect("events readable");
     assert_eq!(events, 1);
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -441,7 +441,7 @@ fn review_rows_never_carry_a_path_column() {
         "a review row carries no media reference"
     );
     drop(index);
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -513,7 +513,7 @@ fn an_end_line_sets_review_activity_to_its_bridge_arrival_time() {
         Some(closed_at),
         "the review closes at its last activity plus the cutoff"
     );
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -577,7 +577,7 @@ fn a_line_dated_an_hour_ahead_is_used_at_the_bridge_clock_and_closes_by_its_cuto
         1,
         "the event row closes by the same bridge-clock rule"
     );
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -630,7 +630,7 @@ fn an_older_dated_line_never_moves_activity_or_motion_backwards() {
         events[0].last_motion_ts, BRIDGE_MS,
         "the older-dated line did not move last motion backwards"
     );
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -706,7 +706,7 @@ fn a_configured_alert_cutoff_closes_the_review_at_ten_seconds_not_forty() {
         "one millisecond past the configured ten seconds closes, not forty"
     );
     assert_eq!(review_rows(&root)[0].3, Some(10_000));
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -732,7 +732,7 @@ fn a_configured_detection_cutoff_splits_only_strictly_beyond_its_own_seconds() {
         1,
         "a gap of exactly the configured cutoff extends the open item"
     );
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
 
     let root = temp_root("detection-twelve-split");
     let mut index = Index::open(&root.join("index.sqlite"), &[("front".to_owned(), 4u32)])
@@ -755,7 +755,7 @@ fn a_configured_detection_cutoff_splits_only_strictly_beyond_its_own_seconds() {
         "the closed row ends at the rule instant"
     );
     assert_eq!(rows[1].2, 12_001);
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 fn drifting_track(x: f64, t_s: i32) -> TrackFrame {
@@ -821,7 +821,7 @@ fn a_stationary_track_stops_extending_the_review_and_the_review_closes_one_cutof
         Some(65_000),
         "the close lands one alert cutoff after the last counted activity"
     );
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -874,7 +874,7 @@ fn the_same_track_moving_again_extends_the_review_and_keeps_it_open_past_the_sta
         rows[0].4, 72_000,
         "a track that keeps moving, however slowly, keeps the review open past the stationary window"
     );
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 fn epoch_ms() -> i64 {
@@ -931,7 +931,7 @@ fn an_off_closes_a_recent_alert_review_at_its_cutoff_instant_and_a_second_off_ad
         end_count, 1,
         "emit_review_end reached its subscriber with the cutoff end, once"
     );
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -949,7 +949,7 @@ fn an_off_closes_a_detection_review_at_its_own_severity_cutoff() {
         ("detection", Some(1_000_000 + DETECTION_EVENT_CUTOFF_MS)),
         "the detection row closes at the detection cutoff, not the alert one"
     );
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -974,7 +974,7 @@ fn an_off_leaves_another_cameras_open_review_open() {
         ],
         "the off closes its own camera at the cutoff instant; the other review stays open"
     );
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -983,5 +983,5 @@ fn an_off_for_a_camera_without_an_open_review_writes_nothing() {
     sender.send(off("front")).expect("off queued");
     flush(sender, handle);
     assert!(review_rows(&root).is_empty(), "no open review, no write");
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }

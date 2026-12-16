@@ -23,7 +23,7 @@ const IDR: &[u8] = &[0x65, 0x88, 0x84, 0x21];
 const NON_IDR: &[u8] = &[0x41, 0x9a, 0x24, 0x6c];
 
 fn annex_b(nal: &[u8]) -> bytes::Bytes {
-    let mut payload = Vec::with_capacity(nal.len() + 4);
+    let mut payload = Vec::with_capacity(nal.len().saturating_add(4));
     payload.extend_from_slice(&[0, 0, 0, 1]);
     payload.extend_from_slice(nal);
     bytes::Bytes::from(payload)
@@ -66,7 +66,7 @@ fn row(seq: u64, start_ms: i64, path: &str) -> PieceRow {
         camera: "front".to_owned(),
         seq,
         start_ms,
-        end_ms: start_ms + 66,
+        end_ms: start_ms.saturating_add(66),
         duration_s: 0.066,
         path: path.to_owned(),
         size_bytes: 1,

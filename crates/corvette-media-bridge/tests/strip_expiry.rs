@@ -65,7 +65,7 @@ fn uniform_map(cameras: &[(&str, u32)]) -> HashMap<String, ClassDays> {
 }
 
 fn stored_row(camera: &str, seq: u64, start_ms: i64) -> PieceRow {
-    let end_ms = start_ms + 2_000;
+    let end_ms = start_ms.saturating_add(2_000);
     let parts = utc_parts(start_ms);
     PieceRow {
         camera: camera.to_owned(),
@@ -85,7 +85,7 @@ fn stored_row(camera: &str, seq: u64, start_ms: i64) -> PieceRow {
 fn picture_hour(camera: &str, hour_end_ms: i64, bytes: u64) -> PictureHour {
     PictureHour {
         camera: camera.to_owned(),
-        hour_start_ms: hour_end_ms - AN_HOUR,
+        hour_start_ms: hour_end_ms.saturating_sub(AN_HOUR),
         hour_end_ms,
         bytes,
     }
@@ -591,7 +591,7 @@ fn an_unreadable_hour_directory_tallies_nothing_and_warns_once() {
     let windows = uniform_map(&[("front", 7)]);
     corvette_log::install_capture();
     let first = strip_expiry::strip_hours(&root, &windows);
-    let _ = strip_expiry::strip_hours(&root, &windows);
+    drop(strip_expiry::strip_hours(&root, &windows));
     fs::set_permissions(&hour, Permissions::from_mode(0o755)).expect("hour dir reopened");
     let captured = corvette_log::captured();
     assert!(

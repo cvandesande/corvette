@@ -130,7 +130,7 @@ fn seed_row(index: &mut Index, camera: &str, seq: u64, end_ms: i64, size_bytes: 
         .insert(&row(
             camera,
             seq,
-            end_ms - 1000,
+            end_ms.saturating_sub(1000),
             end_ms,
             size_bytes,
             path.to_owned(),

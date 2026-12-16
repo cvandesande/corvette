@@ -15,7 +15,7 @@ const BASE_EPOCH_MS: i64 = 1_780_000_000_000;
 
 fn temp_root(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("corvette-events-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
     std::fs::create_dir_all(&root).expect("temp root created");
     root
 }
@@ -118,7 +118,7 @@ async fn send_frames_over(listener: &tokio::net::UnixListener, frames: &[TrackFr
     let (mut stream, _) = listener.accept().await.expect("connection accepted");
     for (index, frame) in frames.iter().enumerate() {
         stream
-            .write_all(&encode_track_line(frame, index as u64 + 1))
+            .write_all(&encode_track_line(frame, (index as u64).saturating_add(1)))
             .await
             .expect("line written");
     }
@@ -156,7 +156,7 @@ fn a_never_moved_track_has_no_row_and_a_moved_track_has_one() {
     assert_eq!(rows[0].start_ts, 1_200_000);
     assert_eq!(rows[0].first_motion, Some(1_200_000));
     assert!(rows[0].end_ts.is_none());
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn two_updates_inside_five_seconds_write_once_and_past_five_seconds_write_again(
         rows[0].last_motion_ts, 1_000,
         "the update inside five seconds wrote nothing"
     );
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -217,7 +217,7 @@ fn an_end_line_sets_end_ts_on_the_open_row() {
     let rows = index.events("front").expect("events read");
     assert_eq!(rows[0].end_ts, Some(BASE_EPOCH_MS + 2_000));
     assert_eq!(index.open_event_count().expect("count reads"), 0);
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -293,7 +293,7 @@ VALUES ('front', 1, 0, 4000, 4.0, 'recordings/front/2026-11-25/00/0-1.mp4', 10, 
         .expect("pieces readable");
     assert_eq!(pieces, 1, "the v1 piece row survived");
     assert!(index.events("front").expect("events read").is_empty());
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -311,7 +311,7 @@ fn reopening_a_version_two_index_twice_creates_no_new_objects() {
     assert_eq!(count(), first);
     let _ = Index::open(&path, &[("front".to_owned(), 4u32)]).expect("third open");
     assert_eq!(count(), first);
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -334,7 +334,7 @@ fn an_alert_label_event_closes_at_41_seconds_of_silence_and_stays_open_at_39() {
     );
     let rows = index.events("front").expect("events read");
     assert_eq!(rows[0].end_ts, Some(40_000));
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -354,7 +354,7 @@ fn a_detection_label_event_closes_at_31_seconds_of_silence_and_stays_open_at_29(
         1,
         "31 seconds of silence passes the detection cutoff"
     );
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -385,7 +385,7 @@ fn a_restart_opened_event_is_closed_by_the_sweep_and_not_at_startup() {
 async fn the_consumer_dials_again_after_the_socket_closes() {
     let dir = temp_root("reconnect");
     let socket = dir.join("events.sock");
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
     let (root, sender, handle) = rig("reconnect-index");
     let writer = EventWriter::new(review_all());
     tokio::spawn(corvette_media_bridge::event_consumer::run(
@@ -405,7 +405,7 @@ async fn the_consumer_dials_again_after_the_socket_closes() {
     )
     .await;
     drop(listener);
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
 
     let listener = tokio::net::UnixListener::bind(&socket).expect("second listener binds");
     send_frames_over(
@@ -448,7 +448,7 @@ async fn the_consumer_dials_again_after_the_socket_closes() {
 async fn fixture_lines_over_a_socket_open_filter_and_close_events() {
     let dir = temp_root("fixture");
     let socket = dir.join("events.sock");
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
     let (root, sender, handle) = rig("fixture-index");
     let writer = EventWriter::new(review_person_car());
     tokio::spawn(corvette_media_bridge::event_consumer::run(
@@ -572,7 +572,7 @@ fn a_track_id_reused_after_its_close_gets_a_second_row() {
     );
     assert_eq!(rows[1].start_ts, 90_000);
     assert!(rows[1].end_ts.is_none(), "the reused track is open");
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -616,7 +616,7 @@ fn a_reused_track_id_opens_its_own_row_while_the_lost_end_row_waits_for_the_swee
         rows[1].end_ts.is_none(),
         "the new row is untouched by the sweep"
     );
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -655,7 +655,7 @@ fn a_repeated_open_of_the_same_triple_writes_nothing_and_cannot_reopen_a_closed_
         Some(30_000),
         "a repeat cannot reopen a closed row"
     );
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -677,7 +677,7 @@ fn an_alert_event_stays_open_at_exactly_the_cutoff_and_closes_one_millisecond_la
     );
     let rows = index.events("front").expect("events read");
     assert_eq!(rows[0].end_ts, Some(40_000));
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -698,7 +698,7 @@ fn a_detection_event_stays_open_at_exactly_the_cutoff_and_closes_one_millisecond
         1,
         "one millisecond past thirty seconds closes"
     );
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -706,7 +706,7 @@ async fn the_consumer_leaves_a_preexisting_open_row_open_until_the_sweep_passes_
     let (index, path) = open_index_file_with_open_event("startup-open", "7", "person", 0);
     let dir = temp_root("startup-open-sock");
     let socket = dir.join("events.sock");
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
     let (sender, handle) = index::spawn_writer(index, PIECE_CHANNEL_CAPACITY, Coverage::new());
     tokio::spawn(corvette_media_bridge::event_consumer::run(
         socket.clone(),
@@ -724,7 +724,7 @@ async fn the_consumer_leaves_a_preexisting_open_row_open_until_the_sweep_passes_
         .expect("the consumer connected at startup")
         .expect("the startup connection was read");
     drop(listener);
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
 
     let listener = tokio::net::UnixListener::bind(&socket).expect("second listener binds");
     tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
@@ -790,7 +790,7 @@ async fn motion_ticks_write_one_row_per_camera_second_clamped_to_the_bridge_cloc
     use tokio::io::AsyncWriteExt;
     let dir = temp_root("motion");
     let socket = dir.join("events.sock");
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
     let (root, sender, handle) = rig("motion-index");
     let writer = EventWriter::new(review_all());
     tokio::spawn(corvette_media_bridge::event_consumer::run(

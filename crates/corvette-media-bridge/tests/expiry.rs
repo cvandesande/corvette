@@ -67,7 +67,8 @@ fn seed_piece(root: &Path, index: &mut Index, seq: u64, start_ms: i64, end_ms: i
             start_ms,
             end_ms,
             duration_s: std::time::Duration::from_millis(
-                u64::try_from(end_ms - start_ms).expect("test piece durations are positive"),
+                u64::try_from(end_ms.saturating_sub(start_ms))
+                    .expect("test piece durations are positive"),
             )
             .as_secs_f64(),
             path: relative,

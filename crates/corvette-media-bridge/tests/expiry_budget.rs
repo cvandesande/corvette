@@ -19,7 +19,7 @@ const NOW: i64 = 1_790_000_000_000;
 fn fresh_root(name: &str) -> PathBuf {
     let dir =
         std::env::temp_dir().join(format!("corvette-exp-budget-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).expect("test root created");
     dir
 }
@@ -136,7 +136,7 @@ fn stepped_clock(start: i64) -> impl FnMut() -> i64 {
     let mut now_ms = start;
     move || {
         let read = now_ms;
-        now_ms += 2_000;
+        now_ms = now_ms.saturating_add(2_000);
         read
     }
 }
@@ -373,7 +373,7 @@ fn insert_write(seq: u64, end_ms: i64) -> IndexWrite {
     IndexWrite::Piece(PieceRow {
         camera: "front".to_owned(),
         seq,
-        start_ms: end_ms - 1000,
+        start_ms: end_ms.saturating_sub(1000),
         end_ms,
         duration_s: 1.0,
         path: format!("recordings/front/wake-{seq}.mp4"),
@@ -451,7 +451,9 @@ fn the_writer_thread_lands_an_insert_within_the_budget_while_the_backlog_drains(
         .expect("watched row accepted");
     while !row_present(&root, 99_000) && watched_at.elapsed() < Duration::from_secs(8) {
         wake += 1;
-        let _ = sender.send(insert_write(20_000 + wake, t0 + 2_000_000));
+        sender
+            .send(insert_write(20_000 + wake, t0 + 2_000_000))
+            .ok();
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(

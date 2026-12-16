@@ -498,7 +498,7 @@ mod tests {
                     "deliberately injected panic for corvette-media-bridge's own supervision test"
                 );
             } else if remaining > 1 {
-                panic_after.store(remaining - 1, Ordering::SeqCst);
+                panic_after.store(remaining.saturating_sub(1), Ordering::SeqCst);
             }
             ticks.fetch_add(1, Ordering::SeqCst);
         }

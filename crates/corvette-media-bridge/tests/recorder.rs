@@ -27,7 +27,7 @@ const CLOCK_DATE: &str = "2026-11-24";
 const CLOCK_HOUR: &str = "00";
 
 fn annex_b(nal: &[u8]) -> bytes::Bytes {
-    let mut payload = Vec::with_capacity(nal.len() + 4);
+    let mut payload = Vec::with_capacity(nal.len().saturating_add(4));
     payload.extend_from_slice(&[0, 0, 0, 1]);
     payload.extend_from_slice(nal);
     bytes::Bytes::from(payload)
@@ -49,7 +49,7 @@ fn rig(
 ) -> (PathBuf, PieceRecorder, Receiver<IndexWrite>) {
     let root =
         std::env::temp_dir().join(format!("corvette-recorder-{test}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
     std::fs::create_dir_all(&root).expect("temp root created");
     let index = Index::open(
         &root.join("index.sqlite"),
@@ -85,13 +85,13 @@ fn push_video(recorder: &mut PieceRecorder, video_frames: usize, keyframe_every:
     recorder.push(&frame(PPS, 0));
     let mut timestamp = 0u32;
     for index in 0..video_frames {
-        let nal = if index % keyframe_every == 0 {
+        let nal = if index.checked_rem(keyframe_every) == Some(0) {
             IDR
         } else {
             NON_IDR
         };
         recorder.push(&frame(nal, timestamp));
-        timestamp += 3000;
+        timestamp = timestamp.saturating_add(3000);
     }
 }
 
@@ -120,43 +120,54 @@ fn part_files(root: &Path) -> Vec<PathBuf> {
 }
 
 fn read_box(bytes: &[u8], offset: usize) -> ([u8; 4], usize) {
-    let size = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
-    let kind = bytes[offset + 4..offset + 8].try_into().unwrap();
+    let size =
+        u32::from_be_bytes(bytes[offset..offset.saturating_add(4)].try_into().unwrap()) as usize;
+    let kind = bytes[offset.saturating_add(4)..offset.saturating_add(8)]
+        .try_into()
+        .unwrap();
     (kind, size)
 }
 
 fn first_fragment_at(bytes: &[u8]) -> usize {
     let (_, ftyp_len) = read_box(bytes, 0);
     let (_, moov_len) = read_box(bytes, ftyp_len);
-    ftyp_len + moov_len
+    ftyp_len.saturating_add(moov_len)
 }
 
 fn first_tfdt(bytes: &[u8]) -> u64 {
     let moof_at = first_fragment_at(bytes);
     let (moof_kind, moof_len) = read_box(bytes, moof_at);
     assert_eq!(&moof_kind, b"moof");
-    let mut at = moof_at + 8;
-    while at < moof_at + moof_len {
+    let mut at = moof_at.saturating_add(8);
+    while at < moof_at.saturating_add(moof_len) {
         let (kind, len) = read_box(bytes, at);
         if kind == *b"traf" {
-            let mut inner = at + 8;
-            while inner < at + len {
+            let mut inner = at.saturating_add(8);
+            while inner < at.saturating_add(len) {
                 let (inner_kind, inner_len) = read_box(bytes, inner);
                 if inner_kind == *b"tfdt" {
-                    return u64::from_be_bytes(bytes[inner + 12..inner + 20].try_into().unwrap());
+                    return u64::from_be_bytes(
+                        bytes[inner.saturating_add(12)..inner.saturating_add(20)]
+                            .try_into()
+                            .unwrap(),
+                    );
                 }
-                inner += inner_len;
+                inner = inner.saturating_add(inner_len);
             }
             panic!("fragment has no tfdt");
         }
-        at += len;
+        at = at.saturating_add(len);
     }
     panic!("moof has no traf")
 }
 
 fn first_sample_flags(bytes: &[u8]) -> u32 {
-    let flags_at = first_fragment_at(bytes) + 96;
-    u32::from_be_bytes(bytes[flags_at..flags_at + 4].try_into().unwrap())
+    let flags_at = first_fragment_at(bytes).saturating_add(96);
+    u32::from_be_bytes(
+        bytes[flags_at..flags_at.saturating_add(4)]
+            .try_into()
+            .unwrap(),
+    )
 }
 
 #[test]
@@ -391,7 +402,7 @@ fn dropping_without_finish_leaves_exactly_one_part_for_the_sweep() {
 #[test]
 fn two_cameras_sharing_an_allocator_never_repeat_a_pair() {
     let root = std::env::temp_dir().join(format!("corvette-recorder-pair-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
     std::fs::create_dir_all(&root).expect("temp root created");
     let mut index = Index::open(
         &root.join("index.sqlite"),
@@ -714,7 +725,7 @@ fn staging_rig(
 ) -> (PathBuf, PathBuf, PieceRecorder, Receiver<IndexWrite>) {
     let base =
         std::env::temp_dir().join(format!("corvette-recorder-{test}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    std::fs::remove_dir_all(&base).ok();
     let root = base.join("block");
     let staging = base.join("staging");
     std::fs::create_dir_all(&root).expect("block root created");
@@ -750,7 +761,7 @@ fn staged_files(staging: &Path, camera: &str) -> Vec<PathBuf> {
 }
 
 fn count_all_paths_outside_scrub(dir: &Path) -> usize {
-    let mut count = 0;
+    let mut count = 0usize;
     let mut dirs = vec![dir.to_path_buf()];
     while let Some(current) = dirs.pop() {
         if let Ok(entries) = std::fs::read_dir(&current) {
@@ -758,7 +769,7 @@ fn count_all_paths_outside_scrub(dir: &Path) -> usize {
                 if current == dir && entry.file_name() == "scrub" {
                     continue;
                 }
-                count += 1;
+                count = count.saturating_add(1);
                 if entry.path().is_dir() {
                     dirs.push(entry.path());
                 }

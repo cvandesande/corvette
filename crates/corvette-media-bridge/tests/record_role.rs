@@ -28,7 +28,7 @@ const IDR: &[u8] = &[
 const NON_IDR: &[u8] = &[0x41, 0x9a, 0x24, 0x6c];
 
 fn annex_b(nal: &[u8]) -> bytes::Bytes {
-    let mut payload = Vec::with_capacity(nal.len() + 4);
+    let mut payload = Vec::with_capacity(nal.len().saturating_add(4));
     payload.extend_from_slice(&[0, 0, 0, 1]);
     payload.extend_from_slice(nal);
     bytes::Bytes::from(payload)
@@ -97,7 +97,7 @@ fn temp_path(test: &str) -> PathBuf {
 
 fn fresh_root(test: &str) -> PathBuf {
     let root = temp_path(test);
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
     std::fs::create_dir_all(&root).expect("temp root created");
     root
 }
@@ -145,7 +145,7 @@ fn feed_video(sender: &broadcast::Sender<ClientFrame>, video_frames: usize, keyf
     sender.send(frame(PPS, 0)).expect("accepted");
     let mut timestamp = 0u32;
     for index in 0..video_frames {
-        let nal = if index % keyframe_every == 0 {
+        let nal = if index.checked_rem(keyframe_every) == Some(0) {
             IDR
         } else {
             NON_IDR
@@ -153,7 +153,7 @@ fn feed_video(sender: &broadcast::Sender<ClientFrame>, video_frames: usize, keyf
         sender
             .send(frame(nal, timestamp))
             .expect("the channel accepts the video frames");
-        timestamp += 3000;
+        timestamp = timestamp.saturating_add(3000);
     }
 }
 
@@ -164,7 +164,7 @@ fn push_video(recorder: &mut PieceRecorder, video_frames: usize) {
     let mut timestamp = 3000u32;
     for _ in 1..video_frames {
         recorder.push(&frame(NON_IDR, timestamp));
-        timestamp += 3000;
+        timestamp = timestamp.saturating_add(3000);
     }
 }
 
@@ -366,7 +366,7 @@ url = \"rtsp://127.0.0.1:554/main\"
 ";
     let record = record_config::parse(text).expect("the TOML parses");
     let root = temp_path("toml-off");
-    let _ = std::fs::remove_dir_all(&root);
+    std::fs::remove_dir_all(&root).ok();
     let runtime = record_role::prepare(&record).expect("a non-recording config prepares");
     assert!(runtime.is_none(), "a disabled camera records nothing");
     assert!(!root.exists(), "nothing was created for a disabled camera");
@@ -796,7 +796,7 @@ fn events_mode_refuses_a_staging_symlink_resolving_onto_the_block_disk() {
     assert!(disk.is_dir(), "target is the block-disk target");
     let link =
         PathBuf::from("/dev/shm").join(format!("corvette-record-role-link-{}", std::process::id()));
-    let _ = std::fs::remove_file(&link);
+    std::fs::remove_file(&link).ok();
     std::os::unix::fs::symlink(&disk, &link).expect("symlink to the disk target created");
     record.storage.staging_path = Some(link.clone());
     let error = record_role::prepare(&record)
@@ -815,7 +815,7 @@ fn events_mode_starts_and_captures_into_a_tmpfs_staging_path() {
     let root = fresh_root("staging-shm");
     let staging =
         PathBuf::from("/dev/shm").join(format!("corvette-record-role-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::remove_dir_all(&staging).ok();
     std::fs::create_dir_all(&staging).expect("staging created on tmpfs");
     let mut camera = camera_record("cam-shm", true, 4);
     camera.gating.mode = RecordMode::Events;
@@ -922,7 +922,7 @@ fn an_index_directory_that_cannot_be_made_is_refused_naming_the_key() {
 async fn a_set_index_dir_holds_the_index_and_nothing_stays_in_the_media_directory() {
     let root = fresh_root("idx-set");
     let index_dir = temp_path("idx-set-dir");
-    let _ = std::fs::remove_dir_all(&index_dir);
+    std::fs::remove_dir_all(&index_dir).ok();
     let mut record = config(vec![camera_record("cam-i", true, 4)], Some(root.clone()));
     record.storage.index_dir = Some(index_dir.clone());
     let runtime = record_role::prepare(&record)
@@ -982,7 +982,7 @@ async fn a_set_index_dir_holds_the_index_and_nothing_stays_in_the_media_director
     );
     drop(index);
     cleanup(&root);
-    let _ = std::fs::remove_dir_all(&index_dir);
+    std::fs::remove_dir_all(&index_dir).ok();
 }
 
 static CAPTURE_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -997,7 +997,7 @@ fn an_index_left_in_the_media_directory_is_warned_about_once() {
     let root = fresh_root("idx-left");
     std::fs::write(root.join("index.sqlite"), b"an old index").expect("leftover index planted");
     let index_dir = temp_path("idx-left-dir");
-    let _ = std::fs::remove_dir_all(&index_dir);
+    std::fs::remove_dir_all(&index_dir).ok();
     std::fs::create_dir_all(&index_dir).expect("empty index dir created");
     let mut record = config(vec![camera_record("cam-l", true, 4)], Some(root.clone()));
     record.storage.index_dir = Some(index_dir.clone());
@@ -1022,5 +1022,5 @@ fn an_index_left_in_the_media_directory_is_warned_about_once() {
     );
     drop(join_writer(runtime));
     cleanup(&root);
-    let _ = std::fs::remove_dir_all(&index_dir);
+    std::fs::remove_dir_all(&index_dir).ok();
 }

@@ -1,35 +1,8 @@
-//! Shared Annex-B parameter-set NAL scanning, extracted from
-//! `restream_provider`'s own G1 implementation.
-//!
-//! `restream_provider` already solved the one genuinely reusable problem this
-//! module exists for: since neither `corvette_rtsp_client::Client`'s public
-//! API nor `rtsp_restream`'s own `StreamProvider::describe` contract gives a
-//! parameter-set source other than the frame stream itself, this crate's
-//! fMP4 muxer (`crate::fmp4`, issue #12 item G2) needs the same SPS/PPS (or
-//! VPS/SPS/PPS for H.265) scanning `restream_provider` already implemented,
-//! rather than a second, duplicated implementation.
-//!
-//! This module only accumulates the latest-seen bytes for each parameter-set
-//! NAL type -- it has no opinion on when a caller should consider the
-//! resulting set "resolved" or "changed". `restream_provider`'s own
-//! `ParameterSetCache` resolves once and never updates again (unchanged
-//! behavior from before this extraction); `crate::fmp4`'s tracker instead
-//! re-emits an initialization segment on every genuine byte-level change (per
-//! this item's own Do step 2). Each caller layers that policy on top of the
-//! same accumulator here.
+//! Shared Annex-B parameter-set NAL scanning: the latest bytes seen for each parameter-set NAL type, per codec; each caller decides when a set is complete or changed.
 
 use bytes::Bytes;
 use corvette_rtsp_client::depacketize::{Codec as ClientCodec, Frame as ClientFrame};
 
-/// The Annex-B start code every `Frame` payload begins with: four bytes, so a
-/// NAL's own header byte(s) start at index 4.
-///
-/// Confirmed by direct source read of `depacketize::annex_b_frame`. Each
-/// `Frame` carries exactly one NAL unit (confirmed by direct source
-/// read of `depacketize::h264`/`h265`'s own `depacketize`: an RTP
-/// aggregation packet is already split into one `Frame` per NAL before this
-/// module ever sees it), so reading only the first NAL's header below is
-/// complete, not a simplification.
 pub const START_CODE_LEN: usize = 4;
 
 pub const H264_NAL_TYPE_SPS: u8 = 7;
@@ -38,12 +11,6 @@ pub const H265_NAL_TYPE_VPS: u8 = 32;
 pub const H265_NAL_TYPE_SPS: u8 = 33;
 pub const H265_NAL_TYPE_PPS: u8 = 34;
 
-/// Accumulates the latest parameter-set NAL bytes a camera's frame stream has
-/// carried in-band, per codec.
-///
-/// A real camera repeats its parameter sets periodically (or a depacketizer
-/// seeds them from `sprop-*` SDP attributes), so scanning the frame stream is
-/// the only avenue available -- see this module's own top-level doc.
 #[derive(Debug, Default, Clone)]
 pub struct RawParameterSets {
     h264_sps: Option<Bytes>,
@@ -54,9 +21,6 @@ pub struct RawParameterSets {
 }
 
 impl RawParameterSets {
-    /// Scans one frame for a parameter-set NAL, updating the cached bytes for
-    /// its codec if it carries one. A non-parameter-set NAL (a slice, SEI,
-    /// AUD, ...) leaves this cache unchanged.
     pub fn observe(&mut self, frame: &ClientFrame) {
         match frame.codec {
             ClientCodec::H264 => {
@@ -88,23 +52,15 @@ impl RawParameterSets {
                     }
                 }
             }
-            // Never actually produced today -- see this crate's top-level
-            // doc and G1's own Premise -- and has no in-band parameter set to
-            // scan for even if it were (its config is an AudioSpecificConfig,
-            // not a NAL).
             ClientCodec::Aac => {}
         }
     }
 
-    /// The current complete H.264 set (SPS, PPS), or `None` until both have
-    /// been observed at least once.
     #[must_use]
     pub fn h264(&self) -> Option<(&Bytes, &Bytes)> {
         Some((self.h264_sps.as_ref()?, self.h264_pps.as_ref()?))
     }
 
-    /// The current complete H.265 set (VPS, SPS, PPS), or `None` until all
-    /// three have been observed at least once.
     #[must_use]
     pub fn h265(&self) -> Option<(&Bytes, &Bytes, &Bytes)> {
         Some((
@@ -115,20 +71,13 @@ impl RawParameterSets {
     }
 }
 
-/// The NAL header byte's low 5 bits (H.264, RFC 6184 section 1.3), read past
-/// the frame's own 4-byte Annex-B start code.
-///
-/// `None` for a payload too short to hold one -- never produced by
-/// `corvette-rtsp-client`'s own depacketizer, which always emits at least a
-/// start code plus one NAL byte, but checked defensively since this module
-/// does not control that invariant.
+/// H.264 NAL type: the low 5 bits of the header byte after the Annex-B start code (RFC 6184 section 1.3).
 #[must_use]
 pub fn nal_type_h264(payload: &[u8]) -> Option<u8> {
     payload.get(START_CODE_LEN).map(|header| header & 0x1F)
 }
 
-/// The NAL header's type field (H.265, RFC 7798 section 1.1.4: bits 1-6 of
-/// the first header byte), read the same way as [`nal_type_h264`].
+/// H.265 NAL type: bits 1-6 of the first header byte after the Annex-B start code (RFC 7798 section 1.1.4).
 #[must_use]
 pub fn nal_type_h265(payload: &[u8]) -> Option<u8> {
     payload
@@ -136,8 +85,6 @@ pub fn nal_type_h265(payload: &[u8]) -> Option<u8> {
         .map(|header| (header >> 1) & 0x3F)
 }
 
-/// The full NAL unit (including its own header byte(s)), without the 4-byte
-/// Annex-B start code.
 #[must_use]
 pub fn parameter_set_bytes(payload: &Bytes) -> Bytes {
     payload.slice(START_CODE_LEN..)
@@ -148,7 +95,7 @@ mod tests {
     use super::*;
 
     fn annex_b(nal: &[u8]) -> Bytes {
-        let mut payload = Vec::with_capacity(nal.len() + START_CODE_LEN);
+        let mut payload = Vec::with_capacity(nal.len().saturating_add(START_CODE_LEN));
         payload.extend_from_slice(&[0, 0, 0, 1]);
         payload.extend_from_slice(nal);
         Bytes::from(payload)
@@ -210,7 +157,7 @@ mod tests {
     #[test]
     fn a_non_parameter_set_nal_leaves_the_cache_unchanged() {
         let mut sets = RawParameterSets::default();
-        sets.observe(&frame(ClientCodec::H264, &[0x65, 0x88])); // IDR slice
+        sets.observe(&frame(ClientCodec::H264, &[0x65, 0x88]));
         assert!(sets.h264().is_none());
     }
 }

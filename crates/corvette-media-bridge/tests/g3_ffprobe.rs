@@ -27,7 +27,7 @@ const IDR: &[u8] = &[
 ];
 
 fn annex_b(nal: &[u8]) -> Bytes {
-    let mut payload = Vec::with_capacity(nal.len() + 4);
+    let mut payload = Vec::with_capacity(nal.len().saturating_add(4));
     payload.extend_from_slice(&[0, 0, 0, 1]);
     payload.extend_from_slice(nal);
     Bytes::from(payload)
@@ -81,7 +81,7 @@ async fn http_get(addr: SocketAddr, path: &str) -> Vec<u8> {
         .parse()
         .expect("status code is numeric");
     assert_eq!(status, 200, "GET {path} failed: {header_text}");
-    response[split + 4..].to_vec()
+    response[split.saturating_add(4)..].to_vec()
 }
 
 fn segment_names(playlist: &str) -> Vec<String> {
@@ -197,7 +197,9 @@ fn run_ffprobe_with_timeout(
             )
         });
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now()
+        .checked_add(Duration::from_secs(30))
+        .expect("deadline inside the clock range");
     loop {
         if let Some(status) = child.try_wait().expect("polling ffprobe's own exit status") {
             let mut stdout = Vec::new();
@@ -211,7 +213,7 @@ fn run_ffprobe_with_timeout(
             };
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
+            child.kill().ok();
             std::fs::remove_dir_all(fixture_dir).ok();
             panic!(
                 "ffprobe did not exit within 30s -- this normally means the on-disk \

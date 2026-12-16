@@ -162,8 +162,8 @@ impl Review {
     #[must_use]
     pub const fn cutoffs_ms(&self) -> crate::reviews::ReviewCutoffs {
         crate::reviews::ReviewCutoffs {
-            alert_ms: self.alert_seconds as i64 * 1_000,
-            detection_ms: self.detection_seconds as i64 * 1_000,
+            alert_ms: (self.alert_seconds as i64).saturating_mul(1_000),
+            detection_ms: (self.detection_seconds as i64).saturating_mul(1_000),
         }
     }
 }
@@ -291,8 +291,14 @@ pub fn parse(text: &str) -> Result<RecordConfig, RecordConfigError> {
                 .filter(|span| text.get(span.start..).is_some())
                 .map_or(0, |span| span.start);
             let before = text.get(..start).unwrap_or_default();
-            let line = before.matches('\n').count() + 1;
-            let column = start - before.rfind('\n').map_or(0, |index| index + 1) + 1;
+            let line = before.matches('\n').count().saturating_add(1);
+            let column = start
+                .saturating_sub(
+                    before
+                        .rfind('\n')
+                        .map_or(0, |index| index.saturating_add(1)),
+                )
+                .saturating_add(1);
             return Err(RecordConfigError::Syntax { line, column });
         }
     };
@@ -653,14 +659,13 @@ fn lookup<'a>(
     path: &str,
     camera: &str,
 ) -> Result<Option<&'a Item>, RecordConfigError> {
-    let mut segments = path.split('.');
-    let Some(first) = segments.next() else {
-        unreachable!("a lookup path names at least one key")
+    let Some((first, rest)) = path.split_once('.') else {
+        return Ok(root.get(path));
     };
     let Some(mut item) = root.get(first) else {
         return Ok(None);
     };
-    for segment in segments {
+    for segment in rest.split('.') {
         let table = item
             .as_table_like()
             .ok_or_else(|| field(camera, path, "expected a table"))?;

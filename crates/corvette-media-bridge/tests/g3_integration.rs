@@ -25,7 +25,7 @@ const PPS: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
 const IDR: &[u8] = &[0x65, 0x88, 0x84, 0x21];
 
 fn annex_b(nal: &[u8]) -> Bytes {
-    let mut payload = Vec::with_capacity(nal.len() + 4);
+    let mut payload = Vec::with_capacity(nal.len().saturating_add(4));
     payload.extend_from_slice(&[0, 0, 0, 1]);
     payload.extend_from_slice(nal);
     Bytes::from(payload)
@@ -90,7 +90,7 @@ async fn http_get(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
         .expect("status line has a code")
         .parse()
         .expect("status code is numeric");
-    (status, response[split + 4..].to_vec())
+    (status, response[split.saturating_add(4)..].to_vec())
 }
 
 fn segment_paths(camera_name: &str, playlist: &str) -> Vec<String> {

@@ -55,7 +55,7 @@ struct Field {
 fn field(name: &str) -> Field {
     let root =
         std::env::temp_dir().join(format!("corvette-gate-tick-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    fs::remove_dir_all(&root).ok();
     let staging = root.join("staging");
     let block = root.join("block");
     fs::create_dir_all(&staging).expect("staging directory created");
@@ -112,12 +112,12 @@ impl Field {
     }
 
     fn cleanup(&self) {
-        let _ = fs::remove_dir_all(&self.root);
+        fs::remove_dir_all(&self.root).ok();
     }
 }
 
 fn annex_b(nal: &[u8]) -> Bytes {
-    let mut payload = Vec::with_capacity(nal.len() + 4);
+    let mut payload = Vec::with_capacity(nal.len().saturating_add(4));
     payload.extend_from_slice(&[0, 0, 0, 1]);
     payload.extend_from_slice(nal);
     Bytes::from(payload)
@@ -159,7 +159,7 @@ fn cover(coverage: &Coverage, from_ms: i64, to_ms: i64) {
     coverage.advance(CAM, from_ms);
     let mut through = from_ms;
     while through < to_ms {
-        through = (through + 2_500).min(to_ms);
+        through = through.saturating_add(2_500).min(to_ms);
         coverage.advance(CAM, through);
     }
 }
@@ -432,8 +432,8 @@ fn expired_row_field(name: &str, now_ms: i64) -> (Field, PathBuf) {
     let row = PieceRow {
         camera: CAM.to_owned(),
         seq: 1,
-        start_ms: now_ms - 2 * DAY,
-        end_ms: now_ms - 2 * DAY + 60 * S,
+        start_ms: now_ms.saturating_sub(2 * DAY),
+        end_ms: now_ms.saturating_sub(2 * DAY).saturating_add(60 * S),
         duration_s: 60.0,
         path: "recordings/front/2026-01-01/00/old-1.mp4".to_owned(),
         size_bytes: 10,
@@ -651,7 +651,7 @@ fn the_maintenance_thread_runs_the_gating_tick() {
         .join()
         .expect("the maintenance thread ends cleanly");
     assert_eq!(finished.all_pieces().expect("rows read").len(), 1);
-    let _ = fs::remove_dir_all(&root);
+    fs::remove_dir_all(&root).ok();
 }
 
 const CHILD_ENV: &str = "CORVETTE_GATE_TICK_CHILD_RUN";

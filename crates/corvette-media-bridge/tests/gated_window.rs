@@ -62,7 +62,7 @@ fn toml_with(block: &Path, staging: &Path) -> String {
 }
 
 fn annex_b(nal: &[u8]) -> Bytes {
-    let mut payload = Vec::with_capacity(nal.len() + 4);
+    let mut payload = Vec::with_capacity(nal.len().saturating_add(4));
     payload.extend_from_slice(&[0, 0, 0, 1]);
     payload.extend_from_slice(nal);
     Bytes::from(payload)
@@ -176,7 +176,7 @@ async fn serve_events(socket: PathBuf, track_seconds: HashMap<u64, char>, shed_g
     let mut next_sequence = |camera: &'static str| {
         *sequences
             .entry(camera)
-            .and_modify(|number| *number += 1)
+            .and_modify(|number| *number = number.saturating_add(1))
             .or_insert(1)
     };
     let start_second = wall_seconds().saturating_sub(315);
@@ -222,9 +222,9 @@ fn count_matching_files_outside_scrub(dir: &Path, needle: &str) -> usize {
             if path.file_name().is_some_and(|name| name == "scrub") {
                 return count;
             }
-            count + count_matching_files_outside_scrub(&path, needle)
+            count.saturating_add(count_matching_files_outside_scrub(&path, needle))
         } else if path.to_string_lossy().contains(needle) {
-            count + 1
+            count.saturating_add(1)
         } else {
             count
         }
@@ -233,9 +233,9 @@ fn count_matching_files_outside_scrub(dir: &Path, needle: &str) -> usize {
 
 fn track_map(now_ms: i64) -> HashMap<u64, char> {
     [
-        ((now_ms - 290 * S) / S, 's'),
-        ((now_ms - 250 * S) / S, 'u'),
-        ((now_ms - 245 * S) / S, 'e'),
+        ((now_ms.saturating_sub(290 * S)) / S, 's'),
+        ((now_ms.saturating_sub(250 * S)) / S, 'u'),
+        ((now_ms.saturating_sub(245 * S)) / S, 'e'),
     ]
     .into_iter()
     .map(|(second, kind)| {
@@ -262,7 +262,9 @@ fn open_reader(block: &Path) -> Index {
 }
 
 fn wait_for(label: &str, timeout: Duration, condition: impl Fn() -> bool) {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .expect("deadline inside the clock range");
     while !condition() {
         assert!(Instant::now() < deadline, "{label}");
         std::thread::sleep(Duration::from_millis(50));
@@ -273,7 +275,7 @@ fn proven(coverage: &Coverage, camera: &str, start: i64, settled: i64) -> bool {
     coverage
         .processed_through(camera)
         .is_some_and(|through| through >= settled)
-        && coverage.is_covered(camera, start - LEAD, settled)
+        && coverage.is_covered(camera, start.saturating_sub(LEAD), settled)
 }
 
 fn feed_applied(coverage: &Coverage, reader: &Index, start: i64, end: i64, settled: i64) -> bool {
@@ -281,7 +283,7 @@ fn feed_applied(coverage: &Coverage, reader: &Index, start: i64, end: i64, settl
         .has_review_overlap(&ReviewOverlap {
             camera: "front",
             from_ms: start,
-            to_ms: end + LEAD,
+            to_ms: end.saturating_add(LEAD),
             now_ms: epoch_ms(),
             alerts_only: false,
         })
@@ -294,7 +296,10 @@ fn feed_applied(coverage: &Coverage, reader: &Index, start: i64, end: i64, settl
 fn assert_outcome(block: &Path, index: &Index, coverage: &Coverage, start: i64, end: i64) {
     let rows = index.all_pieces().expect("rows read");
     let cameras: HashMap<String, usize> = rows.iter().fold(HashMap::new(), |mut counts, row| {
-        *counts.entry(row.camera.clone()).or_insert(0) += 1;
+        counts
+            .entry(row.camera.clone())
+            .and_modify(|count| *count = count.saturating_add(1))
+            .or_insert(1);
         counts
     });
     assert_eq!(
@@ -343,7 +348,7 @@ fn assert_outcome(block: &Path, index: &Index, coverage: &Coverage, start: i64, 
             .has_review_overlap(&ReviewOverlap {
                 camera: "back",
                 from_ms: start,
-                to_ms: end + LEAD,
+                to_ms: end.saturating_add(LEAD),
                 now_ms: epoch_ms(),
                 alerts_only: false,
             })
@@ -357,7 +362,7 @@ fn assert_outcome(block: &Path, index: &Index, coverage: &Coverage, start: i64, 
     assert!(
         coverage
             .processed_through("shed")
-            .is_some_and(|through| through >= end + SETTLE),
+            .is_some_and(|through| through >= end.saturating_add(SETTLE)),
         "the shed camera was proved processed past the settle time, so only the coverage gap holds its piece"
     );
 }
@@ -365,7 +370,7 @@ fn assert_outcome(block: &Path, index: &Index, coverage: &Coverage, start: i64, 
 #[test]
 fn feed_lines_over_a_range_move_matched_keep_the_outage_and_drop_proven_footage() {
     let root = std::env::temp_dir().join(format!("corvette-gated-window-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    fs::remove_dir_all(&root).ok();
     let block = root.join("block");
     let staging = std::path::Path::new("/dev/shm")
         .join(format!("corvette-gated-window-{}", std::process::id()))
@@ -440,6 +445,6 @@ fn feed_lines_over_a_range_move_matched_keep_the_outage_and_drop_proven_footage(
     runtime_handle.shutdown_timeout(Duration::from_secs(2));
 
     assert_outcome(&block, &index, &coverage, start, end);
-    let _ = fs::remove_dir_all(&root);
-    let _ = fs::remove_dir_all(staging.parent().expect("staging parent"));
+    fs::remove_dir_all(&root).ok();
+    fs::remove_dir_all(staging.parent().expect("staging parent")).ok();
 }

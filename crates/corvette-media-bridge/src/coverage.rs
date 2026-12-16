@@ -69,7 +69,7 @@ impl Coverage {
             if through_ms <= last.1 {
                 return;
             }
-            if through_ms - last.1 <= ALIVE_STALL_MS {
+            if through_ms.saturating_sub(last.1) <= ALIVE_STALL_MS {
                 last.1 = through_ms;
                 return;
             }

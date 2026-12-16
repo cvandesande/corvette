@@ -12,7 +12,7 @@ const IDR: &[u8] = &[0x65, 0x88, 0x84, 0x21];
 const NON_IDR: &[u8] = &[0x41, 0x9a, 0x24, 0x6c];
 
 fn annex_b(nal: &[u8]) -> bytes::Bytes {
-    let mut payload = Vec::with_capacity(nal.len() + 4);
+    let mut payload = Vec::with_capacity(nal.len().saturating_add(4));
     payload.extend_from_slice(&[0, 0, 0, 1]);
     payload.extend_from_slice(nal);
     Bytes::from(payload)
@@ -58,29 +58,29 @@ fn top_boxes(bytes: &[u8]) -> Vec<([u8; 4], usize, usize)> {
     let mut boxes = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
-        let size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let size = u32::from_be_bytes(bytes[at..at.saturating_add(4)].try_into().unwrap()) as usize;
         let mut kind = [0u8; 4];
-        kind.copy_from_slice(&bytes[at + 4..at + 8]);
-        boxes.push((kind, at, at + size));
-        at += size;
+        kind.copy_from_slice(&bytes[at.saturating_add(4)..at.saturating_add(8)]);
+        boxes.push((kind, at, at.saturating_add(size)));
+        at = at.saturating_add(size);
     }
     boxes
 }
 
 fn child_of(bytes: &[u8], parent: (usize, usize), wanted: [u8; 4]) -> (usize, usize) {
-    let mut at = parent.0 + 8;
+    let mut at = parent.0.saturating_add(8);
     while at < parent.1 {
-        let size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let size = u32::from_be_bytes(bytes[at..at.saturating_add(4)].try_into().unwrap()) as usize;
         let mut kind = [0u8; 4];
-        kind.copy_from_slice(&bytes[at + 4..at + 8]);
+        kind.copy_from_slice(&bytes[at.saturating_add(4)..at.saturating_add(8)]);
         if kind == wanted {
-            return (at, at + size);
+            return (at, at.saturating_add(size));
         }
-        at += size;
+        at = at.saturating_add(size);
     }
     panic!(
         "fixture box {:?} has no {wanted:?} child",
-        &bytes[parent.0 + 4..parent.0 + 8]
+        &bytes[parent.0.saturating_add(4)..parent.0.saturating_add(8)]
     );
 }
 

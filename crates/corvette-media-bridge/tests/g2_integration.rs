@@ -27,7 +27,7 @@ const PPS: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
 const IDR: &[u8] = &[0x65, 0x88, 0x84, 0x21];
 
 fn annex_b(nal: &[u8]) -> Bytes {
-    let mut payload = Vec::with_capacity(nal.len() + 4);
+    let mut payload = Vec::with_capacity(nal.len().saturating_add(4));
     payload.extend_from_slice(&[0, 0, 0, 1]);
     payload.extend_from_slice(nal);
     Bytes::from(payload)
@@ -64,12 +64,12 @@ fn mock_camera_config(addr: SocketAddr) -> CameraConfig {
 
 fn read_box_type(bytes: &[u8], offset: usize) -> [u8; 4] {
     let mut box_type = [0u8; 4];
-    box_type.copy_from_slice(&bytes[offset + 4..offset + 8]);
+    box_type.copy_from_slice(&bytes[offset.saturating_add(4)..offset.saturating_add(8)]);
     box_type
 }
 
 fn box_len(bytes: &[u8], offset: usize) -> usize {
-    u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
+    u32::from_be_bytes(bytes[offset..offset.saturating_add(4)].try_into().unwrap()) as usize
 }
 
 #[tokio::test]
