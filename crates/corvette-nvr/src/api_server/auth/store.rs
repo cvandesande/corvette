@@ -333,8 +333,12 @@ impl Store {
         let outcome = hash::verify(&stored, password).await;
         if outcome == Verification::Matched(Scheme::FrigatePbkdf2)
             && let Ok(fresh) = hash::rehash(password).await
+            && let Err(error) = self.replace_password_if(name, &stored, &fresh)
         {
-            let _ = self.replace_password_if(name, &stored, &fresh);
+            corvette_log::warn(
+                corvette_log::Component::Api,
+                format_args!("password upgrade for {name} did not land: {error}"),
+            );
         }
         Ok(outcome)
     }
@@ -484,7 +488,11 @@ fn create_at_0600(path: &Path) -> Result<(), StoreError> {
         .open(path)
     {
         Ok(_) => {
-            sync_dir(path.parent().expect("file paths carry their directory"))?;
+            let parent = path.parent().ok_or_else(|| StoreError::Io {
+                path: display(path),
+                reason: "path carries no directory".to_owned(),
+            })?;
+            sync_dir(parent)?;
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
@@ -498,7 +506,10 @@ fn create_at_0600(path: &Path) -> Result<(), StoreError> {
 /// Unique temp created mode `0600`, one fsync, rename over the target, then a directory fsync so the entry lands too.
 pub(crate) fn save_atomic(path: &Path, text: &str) -> Result<(), StoreError> {
     static TEMP_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
-    let dir = path.parent().expect("store paths carry their directory");
+    let dir = path.parent().ok_or_else(|| StoreError::Io {
+        path: display(path),
+        reason: "path carries no directory".to_owned(),
+    })?;
     let stem = path
         .file_name()
         .map_or("store", |n| n.to_str().unwrap_or("store"));
@@ -560,7 +571,9 @@ mod tests {
             "corvette-auth-store-{}-{name}",
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = fs::remove_dir_all(&dir);
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("scratch cleanup");
+        }
         fs::create_dir_all(&dir).expect("scratch dir");
         dir
     }
@@ -887,6 +900,35 @@ mod tests {
             Verification::Mismatch
         );
         assert!(stored_password(&store).starts_with("$argon2id$"));
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_failed_password_upgrade_warns_and_keeps_answering_login() {
+        let dir = scratch("upgrade-warn");
+        let store = Store::open(&dir).expect("open");
+        store.create(&sample("admin")).expect("create");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).expect("read-only dir");
+        let (outcome, captured) =
+            crate::startup::captured_while(store.verify_and_upgrade("admin", PASSWORD)).await;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("writable again");
+        assert_eq!(
+            outcome.expect("verify"),
+            Verification::Matched(Scheme::FrigatePbkdf2),
+            "the login answer does not depend on the upgrade write"
+        );
+        assert!(
+            captured.iter().any(
+                |(level, component, sentence)| *level == corvette_log::Level::Warn
+                    && *component == corvette_log::Component::Api
+                    && sentence.starts_with("password upgrade for admin did not land:")
+            ),
+            "the failed upgrade is warned about: {captured:?}"
+        );
+        assert!(
+            stored_password(&store).starts_with("pbkdf2_sha256$"),
+            "the older hash stays in place after the refused rewrite"
+        );
         fs::remove_dir_all(dir).expect("cleanup");
     }
 

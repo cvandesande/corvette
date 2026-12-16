@@ -7,7 +7,7 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{Mutex, MutexGuard};
 
 const ARGON2_M_KIB: u32 = 19_456;
 const ARGON2_T: u32 = 2;
@@ -23,7 +23,7 @@ const PBKDF2_SALT_CHARS: usize = 32;
 /// Set-time floor only; verify never applies it, so imported shorter passwords keep working.
 pub const MIN_PASSWORD_LEN: usize = 12;
 
-static HASH_QUEUE: Semaphore = Semaphore::const_new(1);
+static HASH_QUEUE: Mutex<()> = Mutex::const_new(());
 static HASH_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static HASH_HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
 
@@ -37,18 +37,17 @@ pub fn reset_hashes_in_flight_high_water() {
 }
 
 struct HashSlot {
-    _permit: SemaphorePermit<'static>,
+    _guard: MutexGuard<'static, ()>,
 }
 
 impl HashSlot {
     async fn acquire() -> Self {
-        let permit = HASH_QUEUE
-            .acquire()
-            .await
-            .expect("the hashing queue is never closed");
-        let now = HASH_IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
+        let guard = HASH_QUEUE.lock().await;
+        let now = HASH_IN_FLIGHT
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
         HASH_HIGH_WATER.fetch_max(now, Ordering::SeqCst);
-        Self { _permit: permit }
+        Self { _guard: guard }
     }
 }
 
@@ -117,8 +116,8 @@ async fn derive_phc(password: &str) -> Result<String, HashError> {
         .map_err(|_| HashError::HashFunction)?;
     Ok(format!(
         "$argon2id$v=19$m={ARGON2_M_KIB},t={ARGON2_T},p={ARGON2_P}${}${}",
-        b64_encode(&salt),
-        b64_encode(&digest),
+        b64_encode(&salt, b'+', b'/'),
+        b64_encode(&digest, b'+', b'/'),
     ))
 }
 
@@ -161,8 +160,8 @@ fn argon2_matches(rest: &str, password: &str) -> Verification {
         return Verification::Unusable;
     }
     let (Some(salt), Some(expected)) = (
-        b64_decode(salt),
-        b64_decode(hash).filter(|d| d.len() == HASH_BYTES),
+        b64_decode(salt, b'+', b'/'),
+        b64_decode(hash, b'+', b'/').filter(|d| d.len() == HASH_BYTES),
     ) else {
         return Verification::Unusable;
     };
@@ -196,21 +195,21 @@ fn pbkdf2_matches(rest: &str, password: &str) -> Verification {
         return Verification::Unusable;
     };
     let Some(iterations) = iterations
-        .parse::<u32>()
+        .parse::<NonZeroU32>()
         .ok()
-        .filter(|i| (PBKDF2_MIN_ITERATIONS..=PBKDF2_MAX_ITERATIONS).contains(i))
+        .filter(|i| (PBKDF2_MIN_ITERATIONS..=PBKDF2_MAX_ITERATIONS).contains(&i.get()))
     else {
         return Verification::Unusable;
     };
     if salt.len() != PBKDF2_SALT_CHARS || !salt.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Verification::Unusable;
     }
-    let Some(expected) = b64_decode(digest).filter(|d| d.len() == HASH_BYTES) else {
+    let Some(expected) = b64_decode(digest, b'+', b'/').filter(|d| d.len() == HASH_BYTES) else {
         return Verification::Unusable;
     };
     aws_lc_rs::pbkdf2::verify(
         aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA256,
-        NonZeroU32::new(iterations).expect("the bound excludes zero"),
+        iterations,
         salt.as_bytes(),
         password.as_bytes(),
         &expected,
@@ -220,50 +219,72 @@ fn pbkdf2_matches(rest: &str, password: &str) -> Verification {
     })
 }
 
-const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// alphabet byte for a masked six-bit group; `sixty_two` and `sixty_three` are the tail
+const fn six_bit_char(value: u8, sixty_two: u8, sixty_three: u8) -> u8 {
+    match value {
+        0..=25 => b'A'.saturating_add(value),
+        26..=51 => b'a'.saturating_add(value.saturating_sub(26)),
+        52..=61 => b'0'.saturating_add(value.saturating_sub(52)),
+        62 => sixty_two,
+        _ => sixty_three,
+    }
+}
 
-fn b64_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+/// The six-bit group a character stands for, or `None` when the alphabet has no such character.
+pub(super) const fn b64_value(byte: u8, sixty_two: u8, sixty_three: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte.saturating_sub(b'A')),
+        b'a'..=b'z' => Some(byte.saturating_sub(b'a').saturating_add(26)),
+        b'0'..=b'9' => Some(byte.saturating_sub(b'0').saturating_add(52)),
+        _ if byte == sixty_two => Some(62),
+        _ if byte == sixty_three => Some(63),
+        _ => None,
+    }
+}
+
+pub(super) fn b64_encode(bytes: &[u8], sixty_two: u8, sixty_three: u8) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
     for chunk in bytes.chunks(3) {
-        let bits = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        let quads = [bits >> 18, (bits >> 12) & 63, (bits >> 6) & 63, bits & 63];
-        for (i, q) in quads.iter().enumerate() {
-            if i <= chunk.len() {
-                out.push(B64_ALPHABET[usize::try_from(*q).unwrap_or(0)] as char);
-            }
+        let mut padded = [0u8; 3];
+        let (head, _) = padded.split_at_mut(chunk.len());
+        head.copy_from_slice(chunk);
+        let [first, second, third] = padded;
+        let quads = [
+            first >> 2,
+            ((first << 4) & 63) | (second >> 4),
+            ((second << 2) & 63) | (third >> 6),
+            third & 63,
+        ];
+        for value in quads.into_iter().take(chunk.len().saturating_add(1)) {
+            out.push(char::from(six_bit_char(value, sixty_two, sixty_three)));
         }
     }
     out
 }
 
-fn b64_decode(text: &str) -> Option<Vec<u8>> {
+pub(super) fn b64_decode(text: &str, sixty_two: u8, sixty_three: u8) -> Option<Vec<u8>> {
     let mut body = text.as_bytes();
     let pads = body.iter().rev().take_while(|&&c| c == b'=').count();
     if pads > 2 {
         return None;
     }
-    body = &body[..body.len() - pads];
+    body = body.split_at(body.len().saturating_sub(pads)).0;
     if body.len() % 4 == 1 {
         return None;
     }
-    let mut out = Vec::with_capacity(body.len() / 4 * 3);
+    let mut out = Vec::with_capacity((body.len() / 4).saturating_mul(3));
     let mut bits: u32 = 0;
-    let mut held = 0;
+    let mut held = 0u32;
     for &c in body {
-        let value = B64_ALPHABET
-            .iter()
-            .position(|&a| a == c)
-            .and_then(|p| u32::try_from(p).ok())?;
-        bits = (bits << 6) | value;
-        held += 6;
+        bits = (bits << 6) | u32::from(b64_value(c, sixty_two, sixty_three)?);
+        held = held.saturating_add(6);
         if held >= 8 {
-            held -= 8;
+            held = held.saturating_sub(8);
             out.push(u8::try_from((bits >> held) & 0xFF).ok()?);
         }
     }
-    (held < 6).then_some(out)
+    // Reject non-canonical tails: an encoding of unused non-zero bits decodes to bytes no canonical encoder produced.
+    ((bits >> held) << held == bits).then_some(out)
 }
 
 #[cfg(test)]
@@ -414,7 +435,7 @@ mod tests {
             "equal-length wrong argon2id digest: refused as a whole, no partial-match signal"
         );
         let (head, _) = minted.rsplit_once('$').expect("phc digest field");
-        let short = format!("{head}${}", b64_encode(&[7u8; 24]));
+        let short = format!("{head}${}", b64_encode(&[7u8; 24], b'+', b'/'));
         assert_eq!(
             verify(&short, PASSWORD).await,
             Verification::Unusable,
@@ -425,7 +446,10 @@ mod tests {
             Verification::Mismatch,
             "equal-length wrong pbkdf2 digest: refused as a whole"
         );
-        let short = format!("pbkdf2_sha256$600000${SALT}${}", b64_encode(&[7u8; 24]));
+        let short = format!(
+            "pbkdf2_sha256$600000${SALT}${}",
+            b64_encode(&[7u8; 24], b'+', b'/')
+        );
         assert_eq!(
             verify(&short, PASSWORD).await,
             Verification::Unusable,
@@ -466,14 +490,34 @@ mod tests {
     #[test]
     fn base64_round_trips_padded_and_unpadded() {
         let bytes: Vec<u8> = (0..=255u8).take(64).collect();
-        let encoded = b64_encode(&bytes);
+        let encoded = b64_encode(&bytes, b'+', b'/');
         assert!(!encoded.contains('='));
-        assert_eq!(b64_decode(&encoded).expect("unpadded decode"), bytes);
+        let unpadded = b64_decode(&encoded, b'+', b'/').expect("unpadded decode");
+        assert_eq!(unpadded, bytes);
         let padded = format!("{encoded}{}", "=".repeat((4 - encoded.len() % 4) % 4));
-        assert_eq!(b64_decode(&padded).expect("padded decode"), bytes);
-        assert!(b64_decode("a").is_none());
-        assert!(b64_decode("YQ==").is_some());
-        assert!(b64_decode("Y!==").is_none());
-        assert_eq!(b64_decode("").expect("empty"), Vec::<u8>::new());
+        let with_pads = b64_decode(&padded, b'+', b'/').expect("padded decode");
+        assert_eq!(with_pads, bytes);
+        assert!(b64_decode("a", b'+', b'/').is_none());
+        assert!(b64_decode("YQ==", b'+', b'/').is_some());
+        assert!(b64_decode("Y!==", b'+', b'/').is_none());
+        assert_eq!(b64_decode("", b'+', b'/').expect("empty"), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn base64_decode_refuses_truncated_pads_and_foreign_characters() {
+        for text in ["a", "abcde", "A===", "====", "-", "+_"] {
+            let refused = b64_decode(text, b'+', b'/').is_none();
+            assert!(refused, "{text} must be refused");
+        }
+    }
+
+    #[test]
+    fn base64_tail_bits_must_be_canonical() {
+        for (sixty_two, sixty_three) in [(b'+', b'/'), (b'-', b'_')] {
+            assert_eq!(b64_decode("AA", sixty_two, sixty_three), Some(vec![0]));
+            assert_eq!(b64_decode("ABA", sixty_two, sixty_three), Some(vec![0, 16]));
+            assert!(b64_decode("AB", sixty_two, sixty_three).is_none());
+            assert!(b64_decode("ABB", sixty_two, sixty_three).is_none());
+        }
     }
 }

@@ -139,14 +139,11 @@ fn text_field(row: &Row, column: usize) -> Option<String> {
 
 fn build_batch(rows: &[FrigateRow]) -> (Vec<User>, usize) {
     let mut names: HashSet<String> = HashSet::new();
-    let mut batch = Vec::new();
-    let mut skipped = 0;
-    for row in rows {
-        match user_from(row, &mut names) {
-            Some(user) => batch.push(user),
-            None => skipped += 1,
-        }
-    }
+    let batch: Vec<User> = rows
+        .iter()
+        .filter_map(|row| user_from(row, &mut names))
+        .collect();
+    let skipped = rows.len().saturating_sub(batch.len());
     (batch, skipped)
 }
 
@@ -188,10 +185,10 @@ fn frigate_hash_parses(hash: &str) -> bool {
         && salt.len() == PBKDF2_SALT_CHARS
         && salt.bytes().all(|byte| byte.is_ascii_hexdigit())
         && digest.len() == PBKDF2_DIGEST_CHARS
-        && digest.as_bytes()[..PBKDF2_DIGEST_CHARS - 1]
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'+' || *byte == b'/')
-        && digest.as_bytes()[PBKDF2_DIGEST_CHARS - 1] == b'='
+        && digest.strip_suffix('=').is_some_and(|body| {
+            body.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')
+        })
 }
 
 fn one_line(text: &str) -> String {
@@ -220,7 +217,9 @@ mod tests {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = fs::remove_dir_all(&dir);
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("scratch cleanup");
+        }
         fs::create_dir_all(&dir).expect("scratch dir");
         dir
     }

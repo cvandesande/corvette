@@ -65,11 +65,11 @@ pub async fn operator_subcommand(bin: &str, args: &[String]) -> Option<ExitCode>
 }
 
 async fn reset_password(bin: &str, args: &[String]) -> ExitCode {
-    if args.len() != 3 {
+    let Some(user) = args.get(2).filter(|_| args.len() == 3) else {
         eprintln!("{bin}: reset-password needs one user name");
         return ExitCode::from(2);
-    }
-    let user = args[2].as_str();
+    };
+    let user = user.as_str();
     let Some(dir) = auth_dir_or_refuse(bin) else {
         return ExitCode::from(2);
     };

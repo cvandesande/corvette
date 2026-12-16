@@ -143,8 +143,9 @@ pub(crate) fn session_token(request: &Request) -> Option<String> {
     if let Some(token) = request
         .authorization
         .as_deref()
-        .filter(|header| header.len() > 7 && header[..7].eq_ignore_ascii_case("bearer "))
-        .map(|header| header[7..].trim())
+        .and_then(|header| header.split_at_checked(7))
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("bearer "))
+        .map(|(_, token)| token.trim())
         .filter(|token| !token.is_empty())
     {
         return Some(token.to_owned());
@@ -199,7 +200,9 @@ mod tests {
     #[test]
     fn cookie_modes_refuse_a_missing_directory_naming_it() {
         let missing = std::env::temp_dir().join("corvette-identity-absent-dir");
-        let _ = std::fs::remove_dir_all(&missing);
+        if missing.exists() {
+            std::fs::remove_dir_all(&missing).expect("scratch cleanup");
+        }
         for mode in [IdentityMode::HeadersCookie, IdentityMode::Cookie] {
             let reason = IdentityState::open(mode, Some(&missing)).expect_err("refused");
             assert!(
@@ -217,7 +220,7 @@ mod tests {
         std::fs::write(&file, b"x").expect("plain file");
         let reason = IdentityState::open(IdentityMode::Cookie, Some(&file)).expect_err("refused");
         assert!(reason.contains(&file.display().to_string()), "{reason}");
-        let _ = std::fs::remove_file(&file);
+        std::fs::remove_file(&file).expect("cleanup");
     }
 
     #[test]
@@ -262,6 +265,43 @@ mod tests {
             ..nothing
         };
         assert_eq!(session_token(&empty_cookie), None);
+    }
+
+    #[test]
+    fn session_token_refuses_a_malformed_bearer_header_without_panicking() {
+        let request = Request {
+            method: "GET".to_owned(),
+            path: "/x".to_owned(),
+            query: String::new(),
+            body: Vec::new(),
+            body_len: None,
+            if_match: None,
+            content_type: None,
+            range: None,
+            remote_user: None,
+            remote_role: String::new(),
+            authorization: Some("Beareré x".to_owned()),
+            cookie: Some("corvette_session=fallback".to_owned()),
+            x_forwarded_for: Vec::new(),
+            x_forwarded_proto: None,
+            roles_override: None,
+        };
+        assert_eq!(
+            session_token(&request).as_deref(),
+            Some("fallback"),
+            "a header split mid-character is no bearer token and falls back to the cookie"
+        );
+        let short = Request {
+            authorization: Some("Bearer".to_owned()),
+            ..request
+        };
+        assert_eq!(session_token(&short).as_deref(), Some("fallback"));
+        let empty_bearer = Request {
+            authorization: Some("Bearer ".to_owned()),
+            cookie: None,
+            ..short
+        };
+        assert_eq!(session_token(&empty_bearer), None);
     }
 
     #[test]

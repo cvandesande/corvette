@@ -1,11 +1,13 @@
 //! Stateless session tokens: an HMAC-SHA256-signed, length-prefixed payload with idle
 //! expiry and sliding refresh, and the `session.key` signing key beside the user store.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
 use aws_lc_rs::{constant_time, digest, hmac, rand};
 
+use super::hash;
 use super::store::{self, SESSION_KEY_FILE, StoreError, User};
 
 pub const KEY_BYTES: usize = 32;
@@ -14,6 +16,7 @@ const DAY_SECONDS: u64 = 86_400;
 const IDLE_WINDOW_SECONDS: u64 = 365 * DAY_SECONDS;
 const REFRESH_AFTER_SECONDS: u64 = DAY_SECONDS;
 const TOKEN_VERSION: u8 = 1;
+const PAYLOAD_FIXED_BYTES: usize = 1 + 8 + 4 * 8 + DIGEST_BYTES;
 
 #[derive(Debug)]
 pub enum SessionError {
@@ -121,8 +124,7 @@ impl SigningKey {
     fn to_hex(&self) -> String {
         let mut out = String::with_capacity(KEY_BYTES * 2);
         for byte in self.bytes {
-            out.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
-            out.push(char::from(b"0123456789abcdef"[usize::from(byte & 0x0F)]));
+            write!(out, "{byte:02x}").ok();
         }
         out
     }
@@ -249,11 +251,10 @@ pub fn verify(token: &str, users: &[User], keys: &[SigningKey], now: u64) -> Ver
 }
 
 fn password_digest(stored_hash: &str) -> [u8; DIGEST_BYTES] {
-    let digest = digest::digest(&digest::SHA256, stored_hash.as_bytes());
-    digest
-        .as_ref()
-        .try_into()
-        .expect("SHA-256 output is 32 bytes")
+    let output = digest::digest(&digest::SHA256, stored_hash.as_bytes());
+    let mut bytes = [0u8; DIGEST_BYTES];
+    bytes.copy_from_slice(output.as_ref());
+    bytes
 }
 
 fn sign(claims: &Claims, key: &SigningKey) -> String {
@@ -261,13 +262,13 @@ fn sign(claims: &Claims, key: &SigningKey) -> String {
     let mac = hmac::sign(&key.mac_key(), &payload);
     format!(
         "{}.{}",
-        b64url_encode(&payload),
-        b64url_encode(mac.as_ref())
+        hash::b64_encode(&payload, b'-', b'_'),
+        hash::b64_encode(mac.as_ref(), b'-', b'_')
     )
 }
 
 fn serialize(claims: &Claims) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(9 + claims.name.len() + 4 * 8 + DIGEST_BYTES);
+    let mut payload = Vec::with_capacity(claims.name.len().saturating_add(PAYLOAD_FIXED_BYTES));
     payload.push(TOKEN_VERSION);
     // A name longer than `u64::MAX` cannot exist in memory; such a token parses as malformed.
     payload.extend_from_slice(
@@ -293,7 +294,9 @@ fn split_token(token: &str) -> Option<(Vec<u8>, Vec<u8>)> {
     if payload.contains('.') || mac.contains('.') {
         return None;
     }
-    Some((b64url_decode(payload)?, b64url_decode(mac)?))
+    let payload_bytes = hash::b64_decode(payload, b'-', b'_')?;
+    let mac_bytes = hash::b64_decode(mac, b'-', b'_')?;
+    Some((payload_bytes, mac_bytes))
 }
 
 struct Reader<'a> {
@@ -337,48 +340,6 @@ fn parse_claims(payload: &[u8]) -> Option<Claims> {
     })
 }
 
-const B64URL_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-fn b64url_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let bits = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        let quads = [bits >> 18, (bits >> 12) & 63, (bits >> 6) & 63, bits & 63];
-        for (i, quad) in quads.iter().enumerate() {
-            if i <= chunk.len() {
-                out.push(char::from(
-                    B64URL_ALPHABET[usize::try_from(*quad).unwrap_or(0)],
-                ));
-            }
-        }
-    }
-    out
-}
-
-fn b64url_decode(text: &str) -> Option<Vec<u8>> {
-    let body = text.as_bytes();
-    if body.len() % 4 == 1 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(body.len() / 4 * 3);
-    let mut bits: u32 = 0;
-    let mut held = 0u32;
-    for &c in body {
-        let value = u32::try_from(B64URL_ALPHABET.iter().position(|&a| a == c)?).ok()?;
-        bits = (bits << 6) | value;
-        held += 6;
-        if held >= 8 {
-            held -= 8;
-            out.push(u8::try_from((bits >> held) & 0xFF).ok()?);
-        }
-    }
-    // Reject non-canonical tails: an encoding of unused non-zero bits decodes to bytes no canonical encoder produced.
-    (held < 6 && bits & ((1 << held) - 1) == 0).then_some(out)
-}
-
 fn hex_decode(text: &str) -> Option<[u8; KEY_BYTES]> {
     let body = text.as_bytes();
     if body.len() != KEY_BYTES * 2 {
@@ -386,15 +347,16 @@ fn hex_decode(text: &str) -> Option<[u8; KEY_BYTES]> {
     }
     let digit = |c: u8| -> Option<u8> {
         match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
+            b'0'..=b'9' => Some(c.saturating_sub(b'0')),
+            b'a'..=b'f' => Some(c.saturating_sub(b'a').saturating_add(10)),
+            b'A'..=b'F' => Some(c.saturating_sub(b'A').saturating_add(10)),
             _ => None,
         }
     };
+    let combine = |acc: u8, c: u8| digit(c).map(|d| (acc << 4) | d);
     let mut out = [0u8; KEY_BYTES];
-    for (i, pair) in body.chunks_exact(2).enumerate() {
-        out[i] = (digit(pair[0])? << 4) | digit(pair[1])?;
+    for (slot, pair) in out.iter_mut().zip(body.chunks_exact(2)) {
+        *slot = pair.iter().copied().try_fold(0u8, combine)?;
     }
     Some(out)
 }
@@ -724,6 +686,25 @@ mod tests {
         fs::remove_dir_all(dir).expect("cleanup");
     }
 
+    #[test]
+    fn session_key_hex_parser_refuses_bad_shapes() {
+        assert!(SigningKey::from_hex(&"ab".repeat(KEY_BYTES)).is_some());
+        assert!(SigningKey::from_hex(&"AB".repeat(KEY_BYTES)).is_some());
+        for text in [
+            String::new(),
+            "ab".repeat(KEY_BYTES - 1),
+            "ab".repeat(KEY_BYTES + 1),
+            format!("z{}", "a".repeat(KEY_BYTES * 2 - 1)),
+            format!("{}g", "a".repeat(KEY_BYTES * 2 - 1)),
+            " ".repeat(KEY_BYTES * 2),
+        ] {
+            assert!(
+                SigningKey::from_hex(&text).is_none(),
+                "{text:?} must be refused as a key"
+            );
+        }
+    }
+
     fn decode_parts(token: &str) -> (Vec<u8>, Vec<u8>) {
         split_token(token).expect("valid token shape")
     }
@@ -732,13 +713,19 @@ mod tests {
         format!("{}.{}", b64url_encode(payload), b64url_encode(mac))
     }
 
+    fn b64url_encode(bytes: &[u8]) -> String {
+        hash::b64_encode(bytes, b'-', b'_')
+    }
+
     fn scratch(name: &str) -> std::path::PathBuf {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "corvette-auth-session-{}-{name}",
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = fs::remove_dir_all(&dir);
+        if dir.exists() {
+            fs::remove_dir_all(&dir).expect("scratch cleanup");
+        }
         fs::create_dir_all(&dir).expect("scratch dir");
         dir
     }

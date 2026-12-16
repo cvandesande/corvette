@@ -46,11 +46,12 @@ fn classify(path: &str) -> Option<Shape<'_>> {
 }
 
 fn is_conservative_name(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= NAME_MAX_LEN
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes
+    let Some((first, rest)) = text.as_bytes().split_first() else {
+        return false;
+    };
+    text.len() <= NAME_MAX_LEN
+        && first.is_ascii_alphanumeric()
+        && rest
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }

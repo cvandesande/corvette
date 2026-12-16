@@ -42,17 +42,17 @@ pub enum ClientKey {
 /// `proxy_depth` from the right, trimmed and canonicalised to an address; invalid or
 /// missing entries share one bucket.
 pub fn client_key(forwarded_for: &[&str], proxy_depth: usize) -> ClientKey {
-    if proxy_depth == 0 {
-        return ClientKey::Shared;
-    }
     let entries: Vec<&str> = forwarded_for
         .iter()
         .flat_map(|value| value.split(','))
         .collect();
-    let Some(index) = entries.len().checked_sub(proxy_depth) else {
+    let Some(entry) = proxy_depth
+        .checked_sub(1)
+        .and_then(|skip| entries.iter().rev().nth(skip))
+    else {
         return ClientKey::Shared;
     };
-    entries[index]
+    entry
         .trim()
         .parse::<IpAddr>()
         .map_or(ClientKey::Shared, ClientKey::Address)
@@ -279,6 +279,14 @@ mod tests {
             limiter.reserve(&ClientKey::Shared, 0).expect("reserved");
         }
         assert!(limiter.reserve(&client_key(&[], PROXY_DEPTH), 0).is_none());
+    }
+
+    #[test]
+    fn client_key_refuses_zero_depth_huge_depth_and_blank_entries() {
+        assert_eq!(client_key(&["203.0.113.9"], 0), ClientKey::Shared);
+        assert_eq!(client_key(&["203.0.113.9"], usize::MAX), ClientKey::Shared);
+        assert_eq!(client_key(&[" , "], 1), ClientKey::Shared);
+        assert_eq!(client_key(&[], usize::MAX), ClientKey::Shared);
     }
 
     #[test]
