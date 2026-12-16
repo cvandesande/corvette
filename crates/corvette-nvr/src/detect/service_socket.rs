@@ -9,6 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
+use crate::api_server::activity::percent_decode;
 use crate::detect::camera_runner::CameraHandle;
 use crate::detect::enabled::{
     CameraSlot, DEFAULT_TOGGLE_JOIN_TIMEOUT, EnabledOutcome, SlotState, ToggleService, slot_state,
@@ -479,7 +480,7 @@ fn camera_name_in(target: &str, suffix: &str) -> Option<String> {
     if segment.is_empty() || segment.contains('/') {
         return None;
     }
-    percent_decode(segment)
+    percent_decode(segment).ok()
 }
 
 fn enabled_camera(target: &str) -> Option<String> {
@@ -499,35 +500,6 @@ pub fn method_not_allowed(method: &str) -> String {
         "{\"reason\":\"method_not_allowed\"}",
         Some(method),
     )
-}
-
-/// Percent-decodes a raw path segment; `None` on a malformed escape or non-UTF-8 bytes; `+` stays `+`.
-fn percent_decode(segment: &str) -> Option<String> {
-    let mut decoded = Vec::with_capacity(segment.len());
-    let mut bytes = segment.as_bytes().iter();
-    while let Some(&byte) = bytes.next() {
-        if byte != b'%' {
-            decoded.push(byte);
-            continue;
-        }
-        let (Some(&first), Some(&second)) = (bytes.next(), bytes.next()) else {
-            return None;
-        };
-        let (Some(high), Some(low)) = (hex_digit(first), hex_digit(second)) else {
-            return None;
-        };
-        decoded.push(high * 16 + low);
-    }
-    String::from_utf8(decoded).ok()
-}
-
-const fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn objects_response(slot: &Arc<CameraSlot>) -> String {

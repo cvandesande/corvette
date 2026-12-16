@@ -53,7 +53,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        std::fs::remove_dir_all(&self.path).ok();
     }
 }
 
@@ -184,12 +184,12 @@ fn start_offsets_line(count: usize) -> String {
     let mut events: Vec<String> = Vec::new();
     let mut frames: Vec<String> = Vec::new();
     for index in 0..count {
-        let base = 100 * index;
+        let base = index.saturating_mul(100);
         let id = format!("t{index}");
-        events.push(event(&format!("e{index}"), base, base + 50));
+        events.push(event(&format!("e{index}"), base, base.saturating_add(50)));
         frames.push(frame(
-            base + 60,
-            &object(&id, base + index + 1),
+            base.saturating_add(60),
+            &object(&id, base.saturating_add(index).saturating_add(1)),
             &format!("\"{id}\""),
         ));
     }

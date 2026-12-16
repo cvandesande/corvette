@@ -10,6 +10,12 @@ pub(crate) fn tensor_name(index: u64) -> String {
     format!("tensor-{index:05}.rgb")
 }
 
+/// `Some(pieces)` when `total` is a positive whole number of `piece_bytes`-sized pieces, `None` otherwise.
+pub(crate) fn whole_piece_count(total: u64, piece_bytes: u64) -> Option<u64> {
+    let pieces = total.checked_div(piece_bytes)?;
+    (pieces != 0 && pieces.checked_mul(piece_bytes)? == total).then_some(pieces)
+}
+
 pub(crate) fn output_name(index: u64) -> String {
     format!("output-{index:05}.f32")
 }

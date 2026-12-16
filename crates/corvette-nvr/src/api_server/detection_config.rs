@@ -5,7 +5,7 @@
 use crate::api_server::detection::{
     DETECTION_CONNECT_TIMEOUT, DETECTION_TOTAL_TIMEOUT, MAX_ANSWER_BYTES, Relay,
 };
-use crate::api_server::{API_PREFIX, Request, Response, find_header_end, log_event, utf8};
+use crate::api_server::{API_PREFIX, Request, Response, log_event, split_http_head, utf8};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::path::Path;
@@ -66,10 +66,10 @@ pub(crate) struct BackendAnswer {
 }
 
 fn parse_answer(answer: &[u8]) -> Result<BackendAnswer, String> {
-    let Some(end) = find_header_end(answer) else {
+    let Some((head_bytes, body)) = split_http_head(answer) else {
         return Err("detection answer ended before its header block did".to_owned());
     };
-    let head = utf8(&answer[..end]).ok_or("detection answer head is not valid UTF-8")?;
+    let head = utf8(head_bytes).ok_or("detection answer head is not valid UTF-8")?;
     let mut lines = head.split("\r\n");
     let status_line = lines.next().unwrap_or_default();
     let (version, rest) = status_line
@@ -107,7 +107,6 @@ fn parse_answer(answer: &[u8]) -> Result<BackendAnswer, String> {
             _ => {}
         }
     }
-    let body = &answer[end + 4..];
     match declared {
         Some(length) if length == body.len() => {}
         Some(_) => return Err("detection body does not match its declared length".to_owned()),
@@ -186,7 +185,7 @@ async fn exchange_bounded(
         .map_err(|err| format!("could not send the configuration request: {err}"))?;
     let mut answer = Vec::new();
     stream
-        .take(MAX_ANSWER_BYTES as u64 + 1)
+        .take(MAX_ANSWER_BYTES.saturating_add(1) as u64)
         .read_to_end(&mut answer)
         .await
         .map_err(|err| format!("could not read the detection answer: {err}"))?;

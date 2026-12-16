@@ -14,8 +14,10 @@ impl Latency {
     }
 
     pub(crate) fn percentile(&self, quantile: usize) -> u64 {
-        let rank = (quantile * self.0.len()).div_ceil(100);
-        self.0.get(rank - 1).copied().unwrap_or_default()
+        let span = quantile.checked_mul(self.0.len());
+        let rank = span.map_or(0, |size| size.div_ceil(100)).saturating_sub(1);
+        let found = self.0.get(rank).copied();
+        found.unwrap_or_default()
     }
 }
 

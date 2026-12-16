@@ -83,11 +83,11 @@ fn raw_rgb(args: &[String]) -> Result<ExitCode, Failure> {
     let length = fs::metadata(input)
         .map(|meta| meta.len())
         .map_err(|error| Failure::Input(format!("cannot read {input}: {error}")))?;
-    if length == 0 || length % tensor_bytes != 0 {
+    let Some(count) = files::whole_piece_count(length, tensor_bytes) else {
         return Err(Failure::Input(format!(
             "{input} is {length} bytes, expected a positive multiple of {tensor_bytes}"
         )));
-    }
+    };
     if files::holds_tensor_files(out)? {
         return Err(Failure::Input(format!("{out} already holds tensor files")));
     }
@@ -95,7 +95,6 @@ fn raw_rgb(args: &[String]) -> Result<ExitCode, Failure> {
         .map_err(|error| Failure::Input(format!("cannot create {out}: {error}")))?;
     let mut source = File::open(input)
         .map_err(|error| Failure::Input(format!("cannot read {input}: {error}")))?;
-    let count = length / tensor_bytes;
     for index in 0..count {
         let name = files::tensor_name(index);
         let mut sink = File::create(Path::new(out).join(&name)).map_err(|error| {

@@ -81,7 +81,10 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode, Failure> {
         cleanup.wrote(destination);
         latencies.push(microseconds);
     }
-    let mut csv = Vec::with_capacity(LATENCY_HEADER.len() + latencies.len() * 16);
+    let capacity = LATENCY_HEADER
+        .len()
+        .saturating_add(latencies.len().saturating_mul(16));
+    let mut csv = Vec::with_capacity(capacity);
     csv.extend_from_slice(LATENCY_HEADER);
     for (index, microseconds) in latencies.iter().enumerate() {
         csv.extend_from_slice(format!("{index},{microseconds}\n").as_bytes());
@@ -179,9 +182,10 @@ impl Drop for Cleanup {
         if self.keep {
             return;
         }
+        // A cleanup delete has nowhere to report: the run already failed and its error stands.
         for path in &self.written {
-            let _ = fs::remove_file(path);
+            fs::remove_file(path).ok();
         }
-        let _ = fs::remove_file(&self.latency);
+        fs::remove_file(&self.latency).ok();
     }
 }

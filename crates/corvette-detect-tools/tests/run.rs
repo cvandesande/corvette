@@ -44,7 +44,7 @@ fn stderr_text(output: &Output) -> String {
 
 fn directory(tag: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(tag);
-    let _ = fs::remove_dir_all(&dir);
+    fs::remove_dir_all(&dir).ok();
     fs::create_dir_all(&dir).expect("the directory is created");
     dir
 }
@@ -56,7 +56,7 @@ fn socket_path(tag: &str) -> PathBuf {
         path.as_os_str().as_encoded_bytes().len() < 90,
         "socket path too long"
     );
-    let _ = fs::remove_file(&path);
+    fs::remove_file(&path).ok();
     path
 }
 
@@ -66,12 +66,19 @@ fn text_of(path: &Path) -> String {
 
 fn patterned_tensor(tensor: usize) -> Vec<u8> {
     (0..TENSOR_BYTES)
-        .map(|j| u8::try_from((j * 7 + 3 + tensor * 13) % 256).expect("a residue below 256"))
+        .map(|j| {
+            let spread = j
+                .saturating_mul(7)
+                .saturating_add(3)
+                .saturating_add(tensor.saturating_mul(13));
+            u8::try_from(spread % 256).expect("a residue below 256")
+        })
         .collect()
 }
 
 fn fake_value(tensor: usize, index: usize) -> f32 {
-    let small = u16::try_from(tensor * 1000 + (index % 97)).expect("a small reply value");
+    let small = u16::try_from(tensor.saturating_mul(1000).saturating_add(index % 97))
+        .expect("a small reply value");
     f32::from(small)
 }
 
@@ -84,7 +91,7 @@ fn read_frame(stream: &mut UnixStream) -> Option<Vec<u8>> {
         header[2..6].try_into().expect("four header bytes"),
     ))
     .expect("a frame length");
-    let mut frame = vec![0u8; HEADER_LEN + declared];
+    let mut frame = vec![0u8; HEADER_LEN.saturating_add(declared)];
     frame[..HEADER_LEN].copy_from_slice(&header);
     stream.read_exact(&mut frame[HEADER_LEN..]).ok()?;
     Some(frame)
@@ -272,7 +279,10 @@ fn write_net(tag: &str, param: &str) -> (PathBuf, PathBuf) {
 
 fn planar_normalised(bytes: &[u8]) -> Vec<f32> {
     (0..RAW_VALUES)
-        .map(|i| f32::from(bytes[(i % PLANE) * 3 + i / PLANE]) / 255.0)
+        .map(|i| {
+            let source = (i % PLANE).saturating_mul(3).saturating_add(i / PLANE);
+            f32::from(bytes[source]) / 255.0
+        })
         .collect()
 }
 

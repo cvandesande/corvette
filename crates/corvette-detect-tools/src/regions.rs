@@ -42,7 +42,7 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode, Failure> {
     let mut with_regions = 0_usize;
     let mut region_total = 0_usize;
     for (position, line) in body.split('\n').enumerate() {
-        let lineno = position + 1;
+        let lineno = position.saturating_add(1);
         let (index, calibrating, boxes) = three_fields(line, lineno)?;
         let number = digits(index)
             .ok_or_else(|| Failure::Input(format!("line {lineno}: index {index} is not digits")))?;
@@ -70,9 +70,9 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode, Failure> {
             })?;
         squares.sort_by_key(|square| (square.x1, square.y1, square.x2, square.y2));
         if !squares.is_empty() {
-            with_regions += 1;
+            with_regions = with_regions.saturating_add(1);
         }
-        region_total += squares.len();
+        region_total = region_total.saturating_add(squares.len());
         let text_line = format!("{number}\t{}\n", squares_text(&squares));
         writer
             .write_all(text_line.as_bytes())

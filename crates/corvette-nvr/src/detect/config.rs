@@ -9,6 +9,7 @@ use std::time::Duration;
 use corvette_log::{Component, Level};
 use serde_json::{Map, Value};
 
+use crate::api_server::activity::percent_decode;
 use crate::detect::ffmpeg::{DEFAULT_RENDER_NODE, Decode};
 use crate::detect::replay_segment::Area;
 
@@ -1580,11 +1581,11 @@ fn url_userinfo(
     let (user_text, secret_text) = userinfo
         .split_once(':')
         .map_or((userinfo, None), |(user, secret)| (user, Some(secret)));
-    let Some(username) = percent_decode(user_text) else {
+    let Some(username) = percent_decode(user_text).ok() else {
         out.push(Violation::new(at.key("url"), PERCENT_RULE.to_owned()));
         return None;
     };
-    let password = match secret_text.map(percent_decode) {
+    let password = match secret_text.map(|secret| percent_decode(secret).ok()) {
         None => None,
         Some(Some(decoded)) => Some(decoded),
         Some(None) => {
@@ -1674,33 +1675,6 @@ fn url_host_port<'h>(
 fn rtsp_rest(text: &str) -> Option<&str> {
     let (scheme, rest) = text.split_once("://")?;
     scheme.eq_ignore_ascii_case("rtsp").then_some(rest)
-}
-
-/// Decodes percent-escapes in one url userinfo part; `None` for a malformed escape or non-UTF-8 result.
-fn percent_decode(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while let Some(byte) = bytes.get(index) {
-        if *byte != b'%' {
-            decoded.push(*byte);
-            index += 1;
-            continue;
-        }
-        let [high, low] = <[u8; 2]>::try_from(bytes.get(index + 1..index + 3)?).ok()?;
-        decoded.push(nibble(high)? * 16 + nibble(low)?);
-        index += 3;
-    }
-    String::from_utf8(decoded).ok()
-}
-
-const fn nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Reads an optional credential key; a wrong type is refused without carrying the value.

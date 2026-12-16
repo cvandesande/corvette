@@ -5,6 +5,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, params_from_iter};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 pub const MAX_RANGE_SECONDS: f64 = 2_678_400.0;
@@ -149,16 +150,16 @@ pub(crate) fn percent_decode(text: &str) -> Result<String, String> {
                 "`{text}` has a percent escape that is not two hex digits"
             ));
         };
-        decoded.push(high * 16 + low);
+        decoded.push((high << 4) | low);
     }
     String::from_utf8(decoded).map_err(|_| format!("`{text}` is not valid UTF-8"))
 }
 
 const fn hex_digit(byte: u8) -> Option<u8> {
     match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
+        b'0'..=b'9' => byte.checked_sub(b'0'),
+        b'a'..=b'f' => byte.checked_sub(b'a' - 10),
+        b'A'..=b'F' => byte.checked_sub(b'A' - 10),
         _ => None,
     }
 }
@@ -272,21 +273,22 @@ pub(crate) fn corvette_body(
         "before": query.before,
         "motion_bucket_seconds": MOTION_BUCKET_SECONDS,
         "reviews": reviews,
-        "motion": serde_json::to_value(motion).expect("motion buckets serialize"),
+        "motion": motion,
     });
-    Ok(serde_json::to_vec(&body).expect("activity body serializes"))
+    Ok(body.to_string().into_bytes())
 }
 
 /// Empty envelope for a role with no readable camera; no database opens.
 pub(crate) fn empty_body(query: &ActivityQuery) -> Vec<u8> {
-    serde_json::to_vec(&json!({
+    json!({
         "after": query.after,
         "before": query.before,
         "motion_bucket_seconds": MOTION_BUCKET_SECONDS,
         "reviews": [],
         "motion": [],
-    }))
-    .expect("activity body serializes")
+    })
+    .to_string()
+    .into_bytes()
 }
 
 /// Seconds added to every clip link: before a start and after a stored end.
@@ -318,15 +320,12 @@ pub(crate) fn playlist_link(camera: &str, start: f64, end: f64) -> MediaLink {
 
 /// Percent-encodes every byte outside the unreserved set as upper-case `%XX`.
 pub(crate) fn percent_encode_segment(segment: &str) -> String {
-    const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(segment.len());
     for byte in segment.as_bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             encoded.push(char::from(*byte));
         } else {
-            encoded.push('%');
-            encoded.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-            encoded.push(char::from(HEX_DIGITS[usize::from(byte & 0x0F)]));
+            write!(encoded, "%{byte:02X}").ok();
         }
     }
     encoded

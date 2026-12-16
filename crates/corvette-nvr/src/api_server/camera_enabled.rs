@@ -166,7 +166,10 @@ pub(crate) async fn camera_flags(relay: &Relay) -> StatusFlags {
             StatusFlags::Unreadable
         }
     };
-    let mut cached = relay.flags.lock().expect("the flag cache");
+    let mut cached = relay
+        .flags
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     *cached = Some(FlagsCell {
         flags: flags.clone(),
         fetched_at: Instant::now(),
@@ -176,7 +179,10 @@ pub(crate) async fn camera_flags(relay: &Relay) -> StatusFlags {
 
 pub(crate) async fn cached_flags(relay: &Relay) -> StatusFlags {
     let recent = {
-        let cached = relay.flags.lock().expect("the flag cache");
+        let cached = relay
+            .flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         cached
             .as_ref()
             .filter(|cell| cell.fetched_at.elapsed() < FLAGS_TTL)

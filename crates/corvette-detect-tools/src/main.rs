@@ -1,4 +1,17 @@
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::missing_asserts_for_indexing,
+    clippy::let_underscore_must_use,
+    clippy::arithmetic_side_effects
+)]
 
 pub mod annotate;
 pub mod args;
@@ -54,13 +67,14 @@ fn main() -> ExitCode {
     match dispatch(&args) {
         Ok(code) => code,
         Err(Failure::Usage) => {
+            // stderr is the only channel a usage error has: a failed write has nowhere else to go.
             let mut stderr = std::io::stderr();
-            let _ = stderr.write_all(USAGE.as_bytes());
-            let _ = stderr.flush();
+            stderr.write_all(USAGE.as_bytes()).ok();
+            stderr.flush().ok();
             ExitCode::from(EXIT_USAGE)
         }
         Err(Failure::Input(message)) => {
-            let _ = writeln!(std::io::stderr(), "error: {message}");
+            writeln!(std::io::stderr(), "error: {message}").ok();
             ExitCode::from(EXIT_INPUT)
         }
     }

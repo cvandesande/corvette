@@ -3,8 +3,8 @@
 
 use corvette_api::{ClipLinkAnswer, ErrorBody, Health};
 use corvette_media_bridge::review_picture;
+use serde_json::json;
 use std::borrow::Cow;
-use std::fmt::Write as _;
 use std::future::Future;
 use std::io::{Read as _, Seek as _};
 use std::os::unix::fs::PermissionsExt;
@@ -471,7 +471,9 @@ impl ApiServer {
             }
         }
         drop(listener);
-        let _ = std::fs::remove_file(&socket_path);
+        if let Err(err) = std::fs::remove_file(&socket_path) {
+            log_event("listener", "socket-unlink-failed", err);
+        }
     }
 }
 
@@ -481,8 +483,7 @@ async fn handle_connection(mut stream: UnixStream, context: &ConnectionContext) 
     let start = tokio::time::Instant::now();
     // The head read keeps the default bound for every route; a route may lengthen the
     // connection only once its parsed head names it, counted from the same instant.
-    let head = match tokio::time::timeout_at(start + context.timeout, read_head(&mut stream)).await
-    {
+    let head = match tokio::time::timeout(context.timeout, read_head(&mut stream)).await {
         Err(_elapsed) => {
             connection_timeout_log(context.timeout);
             return;
@@ -497,7 +498,8 @@ async fn handle_connection(mut stream: UnixStream, context: &ConnectionContext) 
         } => {
             let timeout = route_connection_timeout(&request, context.timeout);
             let relayed = read_body_and_route(&mut stream, context, *request, body_prefix);
-            match tokio::time::timeout_at(start + timeout, relayed).await {
+            let left = timeout.saturating_sub(start.elapsed());
+            match tokio::time::timeout(left, relayed).await {
                 Err(_elapsed) => {
                     connection_timeout_log(timeout);
                     return;
@@ -522,7 +524,8 @@ async fn handle_connection(mut stream: UnixStream, context: &ConnectionContext) 
                 }
             } else {
                 let write = write_response(&mut stream, &mut response);
-                match tokio::time::timeout_at(start + timeout, write).await {
+                let left = timeout.saturating_sub(start.elapsed());
+                match tokio::time::timeout(left, write).await {
                     Err(_elapsed) => connection_timeout_log(timeout),
                     Ok(Err(err)) => log_event("http", "response-write-error", err),
                     Ok(Ok(())) => {}
@@ -598,7 +601,7 @@ async fn read_body_and_route(
     {
         let mut body = body_prefix;
         body.truncate(length);
-        let missing = length - body.len();
+        let missing = length.saturating_sub(body.len());
         if missing > 0 {
             let mut tail = vec![0_u8; missing];
             match stream.read_exact(&mut tail).await {
@@ -629,22 +632,25 @@ enum HeaderRead {
 
 async fn read_header_block(stream: &mut UnixStream) -> HeaderRead {
     let mut buffer = Vec::new();
-    let mut chunk = [0_u8; MAX_REQUEST_HEADER_BYTES];
     loop {
         if let Some(end) = find_header_end(&buffer) {
             // Body bytes can already sit in the buffer after the terminator.
-            let prefix = buffer.split_off(end + 4);
+            let prefix = buffer.split_off(end.saturating_add(4));
             buffer.truncate(end);
             return HeaderRead::Complete(buffer, prefix);
         }
         // Reads are sized to the room left, so a terminator past the limit is never seen.
-        let remaining = MAX_REQUEST_HEADER_BYTES - buffer.len();
+        let remaining = MAX_REQUEST_HEADER_BYTES.saturating_sub(buffer.len());
         if remaining == 0 {
             return HeaderRead::TooLarge;
         }
-        match stream.read(&mut chunk[..remaining]).await {
+        let mut chunk = vec![0_u8; remaining];
+        match stream.read(&mut chunk).await {
             Ok(0) => return HeaderRead::Closed,
-            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+            Ok(read) => {
+                chunk.truncate(read);
+                buffer.append(&mut chunk);
+            }
             Err(err) => {
                 log_event("http", "request-read-error", err);
                 return HeaderRead::Closed;
@@ -657,26 +663,34 @@ pub(crate) fn find_header_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-pub(crate) fn split_header_lines(block: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn split_http_head(buffer: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = find_header_end(buffer)?;
+    Some((buffer.get(..end)?, buffer.get(end.saturating_add(4)..)?))
+}
+
+fn split_at_crlf(block: &[u8]) -> Option<(&[u8], &[u8])> {
+    let index = block.windows(2).position(|window| window == b"\r\n")?;
+    Some((block.get(..index)?, block.get(index.saturating_add(2)..)?))
+}
+
+pub(crate) fn split_header_lines(block: &[u8]) -> (&[u8], Vec<&[u8]>) {
+    let Some((first, mut rest)) = split_at_crlf(block) else {
+        return (block, Vec::new());
+    };
     let mut lines = Vec::new();
-    let mut start = 0;
-    let mut index = 0;
-    while index + 1 < block.len() {
-        if block[index] == b'\r' && block[index + 1] == b'\n' {
-            lines.push(&block[start..index]);
-            start = index + 2;
-            index += 2;
-        } else {
-            index += 1;
-        }
+    while let Some((line, tail)) = split_at_crlf(rest) {
+        lines.push(line);
+        rest = tail;
     }
-    lines.push(&block[start..]);
-    lines
+    lines.push(rest);
+    (first, lines)
 }
 
 /// The body length one `Content-Length` line announces; overflow counts as over the bound.
 fn declared_body_length(value: &[u8]) -> Result<usize, String> {
-    let digits = utf8(value).ok_or_else(|| "Content-Length is not valid UTF-8".to_owned())?;
+    let digits = utf8(value)
+        .ok_or_else(|| "Content-Length is not valid UTF-8".to_owned())?
+        .trim_matches(' ');
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("Content-Length must be a plain number for a request with a body".to_owned());
     }
@@ -688,7 +702,9 @@ fn capture_once(seen: &mut Option<String>, value: &[u8], label: &str) -> Result<
     if seen.is_some() {
         return Err(format!("more than one {label} header"));
     }
-    let text = utf8(value).ok_or_else(|| format!("{label} value is not valid UTF-8"))?;
+    let text = utf8(value)
+        .ok_or_else(|| format!("{label} value is not valid UTF-8"))?
+        .trim_matches(' ');
     *seen = Some(text.to_owned());
     Ok(())
 }
@@ -703,18 +719,17 @@ fn capture_body_length(
             return Err("more than one Content-Length header".to_owned());
         }
         *body_len = Some(declared_body_length(value)?);
-    } else if value != b"0" {
+    } else if utf8(value).is_none_or(|text| text.trim_matches(' ') != "0") {
         return Err("Content-Length other than 0 is not accepted".to_owned());
     }
     Ok(())
 }
 
 fn parse_request(block: &[u8]) -> Result<Request, String> {
-    let mut lines = split_header_lines(block).into_iter();
-    let request_line = lines
-        .next()
-        .filter(|line| !line.is_empty())
-        .ok_or_else(|| "missing request line".to_owned())?;
+    let (request_line, lines) = split_header_lines(block);
+    if request_line.is_empty() {
+        return Err("missing request line".to_owned());
+    }
     let (method, path, query) = parse_request_line(request_line)?;
     let body_method = matches!(method, "PUT" | "POST");
 
@@ -744,7 +759,6 @@ fn parse_request(block: &[u8]) -> Result<Request, String> {
         if !is_valid_header_name(name) {
             return Err("malformed header name".to_owned());
         }
-        let value = trim_spaces(value);
         match name.to_ascii_lowercase().as_slice() {
             b"transfer-encoding" => {
                 return Err("Transfer-Encoding is not accepted".to_owned());
@@ -754,32 +768,34 @@ fn parse_request(block: &[u8]) -> Result<Request, String> {
             b"content-type" => capture_once(&mut content_type, value, "Content-Type")?,
             b"range" => capture_once(&mut range, value, "Range")?,
             b"authorization" if authorization.is_none() => {
-                authorization = utf8(value).map(str::to_owned);
+                authorization = utf8(value).map(|text| text.trim_matches(' ').to_owned());
             }
             b"cookie" if cookie.is_none() => {
-                cookie = utf8(value).map(str::to_owned);
+                cookie = utf8(value).map(|text| text.trim_matches(' ').to_owned());
             }
             b"x-forwarded-for" => {
                 if let Some(text) = utf8(value) {
-                    x_forwarded_for.push(text.to_owned());
+                    x_forwarded_for.push(text.trim_matches(' ').to_owned());
                 }
             }
             b"x-forwarded-proto" if x_forwarded_proto.is_none() => {
-                x_forwarded_proto = utf8(value).map(str::to_owned);
+                x_forwarded_proto = utf8(value).map(|text| text.trim_matches(' ').to_owned());
             }
             b"remote-user" => {
-                user_count += 1;
+                user_count = user_count.saturating_add(1);
                 if remote_user.is_none() {
                     let user = utf8(value)
-                        .ok_or_else(|| "Remote-User value is not valid UTF-8".to_owned())?;
+                        .ok_or_else(|| "Remote-User value is not valid UTF-8".to_owned())?
+                        .trim_matches(' ');
                     remote_user = Some(user.to_owned());
                 }
             }
             b"remote-role" => {
-                role_count += 1;
+                role_count = role_count.saturating_add(1);
                 if remote_role.is_none() {
                     let role = utf8(value)
-                        .ok_or_else(|| "Remote-Role value is not valid UTF-8".to_owned())?;
+                        .ok_or_else(|| "Remote-Role value is not valid UTF-8".to_owned())?
+                        .trim_matches(' ');
                     remote_role = Some(role.to_owned());
                 }
             }
@@ -816,27 +832,26 @@ fn parse_request_line(line: &[u8]) -> Result<(&str, &str, &str), String> {
     let line =
         std::str::from_utf8(line).map_err(|_| "request line is not valid UTF-8".to_owned())?;
     let parts: Vec<&str> = line.split(' ').collect();
-    if parts.len() != 3 {
+    let [method, target, version] = parts.as_slice() else {
         return Err("request line is not `GET <target> HTTP/1.0`".to_owned());
-    }
-    let target_ok = parts[1].starts_with('/');
-    let body_method = matches!(parts[0], "PUT" | "POST");
-    let relayed_write_route =
-        detection_config::serves(parts[1]) || camera_enabled::serves(parts[1]);
+    };
+    let (method, target, version) = (*method, *target, *version);
+    let target_ok = target.starts_with('/');
+    let body_method = matches!(method, "PUT" | "POST");
+    let relayed_write_route = detection_config::serves(target) || camera_enabled::serves(target);
     // The auth routes reach the router with their own methods; every other path keeps GET-only.
-    let auth_route = auth::routes::serves(parts[1]) || auth::users::serves(parts[1]);
-    let saved_route = saved::method_served(parts[0], parts[1]);
-    if !(parts[0] == "GET"
+    let auth_route = auth::routes::serves(target) || auth::users::serves(target);
+    let saved_route = saved::method_served(method, target);
+    if !(method == "GET"
         || (body_method && target_ok && relayed_write_route)
         || auth_route
         || saved_route)
     {
-        return Err(format!("method {} is not GET", parts[0]));
+        return Err(format!("method {method} is not GET"));
     }
-    if parts[2] != "HTTP/1.0" && parts[2] != "HTTP/1.1" {
-        return Err(format!("version {} is not HTTP/1.0 or HTTP/1.1", parts[2]));
+    if version != "HTTP/1.0" && version != "HTTP/1.1" {
+        return Err(format!("version {version} is not HTTP/1.0 or HTTP/1.1"));
     }
-    let target = parts[1];
     if !target.starts_with('/') {
         return Err("request target does not start with /".to_owned());
     }
@@ -844,14 +859,12 @@ fn parse_request_line(line: &[u8]) -> Result<(&str, &str, &str), String> {
         Some((path, query)) => (path, query),
         None => (target, ""),
     };
-    Ok((parts[0], path_and_query.0, path_and_query.1))
+    Ok((method, path_and_query.0, path_and_query.1))
 }
 
 pub(crate) fn split_at_byte(bytes: &[u8], byte: u8) -> Option<(&[u8], &[u8])> {
-    bytes
-        .iter()
-        .position(|candidate| *candidate == byte)
-        .map(|index| (&bytes[..index], &bytes[index + 1..]))
+    let index = bytes.iter().position(|candidate| *candidate == byte)?;
+    Some((bytes.get(..index)?, bytes.get(index.saturating_add(1)..)?))
 }
 
 fn is_valid_header_name(name: &[u8]) -> bool {
@@ -859,18 +872,6 @@ fn is_valid_header_name(name: &[u8]) -> bool {
         && !name
             .iter()
             .any(|byte| *byte < 0x20 || *byte == 0x7F || *byte == b' ')
-}
-
-pub(crate) fn trim_spaces(value: &[u8]) -> &[u8] {
-    let start = value
-        .iter()
-        .position(|byte| *byte != b' ')
-        .unwrap_or(value.len());
-    let end = value
-        .iter()
-        .rposition(|byte| *byte != b' ')
-        .map_or(start, |index| index + 1);
-    &value[start..end]
 }
 
 pub(crate) fn utf8(bytes: &[u8]) -> Option<&str> {
@@ -1475,11 +1476,7 @@ async fn clip_link(
         .url,
         still,
     };
-    // A `String` and an `Option<String>`; its derived Serialize never fails.
-    Response::json(
-        "200 OK",
-        serde_json::to_vec(&answer).expect("clip link answer serializes"),
-    )
+    Response::json("200 OK", serde_json::to_vec(&answer).unwrap_or_default())
 }
 
 async fn health(config: &ConfigSource, index_path: &Path) -> Response {
@@ -1498,11 +1495,7 @@ async fn health(config: &ConfigSource, index_path: &Path) -> Response {
         database: "ok".to_owned(),
         config: "ok".to_owned(),
     };
-    // `Health` is two String fields; its derived Serialize never fails.
-    Response::json(
-        "200 OK",
-        serde_json::to_vec(&body).expect("health body serializes"),
-    )
+    Response::json("200 OK", serde_json::to_vec(&body).unwrap_or_default())
 }
 
 /// One short read proving Corvette's event index opens and answers: its
@@ -1533,11 +1526,8 @@ fn error_response(status: &'static str, code: &str, message: &str) -> Response {
         code: code.to_owned(),
         message: message.to_owned(),
     };
-    // ErrorBody is two String fields; its derived Serialize never fails.
-    Response::json(
-        status,
-        serde_json::to_vec(&body).expect("error body serializes"),
-    )
+    // Two String fields; the derived field order code, message matches the Value map order.
+    Response::json(status, json!(body).to_string().into_bytes())
 }
 
 fn bad_request(message: &str) -> Response {
@@ -1631,20 +1621,26 @@ async fn write_response(stream: &mut UnixStream, response: &mut Response) -> std
             ResponseStream::File(range) => write_file_range(stream, response, range).await,
         };
     }
-    let mut header = format!(
-        "HTTP/1.0 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\n",
-        response.status,
-        response.content_type,
-        response.body.len(),
-        response.cache_control
-    );
-    for (name, value) in &response.extra {
-        let _ = write!(header, "{name}: {value}\r\n");
-    }
-    header.push_str("Connection: close\r\n\r\n");
+    let header = response_header(response, response.body.len());
     stream.write_all(header.as_bytes()).await?;
     stream.write_all(&response.body).await?;
     stream.shutdown().await
+}
+
+/// The one header block: status line, four fixed lines, the extra headers, and the close line.
+fn response_header(response: &Response, content_length: impl std::fmt::Display) -> String {
+    let mut header = format!(
+        "HTTP/1.0 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\n",
+        response.status, response.content_type, content_length, response.cache_control
+    );
+    for (name, value) in &response.extra {
+        header.push_str(name);
+        header.push_str(": ");
+        header.push_str(value);
+        header.push_str("\r\n");
+    }
+    header.push_str("Connection: close\r\n\r\n");
+    header
 }
 
 const FILE_CHUNK_BYTES: usize = 64 * 1024;
@@ -1654,14 +1650,7 @@ async fn write_file_range(
     response: &Response,
     range: FileRange,
 ) -> std::io::Result<()> {
-    let mut header = format!(
-        "HTTP/1.0 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\n",
-        response.status, response.content_type, range.length, response.cache_control
-    );
-    for (name, value) in &response.extra {
-        let _ = write!(header, "{name}: {value}\r\n");
-    }
-    header.push_str("Connection: close\r\n\r\n");
+    let header = response_header(response, range.length);
     bounded_socket_write(socket, header.as_bytes()).await?;
     let mut file = range.file;
     file.seek(std::io::SeekFrom::Start(range.start))?;
@@ -1671,15 +1660,17 @@ async fn write_file_range(
         let want = usize::try_from(remaining)
             .unwrap_or(FILE_CHUNK_BYTES)
             .min(FILE_CHUNK_BYTES);
-        let read = file.read(&mut chunk[..want])?;
+        let (room, _) = chunk.split_at_mut(want);
+        let read = file.read(room)?;
         if read == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "the streamed file ended before its announced length",
             ));
         }
-        bounded_socket_write(socket, &chunk[..read]).await?;
-        remaining -= read as u64;
+        let (filled, _) = chunk.split_at(read);
+        bounded_socket_write(socket, filled).await?;
+        remaining = remaining.saturating_sub(read as u64);
     }
     socket.shutdown().await
 }

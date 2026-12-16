@@ -37,7 +37,7 @@ impl TempDir {
 }
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        std::fs::remove_dir_all(&self.path).ok();
     }
 }
 fn annotate_args<'a>(luma: &'a str, boxes: &'a str, frames: &'a str, out: &'a str) -> Vec<&'a str> {
@@ -52,8 +52,13 @@ fn frame_bytes(out: &str, number: usize) -> Vec<u8> {
     std::fs::read(format!("{out}/frame-{number}.ppm")).expect("a written picture")
 }
 fn pixel(bytes: &[u8], x: usize, y: usize) -> [u8; 3] {
-    let start = header().len() + (y * WIDTH + x) * 3;
-    [bytes[start], bytes[start + 1], bytes[start + 2]]
+    let offset = y.saturating_mul(WIDTH).saturating_add(x).saturating_mul(3);
+    let start = header().len().saturating_add(offset);
+    [
+        bytes[start],
+        bytes[start.saturating_add(1)],
+        bytes[start.saturating_add(2)],
+    ]
 }
 #[test]
 fn one_box_outlines_exactly_the_expected_pixels_on_a_known_picture() {

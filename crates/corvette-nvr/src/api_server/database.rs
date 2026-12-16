@@ -1,6 +1,7 @@
 //! Read-only `SQLite` opens; this service never writes what it opens (#4 I3).
 
 use rusqlite::{Connection, OpenFlags};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -25,7 +26,6 @@ pub(crate) fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
 
 /// `file:` URI with `%`, `?`, `#` and non-ASCII encoded against injection.
 fn read_only_uri(path: &Path) -> String {
-    const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     let mut uri = String::from("file:");
     for byte in path.to_string_lossy().as_bytes() {
         match byte {
@@ -33,9 +33,7 @@ fn read_only_uri(path: &Path) -> String {
             b'?' => uri.push_str("%3F"),
             b'#' => uri.push_str("%23"),
             0x01..=0x1F | 0x7F | 0x80..=0xFF => {
-                uri.push('%');
-                uri.push(HEX_DIGITS[usize::from(byte >> 4)] as char);
-                uri.push(HEX_DIGITS[usize::from(byte & 0x0F)] as char);
+                write!(uri, "%{byte:02X}").ok();
             }
             _ => uri.push(char::from(*byte)),
         }

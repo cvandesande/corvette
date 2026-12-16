@@ -4,11 +4,11 @@ use crate::api_server::activity::{
     check_range, padded_clip_end, padded_clip_start, parse_parameters, parse_timestamp,
     playlist_link,
 };
-use crate::api_server::recordings::{seconds_number, to_millis};
+use crate::api_server::recordings::{seconds_number, seconds_value, to_millis};
 use corvette_media_bridge::review_picture;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -143,12 +143,6 @@ fn placeholders(count: usize) -> String {
         .join(", ")
 }
 
-fn seconds(millis: i64) -> f64 {
-    seconds_number(millis)
-        .as_f64()
-        .expect("millisecond text is a JSON number")
-}
-
 const fn review_has_begun(start_ms: i64, end_ms: Option<i64>, now_ms: i64) -> bool {
     end_ms.is_some() || now_ms > start_ms
 }
@@ -166,7 +160,7 @@ fn clip_value(
     }
     let overlap_end_ms = end_ms.unwrap_or(now_ms);
     let url_end_seconds = end_ms.map_or(now_seconds, |end| {
-        padded_clip_end(seconds(end), now_seconds)
+        padded_clip_end(seconds_value(end), now_seconds)
     });
     let has_footage: bool = connection.query_row(
         CLIP_EXISTS_SQL,
@@ -178,7 +172,7 @@ fn clip_value(
     }
     Ok(json!(playlist_link(
         camera,
-        padded_clip_start(seconds(start_ms)),
+        padded_clip_start(seconds_value(start_ms)),
         url_end_seconds,
     )))
 }
@@ -198,30 +192,30 @@ fn review_value(
     review: &Review,
     labels: &BTreeSet<String>,
     now_seconds: f64,
-) -> rusqlite::Result<Value> {
-    Ok(json!({
-        "id": review.id,
-        "camera": review.camera,
-        "severity": review.severity,
-        "start": seconds_number(review.start_ms),
-        "end": review.end_ms.map_or(Value::Null, seconds_number),
-        "labels": labels,
-        "media": {
-            "clip": clip_value(
-                connection,
-                &review.camera,
-                review.start_ms,
-                review.end_ms,
-                now_seconds,
-            )?,
-            "snapshot": snapshot_value(
-                media_root,
-                &review.camera,
-                review.start_ms,
-                review.id,
-            ),
-        },
-    }))
+) -> rusqlite::Result<Map<String, Value>> {
+    let clip = clip_value(
+        connection,
+        &review.camera,
+        review.start_ms,
+        review.end_ms,
+        now_seconds,
+    )?;
+    let snapshot = snapshot_value(media_root, &review.camera, review.start_ms, review.id);
+    Ok(Map::from_iter([
+        ("camera".to_owned(), Value::from(review.camera.as_str())),
+        (
+            "end".to_owned(),
+            review.end_ms.map_or(Value::Null, seconds_number),
+        ),
+        ("id".to_owned(), Value::from(review.id)),
+        ("labels".to_owned(), json!(labels)),
+        (
+            "media".to_owned(),
+            json!({"clip": clip, "snapshot": snapshot}),
+        ),
+        ("severity".to_owned(), Value::from(review.severity.as_str())),
+        ("start".to_owned(), seconds_number(review.start_ms)),
+    ]))
 }
 
 fn page_labels(
@@ -340,6 +334,7 @@ fn reviews_values(
                 labels.get(&review.id).unwrap_or(&EMPTY_LABELS),
                 now_seconds,
             )
+            .map(Value::Object)
         })
         .collect()
 }
@@ -368,7 +363,7 @@ pub(crate) fn empty_list_body() -> Vec<u8> {
 }
 
 fn body_with(key: &str, entries: &[Value]) -> Vec<u8> {
-    serde_json::to_vec(&json!({ key: entries })).expect("events body serializes")
+    json!({ key: entries }).to_string().into_bytes()
 }
 
 /// One review plus the events whose active span overlaps its half-open window, from the
@@ -415,10 +410,8 @@ pub(crate) fn detail_body(
         labels.insert(label.clone());
     }
     let mut review = review_value(connection, media_root, &review, &labels, now_seconds)?;
-    review["events"] = Value::Array(events);
-    Ok(Some(
-        serde_json::to_vec(&review).expect("review detail serializes"),
-    ))
+    review.insert("events".to_owned(), Value::Array(events));
+    Ok(Some(Value::Object(review).to_string().into_bytes()))
 }
 
 #[cfg(test)]

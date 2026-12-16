@@ -10,6 +10,7 @@ use corvette_nvr::motion::{
 
 use crate::Failure;
 use crate::args::Flags;
+use crate::files::whole_piece_count;
 
 const MOTION_FLAGS: &[&str] = &[
     "luma",
@@ -47,12 +48,12 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode, Failure> {
         .len();
     let picture_bytes = u64::try_from(shape.pixels())
         .map_err(|_| Failure::Input(String::from("a picture is too large")))?;
-    if bytes == 0 || bytes % picture_bytes != 0 {
+    let Some(picture_total) = whole_piece_count(bytes, picture_bytes) else {
         return Err(Failure::Input(format!(
             "{luma} is {bytes} bytes, a whole picture is {picture_bytes} bytes"
         )));
-    }
-    let pictures = usize::try_from(bytes / picture_bytes)
+    };
+    let pictures = usize::try_from(picture_total)
         .map_err(|_| Failure::Input(String::from("too many pictures")))?;
     let mut reader = BufReader::new(file);
     let mut writer = BufWriter::new(open_output(out)?);
@@ -169,10 +170,10 @@ fn replay(
             .feed(plane)
             .ok_or_else(|| Failure::Input(format!("picture {index} has the wrong shape")))?;
         if !decision.boxes.is_empty() {
-            with_boxes += 1;
+            with_boxes = with_boxes.saturating_add(1);
         }
         if decision.calibrating {
-            calibrating += 1;
+            calibrating = calibrating.saturating_add(1);
         }
         writer
             .write_all(line_for(index, &decision).as_bytes())

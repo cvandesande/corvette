@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::api_server::recordings::seconds_number;
 use crate::detect::RingFrame;
 use crate::detect_service::FrameRing;
 use crate::mqtt::discovery::escape;
@@ -523,9 +524,10 @@ pub fn event_json(review: &ReviewTransition, public_url: Option<&str>) -> Vec<u8
         ReviewChange::Update => "update",
         ReviewChange::End => "end",
     };
-    let end = review
-        .end_ms
-        .map_or_else(|| "null".to_owned(), seconds_number);
+    let end = review.end_ms.map_or_else(
+        || "null".to_owned(),
+        |millis| seconds_number(millis).to_string(),
+    );
     let labels = quoted_list(&review.labels);
     let zones = quoted_list(&review.zones);
     let url = public_url.map_or_else(String::new, |base| {
@@ -548,16 +550,6 @@ fn quoted_list(values: &[String]) -> String {
         .map(|value| format!("\"{}\"", escape(value)))
         .collect::<Vec<_>>()
         .join(",")
-}
-
-/// The events route's millisecond-to-seconds conversion, in the shortest JSON form that value serializes to.
-fn seconds_number(millis: i64) -> String {
-    let whole = millis.div_euclid(1000);
-    let frac = millis.rem_euclid(1000);
-    if frac == 0 {
-        return format!("{whole}.0");
-    }
-    format!("{whole}.{}", format!("{frac:03}").trim_end_matches('0'))
 }
 
 #[cfg(test)]

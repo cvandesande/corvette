@@ -5,9 +5,9 @@ use crate::api_server::camera_enabled;
 use crate::api_server::config::{CameraAccess, ConfigSource};
 use crate::api_server::{
     API_PREFIX, Request, Response, activity, bad_request, camera_not_found, config_unavailable,
-    error_response, find_header_end, log_event, utf8,
+    error_response, log_event, split_http_head, utf8,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -103,7 +103,7 @@ async fn fetch_untimed(
         .map_err(|err| format!("could not send the detection request: {err}"))?;
     let mut answer = Vec::new();
     stream
-        .take(MAX_ANSWER_BYTES as u64 + 1)
+        .take(MAX_ANSWER_BYTES.saturating_add(1) as u64)
         .read_to_end(&mut answer)
         .await
         .map_err(|err| format!("could not read the detection answer: {err}"))?;
@@ -116,10 +116,10 @@ async fn fetch_untimed(
 }
 
 fn parse_answer(answer: &[u8]) -> Result<(u16, Vec<u8>), String> {
-    let Some(head_end) = find_header_end(answer) else {
+    let Some((head, body)) = split_http_head(answer) else {
         return Err("detection answer ended before its header block did".to_owned());
     };
-    let status_line = utf8(&answer[..head_end])
+    let status_line = utf8(head)
         .and_then(|head| head.split('\n').next())
         .and_then(|line| line.strip_suffix('\r'))
         .ok_or("detection status line is not valid UTF-8")?;
@@ -136,7 +136,7 @@ fn parse_answer(answer: &[u8]) -> Result<(u16, Vec<u8>), String> {
         .next()
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or("detection status code is not a number")?;
-    Ok((code, answer[head_end + 4..].to_vec()))
+    Ok((code, body.to_vec()))
 }
 
 fn unavailable_without_socket() -> Response {
@@ -257,12 +257,13 @@ pub(crate) async fn status(
         .collect();
     Response::json(
         "200 OK",
-        serde_json::to_vec(&serde_json::json!({ "cameras": cameras }))
-            .expect("status body serializes"),
+        serde_json::json!({ "cameras": cameras })
+            .to_string()
+            .into_bytes(),
     )
 }
 
-fn service_performance_cameras(sample: &Value) -> Option<HashMap<String, Value>> {
+fn service_performance_cameras(sample: &Map<String, Value>) -> Option<HashMap<String, Value>> {
     let list = sample.get("cameras")?.as_array()?;
     let mut entries = HashMap::with_capacity(list.len());
     for entry in list {
@@ -313,7 +314,7 @@ pub(crate) async fn performance(
         );
         return detection_unavailable();
     };
-    let Some(now) = answer.get("now").and_then(Value::as_object) else {
+    let Some(now) = answer.get_mut("now").and_then(Value::as_object_mut) else {
         log_event(
             "detection",
             "performance-shape",
@@ -321,7 +322,7 @@ pub(crate) async fn performance(
         );
         return detection_unavailable();
     };
-    let Some(sample) = now.get("sample") else {
+    let Some(sample) = now.get_mut("sample").and_then(Value::as_object_mut) else {
         // An empty ring names no camera, so its body passes through unchanged.
         return Response::json("200 OK", body);
     };
@@ -345,11 +346,8 @@ pub(crate) async fn performance(
             )
         })
         .collect();
-    answer["now"]["sample"]["cameras"] = Value::Array(cameras);
-    Response::json(
-        "200 OK",
-        serde_json::to_vec(&answer).expect("performance reply serializes"),
-    )
+    sample.insert("cameras".to_owned(), Value::Array(cameras));
+    Response::json("200 OK", answer.to_string().into_bytes())
 }
 
 #[cfg(test)]

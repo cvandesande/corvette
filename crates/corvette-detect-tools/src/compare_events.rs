@@ -165,7 +165,8 @@ fn read_tracks(record: usize, path: &str, text: &str) -> Result<Vec<Track>, Fail
         .ok_or_else(|| Failure::Input(format!("{path}: line 1: camera is missing")))?;
     let mut tracks: Vec<Track> = Vec::new();
     for (position, line_text) in lines {
-        read_frame(record, path, camera, position + 1, line_text, &mut tracks)?;
+        let line_number = position.saturating_add(1);
+        read_frame(record, path, camera, line_number, line_text, &mut tracks)?;
     }
     Ok(tracks)
 }

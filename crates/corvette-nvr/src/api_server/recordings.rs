@@ -2,7 +2,7 @@
 
 use crate::api_server::activity::{check_range, parse_parameters, parse_timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::{Number, Value, json};
+use serde_json::{Value, json};
 use std::path::Path;
 
 pub const INDEX_PATH_ENV: &str = "CORVETTE_API_INDEX_PATH";
@@ -89,13 +89,24 @@ pub(crate) fn to_millis(seconds: f64) -> i64 {
         .unwrap_or(i64::MAX)
 }
 
-/// The index's milliseconds as the exact Unix-seconds JSON number the response carries.
+pub(crate) const fn seconds_parts(millis: i64) -> (bool, u64, u64) {
+    let magnitude = millis.unsigned_abs();
+    (millis < 0, magnitude / 1000, magnitude % 1000)
+}
+
+pub(crate) fn seconds_text(millis: i64) -> String {
+    let (negative, whole, fraction) = seconds_parts(millis);
+    let sign = if negative { "-" } else { "" };
+    format!("{sign}{whole}.{fraction:03}")
+}
+
+pub(crate) fn seconds_value(millis: i64) -> f64 {
+    // The workspace denies `as` casts to float, so seconds cross from this module's own text.
+    seconds_text(millis).parse::<f64>().unwrap_or_default()
+}
+
 pub(crate) fn seconds_number(millis: i64) -> Value {
-    let text = format!("{}.{:03}", millis.div_euclid(1000), millis.rem_euclid(1000));
-    Value::Number(
-        text.parse::<Number>()
-            .expect("millisecond text is a JSON number"),
-    )
+    Value::from(seconds_value(millis))
 }
 
 /// Sorted ranges of one camera merge where they touch or overlap; a positive gap starts a new range.
@@ -142,7 +153,7 @@ pub(crate) fn ranges_body(cameras: &CameraRanges) -> Vec<u8> {
             })
         })
         .collect();
-    serde_json::to_vec(&json!({ "ranges": entries })).expect("recordings body serializes")
+    json!({ "ranges": entries }).to_string().into_bytes()
 }
 
 pub(crate) fn recording_states(
@@ -207,6 +218,75 @@ mod tests {
         assert_eq!(to_millis(1_764_000.0), 1_764_000_000);
         assert_eq!(to_millis(0.0015), 2);
         assert_eq!(to_millis(f64::MAX), i64::MAX);
+    }
+
+    #[test]
+    fn a_negative_timestamp_reads_as_negative_seconds() {
+        assert_eq!(seconds_number(-1).to_string(), "-0.001");
+    }
+
+    #[test]
+    fn the_conversion_prints_what_the_deleted_copies_printed() {
+        // (millis, number text, padded text) as the deleted copies output them at HEAD.
+        let kept: [(i64, &str, &str); 21] = [
+            (0, "0.0", "0.000"),
+            (1, "0.001", "0.001"),
+            (100, "0.1", "0.100"),
+            (499, "0.499", "0.499"),
+            (500, "0.5", "0.500"),
+            (999, "0.999", "0.999"),
+            (1000, "1.0", "1.000"),
+            (1001, "1.001", "1.001"),
+            (1500, "1.5", "1.500"),
+            (12345, "12.345", "12.345"),
+            (59000, "59.0", "59.000"),
+            (59999, "59.999", "59.999"),
+            (60000, "60.0", "60.000"),
+            (999_999, "999.999", "999.999"),
+            (1_000_000, "1000.0", "1000.000"),
+            (1_764_000_000, "1764000.0", "1764000.000"),
+            (1_764_000_000_000, "1764000000.0", "1764000000.000"),
+            (
+                9_007_199_254_740_992,
+                "9007199254740.992",
+                "9007199254740.992",
+            ),
+            (
+                9_000_000_000_000_000,
+                "9000000000000.0",
+                "9000000000000.000",
+            ),
+            (i64::MAX / 1000, "9223372036854.775", "9223372036854.775"),
+            (i64::MAX, "9223372036854776.0", "9223372036854775.807"),
+        ];
+        for (millis, number, text) in kept {
+            assert_eq!(
+                seconds_number(millis).to_string(),
+                number,
+                "number {millis}"
+            );
+            assert_eq!(seconds_text(millis), text, "text {millis}");
+        }
+    }
+
+    #[test]
+    fn negative_milliseconds_print_negative_seconds_where_the_copies_did_not() {
+        // The deleted copies borrowed a whole second: -1 printed -1.999 and -1500 printed -2.5.
+        let fixed: [(i64, &str, &str); 5] = [
+            (-1, "-0.001", "-0.001"),
+            (-1000, "-1.0", "-1.000"),
+            (-1500, "-1.5", "-1.500"),
+            (-59999, "-59.999", "-59.999"),
+            (i64::MIN, "-9223372036854776.0", "-9223372036854775.808"),
+        ];
+        for (millis, number, text) in fixed {
+            assert_eq!(
+                seconds_number(millis).to_string(),
+                number,
+                "number {millis}"
+            );
+            assert_eq!(seconds_text(millis), text, "text {millis}");
+        }
     }
 
     #[test]

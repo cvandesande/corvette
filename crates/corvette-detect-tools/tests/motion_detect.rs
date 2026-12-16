@@ -70,27 +70,30 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        std::fs::remove_dir_all(&self.path).ok();
     }
 }
 
 fn flat(count: usize, level: u8) -> Vec<u8> {
-    vec![level; WIDTH * HEIGHT * count]
+    vec![level; WIDTH.saturating_mul(HEIGHT).saturating_mul(count)]
 }
 
 fn draw(picture: &mut [u8], block: (usize, usize, usize, usize)) {
     for y in block.1..=block.3 {
         for x in block.0..=block.2 {
-            picture[y * WIDTH + x] = BRIGHT;
+            picture[y.saturating_mul(WIDTH).saturating_add(x)] = BRIGHT;
         }
     }
 }
 
 fn blocked(quiet: usize, moving: usize, second: Option<(usize, usize, usize, usize)>) -> Vec<u8> {
-    let mut bytes = flat(quiet + moving, QUIET);
+    let mut bytes = flat(quiet.saturating_add(moving), QUIET);
     for index in 0..moving {
-        let start = (quiet + index) * WIDTH * HEIGHT;
-        let end = start + WIDTH * HEIGHT;
+        let start = quiet
+            .saturating_add(index)
+            .saturating_mul(WIDTH)
+            .saturating_mul(HEIGHT);
+        let end = start.saturating_add(WIDTH.saturating_mul(HEIGHT));
         draw(&mut bytes[start..end], BLOCK);
         if let Some(extra) = second {
             draw(&mut bytes[start..end], extra);
@@ -106,12 +109,22 @@ fn sequence(
     block: (usize, usize, usize, usize),
     level: u8,
 ) -> Vec<u8> {
-    let mut bytes = vec![background; WIDTH * HEIGHT * (quiet + moving)];
+    let mut bytes = vec![
+        background;
+        WIDTH
+            .saturating_mul(HEIGHT)
+            .saturating_mul(quiet.saturating_add(moving))
+    ];
     for index in 0..moving {
-        let start = (quiet + index) * WIDTH * HEIGHT;
+        let start = quiet
+            .saturating_add(index)
+            .saturating_mul(WIDTH)
+            .saturating_mul(HEIGHT);
         for y in block.1..=block.3 {
             for x in block.0..=block.2 {
-                bytes[start + y * WIDTH + x] = level;
+                bytes[start
+                    .saturating_add(y.saturating_mul(WIDTH))
+                    .saturating_add(x)] = level;
             }
         }
     }

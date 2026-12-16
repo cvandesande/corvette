@@ -7,8 +7,8 @@ use crate::api_server::log_event;
 use corvette_api::CameraEntry;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// A run of failed picture fetches turns a live camera `stale` past this many seconds.
 const STALE_AFTER_SECONDS: f64 = 60.0;
@@ -49,7 +49,7 @@ pub(crate) struct StatusState {
 
 impl StatusState {
     pub(crate) fn observe(&self, name: &str, state: CameraState, now: f64) -> f64 {
-        let mut observed = self.observed.lock().expect("status state table");
+        let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
         match observed.get_mut(name) {
             Some(stored) if stored.0 == state => stored.1,
             Some(stored) => {
@@ -66,12 +66,15 @@ impl StatusState {
     pub(crate) fn still_delivered(&self, name: &str) {
         self.still_failures
             .lock()
-            .expect("still failure records")
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(name);
     }
 
     pub(crate) fn still_failed(&self, name: &str, now: f64) {
-        let mut failures = self.still_failures.lock().expect("still failure records");
+        let mut failures = self
+            .still_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         match failures.get_mut(name) {
             Some(record) => record.last_failure = now,
             None => {
@@ -101,7 +104,7 @@ impl StatusState {
     pub(crate) fn still_failing(&self, name: &str, now: f64) -> bool {
         self.still_failures
             .lock()
-            .expect("still failure records")
+            .unwrap_or_else(PoisonError::into_inner)
             .get(name)
             .is_some_and(|record| {
                 now - record.failing_since > STALE_AFTER_SECONDS
@@ -195,7 +198,7 @@ pub(crate) fn status_body(
             })
         })
         .collect();
-    serde_json::to_vec(&json!({ "cameras": cameras })).expect("status body serializes")
+    json!({ "cameras": cameras }).to_string().into_bytes()
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ fn stdout_text(output: &Output) -> String {
 
 fn directory(tag: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(tag);
-    let _ = fs::remove_dir_all(&dir);
+    fs::remove_dir_all(&dir).ok();
     fs::create_dir_all(&dir).expect("the directory is created");
     dir
 }
@@ -31,7 +31,8 @@ fn text_of(path: &Path) -> String {
 }
 
 fn base_value(tensor: usize, index: usize) -> f32 {
-    let steps = u8::try_from(tensor * 7 + index % 13).expect("a small step count");
+    let steps = u8::try_from(tensor.saturating_mul(7).saturating_add(index % 13))
+        .expect("a small step count");
     f32::from(steps) * 0.25
 }
 
@@ -50,8 +51,8 @@ fn make_set(tag: &str, tensors: usize) -> PathBuf {
 fn write_value(dir: &Path, tensor: usize, index: usize, value: f32) {
     let path = dir.join(format!("output-{tensor:05}.f32"));
     let mut bytes = fs::read(&path).expect("the output file");
-    let start = index * 4;
-    bytes[start..start + 4].copy_from_slice(&value.to_le_bytes());
+    let start = index.saturating_mul(4);
+    bytes[start..start.saturating_add(4)].copy_from_slice(&value.to_le_bytes());
     fs::write(&path, &bytes).expect("the rewritten output file");
 }
 

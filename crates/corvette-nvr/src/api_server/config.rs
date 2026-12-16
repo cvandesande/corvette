@@ -2,9 +2,7 @@
 //! trustworthy configuration; chunked, encoded or truncated responses are not.
 
 use crate::api_server::camera_enabled::{self, StatusFlags};
-use crate::api_server::{
-    find_header_end, log_event, split_at_byte, split_header_lines, trim_spaces, utf8,
-};
+use crate::api_server::{log_event, split_at_byte, split_header_lines, split_http_head, utf8};
 use corvette_api::{CameraEntry, FrigateConfig};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -109,8 +107,7 @@ impl ConfigSource {
         }
         camera_enabled::apply_flags(&mut cameras, &status);
         let list = corvette_api::CameraList { cameras };
-        // CameraList is only strings and integers; its derived serializer cannot fail.
-        Ok(serde_json::to_vec(&list).expect("camera list serializes"))
+        Ok(serde_json::to_vec(&list).unwrap_or_default())
     }
 
     pub(crate) async fn camera_for_role(
@@ -258,7 +255,7 @@ async fn get_body_from(
     })?;
     let mut response = Vec::new();
     stream
-        .take(limit as u64 + 1)
+        .take(limit.saturating_add(1) as u64)
         .read_to_end(&mut response)
         .await
         .map_err(|err| {
@@ -276,15 +273,12 @@ async fn get_body_from(
 }
 
 fn parse_response(response: &[u8]) -> Result<Vec<u8>, ConfigFetchError> {
-    let Some(head_end) = find_header_end(response) else {
+    let Some((head, body)) = split_http_head(response) else {
         return Err(ConfigFetchError(
             "response ended before its header block did".to_owned(),
         ));
     };
-    let mut lines = split_header_lines(&response[..head_end]).into_iter();
-    let status_line = lines
-        .next()
-        .expect("split_header_lines always yields the first line");
+    let (status_line, header_lines) = split_header_lines(head);
     let status_line = utf8(status_line)
         .ok_or_else(|| ConfigFetchError("status line is not valid UTF-8".to_owned()))?;
     let mut fields = status_line.split(' ');
@@ -296,7 +290,7 @@ fn parse_response(response: &[u8]) -> Result<Vec<u8>, ConfigFetchError> {
     }
 
     let mut content_length: Option<usize> = None;
-    for line in lines {
+    for line in header_lines {
         let Some((name, value)) = split_at_byte(line, b':') else {
             return Err(ConfigFetchError(
                 "response header line without a colon".to_owned(),
@@ -314,9 +308,9 @@ fn parse_response(response: &[u8]) -> Result<Vec<u8>, ConfigFetchError> {
                 ));
             }
             Some("content-length") => {
-                let declared = std::str::from_utf8(trim_spaces(value))
+                let declared = std::str::from_utf8(value)
                     .ok()
-                    .and_then(|value| value.parse::<usize>().ok())
+                    .and_then(|value| value.trim_matches(' ').parse::<usize>().ok())
                     .ok_or_else(|| ConfigFetchError("Content-Length is not a number".to_owned()))?;
                 content_length = Some(declared);
             }
@@ -324,7 +318,6 @@ fn parse_response(response: &[u8]) -> Result<Vec<u8>, ConfigFetchError> {
         }
     }
 
-    let body = &response[head_end + 4..];
     if let Some(length) = content_length
         && body.len() != length
     {

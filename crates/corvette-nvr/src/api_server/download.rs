@@ -3,7 +3,7 @@
 use crate::api_server::config::ConfigSource;
 use crate::api_server::playlist::{self, Answer, MediaPath, PieceRead, PlanError, PlannedPiece};
 use crate::api_server::rebase;
-use crate::api_server::recordings::to_millis;
+use crate::api_server::recordings::{seconds_text, to_millis};
 use crate::api_server::{Request, Response, ResponseStream, log_event, recording_unavailable};
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -130,12 +130,10 @@ pub(crate) async fn handle(
     );
     let mut extra = vec![(Cow::Borrowed("Content-Disposition"), filename)];
     if let Some(next_start_ms) = prepared.next_start_ms {
-        let next_start = format!(
-            "{}.{:03}",
-            next_start_ms.div_euclid(1000),
-            next_start_ms.rem_euclid(1000)
-        );
-        extra.push((Cow::Borrowed("X-Corvette-Next-Start"), next_start));
+        extra.push((
+            Cow::Borrowed("X-Corvette-Next-Start"),
+            seconds_text(next_start_ms),
+        ));
     }
     Response {
         status: Cow::Borrowed("200 OK"),

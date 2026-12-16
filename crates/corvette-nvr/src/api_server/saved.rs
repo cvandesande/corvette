@@ -5,6 +5,7 @@ use crate::api_server::activity::{self, parse_parameters};
 use crate::api_server::config::ConfigSource;
 use crate::api_server::download;
 use crate::api_server::playlist::{self, Answer, Plan, PlanError, RangeAnswer};
+use crate::api_server::recordings::seconds_value;
 use crate::api_server::saved::catalog::{Catalog, Entry, NewSave, through_io};
 use crate::api_server::{
     Clock, FileRange, Request, Response, ResponseStream, bad_request, config_unavailable,
@@ -655,19 +656,12 @@ fn floor_millis(seconds: f64) -> i64 {
         })
 }
 
-/// Milliseconds back to the exact seconds number the entry body carries.
-fn seconds(millis: i64) -> f64 {
-    format!("{}.{:03}", millis.div_euclid(1000), millis.rem_euclid(1000))
-        .parse::<f64>()
-        .unwrap_or_default()
-}
-
 fn video_of(entry: Entry) -> SavedVideo {
     SavedVideo {
         id: entry.id,
         camera: entry.camera,
-        start: seconds(entry.start_ms),
-        end: seconds(entry.end_ms),
+        start: seconds_value(entry.start_ms),
+        end: seconds_value(entry.end_ms),
         duration: entry.duration_s,
         bytes: u64::try_from(entry.bytes).unwrap_or(0),
         parts: u64::try_from(entry.parts).unwrap_or(0),

@@ -94,8 +94,8 @@ pub(crate) fn window_still(
     let window = strip_store::read_range(
         store_root,
         camera,
-        to_millis(start) - lookback,
-        to_millis(end).min(to_millis(start) + WINDOW_READ_SPAN_MS),
+        to_millis(start).saturating_sub(lookback),
+        to_millis(end).min(to_millis(start).saturating_add(WINDOW_READ_SPAN_MS)),
     );
     Ok(window.ok().and_then(|records| {
         records

@@ -57,7 +57,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        std::fs::remove_dir_all(&self.path).ok();
     }
 }
 
@@ -94,7 +94,7 @@ fn read_request_id(stream: &mut UnixStream) -> Option<u64> {
         return None;
     }
     let parsed = parse_header(&header).expect("request header parses");
-    let mut frame = vec![0u8; HEADER_LEN + parsed.body_len];
+    let mut frame = vec![0u8; HEADER_LEN.saturating_add(parsed.body_len)];
     frame[..HEADER_LEN].copy_from_slice(&header);
     if stream.read_exact(&mut frame[HEADER_LEN..]).is_err() {
         return None;
