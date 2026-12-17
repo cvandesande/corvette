@@ -5,7 +5,7 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Key, Table};
 
 use crate::detect::config::{
     AREA_KEYS, CAMERA_KEYS, CONFIG_KEYS, CameraConfig, Config, ConfigError,
-    DEFAULT_CONFIRM_THRESHOLD, DEFAULT_PAD_PIXELS, convert_item, syntax_error,
+    DEFAULT_CONFIRM_THRESHOLD, DEFAULT_PAD_PIXELS, convert_item, plain_value_refusal, syntax_error,
 };
 use crate::detect::replay_segment::Area;
 
@@ -14,7 +14,7 @@ const SLOTS_PER_CAMERA: usize = 6;
 /// Renders the new text of the saved configuration file: `existing` is the saved TOML text,
 /// `None` a first write; a value equal to what the document holds keeps its formatting.
 /// # Errors
-/// `ConfigError::Syntax` if `existing` does not parse.
+/// `ConfigError::Syntax` if `existing` does not parse, `ConfigError::Field` if a value is not a plain TOML value.
 pub fn render(existing: Option<&str>, config: &Config) -> Result<String, ConfigError> {
     let mut doc = match existing {
         Some(text) => text
@@ -22,42 +22,58 @@ pub fn render(existing: Option<&str>, config: &Config) -> Result<String, ConfigE
             .map_err(|error| syntax_error(text, &error))?,
         None => DocumentMut::new(),
     };
-    write_root_fields(&mut doc, config);
-    write_cameras(&mut doc, config);
+    write_root_fields(&mut doc, config)?;
+    write_cameras(&mut doc, config)?;
     place_root_tables(&mut doc);
     order_document(&mut doc);
     let text = doc.to_string();
     Ok(format!("{}\n", text.trim_end()))
 }
 
-fn write_root_fields(doc: &mut DocumentMut, config: &Config) {
-    let Value::Object(fields) = config.to_value() else {
-        unreachable!("to_value always returns an object");
-    };
-    for key in ["worker_socket", "labels", "deadline_ms"] {
-        if let Some(want) = fields.get(key) {
-            write_field(doc.as_table_mut(), key, want, None);
-        }
-    }
+fn write_root_fields(doc: &mut DocumentMut, config: &Config) -> Result<(), ConfigError> {
+    write_field(
+        doc.as_table_mut(),
+        "worker_socket",
+        &Value::String(config.worker_socket.display().to_string()),
+        None,
+    )?;
+    write_field(
+        doc.as_table_mut(),
+        "labels",
+        &Value::String(config.labels.display().to_string()),
+        None,
+    )?;
+    write_field(
+        doc.as_table_mut(),
+        "deadline_ms",
+        &Value::from(config.deadline_millis()),
+        None,
+    )
 }
 
-fn write_field(table: &mut Table, key: &str, want: &Value, default: Option<&Value>) {
+fn write_field(
+    table: &mut Table,
+    key: &str,
+    want: &Value,
+    default: Option<&Value>,
+) -> Result<(), ConfigError> {
     if !table.contains_key(key) && default.is_some_and(|keep| keep == want) {
-        return;
+        return Ok(());
     }
     match table.get_mut(key) {
         Some(slot) => {
             if convert_item(slot, "").map_or(true, |found| &found != want) {
-                *slot = Item::Value(to_toml_value(want));
+                *slot = Item::Value(to_toml_value(key, want)?);
             }
         }
         None => {
-            table.insert(key, Item::Value(to_toml_value(want)));
+            table.insert(key, Item::Value(to_toml_value(key, want)?));
         }
     }
+    Ok(())
 }
 
-fn write_cameras(doc: &mut DocumentMut, config: &Config) {
+fn write_cameras(doc: &mut DocumentMut, config: &Config) -> Result<(), ConfigError> {
     let mut saved: Vec<Table> = doc
         .get("cameras")
         .and_then(Item::as_array_of_tables)
@@ -68,7 +84,7 @@ fn write_cameras(doc: &mut DocumentMut, config: &Config) {
             .iter()
             .position(|table| camera_name(table) == Some(camera.name.as_str()));
         let mut table = found.map_or_else(Table::new, |index| saved.swap_remove(index));
-        write_camera(&mut table, camera);
+        write_camera(&mut table, camera)?;
         rebuilt.push(table);
     }
     // The encoder sorts every table on one global position; six slots per camera put each sub-table under its header.
@@ -97,82 +113,84 @@ fn write_cameras(doc: &mut DocumentMut, config: &Config) {
         doc.as_table_mut()
             .insert("cameras", Item::ArrayOfTables(rebuilt));
     }
+    Ok(())
 }
 
 fn camera_name(table: &Table) -> Option<&str> {
     table.get("name").and_then(Item::as_str)
 }
 
-fn write_camera(camera_table: &mut Table, camera: &CameraConfig) {
+fn write_camera(camera_table: &mut Table, camera: &CameraConfig) -> Result<(), ConfigError> {
     write_field(
         camera_table,
         "name",
         &Value::String(camera.name.clone()),
         None,
-    );
+    )?;
     write_field(
         camera_table,
         "width",
         &Value::from(u64::from(camera.width)),
         None,
-    );
+    )?;
     write_field(
         camera_table,
         "height",
         &Value::from(u64::from(camera.height)),
         None,
-    );
+    )?;
     write_field(
         camera_table,
         "fps",
         &Value::from(u64::from(camera.fps)),
         None,
-    );
+    )?;
     write_field(
         camera_table,
         "enabled",
         &Value::Bool(camera.enabled),
         Some(&Value::Bool(true)),
-    );
+    )?;
     let threshold = Value::from(camera.confirm_threshold);
     write_field(
         camera_table,
         "confirm_threshold",
         &threshold,
         Some(&Value::from(DEFAULT_CONFIRM_THRESHOLD)),
-    );
-    match &camera.area {
-        Some(area) => write_area(camera_table, area),
-        None => {
-            camera_table.remove("area");
-        }
+    )?;
+    if let Some(area) = &camera.area {
+        write_area(camera_table, area)
+    } else {
+        camera_table.remove("area");
+        Ok(())
     }
 }
 
-fn write_area(camera_table: &mut Table, area: &Area) {
+fn write_area(camera_table: &mut Table, area: &Area) -> Result<(), ConfigError> {
     if let Some(existing) = camera_table.get_mut("area").and_then(Item::as_table_mut) {
-        fill_area(existing, area);
+        fill_area(existing, area)
     } else {
         let mut table = Table::new();
-        fill_area(&mut table, area);
+        fill_area(&mut table, area)?;
         camera_table.insert("area", Item::Table(table));
+        Ok(())
     }
 }
 
-fn fill_area(area_table: &mut Table, area: &Area) {
-    write_field(area_table, "name", &Value::String(area.name.clone()), None);
+fn fill_area(area_table: &mut Table, area: &Area) -> Result<(), ConfigError> {
+    write_field(area_table, "name", &Value::String(area.name.clone()), None)?;
     let polygon: Vec<Value> = area
         .polygon
         .iter()
         .map(|(x, y)| Value::Array(vec![Value::from(*x), Value::from(*y)]))
         .collect();
-    write_field(area_table, "polygon", &Value::Array(polygon), None);
+    write_field(area_table, "polygon", &Value::Array(polygon), None)?;
     write_field(
         area_table,
         "pad_pixels",
         &Value::from(u64::from(area.pad_pixels)),
         Some(&Value::from(u64::from(DEFAULT_PAD_PIXELS))),
-    );
+    )
 }
 
 // Parsed tables keep their file position; fixed slots keep the root tables ahead of the camera blocks.
@@ -217,8 +235,8 @@ fn sort_into_declared_order(table: &mut Table, order: &[&str]) {
     table.sort_values_by(|first, _, second, _| rank(first).cmp(&rank(second)));
 }
 
-fn to_toml_value(want: &Value) -> toml_edit::Value {
-    match want {
+fn to_toml_value(key: &str, want: &Value) -> Result<toml_edit::Value, ConfigError> {
+    let value = match want {
         Value::String(text) => toml_edit::Value::from(text.as_str()),
         Value::Bool(flag) => toml_edit::Value::from(*flag),
         Value::Number(number) => number.as_i64().map_or_else(
@@ -228,17 +246,23 @@ fn to_toml_value(want: &Value) -> toml_edit::Value {
         Value::Array(entries) => {
             let mut array = toml_edit::Array::new();
             for entry in entries {
-                array.push(to_toml_value(entry));
+                array.push(to_toml_value(key, entry)?);
             }
             toml_edit::Value::Array(array)
         }
         Value::Object(entries) => {
             let mut inline = toml_edit::InlineTable::new();
-            for (key, entry) in entries {
-                inline.insert(key.as_str(), to_toml_value(entry));
+            for (name, entry) in entries {
+                inline.insert(name.as_str(), to_toml_value(key, entry)?);
             }
             toml_edit::Value::InlineTable(inline)
         }
-        Value::Null => unreachable!("a validated config holds no null"),
-    }
+        Value::Null => {
+            return Err(ConfigError::Field {
+                path: key.to_owned(),
+                rule: plain_value_refusal("null"),
+            });
+        }
+    };
+    Ok(value)
 }

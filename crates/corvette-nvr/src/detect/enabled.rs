@@ -202,7 +202,8 @@ impl ToggleService {
         for slot in &slots {
             held.push(slot.toggle.lock().await);
         }
-        let deadline = Instant::now() + budget;
+        let start = Instant::now();
+        let deadline = start.checked_add(budget).unwrap_or(start);
         let count = slots.len();
         let mut taken = Vec::new();
         for slot in &slots {
@@ -316,48 +317,57 @@ impl ToggleService {
         camera: &str,
         user: &str,
     ) -> Result<EnabledOutcome, ToggleError> {
-        let Some(threads) = take_threads(slot) else {
-            unreachable!("camera={camera} is live without threads")
-        };
         let budget = self.stop_timeout;
-        let timed_out = match spawn_blocking(move || {
-            threads.stop();
-            (threads.wait_ends(budget), threads)
-        })
-        .await
-        {
-            Ok((report, threads)) => {
-                let timed_out =
-                    report.runner == ThreadEnd::TimedOut || report.producer == ThreadEnd::TimedOut;
-                if timed_out {
-                    slot.stopping.store(true, Ordering::SeqCst);
-                    let finished = Arc::clone(slot);
-                    let channels = slot.channels.clone();
-                    let name = camera.to_owned();
-                    let closing = Arc::clone(&self.closing);
-                    // A runtime drop waits for blocking tasks, so this wait stops when shutdown starts and the camera stays recorded as stopping.
-                    tokio::task::spawn_blocking(move || {
-                        while !closing.load(Ordering::SeqCst) {
-                            let report = threads.wait_ends(LATE_STOP_POLL);
-                            if report.runner == ThreadEnd::TimedOut
-                                || report.producer == ThreadEnd::TimedOut
-                            {
-                                continue;
-                            }
-                            report_camera(&name, report);
-                            if let Some(channels) = channels {
-                                channels.mark_stopped();
-                            }
-                            finished.stopping.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                    });
-                }
-                timed_out
-            }
-            Err(error) => {
-                log_event("service", "toggle-stop-task-failed", error);
+        let timed_out = match take_threads(slot) {
+            None => {
+                log_event(
+                    "service",
+                    "toggle-state-broken",
+                    format!("camera={camera} is live without threads"),
+                );
                 false
+            }
+            Some(threads) => {
+                match spawn_blocking(move || {
+                    threads.stop();
+                    (threads.wait_ends(budget), threads)
+                })
+                .await
+                {
+                    Ok((report, threads)) => {
+                        let timed_out = report.runner == ThreadEnd::TimedOut
+                            || report.producer == ThreadEnd::TimedOut;
+                        if timed_out {
+                            slot.stopping.store(true, Ordering::SeqCst);
+                            let finished = Arc::clone(slot);
+                            let channels = slot.channels.clone();
+                            let name = camera.to_owned();
+                            let closing = Arc::clone(&self.closing);
+                            // A runtime drop waits for blocking tasks, so this wait stops when shutdown starts and the camera stays recorded as stopping.
+                            tokio::task::spawn_blocking(move || {
+                                while !closing.load(Ordering::SeqCst) {
+                                    let report = threads.wait_ends(LATE_STOP_POLL);
+                                    if report.runner == ThreadEnd::TimedOut
+                                        || report.producer == ThreadEnd::TimedOut
+                                    {
+                                        continue;
+                                    }
+                                    report_camera(&name, report);
+                                    if let Some(channels) = channels {
+                                        channels.mark_stopped();
+                                    }
+                                    finished.stopping.store(false, Ordering::SeqCst);
+                                    return;
+                                }
+                            });
+                        }
+                        timed_out
+                    }
+                    Err(error) => {
+                        log_event("service", "toggle-stop-task-failed", error);
+                        false
+                    }
+                }
             }
         };
         if !timed_out && let Some(channels) = &slot.channels {
@@ -534,7 +544,8 @@ impl ServiceState {
 
     /// Stops and joins every camera that has threads, joining each with the time left of one shared `budget`; startup failure cleanup, before any listener runs.
     pub fn stop_started(&self, budget: Duration) {
-        let deadline = Instant::now() + budget;
+        let start = Instant::now();
+        let deadline = start.checked_add(budget).unwrap_or(start);
         let slots = self.camera_slots();
         let count = slots.len();
         let mut taken = Vec::new();
@@ -647,7 +658,8 @@ fn write_enabled_state(path: &Path, states: &BTreeMap<String, bool>) -> Result<(
     let temp = temp_path(path);
     let landed = write_temp_then_rename(&temp, path, &bytes);
     if landed.is_err() {
-        let _ = std::fs::remove_file(&temp);
+        // best effort: the previous bytes already stand whatever this cleanup does
+        std::fs::remove_file(&temp).ok();
     }
     landed
 }
@@ -733,7 +745,7 @@ mod tests {
             "corvette-enabled-call-{tag}-{}",
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1037,7 +1049,7 @@ mod tests {
             "corvette-enabled-call-{tag}-data-{}",
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).unwrap();
         dir
     }

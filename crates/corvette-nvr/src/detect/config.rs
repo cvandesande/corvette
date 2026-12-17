@@ -66,6 +66,7 @@ pub const MQTT_KEYS: &[&str] = &[
 pub const MQTT_TLS_KEYS: &[&str] = &["ca_file", "client_cert", "client_key"];
 const WEB_KEYS: &[&str] = &["public_url"];
 const PUBLIC_URL_RULE: &str = "expected an absolute http or https URL with a host, no path, query, fragment or trailing slash";
+pub(super) const SOURCE_NEEDS_MAIN_OR_SUB_RULE: &str = "expected main or sub";
 const LOG_LEVELS: [Level; 5] = [
     Level::Error,
     Level::Warn,
@@ -527,6 +528,15 @@ impl Config {
         }
     }
 
+    /// The deadline in whole milliseconds, saturating at the u64 limit.
+    #[must_use]
+    pub(crate) fn deadline_millis(&self) -> u64 {
+        self.deadline
+            .as_secs()
+            .saturating_mul(1_000)
+            .saturating_add(u64::from(self.deadline.subsec_millis()))
+    }
+
     /// The detection view: union-only keys and stream sources stay out of served bodies.
     #[must_use]
     pub fn to_value(&self) -> Value {
@@ -539,9 +549,10 @@ impl Config {
             "labels".to_owned(),
             Value::String(self.labels.display().to_string()),
         );
-        let seconds_ms = self.deadline.as_secs().saturating_mul(1_000);
-        let deadline_ms = seconds_ms.saturating_add(u64::from(self.deadline.subsec_millis()));
-        root.insert("deadline_ms".to_owned(), Value::from(deadline_ms));
+        root.insert(
+            "deadline_ms".to_owned(),
+            Value::from(self.deadline_millis()),
+        );
         let cameras: Vec<Value> = self.cameras.iter().map(camera_to_value).collect();
         root.insert("cameras".to_owned(), Value::Array(cameras));
         Value::Object(root)
@@ -573,13 +584,20 @@ pub fn syntax_error(text: &str, error: &toml_edit::TomlError) -> ConfigError {
         .filter(|span| text.get(span.start..).is_some())
         .map_or(0, |span| span.start);
     let before = text.get(..start).unwrap_or_default();
-    let line = before.matches('\n').count() + 1;
-    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let line = before.matches('\n').count().saturating_add(1);
+    let line_start = before
+        .rfind('\n')
+        .map_or(0, |index| index.saturating_add(1));
     ConfigError::Syntax {
         message: error.message().to_owned(),
         line,
-        column: start - line_start + 1,
+        column: start.saturating_sub(line_start).saturating_add(1),
     }
+}
+
+#[must_use]
+pub(super) fn plain_value_refusal(found: &str) -> String {
+    format!("expected a plain value, found {found}")
 }
 
 /// Converts a loaded TOML item into the loader's `serde_json` value form.
@@ -640,7 +658,7 @@ fn convert_value(value: &toml_edit::Value, path: &str) -> Result<Value, ConfigEr
         }
         other @ toml_edit::Value::Datetime(_) => Err(field_error(
             path.to_owned(),
-            format!("expected a plain value, found {}", other.type_name()),
+            plain_value_refusal(other.type_name()),
         )),
     }
 }
@@ -1105,7 +1123,7 @@ fn public_url_is_site_root(text: &str) -> bool {
             if end == 0 {
                 return false;
             }
-            let tail = &literal[end + 1..];
+            let tail = literal.get(end.saturating_add(1)..).unwrap_or_default();
             if tail.is_empty() {
                 None
             } else {
@@ -1339,7 +1357,7 @@ fn source_at(value: &Value, base: &str, out: &mut Vec<Violation>) -> Option<Came
     if !object.contains_key("main") && !object.contains_key("sub") {
         out.push(Violation::new(
             base.to_owned(),
-            "expected main or sub".to_owned(),
+            SOURCE_NEEDS_MAIN_OR_SUB_RULE.to_owned(),
         ));
         return None;
     }
@@ -1539,9 +1557,10 @@ fn parse_stream_url<'u>(
         ));
         return None;
     }
-    let (authority, path) = rest.find('/').map_or((rest, DEFAULT_STREAM_PATH), |index| {
-        (&rest[..index], &rest[index..])
-    });
+    let (authority, path) = rest
+        .find('/')
+        .and_then(|index| rest.split_at_checked(index))
+        .unwrap_or((rest, DEFAULT_STREAM_PATH));
     // A `?` before the last `@` or an `@` in the path means a raw separator sat in the userinfo.
     let raw_separator = path.contains('@')
         || authority
@@ -1558,9 +1577,15 @@ fn parse_stream_url<'u>(
         ));
         return None;
     }
-    let (userinfo, host_part) = authority.rfind('@').map_or(("", authority), |index| {
-        (&authority[..index], &authority[index + 1..])
-    });
+    let (userinfo, host_part) = authority
+        .rfind('@')
+        .and_then(|index| {
+            Some((
+                authority.get(..index)?,
+                authority.get(index.saturating_add(1)..)?,
+            ))
+        })
+        .unwrap_or(("", authority));
     let (username, password) = url_userinfo(userinfo, at, out)?;
     let (host, port) = url_host_port(host_part, at, out)?;
     Some(StreamUrl {
@@ -2189,11 +2214,15 @@ fn violation_of(error: ConfigError) -> Violation {
 }
 
 fn first_error(violations: Vec<Violation>) -> ConfigError {
-    let Some(first) = violations.into_iter().next() else {
-        unreachable!("a violation list is never empty");
-    };
-    ConfigError::Field {
-        path: first.path,
-        rule: first.rule,
+    match violations.into_iter().next() {
+        Some(first) => ConfigError::Field {
+            path: first.path,
+            rule: first.rule,
+        },
+        // The loaders never build an empty list; a hand-built one is refused rather than crashing.
+        None => field_error(
+            "config".to_owned(),
+            "expected at least one violation".to_owned(),
+        ),
     }
 }

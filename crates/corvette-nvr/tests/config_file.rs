@@ -757,3 +757,15 @@ fn an_objects_table_is_written_back_byte_for_byte() {
     let rerendered = render(Some(&out), &config).expect("renders again");
     assert_eq!(rerendered, out, "render is not a fixed point:\n{out}");
 }
+
+#[test]
+fn a_first_render_lands_the_three_root_facts_from_the_loaded_config() {
+    let config = Config::from_toml(TWO_CAMERAS).expect("loads");
+    let text = render(None, &config).expect("first render");
+    assert!(
+        text.contains("worker_socket = \"/run/detect.sock\""),
+        "{text}"
+    );
+    assert!(text.contains("labels = \"labels.txt\""), "{text}");
+    assert!(text.contains("deadline_ms = 10000"), "{text}");
+}

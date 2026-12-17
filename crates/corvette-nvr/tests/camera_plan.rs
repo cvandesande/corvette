@@ -11,20 +11,20 @@ use std::time::Duration;
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-fn temp_dir(tag: &str) -> PathBuf {
+fn temp_dir(tag: &str) -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!(
         "cplan-{tag}-{}-{}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::create_dir_all(&dir).expect("temp dir");
-    dir
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
-fn labels_in(dir: &Path) -> PathBuf {
+fn labels_in(dir: &Path) -> std::io::Result<PathBuf> {
     let path = dir.join("labels.txt");
-    fs::write(&path, "0 person\n").expect("write labels");
-    path
+    fs::write(&path, "0 person\n")?;
+    Ok(path)
 }
 
 fn config(labels: &Path) -> Config {
@@ -113,7 +113,7 @@ fn camera_with_source(main: Option<StreamSource>, sub: Option<StreamSource>) -> 
 
 #[test]
 fn the_resolved_dial_never_prints_its_secret() {
-    let dir = temp_dir("secret-debug");
+    let dir = temp_dir("secret-debug").expect("temp dir");
     let on_disk = dir.join("secret");
     fs::write(&on_disk, CANARY).expect("write secret");
     let forms = [
@@ -147,19 +147,32 @@ fn dialed_url(
     camera: &CameraConfig,
     restream_address: &str,
     lookup: &impl Fn(&str) -> Option<String>,
-) -> String {
-    let address = stream_address(camera, restream_address, lookup).expect("the dial");
+) -> Result<String, String> {
+    let address =
+        stream_address(camera, restream_address, lookup).map_err(|error| error.to_string())?;
     let mut factory = plan.command_factory(PathBuf::from("/usr/bin/ffmpeg"), &address);
     let args: Vec<String> = factory()
         .as_std()
         .get_args()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    let at = args
-        .iter()
-        .position(|arg| arg == "-i")
-        .expect("the input flag");
-    args[at + 1].clone()
+    args.windows(2)
+        .find_map(|pair| match pair {
+            [flag, url] if flag == "-i" => Some(url.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| "no input url after -i".to_owned())
+}
+
+#[test]
+fn a_source_with_neither_stream_refuses_the_dial_naming_the_camera() {
+    let camera = camera_with_source(None, None);
+    let error = stream_address(&camera, "127.0.0.1:8554", &no_secret)
+        .expect_err("a source with neither stream is refused");
+    assert_eq!(
+        error.to_string(),
+        "camera front: source main: source: expected main or sub"
+    );
 }
 
 fn missing_socket_link() -> SharedLink {
@@ -172,8 +185,9 @@ fn missing_socket_link() -> SharedLink {
 
 #[test]
 fn a_valid_plan_builds_two_fresh_pipelines_and_steps_one_frame() {
-    let dir = temp_dir("valid");
-    let plan = CameraPlan::new(&config(&labels_in(&dir)), &front_camera()).expect("the plan");
+    let dir = temp_dir("valid").expect("temp dir");
+    let plan = CameraPlan::new(&config(&labels_in(&dir).expect("labels")), &front_camera())
+        .expect("the plan");
     assert_eq!(plan.name(), "front");
     let spec = plan.spec();
     assert_eq!((spec.width(), spec.height(), spec.fps()), (640, 480, 10));
@@ -218,15 +232,16 @@ fn a_valid_plan_builds_two_fresh_pipelines_and_steps_one_frame() {
 
 #[test]
 fn the_plan_carries_the_live_clock() {
-    let dir = temp_dir("clock");
-    let plan = CameraPlan::new(&config(&labels_in(&dir)), &front_camera()).expect("the plan");
+    let dir = temp_dir("clock").expect("temp dir");
+    let plan = CameraPlan::new(&config(&labels_in(&dir).expect("labels")), &front_camera())
+        .expect("the plan");
     assert_eq!(plan.clock(), FrameClock::live());
     fs::remove_dir_all(&dir).expect("remove temp dir");
 }
 
 #[test]
 fn an_unreadable_labels_path_is_a_labels_error_that_names_the_path() {
-    let dir = temp_dir("no-labels");
+    let dir = temp_dir("no-labels").expect("temp dir");
     let missing = dir.join("absent.txt");
     let error = CameraPlan::new(&config(&missing), &front_camera())
         .expect_err("a missing labels file fails the plan");
@@ -240,7 +255,7 @@ fn an_unreadable_labels_path_is_a_labels_error_that_names_the_path() {
 
 #[test]
 fn a_malformed_labels_file_is_a_labels_error() {
-    let dir = temp_dir("bad-labels");
+    let dir = temp_dir("bad-labels").expect("temp dir");
     let labels = dir.join("labels.txt");
     fs::write(&labels, "0 person\nnope person\n").expect("write labels");
     let error = CameraPlan::new(&config(&labels), &front_camera())
@@ -251,7 +266,7 @@ fn a_malformed_labels_file_is_a_labels_error() {
 
 #[test]
 fn an_area_point_outside_the_pixel_range_is_an_area_error() {
-    let dir = temp_dir("bad-area");
+    let dir = temp_dir("bad-area").expect("temp dir");
     let camera = CameraConfig {
         track: vec!["person".to_owned()],
         alert_labels: vec!["person".to_owned(), "car".to_owned()],
@@ -273,7 +288,7 @@ fn an_area_point_outside_the_pixel_range_is_an_area_error() {
             pad_pixels: 0,
         }),
     };
-    let error = CameraPlan::new(&config(&labels_in(&dir)), &camera)
+    let error = CameraPlan::new(&config(&labels_in(&dir).expect("labels")), &camera)
         .expect_err("the refused polygon fails the plan");
     assert!(matches!(error, PlanError::Area(_)), "{error}");
     fs::remove_dir_all(&dir).expect("remove temp dir");
@@ -281,7 +296,7 @@ fn an_area_point_outside_the_pixel_range_is_an_area_error() {
 
 #[test]
 fn a_frame_too_narrow_for_the_motion_shape_is_a_stage_error() {
-    let dir = temp_dir("narrow");
+    let dir = temp_dir("narrow").expect("temp dir");
     // Width 2 at height 1600: the motion frame scales the width to zero and the region stage refuses.
     let camera = CameraConfig {
         track: vec!["person".to_owned()],
@@ -299,7 +314,7 @@ fn a_frame_too_narrow_for_the_motion_shape_is_a_stage_error() {
         source: None,
         area: None,
     };
-    let error = CameraPlan::new(&config(&labels_in(&dir)), &camera)
+    let error = CameraPlan::new(&config(&labels_in(&dir).expect("labels")), &camera)
         .expect_err("the narrow frame fails the plan");
     assert!(matches!(error, PlanError::Stage("region")), "{error}");
     fs::remove_dir_all(&dir).expect("remove temp dir");
@@ -307,8 +322,9 @@ fn a_frame_too_narrow_for_the_motion_shape_is_a_stage_error() {
 
 #[test]
 fn the_decode_command_names_the_sub_stream_url_exactly_once() {
-    let dir = temp_dir("command");
-    let plan = CameraPlan::new(&config(&labels_in(&dir)), &front_camera()).expect("the plan");
+    let dir = temp_dir("command").expect("temp dir");
+    let plan = CameraPlan::new(&config(&labels_in(&dir).expect("labels")), &front_camera())
+        .expect("the plan");
     let address = stream_address(&front_camera(), "127.0.0.1:8554", &no_secret).expect("the dial");
     let mut factory = plan.command_factory(PathBuf::from("/usr/bin/ffmpeg"), &address);
     let url = "rtsp://127.0.0.1:8554/front_sub";
@@ -332,7 +348,7 @@ fn the_decode_command_names_the_sub_stream_url_exactly_once() {
 
 #[test]
 fn a_vaapi_camera_plan_builds_the_gpu_command_on_its_render_node() {
-    let dir = temp_dir("vaapi");
+    let dir = temp_dir("vaapi").expect("temp dir");
     let camera = CameraConfig {
         track: vec!["person".to_owned()],
         alert_labels: vec!["person".to_owned(), "car".to_owned()],
@@ -340,7 +356,8 @@ fn a_vaapi_camera_plan_builds_the_gpu_command_on_its_render_node() {
         render_node: "/dev/dri/renderD129".to_owned(),
         ..front_camera()
     };
-    let plan = CameraPlan::new(&config(&labels_in(&dir)), &camera).expect("the plan");
+    let plan =
+        CameraPlan::new(&config(&labels_in(&dir).expect("labels")), &camera).expect("the plan");
     let address = stream_address(&camera, "127.0.0.1:8554", &no_secret).expect("the dial");
     let mut factory = plan.command_factory(PathBuf::from("/usr/bin/ffmpeg"), &address);
     let args: Vec<String> = factory()
@@ -373,8 +390,9 @@ fn a_vaapi_camera_plan_builds_the_gpu_command_on_its_render_node() {
 
 #[test]
 fn the_plan_dials_the_sub_stream_then_main_then_the_restream_form() {
-    let dir = temp_dir("dial");
-    let plan = CameraPlan::new(&config(&labels_in(&dir)), &front_camera()).expect("the plan");
+    let dir = temp_dir("dial").expect("temp dir");
+    let plan = CameraPlan::new(&config(&labels_in(&dir).expect("labels")), &front_camera())
+        .expect("the plan");
     let lookup = env_lookup(&[("CAM_SECRET", CANARY)]);
     let rows = [
         (
@@ -401,7 +419,7 @@ fn the_plan_dials_the_sub_stream_then_main_then_the_restream_form() {
     ];
     for (what, camera, restream_address, expected) in rows {
         assert_eq!(
-            dialed_url(&plan, &camera, restream_address, &lookup),
+            dialed_url(&plan, &camera, restream_address, &lookup).expect("the dial"),
             expected,
             "{what}"
         );
@@ -411,8 +429,8 @@ fn the_plan_dials_the_sub_stream_then_main_then_the_restream_form() {
 
 #[test]
 fn two_cameras_in_one_config_dial_their_own_streams() {
-    let dir = temp_dir("two-dials");
-    let mut config = config(&labels_in(&dir));
+    let dir = temp_dir("two-dials").expect("temp dir");
+    let mut config = config(&labels_in(&dir).expect("labels"));
     let front = camera_with_source(
         Some(secret_stream("cam-front-main", "/main", "CAM_SECRET")),
         Some(secret_stream("cam-front-sub", "/sub", "CAM_SECRET")),
@@ -426,14 +444,17 @@ fn two_cameras_in_one_config_dial_their_own_streams() {
         "rtsp://cam-back:554/back",
     ];
     for (camera, expected) in config.cameras.iter().zip(expected) {
-        assert_eq!(dialed_url(&plan, camera, "", &lookup), expected);
+        assert_eq!(
+            dialed_url(&plan, camera, "", &lookup).expect("the dial"),
+            expected
+        );
     }
     fs::remove_dir_all(&dir).expect("remove temp dir");
 }
 
 #[test]
 fn a_tracked_class_missing_from_the_map_is_refused_naming_the_class_and_the_map_names() {
-    let dir = temp_dir("missing-class");
+    let dir = temp_dir("missing-class").expect("temp dir");
     let labels = dir.join("labels.txt");
     fs::write(&labels, "0 person\n1 dog\n").expect("write labels");
     let camera = CameraConfig {
@@ -454,7 +475,7 @@ fn a_tracked_class_missing_from_the_map_is_refused_naming_the_class_and_the_map_
 
 #[test]
 fn every_tracked_class_gets_exactly_one_filter_entry() {
-    let dir = temp_dir("filter-entries");
+    let dir = temp_dir("filter-entries").expect("temp dir");
     let labels = dir.join("labels.txt");
     fs::write(&labels, "0 person\n1 dog\n").expect("write labels");
     let camera = CameraConfig {

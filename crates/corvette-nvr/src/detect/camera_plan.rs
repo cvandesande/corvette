@@ -14,7 +14,7 @@ use tokio::process::Command;
 
 use crate::detect::candidate_stage::CandidateStage;
 use crate::detect::clock::FrameClock;
-use crate::detect::config::{CameraConfig, Config};
+use crate::detect::config::{CameraConfig, Config, SOURCE_NEEDS_MAIN_OR_SUB_RULE};
 use crate::detect::engine::Labels;
 use crate::detect::ffmpeg::{FrameSpec, Input, SpecError, decode_command_with_render_node};
 use crate::detect::live_pipeline::LivePipeline;
@@ -77,7 +77,15 @@ pub fn stream_address(
             let (kind, stream) = match (source.sub.as_ref(), source.main.as_ref()) {
                 (Some(sub), _) => (StreamKind::Sub, sub),
                 (None, Some(main)) => (StreamKind::Main, main),
-                (None, None) => unreachable!("the loader refuses a source with neither stream"),
+                // The loader refuses a source with neither stream; a hand-built config is refused here too.
+                (None, None) => {
+                    return Err(StreamAddressError {
+                        camera: camera.name.clone(),
+                        kind: StreamKind::Main,
+                        key: "source",
+                        rule: SOURCE_NEEDS_MAIN_OR_SUB_RULE.to_owned(),
+                    });
+                }
             };
             resolve_stream_url(&camera.name, kind, stream, lookup)?
         }
@@ -323,16 +331,19 @@ fn grow(keep: &mut [u8], width: usize, height: usize, pad: usize) -> Result<(), 
     let mut column: Vec<u8> = vec![0u8; height];
     for x in 0..width {
         for (y, byte) in column.iter_mut().enumerate() {
-            *byte = keep
-                .get(y * width + x)
-                .copied()
+            let index = y
+                .checked_mul(width)
+                .and_then(|row| row.checked_add(x))
                 .ok_or_else(|| outside.to_owned())?;
+            *byte = keep.get(index).copied().ok_or_else(|| outside.to_owned())?;
         }
         grow_axis(&mut column, pad);
         for (y, byte) in column.iter().enumerate() {
-            *keep
-                .get_mut(y * width + x)
-                .ok_or_else(|| outside.to_owned())? = *byte;
+            let index = y
+                .checked_mul(width)
+                .and_then(|row| row.checked_add(x))
+                .ok_or_else(|| outside.to_owned())?;
+            *keep.get_mut(index).ok_or_else(|| outside.to_owned())? = *byte;
         }
     }
     Ok(())
@@ -341,7 +352,7 @@ fn grow(keep: &mut [u8], width: usize, height: usize, pad: usize) -> Result<(), 
 fn grow_axis(line: &mut [u8], pad: usize) {
     let forward: Vec<bool> = line
         .iter()
-        .scan(pad + 1, |since, byte| {
+        .scan(pad.saturating_add(1), |since, byte| {
             *since = if *byte == 0 {
                 since.saturating_add(1)
             } else {
@@ -353,7 +364,7 @@ fn grow_axis(line: &mut [u8], pad: usize) {
     let back: Vec<bool> = line
         .iter()
         .rev()
-        .scan(pad + 1, |since, byte| {
+        .scan(pad.saturating_add(1), |since, byte| {
             *since = if *byte == 0 {
                 since.saturating_add(1)
             } else {
@@ -393,5 +404,12 @@ mod tests {
         }
         let second = regions.step(&still, &[]).expect("second frame");
         assert!(second.is_empty(), "a still second frame sends nothing");
+    }
+
+    #[test]
+    fn grow_spreads_one_centre_byte_over_the_whole_plane() {
+        let mut keep = vec![0, 0, 0, 0, 1, 0, 0, 0, 0];
+        grow(&mut keep, 3, 3, 1).expect("grow");
+        assert_eq!(keep, vec![255; 9]);
     }
 }

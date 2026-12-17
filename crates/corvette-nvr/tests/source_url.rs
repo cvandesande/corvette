@@ -226,12 +226,12 @@ fn the_refusal_names_camera_kind_and_key() {
     assert_no_secret(&format!("{error:?}"));
 }
 
-fn secret_file_path(tag: &str, bytes: &[u8]) -> PathBuf {
+fn secret_file_path(tag: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("csrc-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("secret-{tag}"));
-    std::fs::write(&path, bytes).expect("write secret");
-    path
+    std::fs::write(&path, bytes)?;
+    Ok(path)
 }
 
 fn file_stream(path: &Path) -> StreamSource {
@@ -260,11 +260,11 @@ fn inline_password_dials_and_stays_out_of_debug() {
 
 #[test]
 fn secret_file_dials_with_one_trailing_newline_trimmed() {
-    let one = secret_file_path("one", format!("{CANARY}\n").as_bytes());
+    let one = secret_file_path("one", format!("{CANARY}\n").as_bytes()).expect("secret file");
     let address = resolve_stream_url("front", StreamKind::Main, &file_stream(&one), |_| None)
         .expect("one newline dials");
     assert_eq!(dials_inline(""), address);
-    let two = secret_file_path("two", format!("{CANARY}\n\n").as_bytes());
+    let two = secret_file_path("two", format!("{CANARY}\n\n").as_bytes()).expect("secret file");
     let address = resolve_stream_url("front", StreamKind::Main, &file_stream(&two), |_| None)
         .expect("two newlines keep one");
     assert_eq!(dials_inline("%0A"), address);
@@ -286,7 +286,7 @@ fn absent_secret_file_refuses_naming_camera_stream_and_key() {
 
 #[test]
 fn unreadable_secret_file_refuses_without_its_content() {
-    let path = secret_file_path("mode0", CANARY.as_bytes());
+    let path = secret_file_path("mode0", CANARY.as_bytes()).expect("secret file");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
     let error = resolve_stream_url("front", StreamKind::Main, &file_stream(&path), |_| None)
         .expect_err("unreadable file refuses");
@@ -297,7 +297,7 @@ fn unreadable_secret_file_refuses_without_its_content() {
 
 #[test]
 fn empty_secret_file_refuses() {
-    let path = secret_file_path("empty", b"\n");
+    let path = secret_file_path("empty", b"\n").expect("secret file");
     let error = resolve_stream_url("front", StreamKind::Main, &file_stream(&path), |_| None)
         .expect_err("empty trimmed secret refuses");
     assert!(error.to_string().contains("secret_file"));
@@ -316,7 +316,7 @@ fn group_or_world_readable_modes_warn_and_owner_only_modes_do_not() {
         assert_eq!(warns, mode_readable_beyond_owner(mode), "mode {mode:o}");
     }
     for (mode, warns) in [(0o640_u32, true), (0o600, false)] {
-        let path = secret_file_path(&format!("perm{mode:o}"), b"x");
+        let path = secret_file_path(&format!("perm{mode:o}"), b"x").expect("secret file");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
         let observed = std::fs::metadata(&path)
             .expect("metadata")

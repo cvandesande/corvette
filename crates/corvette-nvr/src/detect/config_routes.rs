@@ -295,7 +295,7 @@ fn write_saved(path: &Path, text: &str) -> std::io::Result<()> {
     let landed = write_temp_then_rename(&temp, path, text, mode);
     if landed.is_err() {
         // best effort: the saved file already stands unchanged whatever this cleanup does
-        let _ = std::fs::remove_file(&temp);
+        std::fs::remove_file(&temp).ok();
     }
     landed
 }

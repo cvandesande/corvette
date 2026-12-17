@@ -544,9 +544,9 @@ fn schema_names(object: &serde_json::Map<String, serde_json::Value>) -> Vec<&str
 
 fn schema_strings(list: &serde_json::Value) -> Vec<&str> {
     list.as_array()
-        .expect("required list")
-        .iter()
-        .map(|value| value.as_str().expect("a required key"))
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.as_str())
         .collect()
 }
 
@@ -1189,16 +1189,10 @@ fn a_stream_takes_at_most_one_credential_and_refusals_never_quote_it() {
     }
 }
 
-fn main_stream(streams: &str) -> StreamSource {
-    let config = Config::from_toml(&camera_source(streams)).expect("a stream loads");
-    config.cameras[0]
-        .source
-        .as_ref()
-        .expect("source parsed")
-        .main
-        .as_ref()
-        .expect("main parsed")
-        .clone()
+fn main_stream(streams: &str) -> Option<StreamSource> {
+    let config = Config::from_toml(&camera_source(streams)).ok()?;
+    let camera = config.cameras.first()?;
+    camera.source.as_ref()?.main.clone()
 }
 
 fn stream_table(keys: &str) -> String {
@@ -1247,8 +1241,8 @@ fn a_url_stream_reads_as_the_same_parts_as_the_equivalent_field_form() {
         ),
     ];
     for (url_form, field_form) in cases {
-        let from_url = main_stream(&stream_table(url_form));
-        let from_fields = main_stream(&stream_table(field_form));
+        let from_url = main_stream(&stream_table(url_form)).expect("main stream");
+        let from_fields = main_stream(&stream_table(field_form)).expect("main stream");
         assert_eq!(from_url.host, from_fields.host, "{url_form}");
         assert_eq!(from_url.port, from_fields.port, "{url_form}");
         assert_eq!(from_url.path, from_fields.path, "{url_form}");
@@ -1261,7 +1255,8 @@ fn a_url_stream_reads_as_the_same_parts_as_the_equivalent_field_form() {
 fn a_user_in_the_url_with_secret_env_is_the_password_free_form() {
     let main = main_stream(&stream_table(
         "url = \"rtsp://admin@cam.test/live\"\nsecret_env = \"CAM_SECRET\"",
-    ));
+    ))
+    .expect("main stream");
     assert_eq!(main.username, "admin");
     assert_eq!(main.password, None);
     assert_eq!(main.secret_env.as_deref(), Some("CAM_SECRET"));
@@ -1578,9 +1573,12 @@ fn a_reserved_camera_tls_key_is_refused(key: &str) {
         "host = \"cam.example\"",
         &format!("host = \"cam.example\"\n{key} = \"x\""),
     );
-    let refusal = Config::from_toml(&camera_source(&streams)).expect_err("refused");
+    let message = match Config::from_toml(&camera_source(&streams)) {
+        Err(refusal) => refusal.to_string(),
+        Ok(_) => String::from("accepted"),
+    };
     assert_eq!(
-        refusal.to_string(),
+        message,
         format!("camera front: source main: {key}: reserved for camera TLS in a later release")
     );
 }
@@ -2051,14 +2049,13 @@ fn log_file(table: &str) -> String {
     MINIMAL_AREA.replace("deadline_ms = 100", &format!("deadline_ms = 100\n{table}"))
 }
 
-fn level_of(config: &Config, wanted: Component) -> Level {
+fn level_of(config: &Config, wanted: Component) -> Option<Level> {
     config
         .log
         .levels
         .iter()
         .find(|(component, _)| *component == wanted)
-        .expect("component present")
-        .1
+        .map(|(_, level)| *level)
 }
 
 #[test]
@@ -2079,7 +2076,10 @@ fn log_absent_resolves_every_component_to_info() {
 fn log_level_key_sets_every_component() {
     let config = Config::from_toml(&log_file("[log]\nlevel = \"error\"\n")).expect("loads");
     assert_eq!(config.log.default_level, Level::Error);
-    assert_eq!(level_of(&config, Component::Nvr), Level::Error);
+    assert_eq!(
+        level_of(&config, Component::Nvr).expect("component present"),
+        Level::Error
+    );
     assert!(
         config
             .log
@@ -2093,8 +2093,14 @@ fn log_level_key_sets_every_component() {
 fn log_component_key_overrides_the_default() {
     let text = log_file("[log]\nlevel = \"error\"\nrecorder = \"debug\"\n");
     let config = Config::from_toml(&text).expect("loads");
-    assert_eq!(level_of(&config, Component::Recorder), Level::Debug);
-    assert_eq!(level_of(&config, Component::Nvr), Level::Error);
+    assert_eq!(
+        level_of(&config, Component::Recorder).expect("component present"),
+        Level::Debug
+    );
+    assert_eq!(
+        level_of(&config, Component::Nvr).expect("component present"),
+        Level::Error
+    );
 }
 
 #[test]
@@ -2247,4 +2253,52 @@ fn an_objects_camera_survives_the_validate_all_path() {
     assert_eq!(refusal.len(), 1);
     assert_eq!(refusal[0].path, "cameras[0].objects.track");
     assert_eq!(refusal[0].rule, "expected an array, found a string");
+}
+
+#[test]
+fn an_out_of_range_a_wrong_typed_and_a_missing_stream_table_are_each_refused() {
+    let out_of_range =
+        Config::from_toml(&MINIMAL_AREA.replace("deadline_ms = 100", "deadline_ms = 600001"))
+            .expect_err("a deadline above the bound is refused");
+    assert_eq!(
+        out_of_range.to_string(),
+        "deadline_ms: 600001 is above 600000"
+    );
+    let wrong_typed =
+        Config::from_toml(&MINIMAL_AREA.replace("deadline_ms = 100", "deadline_ms = \"fast\""))
+            .expect_err("text where an integer belongs is refused");
+    assert_eq!(
+        wrong_typed.to_string(),
+        "deadline_ms: expected an integer, found a string"
+    );
+    let missing_stream = Config::from_toml(&camera_source("[cameras.source]\n"))
+        .expect_err("a source table naming no stream is refused");
+    assert_eq!(
+        missing_stream.to_string(),
+        "camera front: source: expected main or sub"
+    );
+}
+
+#[test]
+fn a_syntax_error_on_a_later_line_names_that_line() {
+    let text = MINIMAL_AREA.replace(
+        "deadline_ms = 100",
+        "deadline_ms = 100
+labels = /bad",
+    );
+    let refusal = Config::from_toml(&text).expect_err("a bare path is a syntax error");
+    assert!(
+        refusal.to_string().starts_with("toml line 4 column"),
+        "the syntax error names its line: {refusal}"
+    );
+}
+
+#[test]
+fn a_public_url_of_an_ipv6_literal_with_a_port_is_the_site_root() {
+    let config = Config::from_toml(&web_file("[web]\npublic_url = \"https://[::1]:8080\"\n"))
+        .expect("an ipv6 literal with a port is the site root");
+    assert!(config.web.is_some());
+    let refusal = Config::from_toml(&web_file("[web]\npublic_url = \"https://[::1]:8080/x\"\n"))
+        .expect_err("a trailing path is not the site root");
+    assert_eq!(refusal.to_string(), WEB_SITE_ROOT_RULE);
 }

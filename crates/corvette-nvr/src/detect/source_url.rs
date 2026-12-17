@@ -1,13 +1,9 @@
 //! Assembles one camera stream's `rtsp` address from its source table and its named secret.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::Path;
 
 use crate::detect::config::{MqttConfig, StreamSource};
-
-const HEX_DIGITS: [char; 16] = [
-    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamKind {
@@ -219,9 +215,7 @@ fn percent_encode(bytes: &[u8]) -> String {
                 encoded.push(char::from(*byte));
             }
             _ => {
-                encoded.push('%');
-                encoded.push(HEX_DIGITS[usize::from(byte >> 4)]);
-                encoded.push(HEX_DIGITS[usize::from(byte & 0x0F)]);
+                write!(encoded, "%{byte:02X}").ok();
             }
         }
     }
