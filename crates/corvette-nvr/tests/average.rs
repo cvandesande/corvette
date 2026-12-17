@@ -24,14 +24,19 @@ fn seeded_picture(seed: u32, lo: u32, span: u32, pixels: usize) -> Vec<u8> {
     let mut picture = Vec::with_capacity(pixels);
     for _ in 0..pixels {
         let byte = u32::from(seeded_byte(&mut state));
-        picture.push(u8::try_from(lo + byte % span).expect("a pixel inside the span"));
+        let offset = byte.checked_rem(span).expect("a non-zero span");
+        picture.push(u8::try_from(lo.saturating_add(offset)).expect("a pixel inside the span"));
     }
     picture
 }
 
 fn unhex(hex: &str) -> Vec<u8> {
-    (0..hex.len() / 2)
-        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("two hex digits"))
+    hex.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let digits = std::str::from_utf8(pair).expect("hex ascii");
+            u8::from_str_radix(digits, 16).expect("two hex digits")
+        })
         .collect()
 }
 
@@ -53,7 +58,7 @@ fn average_matches(mode: &str, want: &str, values: &[f32]) -> bool {
     } else {
         u32::to_le_bytes
     };
-    let mut bytes = Vec::with_capacity(values.len() * 4);
+    let mut bytes = Vec::with_capacity(values.len().saturating_mul(4));
     for value in values {
         bytes.extend_from_slice(&bytes_in(value.to_bits()));
     }

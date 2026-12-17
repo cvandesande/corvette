@@ -8,16 +8,22 @@ fn seeded_byte(state: &mut u32) -> u8 {
 }
 
 fn unhex(hex: &str) -> Vec<u8> {
-    (0..hex.len() / 2)
-        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("two hex digits"))
+    hex.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let digits = std::str::from_utf8(pair).expect("hex ascii");
+            u8::from_str_radix(digits, 16).expect("two hex digits")
+        })
         .collect()
 }
 
 fn check(line: &str, data: &[u8], sw: usize, sh: usize) {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    let last = fields.len() - 1;
+    let last = fields.len().saturating_sub(1);
     let want = (
-        fields[last - 1].parse::<u8>().expect("a bound"),
+        fields[last.saturating_sub(1)]
+            .parse::<u8>()
+            .expect("a bound"),
         fields[last].parse::<u8>().expect("a bound"),
     );
     let plane = Plane::new(data, Shape::new(sw, sh).expect("a shape")).expect("a plane");

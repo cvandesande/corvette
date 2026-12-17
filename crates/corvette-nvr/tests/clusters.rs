@@ -24,16 +24,18 @@ fn edge(text: &str) -> i32 {
 fn square(p: &[&str], at: usize) -> Region {
     Region {
         x1: edge(p[at]),
-        y1: edge(p[at + 1]),
-        x2: edge(p[at + 2]),
-        y2: edge(p[at + 3]),
+        y1: edge(p[at.saturating_add(1)]),
+        x2: edge(p[at.saturating_add(2)]),
+        y2: edge(p[at.saturating_add(3)]),
     }
 }
 
 fn frame(p: &[&str]) -> Shape {
+    let width = p.get(1).expect("a frame width");
+    let height = p.get(2).expect("a frame height");
     Shape::new(
-        p[1].parse().expect("a frame width"),
-        p[2].parse().expect("a frame height"),
+        width.parse().expect("a frame width"),
+        height.parse().expect("a frame height"),
     )
     .expect("a frame shape")
 }
@@ -78,7 +80,7 @@ fn clusters_of(text: &str) -> Vec<Vec<usize>> {
 
 const fn bump(condition: bool, counter: &mut usize) {
     if condition {
-        *counter += 1;
+        *counter = counter.saturating_add(1);
     }
 }
 

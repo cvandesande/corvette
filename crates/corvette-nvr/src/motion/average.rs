@@ -4,6 +4,7 @@ use crate::motion::shape::Shape;
 const F64_MAGNITUDE_MASK: u64 = 0x7fff_ffff_ffff_ffff;
 const F64_HIDDEN_ONE: u64 = 1 << 52;
 const F32_SMALLEST_NORMAL_F64_EXPONENT: u64 = 897;
+const F32_NORMAL_EXPONENT_ADJUST: u64 = F32_SMALLEST_NORMAL_F64_EXPONENT - 1;
 const F32_SUBNORMAL_SHIFT_BASE: u64 = 926;
 const F32_HIDDEN_ONE: u64 = 1 << 23;
 const WHOLE_NUMBER_ANCHOR: f32 = 8_388_608.0;
@@ -72,21 +73,21 @@ fn round_to_f32(alpha: f64) -> f32 {
         let mut kept = significand >> 29;
         let half = 1 << 28;
         if dropped > half || (dropped == half && kept % 2 == 1) {
-            kept += 1;
+            kept = kept.saturating_add(1);
         }
-        let f32_bits = ((exponent_field - (F32_SMALLEST_NORMAL_F64_EXPONENT - 1)) << 23)
-            + (kept - F32_HIDDEN_ONE);
+        let f32_bits = (exponent_field.saturating_sub(F32_NORMAL_EXPONENT_ADJUST) << 23)
+            .saturating_add(kept.saturating_sub(F32_HIDDEN_ONE));
         f32::from_bits(u32::try_from(f32_bits).unwrap_or(0))
     } else {
-        let shift = F32_SUBNORMAL_SHIFT_BASE - exponent_field;
+        let shift = F32_SUBNORMAL_SHIFT_BASE.saturating_sub(exponent_field);
         if shift >= u64::from(u64::BITS) {
             return 0.0;
         }
-        let dropped = significand & ((1 << shift) - 1);
+        let dropped = significand & ((1_u64 << shift).saturating_sub(1));
         let mut kept = significand >> shift;
-        let half = 1 << (shift - 1);
+        let half = 1_u64 << shift.saturating_sub(1);
         if dropped > half || (dropped == half && kept % 2 == 1) {
-            kept += 1;
+            kept = kept.saturating_add(1);
         }
         f32::from_bits(u32::try_from(kept).unwrap_or(0))
     }

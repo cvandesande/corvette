@@ -11,49 +11,75 @@ pub const GAUSSIAN_CENTRE_WEIGHT: f64 = 0.451_862_761_877_606_05;
 pub fn gaussian_blur(src: Plane<'_>) -> Image {
     let shape = src.shape();
     let levels = level_table();
+    let kernel = |centre: u8, before: u8, after: u8| -> u8 {
+        let centre_term = f64::from(centre) * GAUSSIAN_CENTRE_WEIGHT;
+        let neighbour_term = (f64::from(before) + f64::from(after)) * GAUSSIAN_OUTER_WEIGHT;
+        truncated(&levels, centre_term + neighbour_term)
+    };
     let mut first = Image::zeroed(shape);
-    blur_axis(
-        src.data(),
-        first.data_mut(),
-        shape.height(),
-        shape.width(),
-        1,
-        shape.width(),
-        &levels,
-    );
+    combine_rows(src.data(), first.data_mut(), shape.width(), kernel);
     let mut blurred = Image::zeroed(shape);
-    blur_axis(
-        first.data(),
-        blurred.data_mut(),
-        shape.width(),
-        shape.height(),
-        shape.width(),
-        1,
-        &levels,
-    );
+    combine_within_rows(first.data(), blurred.data_mut(), shape.width(), kernel);
     blurred
 }
 
-fn blur_axis(
+#[inline]
+pub(crate) fn combine_rows(
     src: &[u8],
     dst: &mut [u8],
-    length: usize,
-    lines: usize,
-    line_stride: usize,
-    axis_stride: usize,
-    levels: &[f64],
+    row_len: usize,
+    combine: impl Fn(u8, u8, u8) -> u8 + Copy,
 ) {
-    for line in 0..lines {
-        let start = line * line_stride;
-        for index in 0..length {
-            let here = start + index * axis_stride;
-            let previous = start + index.saturating_sub(1) * axis_stride;
-            let next = start + (index + 1).min(length - 1) * axis_stride;
-            let centre_term = f64::from(src[here]) * GAUSSIAN_CENTRE_WEIGHT;
-            let neighbour_term =
-                (f64::from(src[previous]) + f64::from(src[next])) * GAUSSIAN_OUTER_WEIGHT;
-            dst[here] = truncated(levels, centre_term + neighbour_term);
-        }
+    let rows = src.chunks_exact(row_len);
+    let last = rows.len().saturating_sub(1);
+    let before = rows.clone().take(1).chain(rows.clone().take(last));
+    let centre = rows.clone();
+    let after = rows.clone().skip(1).chain(rows.clone().skip(last));
+    for (((prev_row, centre_row), next_row), out_row) in before
+        .zip(centre)
+        .zip(after)
+        .zip(dst.chunks_exact_mut(row_len))
+    {
+        fold_triples(
+            prev_row.iter(),
+            centre_row.iter(),
+            next_row.iter(),
+            out_row.iter_mut(),
+            combine,
+        );
+    }
+}
+
+#[inline]
+pub(crate) fn combine_within_rows(
+    src: &[u8],
+    dst: &mut [u8],
+    row_len: usize,
+    combine: impl Fn(u8, u8, u8) -> u8 + Copy,
+) {
+    for (row, out) in src.chunks_exact(row_len).zip(dst.chunks_exact_mut(row_len)) {
+        let last = row.len().saturating_sub(1);
+        fold_triples(
+            row.iter().take(1).chain(row.iter().take(last)),
+            row.iter(),
+            row.iter().skip(1).chain(row.iter().skip(last)),
+            out.iter_mut(),
+            combine,
+        );
+    }
+}
+
+#[inline]
+fn fold_triples<'a>(
+    before_iter: impl Iterator<Item = &'a u8>,
+    centre_iter: impl Iterator<Item = &'a u8>,
+    after_iter: impl Iterator<Item = &'a u8>,
+    slots: impl Iterator<Item = &'a mut u8>,
+    combine: impl Fn(u8, u8, u8) -> u8,
+) {
+    for (slot, ((before, centre), after)) in slots.zip(before_iter.zip(centre_iter).zip(after_iter))
+    {
+        *slot = combine(*centre, *before, *after);
     }
 }
 

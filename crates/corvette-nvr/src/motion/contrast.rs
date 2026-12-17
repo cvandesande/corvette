@@ -14,7 +14,9 @@ pub fn contrast_bounds(src: Plane<'_>) -> Option<(u8, u8)> {
     }
     let mut counts = [0_u32; 256];
     for byte in src.data() {
-        counts[usize::from(*byte)] += 1;
+        if let Some(entry) = counts.get_mut(usize::from(*byte)) {
+            *entry = entry.wrapping_add(1);
+        }
     }
     let levels = level_table();
     let lower = percentile(&counts, count, LOWER_QUANTILE);
@@ -23,9 +25,9 @@ pub fn contrast_bounds(src: Plane<'_>) -> Option<(u8, u8)> {
 }
 
 fn percentile(counts: &[u32; 256], count: u32, quantile: f64) -> f64 {
-    let virtual_index = f64::from(count - 1) * quantile;
-    let k = floor_below(virtual_index, count - 1);
-    let (a, b) = sorted_pair(counts, k, k + 1);
+    let virtual_index = f64::from(count.saturating_sub(1)) * quantile;
+    let k = floor_below(virtual_index, count.saturating_sub(1));
+    let (a, b) = sorted_pair(counts, k, k.saturating_add(1));
     let gamma = virtual_index - f64::from(k);
     let diff = f64::from(b) - f64::from(a);
     // The two expressions are algebraically equal but round differently, so the halfway choice is evaluated as given.
@@ -40,17 +42,17 @@ fn percentile(counts: &[u32; 256], count: u32, quantile: f64) -> f64 {
 
 /// The largest k in `0..=count_minus_one - 1`; the caller gives a `virtual_index` of at least 0 and below `count_minus_one`.
 fn floor_below(virtual_index: f64, count_minus_one: u32) -> u32 {
-    let mut low = 0_u32;
+    let mut low = 1_u32;
     let mut high = count_minus_one;
     while low < high {
-        let mid = low + (high - low) / 2;
+        let mid = low.saturating_add(high.saturating_sub(low) / 2);
         if f64::from(mid) <= virtual_index {
-            low = mid + 1;
+            low = mid.saturating_add(1);
         } else {
             high = mid;
         }
     }
-    low - 1
+    low.saturating_sub(1)
 }
 
 fn sorted_pair(counts: &[u32; 256], lower: u32, upper: u32) -> (u8, u8) {
@@ -58,7 +60,7 @@ fn sorted_pair(counts: &[u32; 256], lower: u32, upper: u32) -> (u8, u8) {
     let mut pair = (0_u8, 0_u8);
     let mut found_lower = false;
     for (value, count) in counts.iter().enumerate() {
-        seen += count;
+        seen = seen.saturating_add(*count);
         if !found_lower && seen > lower {
             pair.0 = u8::try_from(value).unwrap_or(255);
             found_lower = true;

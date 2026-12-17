@@ -21,7 +21,7 @@ fn parts(line: &str) -> Vec<&str> {
 fn frame(p: &[&str], at: usize) -> Shape {
     Shape::new(
         p[at].parse().expect("a frame width"),
-        p[at + 1].parse().expect("a frame height"),
+        p[at.saturating_add(1)].parse().expect("a frame height"),
     )
     .expect("a frame shape")
 }
@@ -35,7 +35,7 @@ fn grid_id_of(p: &[&str]) -> usize {
 }
 
 fn square(p: &[&str], at: usize) -> Region {
-    let four: Vec<i32> = p[at..at + 4]
+    let four: Vec<i32> = p[at..at.saturating_add(4)]
         .iter()
         .map(|value| value.parse().expect("an edge"))
         .collect();
@@ -113,12 +113,40 @@ fn grids() -> Vec<SizeGrid> {
 fn cell_of(frame: Shape, plain: Region) -> (usize, usize) {
     let width = i32::try_from(frame.width()).expect("a small frame side");
     let height = i32::try_from(frame.height()).expect("a small frame side");
-    let centre_twice_x = i64::from(plain.x1 * 2 + plain.x2.min(width) - plain.x1);
-    let centre_twice_y = i64::from(plain.y1 * 2 + plain.y2.min(height) - plain.y1);
-    let grid_x =
-        usize::try_from(centre_twice_x * 8 / (i64::from(width) * 2)).expect("a grid index");
-    let grid_y =
-        usize::try_from(centre_twice_y * 8 / (i64::from(height) * 2)).expect("a grid index");
+    let centre_twice_x = i64::from(
+        plain
+            .x1
+            .checked_mul(2)
+            .and_then(|twice| twice.checked_add(plain.x2.min(width)))
+            .and_then(|twice| twice.checked_sub(plain.x1))
+            .expect("a centroid inside a golden frame"),
+    );
+    let centre_twice_y = i64::from(
+        plain
+            .y1
+            .checked_mul(2)
+            .and_then(|twice| twice.checked_add(plain.y2.min(height)))
+            .and_then(|twice| twice.checked_sub(plain.y1))
+            .expect("a centroid inside a golden frame"),
+    );
+    let half_width = i64::from(width).checked_mul(2).expect("a small frame side");
+    let half_height = i64::from(height)
+        .checked_mul(2)
+        .expect("a small frame side");
+    let grid_x = usize::try_from(
+        centre_twice_x
+            .checked_mul(8)
+            .and_then(|scaled| scaled.checked_div(half_width))
+            .expect("a centroid inside a golden frame"),
+    )
+    .expect("a grid index");
+    let grid_y = usize::try_from(
+        centre_twice_y
+            .checked_mul(8)
+            .and_then(|scaled| scaled.checked_div(half_height))
+            .expect("a centroid inside a golden frame"),
+    )
+    .expect("a grid index");
     (grid_x, grid_y)
 }
 
@@ -136,8 +164,8 @@ fn ties_at_the_cut(grid: &SizeGrid) -> bool {
         return false;
     }
     samples.sort_by_key(|&count| std::cmp::Reverse(count));
-    let inside = samples.windows(2).any(|pair| pair[0] == pair[1]);
-    let at_cut = samples.len() > 8 && samples[7] == samples[8];
+    let inside = samples.windows(2).any(|pair| pair.first() == pair.get(1));
+    let at_cut = samples.get(7) == samples.get(8);
     inside || at_cut
 }
 

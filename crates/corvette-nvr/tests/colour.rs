@@ -28,7 +28,7 @@ fn fnv6a_hex(bytes: &[u8]) -> String {
 
 fn hex_of(bytes: &[u8]) -> String {
     const DIGITS: [u8; 16] = *b"0123456789abcdef";
-    let mut hex = String::with_capacity(bytes.len() * 2);
+    let mut hex = String::with_capacity(bytes.len().saturating_mul(2));
     for byte in bytes {
         hex.push(char::from(DIGITS[usize::from(byte >> 4)]));
         hex.push(char::from(DIGITS[usize::from(byte & 15)]));
@@ -37,8 +37,8 @@ fn hex_of(bytes: &[u8]) -> String {
 }
 
 fn flat_canvas(side: usize, y: u8, u: u8, v: u8) -> Vec<u8> {
-    let chroma_plane = side * side / 4;
-    let mut canvas = vec![y; side * side];
+    let chroma_plane = side.saturating_mul(side) / 4;
+    let mut canvas = vec![y; side.saturating_mul(side)];
     canvas.extend(std::iter::repeat_n(u, chroma_plane));
     canvas.extend(std::iter::repeat_n(v, chroma_plane));
     canvas
@@ -47,7 +47,7 @@ fn flat_canvas(side: usize, y: u8, u: u8, v: u8) -> Vec<u8> {
 const fn canvas_plane(canvas: &[u8], side: usize) -> Plane<'_> {
     Plane::new(
         canvas,
-        Shape::new(side, side + side / 2).expect("a canvas shape"),
+        Shape::new(side, side.saturating_add(side / 2)).expect("a canvas shape"),
     )
     .expect("a canvas plane")
 }

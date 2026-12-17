@@ -70,12 +70,14 @@ impl SizeGrid {
         Some(grid)
     }
 
-    pub const fn set(&mut self, x: usize, y: usize, cell: SizeCell) -> bool {
-        if x >= GRID_SIZE || y >= GRID_SIZE {
-            return false;
-        }
-        self.cells[x][y] = cell;
-        true
+    pub fn set(&mut self, x: usize, y: usize, cell: SizeCell) -> bool {
+        self.cells
+            .get_mut(x)
+            .and_then(|row| row.get_mut(y))
+            .is_some_and(|slot| {
+                *slot = cell;
+                true
+            })
     }
 
     #[must_use]
@@ -95,9 +97,9 @@ pub fn region_from_grid(
     let plain = calculate_region(frame, bounds, floor, Margin::Motion)?;
     let frame_width = i32::try_from(frame.width()).ok()?;
     let frame_height = i32::try_from(frame.height()).ok()?;
-    let span_x = plain.x2.min(frame_width) - plain.x1;
+    let span_x = plain.x2.min(frame_width).checked_sub(plain.x1)?;
     let centroid_x = f64::from(plain.x1) + f64::from(span_x) / 2.0;
-    let span_y = plain.y2.min(frame_height) - plain.y1;
+    let span_y = plain.y2.min(frame_height).checked_sub(plain.y1)?;
     let centroid_y = f64::from(plain.y1) + f64::from(span_y) / 2.0;
     let width_f64 = f64::from(frame_width);
     let height_f64 = f64::from(frame_height);
@@ -111,7 +113,7 @@ pub fn region_from_grid(
     if cell.samples == 0 {
         return Some(plain);
     }
-    let calc_size = f64::from(plain.x2 - plain.x1) / width_f64;
+    let calc_size = f64::from(plain.x2.checked_sub(plain.x1)?) / width_f64;
     let low = cell.mean - cell.std_dev;
     let high = cell.mean + cell.std_dev;
     if (low..=high).contains(&calc_size) {
@@ -224,10 +226,12 @@ mod tests {
             let frame = Shape::new(width, height).expect("frame shape");
             let grid = SizeGrid::seeded(frame, 320).expect("seed");
             let regions = startup_regions(frame, 320, &grid).expect("startup regions");
-            for (index, left) in regions.iter().enumerate() {
-                for right in &regions[index + 1..] {
+            let mut remaining = regions.as_slice();
+            while let Some((left, tail)) = remaining.split_first() {
+                for right in tail {
                     assert_ne!(left, right, "shape {width}x{height}");
                 }
+                remaining = tail;
             }
         }
     }

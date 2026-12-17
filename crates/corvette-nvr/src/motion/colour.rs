@@ -16,7 +16,8 @@ const SHIFT: u32 = 20;
 pub fn i420_to_rgb(canvas: Plane<'_>) -> Result<Vec<u8>, RegionError> {
     let side = canvas.shape().width();
     let rows = canvas.shape().height();
-    if !side.is_multiple_of(4) || side < 4 || rows != side + side / 2 {
+    let expected_rows = side.checked_add(side / 2).ok_or(RegionError::CanvasShape)?;
+    if !side.is_multiple_of(4) || side < 4 || rows != expected_rows {
         return Err(RegionError::CanvasShape);
     }
     let y_bytes = side.checked_mul(side).ok_or(RegionError::CanvasShape)?;
@@ -26,14 +27,19 @@ pub fn i420_to_rgb(canvas: Plane<'_>) -> Result<Vec<u8>, RegionError> {
     let half = side / 2;
     for y in 0..side {
         let row = y.checked_mul(side).ok_or(RegionError::CanvasShape)?;
+        let quarter_rows = (y / 4).checked_mul(side).ok_or(RegionError::CanvasShape)?;
+        let pair_bias = (y / 2 % 2).saturating_mul(half);
         let packed = y_bytes
-            + (y / 4).checked_mul(side).ok_or(RegionError::CanvasShape)?
-            + (y / 2 % 2) * half;
-        let v_base = packed + y_bytes / 4;
+            .checked_add(quarter_rows)
+            .and_then(|base| base.checked_add(pair_bias))
+            .ok_or(RegionError::CanvasShape)?;
+        let v_base = packed
+            .checked_add(y_bytes / 4)
+            .ok_or(RegionError::CanvasShape)?;
         let (Some(luma), Some(u_row), Some(v_row)) = (
-            data.get(row..row + side),
-            data.get(packed..packed + half),
-            data.get(v_base..v_base + half),
+            data.get(row..row.saturating_add(side)),
+            data.get(packed..packed.checked_add(half).ok_or(RegionError::CanvasShape)?),
+            data.get(v_base..v_base.checked_add(half).ok_or(RegionError::CanvasShape)?),
         ) else {
             return Err(RegionError::CanvasShape);
         };
@@ -41,20 +47,33 @@ pub fn i420_to_rgb(canvas: Plane<'_>) -> Result<Vec<u8>, RegionError> {
             let (Some(&u), Some(&v)) = (u_row.get(pair), v_row.get(pair)) else {
                 return Err(RegionError::CanvasShape);
             };
-            let (uu, vv) = (i32::from(u) - 128, i32::from(v) - 128);
-            let ruv = ROUND + CVR * vv;
-            let guv = ROUND + CVG * vv + CUG * uu;
-            let buv = ROUND + CUB * uu;
+            let (uu, vv) = (
+                i32::from(u).saturating_sub(128),
+                i32::from(v).saturating_sub(128),
+            );
+            let ruv = ROUND.saturating_add(CVR.saturating_mul(vv));
+            let guv = ROUND
+                .saturating_add(CVG.saturating_mul(vv))
+                .saturating_add(CUG.saturating_mul(uu));
+            let buv = ROUND.saturating_add(CUB.saturating_mul(uu));
             for column in 0..2 {
-                let x = pair * 2 + column;
+                let x = pair.saturating_mul(2).saturating_add(column);
                 let Some(&luma_byte) = luma.get(x) else {
                     return Err(RegionError::CanvasShape);
                 };
-                let yy = (i32::from(luma_byte) - 16).max(0) * CY;
-                let Some(pixel) = rgb.get_mut((row + x) * 3..(row + x) * 3 + 3) else {
+                let yy = i32::from(luma_byte)
+                    .saturating_sub(16)
+                    .max(0)
+                    .saturating_mul(CY);
+                let offset = row.saturating_add(x).saturating_mul(3);
+                let Some(pixel) = rgb.get_mut(offset..offset.saturating_add(3)) else {
                     return Err(RegionError::CanvasShape);
                 };
-                pixel.copy_from_slice(&[channel(yy + ruv), channel(yy + guv), channel(yy + buv)]);
+                pixel.copy_from_slice(&[
+                    channel(yy.saturating_add(ruv)),
+                    channel(yy.saturating_add(guv)),
+                    channel(yy.saturating_add(buv)),
+                ]);
             }
         }
     }

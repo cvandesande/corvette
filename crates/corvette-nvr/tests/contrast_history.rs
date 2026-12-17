@@ -12,7 +12,8 @@ fn picture(seed: u32, lo: u32, span: u32, count: usize) -> Vec<u8> {
     (0..count)
         .map(|_| {
             let byte = seeded_byte(&mut state);
-            u8::try_from(lo + u32::from(byte) % span).expect("a bounded pixel")
+            let offset = u32::from(byte).checked_rem(span).expect("a non-zero span");
+            u8::try_from(lo.saturating_add(offset)).expect("a bounded pixel")
         })
         .collect()
 }
@@ -24,7 +25,7 @@ fn half_split(low: u8, high: u8) -> Vec<u8> {
 }
 
 fn hex_of(data: &[u8]) -> String {
-    let mut hex = String::with_capacity(data.len() * 2);
+    let mut hex = String::with_capacity(data.len().saturating_mul(2));
     for byte in data {
         for nibble in [*byte >> 4, *byte & 0xf] {
             hex.push(char::from(b"0123456789abcdef"[usize::from(nibble)]));

@@ -117,7 +117,8 @@ pub fn cluster_candidates(frame: Shape, floor: usize, boxes: &[Region]) -> Optio
 
 fn joins(frame: Shape, floor: usize, potential: &[usize], boxes: &[Region]) -> Option<bool> {
     let region = cluster_region(frame, floor, potential, boxes)?;
-    let beyond_floor = i64::from(region.x2) - i64::from(region.x1) > i64::try_from(floor).ok()?;
+    let beyond_floor =
+        i64::from(region.x2).checked_sub(i64::from(region.x1))? > i64::try_from(floor).ok()?;
     if !beyond_floor {
         return Some(true);
     }
@@ -132,7 +133,17 @@ fn joins(frame: Shape, floor: usize, potential: &[usize], boxes: &[Region]) -> O
 }
 
 fn f64_area(b: Region) -> Option<f64> {
-    let width = i32::try_from(i64::from(b.x2) - i64::from(b.x1) + 1).ok()?;
-    let height = i32::try_from(i64::from(b.y2) - i64::from(b.y1) + 1).ok()?;
+    let width = i32::try_from(
+        i64::from(b.x2)
+            .checked_sub(i64::from(b.x1))?
+            .checked_add(1)?,
+    )
+    .ok()?;
+    let height = i32::try_from(
+        i64::from(b.y2)
+            .checked_sub(i64::from(b.y1))?
+            .checked_add(1)?,
+    )
+    .ok()?;
     Some(f64::from(width) * f64::from(height))
 }
