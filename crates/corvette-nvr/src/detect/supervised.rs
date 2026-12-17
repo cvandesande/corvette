@@ -54,21 +54,23 @@ impl Supervised {
                 let run_length = match command.spawn() {
                     Err(error) => {
                         log_event(&unit, "spawn_failed", &error);
-                        sender.send_modify(|status| status.spawn_failures += 1);
+                        sender.send_modify(|status| {
+                            status.spawn_failures = status.spawn_failures.saturating_add(1);
+                        });
                         Duration::ZERO
                     }
                     Ok(mut child) => {
                         // the hook runs before the start is reported so a piped stream is claimed first
                         on_start(&mut child);
                         sender.send_modify(|status| {
-                            status.starts += 1;
+                            status.starts = status.starts.saturating_add(1);
                             status.running = true;
                         });
                         match child.wait().await {
                             Ok(exit) => {
                                 log_event(&unit, "exit", exit);
                                 sender.send_modify(|status| {
-                                    status.exits += 1;
+                                    status.exits = status.exits.saturating_add(1);
                                     status.last_exit = Some(exit);
                                     status.running = false;
                                 });

@@ -95,8 +95,8 @@ impl RegionStage {
         frame: &[u8],
         object_boxes: &[Region],
     ) -> Result<Vec<RegionTensor>, RegionStageError> {
-        let rows = self.frame.height() * 3 / 2;
-        let expected = self.frame.width() * rows;
+        let rows = self.frame.height().saturating_mul(3) / 2;
+        let expected = self.frame.width().saturating_mul(rows);
         let Some(picture) =
             Shape::new(self.frame.width(), rows).and_then(|shape| Plane::new(frame, shape))
         else {

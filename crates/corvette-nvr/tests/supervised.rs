@@ -36,9 +36,10 @@ struct ProcessKiller(u32);
 impl Drop for ProcessKiller {
     fn drop(&mut self) {
         let pid = self.0.to_string();
-        let _ = std::process::Command::new("kill")
+        std::process::Command::new("kill")
             .args(["-KILL", &pid])
-            .status();
+            .status()
+            .ok();
     }
 }
 

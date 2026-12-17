@@ -67,6 +67,15 @@ fn parses_the_second_after_the_2038_uint_boundary() {
 }
 
 #[test]
+fn parses_the_last_second_of_the_supported_year_range() {
+    let outcome = SegmentName::parse("cam-29991231T235959Z.ts");
+    assert!(outcome.is_ok(), "{outcome:?}");
+    if let Ok(segment) = outcome {
+        assert_eq!(segment.start(), Duration::from_secs(32_503_679_999));
+    }
+}
+
+#[test]
 fn parses_camera_containing_a_dash_and_digits() {
     let outcome = SegmentName::parse("front-door_2-20261108T133620Z.ts");
     assert!(outcome.is_ok(), "{outcome:?}");

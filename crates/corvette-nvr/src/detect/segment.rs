@@ -66,8 +66,11 @@ impl SegmentName {
             return Err(SegmentError::SecondOutOfRange);
         }
         let days = days_from_civil(year, month, day);
-        let seconds =
-            days * 86_400 + u64::from(hour) * 3_600 + u64::from(minute) * 60 + u64::from(second);
+        let seconds = days
+            .saturating_mul(86_400)
+            .saturating_add(u64::from(hour).saturating_mul(3_600))
+            .saturating_add(u64::from(minute).saturating_mul(60))
+            .saturating_add(u64::from(second));
         Ok(Self {
             camera: camera.to_string(),
             start: Duration::from_secs(seconds),
@@ -150,16 +153,33 @@ fn days_in_month(year: u32, month: u32) -> Option<u32> {
     let index = usize::try_from(month.checked_sub(1)?).ok()?;
     let days = MONTH_DAYS.get(index).copied()?;
     let leap = u32::from(month == 2 && is_leap_year(year));
-    Some(days + leap)
+    Some(days.saturating_add(leap))
 }
 
 fn days_from_civil(year: u32, month: u32, day: u32) -> u64 {
     let (year, month, day) = (u64::from(year), u64::from(month), u64::from(day));
-    let era_year = if month <= 2 { year - 1 } else { year };
-    let era = era_year / 400;
-    let year_of_era = era_year - era * 400;
-    let era_month = if month > 2 { month - 3 } else { month + 9 };
-    let day_of_year = (153 * era_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
+    let era_year = if month <= 2 {
+        year.saturating_sub(1)
+    } else {
+        year
+    };
+    let era = era_year.div_euclid(400);
+    let year_of_era = era_year.saturating_sub(era.saturating_mul(400));
+    let era_month = if month > 2 {
+        month.saturating_sub(3)
+    } else {
+        month.saturating_add(9)
+    };
+    let day_of_year = (153_u64.saturating_mul(era_month).saturating_add(2))
+        .div_euclid(5)
+        .saturating_add(day)
+        .saturating_sub(1);
+    let day_of_era = year_of_era
+        .saturating_mul(365)
+        .saturating_add(year_of_era.div_euclid(4))
+        .saturating_sub(year_of_era.div_euclid(100))
+        .saturating_add(day_of_year);
+    era.saturating_mul(146_097)
+        .saturating_add(day_of_era)
+        .saturating_sub(719_468)
 }

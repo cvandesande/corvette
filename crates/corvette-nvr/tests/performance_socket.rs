@@ -17,7 +17,7 @@ fn serve_empty_ring(tag: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).expect("create test directory");
     let socket = dir.join("detect.sock");
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
     let listener = UnixListener::bind(&socket).expect("bind service socket");
     let state = Arc::new(ServiceState::new(Vec::new()).with_performance(Performance::new()));
     tokio::spawn(serve_with_timeout(

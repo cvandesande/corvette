@@ -154,11 +154,11 @@ impl CameraChannels {
 
     /// Places one frame's objects on the channel, as the runner thread does for every processed frame.
     pub fn publish_frame(&self, objects: FrameObjects) {
-        let _ = self.objects.send(CameraObjects::Frame(objects));
+        self.objects.send(CameraObjects::Frame(objects)).ok();
     }
 
     pub(crate) fn mark_stopped(&self) {
-        let _ = self.objects.send(CameraObjects::Stopped);
+        self.objects.send(CameraObjects::Stopped).ok();
         self.frames.clear();
     }
 }
@@ -261,7 +261,7 @@ impl CameraThreads {
                     handback_tx,
                 );
                 slot_sender.close();
-                let _ = producer_done_tx.send(());
+                producer_done_tx.send(()).ok();
             })
             .map_err(|source| StartError::ThreadStart {
                 role: "producer",
@@ -289,7 +289,7 @@ impl CameraThreads {
                 &stop_rx,
                 build,
             );
-            let _ = runner_done_tx.send(());
+            runner_done_tx.send(()).ok();
         });
         if let Err(source) = runner {
             slot_closer.close();
@@ -319,7 +319,7 @@ impl CameraThreads {
     pub fn stop(&self) {
         self.stopper.stop();
         self.slot_closer.close();
-        let _ = self.stop_tx.try_send(());
+        self.stop_tx.try_send(()).ok();
     }
 
     /// Waits for both threads under one shared `timeout` deadline and reports how each ended; call `stop` first, `join` only waits.
@@ -331,7 +331,9 @@ impl CameraThreads {
     /// Waits like `join` without consuming the threads; a thread that ends after a timed-out wait is reported by a later wait.
     #[must_use]
     pub fn wait_ends(&self, timeout: Duration) -> JoinReport {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(Instant::now);
         let runner = end_of(&self.runner_end).wait_until(deadline);
         let producer = end_of(&self.producer_end).wait_until(deadline);
         JoinReport { runner, producer }
@@ -383,7 +385,7 @@ fn run_producer<M>(
     let runtime = match runtime {
         Ok(runtime) => runtime,
         Err(source) => {
-            let _ = handback.send(Err(source));
+            handback.send(Err(source)).ok();
             return;
         }
     };
@@ -515,7 +517,7 @@ mod tests {
         let spec = FrameSpec::new(160, 120, 10, Decode::Cpu).expect("valid frame spec");
         Frame {
             index,
-            time: Duration::from_millis(100 * (index + 1)),
+            time: Duration::from_millis(index.saturating_add(1).saturating_mul(100)),
             data: vec![0x80; spec.frame_bytes()],
         }
     }
@@ -601,7 +603,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("camthread-timings-{}", std::process::id()));
         fs::create_dir_all(&dir).expect("temp dir");
         let socket = dir.join("worker.sock");
-        let _ = fs::remove_file(&socket);
+        fs::remove_file(&socket).ok();
         let listener = UnixListener::bind(&socket).expect("bind worker socket");
         answer_infer_requests(listener, 41);
         let link = SharedLink::new(WorkerLink::new(

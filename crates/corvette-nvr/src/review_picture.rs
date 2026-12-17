@@ -136,8 +136,8 @@ async fn run_child(program: &Path, args: &str, input: &[u8]) -> Result<Vec<u8>, 
     match tokio::time::timeout(ENCODE_DEADLINE, talk_to(&mut child, input)).await {
         Ok(outcome) => outcome,
         Err(_elapsed) => {
-            let _ = child.start_kill(); // a lost race with exit is fine; the wait follows either way
-            let _ = child.wait().await; // the deadline already decided the outcome, so the status is dropped
+            child.start_kill().ok(); // a lost race with exit is fine; the wait follows either way
+            child.wait().await.ok(); // the deadline already decided the outcome, so the status is dropped
             Err(RenderError::TimedOut)
         }
     }
@@ -193,10 +193,10 @@ async fn read_capped(mut stdout: ChildStdout) -> Result<Vec<u8>, RenderError> {
         if read == 0 {
             return Ok(body);
         }
-        if body.len() + read > MAX_ENCODED_BYTES {
+        if body.len().saturating_add(read) > MAX_ENCODED_BYTES {
             return Err(RenderError::OutputTooLarge);
         }
-        body.extend_from_slice(&chunk[..read]);
+        body.extend(chunk.iter().take(read).copied());
     }
 }
 
@@ -213,7 +213,7 @@ async fn stderr_snippet(stderr: Option<ChildStderr>) -> String {
         if read == 0 {
             break;
         }
-        tail.extend_from_slice(&chunk[..read]);
+        tail.extend(chunk.iter().take(read).copied());
     }
     sanitize(&String::from_utf8_lossy(&tail))
 }
@@ -310,8 +310,9 @@ impl<'a> Frame<'a> {
             return;
         };
         for row in top..bottom {
-            let start = row * self.width + left;
-            if let Some(line) = self.y.get_mut(start..start + right - left) {
+            let start = row.saturating_mul(self.width).saturating_add(left);
+            let line_end = start.saturating_add(right.saturating_sub(left));
+            if let Some(line) = self.y.get_mut(start..line_end) {
                 line.fill(value);
             }
         }
@@ -330,7 +331,9 @@ impl<'a> Frame<'a> {
         }
         for pixel_y in top..bottom {
             for pixel_x in left..right {
-                let offset = (pixel_y / 2) * half_width + pixel_x / 2;
+                let offset = (pixel_y / 2)
+                    .saturating_mul(half_width)
+                    .saturating_add(pixel_x / 2);
                 if let Some(sample) = self.u.get_mut(offset) {
                     *sample = CHROMA_NEUTRAL;
                 }
@@ -346,17 +349,49 @@ fn draw_mark(frame: &mut Frame<'_>, mark: &Mark<'_>) {
     let [x1, y1, x2, y2] = mark.edges;
     let (xa, xb) = (i64::from(x1.min(x2)), i64::from(x1.max(x2)));
     let (ya, yb) = (i64::from(y1.min(y2)), i64::from(y1.max(y2)));
-    frame.fill_luma(Rect::new(xa, ya, xb + 1, ya + BOX_THICKNESS), LUMA_PEAK);
-    frame.fill_luma(Rect::new(xa, yb - 1, xb + 1, yb + 1), LUMA_PEAK);
-    frame.fill_luma(Rect::new(xa, ya, xa + BOX_THICKNESS, yb + 1), LUMA_PEAK);
-    frame.fill_luma(Rect::new(xb - 1, ya, xb + 1, yb + 1), LUMA_PEAK);
+    frame.fill_luma(
+        Rect::new(
+            xa,
+            ya,
+            xb.saturating_add(1),
+            ya.saturating_add(BOX_THICKNESS),
+        ),
+        LUMA_PEAK,
+    );
+    frame.fill_luma(
+        Rect::new(
+            xa,
+            yb.saturating_sub(1),
+            xb.saturating_add(1),
+            yb.saturating_add(1),
+        ),
+        LUMA_PEAK,
+    );
+    frame.fill_luma(
+        Rect::new(
+            xa,
+            ya,
+            xa.saturating_add(BOX_THICKNESS),
+            yb.saturating_add(1),
+        ),
+        LUMA_PEAK,
+    );
+    frame.fill_luma(
+        Rect::new(
+            xb.saturating_sub(1),
+            ya,
+            xb.saturating_add(1),
+            yb.saturating_add(1),
+        ),
+        LUMA_PEAK,
+    );
 
     let text = label_text(mark.label, mark.score);
     let bar_width = i64::try_from(text.chars().count())
         .unwrap_or(i64::MAX)
         .saturating_mul(CHAR_WIDTH);
     let bar_top = if ya >= BAR_HEIGHT {
-        ya - BAR_HEIGHT
+        ya.saturating_sub(BAR_HEIGHT)
     } else if ya >= 0 {
         ya
     } else if yb >= 0 {
@@ -368,22 +403,29 @@ fn draw_mark(frame: &mut Frame<'_>, mark: &Mark<'_>) {
         xa,
         bar_top,
         xa.saturating_add(bar_width),
-        bar_top + BAR_HEIGHT,
+        bar_top.saturating_add(BAR_HEIGHT),
     );
     frame.fill_luma(bar, LUMA_BAR);
     frame.neutralize_chroma(bar);
     for (column, letter) in text.chars().enumerate() {
-        let origin_x = xa
-            + i64::try_from(column)
+        let origin_x = xa.saturating_add(
+            i64::try_from(column)
                 .unwrap_or(i64::MAX / CHAR_WIDTH)
-                .saturating_mul(CHAR_WIDTH);
+                .saturating_mul(CHAR_WIDTH),
+        );
         for (row, bits) in glyph(letter).iter().enumerate() {
-            let origin_y = bar_top + i64::try_from(row).unwrap_or(0) * GLYPH_SCALE;
+            let origin_y =
+                bar_top.saturating_add(i64::try_from(row).unwrap_or(0).saturating_mul(GLYPH_SCALE));
             for bit in 0..5_u32 {
                 if bits & (0x10_u8 >> bit) != 0 {
-                    let x = origin_x + i64::from(bit) * GLYPH_SCALE;
+                    let x = origin_x.saturating_add(i64::from(bit).saturating_mul(GLYPH_SCALE));
                     frame.fill_luma(
-                        Rect::new(x, origin_y, x + GLYPH_SCALE, origin_y + GLYPH_SCALE),
+                        Rect::new(
+                            x,
+                            origin_y,
+                            x.saturating_add(GLYPH_SCALE),
+                            origin_y.saturating_add(GLYPH_SCALE),
+                        ),
                         LUMA_PEAK,
                     );
                 }
@@ -483,12 +525,15 @@ mod tests {
     }
 
     fn luma(frame: &[u8], x: usize, y: usize) -> u8 {
-        frame[y * W as usize + x]
+        frame[y.saturating_mul(W as usize).saturating_add(x)]
     }
 
     fn chroma(frame: &[u8], x: usize, y: usize) -> (u8, u8) {
-        let offset = y / 2 * (W as usize / 2) + x / 2;
-        (frame[Y_PLANE + offset], frame[Y_PLANE + UV_PLANE + offset])
+        let offset = (y / 2).saturating_mul(W as usize / 2).saturating_add(x / 2);
+        (
+            frame[Y_PLANE.saturating_add(offset)],
+            frame[Y_PLANE.saturating_add(UV_PLANE).saturating_add(offset)],
+        )
     }
 
     fn mark(label: &'static str, score: f64, edges: [i32; 4]) -> Mark<'static> {
@@ -776,5 +821,20 @@ mod tests {
         std::fs::write(&path, &half).expect("write shrunk jpeg");
         assert_eq!(probe_size(&path), (32, 24));
         std::fs::remove_file(&path).expect("remove jpeg");
+    }
+
+    #[tokio::test]
+    async fn cap_boundary_accepts_exactly_16_mib_and_refuses_one_more() {
+        for n in [MAX_ENCODED_BYTES, MAX_ENCODED_BYTES.saturating_add(1)] {
+            let mut child = Command::new("sh")
+                .args(["-c", &format!("head -c {n} /dev/zero")])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("head spawns");
+            let stdout = child.stdout.take().expect("stdout is piped");
+            let ok = read_capped(stdout).await.is_ok();
+            assert_eq!(ok, n == MAX_ENCODED_BYTES, "n {n}");
+            child.wait().await.ok();
+        }
     }
 }

@@ -371,7 +371,11 @@ fn mean_us(sum: u32, count: u32) -> u32 {
 }
 
 fn mean_rounded(sum: u64, count: u64) -> u32 {
-    saturating_u32((2 * sum + count) / (2 * count))
+    saturating_u32(
+        sum.saturating_mul(2)
+            .saturating_add(count)
+            .div_euclid(count.saturating_mul(2)),
+    )
 }
 
 fn cores_text(permille: u32) -> String {
@@ -396,8 +400,10 @@ pub(super) fn metrics_body(snapshot: &PerformanceSnapshot, age: Option<Duration>
         "Seconds since the newest sample was taken.",
         age.map(|age| {
             decimal(
-                age.as_secs() * 1_000_000 + u64::from(age.subsec_micros()),
-                6,
+                age.as_secs()
+                    .saturating_mul(1_000_000)
+                    .saturating_add(u64::from(age.subsec_micros())),
+                1_000_000,
             )
         }),
     );
@@ -426,7 +432,7 @@ fn container_metrics(body: &mut String, snapshot: &PerformanceSnapshot, sample: 
             "CPU limit of the NVR container in cores.",
             snapshot
                 .cpu_limit_cores_permille
-                .map(|permille| decimal(u64::from(permille), 3)),
+                .map(|permille| decimal(u64::from(permille), 1_000)),
         ),
         (
             "corvette_nvr_cpu_cores",
@@ -463,7 +469,7 @@ fn container_metrics(body: &mut String, snapshot: &PerformanceSnapshot, sample: 
             sample
                 .gpu_busy_percent
                 .filter(|_| sources.gpu_load())
-                .map(|percent| decimal(u64::from(percent), 2)),
+                .map(|percent| decimal(u64::from(percent), 100)),
         ),
         (
             "corvette_gpu_memory_bytes",
@@ -492,7 +498,7 @@ fn request_metrics(body: &mut String, sample: &Sample) {
         body,
         "corvette_detector_load_ratio",
         "Share of the interval the detector spent inside requests.",
-        Some(decimal(u64::from(sample.worker_load_permille), 3)),
+        Some(decimal(u64::from(sample.worker_load_permille), 1_000)),
     );
     gauge(
         body,
@@ -525,21 +531,21 @@ fn camera_metrics(body: &mut String, sample: &Sample) {
         "corvette_camera_load_ratio",
         "Share of the interval this camera kept the detector busy.",
         &live,
-        |camera| decimal(u64::from(camera.share_permille), 3),
+        |camera| decimal(u64::from(camera.share_permille), 1_000),
     );
     camera_gauge(
         body,
         "corvette_camera_requests_per_second",
         "Frames this camera received per second.",
         &live,
-        |camera| decimal(u64::from(camera.fps_in_tenths), 1),
+        |camera| decimal(u64::from(camera.fps_in_tenths), 10),
     );
     camera_gauge(
         body,
         "corvette_camera_frames_done_per_second",
         "Frames this camera processed per second.",
         &live,
-        |camera| decimal(u64::from(camera.fps_processed_tenths), 1),
+        |camera| decimal(u64::from(camera.fps_processed_tenths), 10),
     );
     camera_gauge(
         body,
@@ -555,11 +561,11 @@ fn bytes_text(mib: u32) -> String {
 }
 
 fn used_cores_text(usec: u32, interval_secs: u64) -> String {
-    decimal(u64::from(usec) / interval_secs, 6)
+    decimal(u64::from(usec).div_euclid(interval_secs), 1_000_000)
 }
 
 fn microseconds_text(value: u32) -> String {
-    decimal(u64::from(value), 6)
+    decimal(u64::from(value), 1_000_000)
 }
 
 fn limit_bytes(limit: Option<MemLimit>) -> Option<String> {
@@ -569,15 +575,15 @@ fn limit_bytes(limit: Option<MemLimit>) -> Option<String> {
     }
 }
 
-/// Writes `value` as a decimal with `scale` places, trailing zeros trimmed.
-fn decimal(value: u64, scale: usize) -> String {
-    let divisor = 10_u64.pow(u32::try_from(scale).expect("a scale of at most 9 digits fits a u32"));
-    let whole = value / divisor;
-    let fraction = value % divisor;
+/// Writes `value` divided by the power-of-ten `divisor` as a decimal, trailing zeros trimmed.
+fn decimal(value: u64, divisor: u64) -> String {
+    let whole = value.div_euclid(divisor);
+    let fraction = value.rem_euclid(divisor);
     if fraction == 0 {
         return whole.to_string();
     }
-    let mut text = format!("{whole}.{fraction:0scale$}");
+    let places = divisor.ilog10() as usize;
+    let mut text = format!("{whole}.{fraction:0places$}");
     while text.ends_with('0') {
         text.pop();
     }
@@ -852,17 +858,15 @@ fn camera_sources(cameras: &Arc<Mutex<Vec<Arc<CameraSlot>>>>) -> Vec<CameraSourc
 
 fn worker_load_permille(rtt_us_sum: u64, elapsed: Duration) -> u32 {
     let interval_us = elapsed.as_micros().max(1);
-    let permille = u128::from(rtt_us_sum) * 1000 / interval_us;
+    let permille = u128::from(rtt_us_sum)
+        .saturating_mul(1000)
+        .div_euclid(interval_us);
     u32::try_from(permille).unwrap_or(1000).min(1000)
 }
 
 // A counter that restarted with its camera counts the new run from zero.
 fn dropped_since(previous: u64, current: u64) -> u32 {
-    let delta = if current >= previous {
-        current - previous
-    } else {
-        current
-    };
+    let delta = current.checked_sub(previous).unwrap_or(current);
     saturating_u32(delta)
 }
 
@@ -902,7 +906,9 @@ pub fn spawn_sampler(
 
 // Slices keep a stop responsive within a slice instead of the whole sample gap.
 fn wait_for_interval(stop: &AtomicBool, mut on_slice: impl FnMut()) -> bool {
-    let until = Instant::now() + SAMPLE_INTERVAL;
+    let until = Instant::now()
+        .checked_add(SAMPLE_INTERVAL)
+        .unwrap_or_else(Instant::now);
     while Instant::now() < until {
         if stop.load(Ordering::Relaxed) {
             return false;
@@ -985,8 +991,8 @@ mod tests {
                     while let Some(frame) = read_frame(&mut stream) {
                         match Request::decode(&frame).expect("request decodes") {
                             Request::InferRequest { id, .. } => {
-                                let _ = seen.try_send("infer".to_owned());
-                                let _ = release.lock().expect("release lock").recv();
+                                seen.try_send("infer".to_owned()).ok();
+                                release.lock().expect("release lock").recv().ok();
                                 answer(
                                     &mut stream,
                                     &Reply::Rows {
@@ -995,10 +1001,10 @@ mod tests {
                                         rows: Vec::new(),
                                     },
                                 );
-                                let _ = seen.try_send("infer-replied".to_owned());
+                                seen.try_send("infer-replied".to_owned()).ok();
                             }
                             Request::HealthRequest { id, .. } => {
-                                let _ = seen.try_send("health".to_owned());
+                                seen.try_send("health".to_owned()).ok();
                                 answer(
                                     &mut stream,
                                     &Reply::Health {
@@ -1021,7 +1027,7 @@ mod tests {
 
     fn answer(stream: &mut UnixStream, reply: &Reply) {
         let bytes = reply.encode().expect("reply encodes");
-        let _ = stream.write_all(&bytes);
+        stream.write_all(&bytes).ok();
     }
 
     fn stub_link() -> (SharedLink, mpsc::SyncSender<()>, mpsc::Receiver<String>) {
@@ -1602,7 +1608,9 @@ mod tests {
             None => (left, !left.contains('}')),
             Some((name, labels)) => (
                 name,
-                labels.ends_with('}') && !labels[..labels.len() - 1].contains('}'),
+                labels
+                    .strip_suffix('}')
+                    .is_some_and(|rest| !rest.contains('}')),
             ),
         };
         labels_shaped
@@ -1625,14 +1633,12 @@ mod tests {
         let state = ServiceState::new(Vec::new()).with_performance(performance);
         let answer = metrics_route_answer(&state, "GET");
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"));
-        let head_end = answer.find("\r\n\r\n").expect("header terminator");
-        let head = &answer[..head_end];
+        let (head, body) = answer.split_once("\r\n\r\n").expect("header terminator");
         assert!(
             head.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"),
             "head: {head}"
         );
         assert!(head.contains("Cache-Control: no-store"), "head: {head}");
-        let body = &answer[head_end + 4..];
         assert!(body.ends_with('\n'));
         assert!(body.contains("corvette_sample_age_seconds"));
         for line in body.lines() {
@@ -1651,8 +1657,8 @@ mod tests {
         let state = ServiceState::new(Vec::new()).with_performance(Performance::new());
         let answer = metrics_route_answer(&state, "GET");
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"));
-        let head_end = answer.find("\r\n\r\n").expect("header terminator");
-        assert_eq!(&answer[head_end + 4..], "# no sample yet\n");
+        let (_, body) = answer.split_once("\r\n\r\n").expect("header terminator");
+        assert_eq!(body, "# no sample yet\n");
     }
 
     #[test]

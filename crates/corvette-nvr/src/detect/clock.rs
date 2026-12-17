@@ -39,8 +39,11 @@ impl FrameClock {
                 .unwrap_or(Duration::ZERO),
             Mode::Replay { start, fps } => {
                 let rate = u64::from(fps);
-                let seconds = index / rate;
-                let nanos = (index % rate) * 1_000_000_000 / rate;
+                let seconds = index.div_euclid(rate);
+                let nanos = index
+                    .rem_euclid(rate)
+                    .saturating_mul(1_000_000_000)
+                    .div_euclid(rate);
                 let nanos = u32::try_from(nanos).unwrap_or(0);
                 start.saturating_add(Duration::new(seconds, nanos))
             }

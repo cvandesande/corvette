@@ -173,7 +173,7 @@ impl Shared {
         } else if let Some(frame) = state.frame.take() {
             SlotEvent::Frame(frame)
         } else if state.gaps > 0 {
-            state.gaps -= 1;
+            state.gaps = state.gaps.saturating_sub(1);
             SlotEvent::Gap
         } else {
             SlotEvent::Timeout

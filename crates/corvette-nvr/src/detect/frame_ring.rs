@@ -73,13 +73,13 @@ impl FrameRing {
         let mut contents = self.contents();
         prune_age(&mut contents, frame.time_ms);
         // The stored frame alone fits under `MAX_BYTES`, so this empties at most everything older.
-        while contents.bytes + frame.byte_len() > MAX_BYTES {
+        while contents.bytes.saturating_add(frame.byte_len()) > MAX_BYTES {
             if contents.frames.is_empty() {
                 break;
             }
             drop_front(&mut contents);
         }
-        contents.bytes += frame.byte_len();
+        contents.bytes = contents.bytes.saturating_add(frame.byte_len());
         contents.frames.push_back(frame);
     }
 
@@ -139,7 +139,7 @@ impl FrameRing {
 /// The only path that removes a frame, so the byte counter follows the stored frames exactly.
 fn drop_front(contents: &mut RingContents) {
     if let Some(old) = contents.frames.pop_front() {
-        contents.bytes -= old.byte_len();
+        contents.bytes = contents.bytes.saturating_sub(old.byte_len());
     }
 }
 

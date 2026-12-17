@@ -18,9 +18,9 @@ fn flat_frame() -> Vec<u8> {
 
 fn block_frame() -> Vec<u8> {
     let mut frame = flat_frame();
-    for row in 30..90 {
-        for column in 60..120 {
-            frame[row * WIDTH + column] = 250;
+    for row in 30_usize..90 {
+        for column in 60_usize..120 {
+            frame[row.saturating_mul(WIDTH).saturating_add(column)] = 250;
         }
     }
     frame

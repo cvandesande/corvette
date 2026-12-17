@@ -56,10 +56,13 @@ impl RateWindow {
     }
 }
 
-// Whole tenths rounded to nearest in fixed point: scale by 10 and add half an elapsed second before dividing.
 fn tenths(delta: u64, elapsed: Duration) -> u32 {
     let elapsed_nanos = elapsed.as_nanos();
-    let scaled = u128::from(delta) * 10 * NANOS_PER_SEC;
-    let rounded = (scaled + elapsed_nanos / 2) / elapsed_nanos;
+    let scaled = u128::from(delta)
+        .saturating_mul(10)
+        .saturating_mul(NANOS_PER_SEC);
+    let rounded = scaled
+        .saturating_add(elapsed_nanos / 2)
+        .div_euclid(elapsed_nanos);
     u32::try_from(rounded).unwrap_or(u32::MAX)
 }

@@ -149,7 +149,9 @@ fn build_refused_twice_then_live(
 }
 
 fn wait_until(what: &str, within: Duration, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + within;
+    let deadline = Instant::now()
+        .checked_add(within)
+        .unwrap_or_else(Instant::now);
     while !ready() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(5));

@@ -65,11 +65,14 @@ struct Counters {
 
 impl Counters {
     fn note_picture_failed(&self) {
-        let count = self.picture_failed.fetch_add(1, Ordering::Relaxed) + 1;
+        let count = self
+            .picture_failed
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
         let now_ms = epoch_ms();
         let last_log_ms = self.last_failure_log_ms.load(Ordering::Relaxed);
         // Whichever racer wins the swap owns this interval's line, so the flood logs once, not per failure.
-        if now_ms - last_log_ms >= FAILURE_LOG_INTERVAL_MS
+        if now_ms.saturating_sub(last_log_ms) >= FAILURE_LOG_INTERVAL_MS
             && self
                 .last_failure_log_ms
                 .compare_exchange(last_log_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
