@@ -28,32 +28,32 @@ fn parse_frame(field: &[&str]) -> (Vec<Contour>, Vec<MotionBox>, u64, bool, Opti
     for _ in 0..count {
         contours.push(contour(
             field[at].parse().unwrap(),
-            field[at + 1].parse().unwrap(),
-            field[at + 2].parse().unwrap(),
-            field[at + 3].parse().unwrap(),
-            field[at + 4].parse().unwrap(),
+            field[at.saturating_add(1)].parse().unwrap(),
+            field[at.saturating_add(2)].parse().unwrap(),
+            field[at.saturating_add(3)].parse().unwrap(),
+            field[at.saturating_add(4)].parse().unwrap(),
         ));
-        at += 5;
+        at = at.saturating_add(5);
     }
     assert_eq!(field[at], "=");
-    at += 1;
+    at = at.saturating_add(1);
     let box_count: usize = field[at].parse().unwrap();
-    at += 1;
+    at = at.saturating_add(1);
     let mut want_boxes = Vec::with_capacity(box_count);
     for _ in 0..box_count {
         want_boxes.push(MotionBox {
             x1: field[at].parse().unwrap(),
-            y1: field[at + 1].parse().unwrap(),
-            x2: field[at + 2].parse().unwrap(),
-            y2: field[at + 3].parse().unwrap(),
+            y1: field[at.saturating_add(1)].parse().unwrap(),
+            x2: field[at.saturating_add(2)].parse().unwrap(),
+            y2: field[at.saturating_add(3)].parse().unwrap(),
         });
-        at += 4;
+        at = at.saturating_add(4);
     }
     let fraction_bits = u64::from_str_radix(field[at], 16).unwrap();
-    at += 1;
+    at = at.saturating_add(1);
     let calibrating = field[at] == "1";
-    at += 1;
-    assert_eq!(at + 1, field.len());
+    at = at.saturating_add(1);
+    assert_eq!(at.saturating_add(1), field.len());
     (
         contours,
         want_boxes,
@@ -242,6 +242,27 @@ fn box_corners_are_scaled_by_the_height_ratio_and_truncated() {
             y1: 216,
             x2: 918,
             y2: 540
+        }]
+    );
+}
+
+#[test]
+fn a_contour_at_the_top_of_the_range_gives_a_box_at_the_scaled_top() {
+    let mut decider = fresh(8, 6);
+    let decision = decider.decide(&[contour(
+        usize::MAX,
+        usize::MAX,
+        usize::MAX,
+        usize::MAX,
+        u64::MAX,
+    )]);
+    assert_eq!(
+        decision.boxes,
+        vec![MotionBox {
+            x1: 257_698_037,
+            y1: 257_698_037,
+            x2: 257_698_037,
+            y2: 257_698_037
         }]
     );
 }

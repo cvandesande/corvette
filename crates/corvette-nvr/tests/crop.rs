@@ -6,7 +6,7 @@ const FIXTURE: &str = include_str!("fixtures/crop_pad_cases.txt");
 
 // The generator rule of tools/goldens/motion_crop.py, reimplemented for the tests.
 fn seeded_frame(width: usize, height: usize, seed: u64) -> Vec<u8> {
-    let mut bytes = vec![0u8; width * height * 3 / 2];
+    let mut bytes = vec![0u8; width.saturating_mul(height).saturating_mul(3) / 2];
     let mut state = seed;
     for slot in &mut bytes {
         state = state
@@ -28,14 +28,21 @@ fn fnv6a_hex(bytes: &[u8]) -> String {
 
 fn unhex(hex: &str) -> Vec<u8> {
     (0..hex.len() / 2)
-        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("two hex digits"))
+        .map(|i| {
+            u8::from_str_radix(
+                hex.get(i.saturating_mul(2)..i.saturating_mul(2).saturating_add(2))
+                    .expect("two hex digits"),
+                16,
+            )
+            .expect("two hex digits")
+        })
         .collect()
 }
 
 const fn frame_plane(bytes: &[u8], width: usize, height: usize) -> Plane<'_> {
     Plane::new(
         bytes,
-        Shape::new(width, height * 3 / 2).expect("a frame shape"),
+        Shape::new(width, height.saturating_mul(3) / 2).expect("a frame shape"),
     )
     .expect("a frame plane")
 }

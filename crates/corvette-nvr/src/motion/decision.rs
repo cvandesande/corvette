@@ -162,11 +162,11 @@ pub(crate) fn trunc_to_whole(product: f64) -> usize {
     let mut lo: u32 = 0;
     let mut hi: u32 = u32::MAX;
     while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
+        let mid = lo.saturating_add(hi.saturating_sub(lo).div_ceil(2));
         if f64::from(mid) <= product {
             lo = mid;
         } else {
-            hi = mid - 1;
+            hi = mid.saturating_sub(1);
         }
     }
     usize::try_from(lo).unwrap_or(usize::MAX)

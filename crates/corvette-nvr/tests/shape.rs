@@ -37,6 +37,14 @@ fn a_shape_whose_pixel_count_overflows_is_refused() {
 }
 
 #[test]
+fn the_pixel_count_equals_the_side_product() {
+    for (w, h) in [(1usize, 1usize), (640, 360), (1920, 1080), (usize::MAX, 1)] {
+        let shape = Shape::new(w, h).expect("a valid shape");
+        assert_eq!(shape.pixels(), w * h);
+    }
+}
+
+#[test]
 fn a_motion_frame_of_zero_width_or_height_is_refused() {
     assert!(motion_shape(Shape::new(1, 1000).expect("a valid shape"), 100).is_none());
     assert!(motion_shape(Shape::new(704, 576).expect("a valid shape"), 0).is_none());

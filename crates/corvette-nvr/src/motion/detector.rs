@@ -19,7 +19,7 @@ pub struct MotionDetector {
     average: RunningAverage,
     frame: Shape,
     motion: Shape,
-    masked: Vec<usize>,
+    masked: Vec<bool>,
 }
 
 impl MotionDetector {
@@ -33,12 +33,9 @@ impl MotionDetector {
         let decider = MotionDecider::new(settings, frame)?;
         let motion = decider.shape();
         let masked = match keep_mask {
-            Some(mask) if mask.shape() == motion => mask
-                .data()
-                .iter()
-                .enumerate()
-                .filter_map(|(index, &byte)| (byte == 0).then_some(index))
-                .collect(),
+            Some(mask) if mask.shape() == motion => {
+                mask.data().iter().map(|&byte| byte == 0).collect()
+            }
             Some(_) => return None,
             None => Vec::new(),
         };
@@ -54,7 +51,7 @@ impl MotionDetector {
         })
     }
 
-    /// Returns the decision for one full grey picture; `None` only when its shape differs from the shape given to `new`, the one refusal, which changes nothing.
+    /// Returns the decision for one full grey picture; `None` when its shape differs from the shape given to `new` or the contour walk refuses its grid.
     pub fn feed(&mut self, frame: Plane<'_>) -> Option<Decision> {
         if frame.shape() != self.frame {
             return None;
@@ -63,14 +60,16 @@ impl MotionDetector {
         if self.improve_contrast {
             picture = self.history.normalise(picture.plane())?;
         }
-        for &index in &self.masked {
-            picture.data_mut()[index] = 0;
+        for (byte, &masked) in picture.data_mut().iter_mut().zip(&self.masked) {
+            if masked {
+                *byte = 0;
+            }
         }
         let blurred = gaussian_blur(picture.plane());
         let difference = absolute_difference(blurred.plane(), self.average.to_image().plane())?;
         let thresholded = threshold_above(difference.plane(), self.threshold);
         let dilated = dilate_3x3(thresholded.plane());
-        let contours = external_contours(dilated.plane());
+        let contours = external_contours(dilated.plane())?;
         let decision = self.decider.decide(&contours);
         if let Some(weight) = decision.average_weight {
             self.average.accumulate(blurred.plane(), weight)?;

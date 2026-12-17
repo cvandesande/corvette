@@ -29,7 +29,9 @@ fn parse_number(text: &str) -> usize {
 fn decode_hex(hex: &str) -> Vec<u8> {
     (0..hex.len())
         .step_by(2)
-        .map(|position| u8::from_str_radix(&hex[position..position + 2], 16).unwrap())
+        .map(|position| {
+            u8::from_str_radix(hex.get(position..position.saturating_add(2)).unwrap(), 16).unwrap()
+        })
         .collect()
 }
 
@@ -45,18 +47,17 @@ fn fnv1a(values: &[f32]) -> u64 {
 }
 
 fn read_fixture() -> (Vec<Sequence>, Vec<(String, usize)>) {
-    let lines: Vec<&str> = FIXTURE.lines().collect();
-    let header: Vec<&str> = lines[0].split_whitespace().collect();
-    assert_eq!(header.first().copied(), Some("counts"));
+    let mut lines = FIXTURE.lines();
+    let header_line = lines.next().expect("a header line");
+    let mut header = header_line.split_whitespace();
+    assert_eq!(header.next(), Some("counts"));
     let mut counts = Vec::new();
-    for pair in header[1..].chunks_exact(2) {
-        counts.push((pair[0].to_string(), parse_number(pair[1])));
+    while let (Some(kind), Some(count)) = (header.next(), header.next()) {
+        counts.push((kind.to_string(), parse_number(count)));
     }
     let mut sequences = Vec::new();
-    let mut position = 1;
-    while position < lines.len() {
-        let fields: Vec<&str> = lines[position].split_whitespace().collect();
-        position += 1;
+    while let Some(sequence_line) = lines.next() {
+        let fields: Vec<&str> = sequence_line.split_whitespace().collect();
         assert_eq!(fields.first().copied(), Some("sequence"));
         let kind = fields[1].to_string();
         let width = parse_number(fields[3]);
@@ -70,8 +71,8 @@ fn read_fixture() -> (Vec<Sequence>, Vec<(String, usize)>) {
             frame_alpha: fields[10].parse().unwrap(),
             frame_height: setting,
         };
-        let mask_fields: Vec<&str> = lines[position].split_whitespace().collect();
-        position += 1;
+        let mask_line = lines.next().expect("a mask line");
+        let mask_fields: Vec<&str> = mask_line.split_whitespace().collect();
         assert_eq!(mask_fields.first().copied(), Some("mask"));
         let keep = if mask_fields[1] == "-" {
             None
@@ -86,8 +87,8 @@ fn read_fixture() -> (Vec<Sequence>, Vec<(String, usize)>) {
         let frame_count = parse_number(fields[11]);
         let mut frames = Vec::new();
         for _ in 0..frame_count {
-            let parts: Vec<&str> = lines[position].split_whitespace().collect();
-            position += 1;
+            let frame_line = lines.next().expect("a frame line");
+            let parts: Vec<&str> = frame_line.split_whitespace().collect();
             assert_eq!(parts.first().copied(), Some("frame"));
             assert_eq!(parts.get(2).copied(), Some("="));
             let grey = decode_hex(parts[1]);
@@ -96,17 +97,17 @@ fn read_fixture() -> (Vec<Sequence>, Vec<(String, usize)>) {
             for _ in 0..parse_number(parts[3]) {
                 boxes.push(MotionBox {
                     x1: parse_number(parts[cursor]),
-                    y1: parse_number(parts[cursor + 1]),
-                    x2: parse_number(parts[cursor + 2]),
-                    y2: parse_number(parts[cursor + 3]),
+                    y1: parse_number(parts[cursor.saturating_add(1)]),
+                    x2: parse_number(parts[cursor.saturating_add(2)]),
+                    y2: parse_number(parts[cursor.saturating_add(3)]),
                 });
-                cursor += 4;
+                cursor = cursor.saturating_add(4);
             }
             frames.push(RecordedFrame {
                 grey,
                 boxes,
                 calibrating: parts[cursor] == "1",
-                average_hash: parts[cursor + 1].to_string(),
+                average_hash: parts[cursor.saturating_add(1)].to_string(),
             });
         }
         sequences.push(Sequence {

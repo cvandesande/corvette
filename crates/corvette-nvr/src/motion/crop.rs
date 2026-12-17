@@ -45,12 +45,16 @@ impl Rect {
     }
 
     fn first_byte(&self, cols: i64, row: i64) -> Option<usize> {
-        let byte = (self.y0 + row).checked_mul(cols)?.checked_add(self.x0)?;
+        let byte = self
+            .y0
+            .checked_add(row)?
+            .checked_mul(cols)?
+            .checked_add(self.x0)?;
         usize::try_from(byte).ok()
     }
 
     fn width(&self) -> Option<usize> {
-        usize::try_from(self.x1 - self.x0).ok()
+        usize::try_from(self.x1.checked_sub(self.x0)?).ok()
     }
 }
 
@@ -79,88 +83,60 @@ struct CopyPlan {
     v_right_dst: Rect,
 }
 
-const fn copy_plan(
+fn copy_plan(
     clamped: &Rect,
     height: i64,
     cols: i64,
     side: i64,
     over_x: i64,
     over_y: i64,
-) -> CopyPlan {
+) -> Option<CopyPlan> {
     let uv_width = cols / 2;
     let uv_height = height / 4;
     let uv_x_offset = clamped.x0 / 2;
     let uv_y_offset = clamped.y0 / 4;
-    let uv_crop_width = (clamped.x1 - clamped.x0) / 2;
-    let uv_crop_height = (clamped.y1 - clamped.y0) / 4;
+    let uv_crop_width = clamped.x1.checked_sub(clamped.x0)? / 2;
+    let uv_crop_height = clamped.y1.checked_sub(clamped.y0)? / 4;
     let uv_over_x = over_x / 2;
     let uv_over_y = over_y / 4;
-    let u_top = height + uv_y_offset;
-    let v_top = height + uv_height + uv_y_offset;
-    let u_top_dst = side + uv_over_y;
-    let v_top_dst = side + side / 4 + uv_over_y;
-    CopyPlan {
+    let y_span_height = uv_crop_height.checked_mul(4)?;
+    let y_span_width = uv_crop_width.checked_mul(2)?;
+    let u_top = height.checked_add(uv_y_offset)?;
+    let v_top = u_top.checked_add(uv_height)?;
+    let u_top_dst = side.checked_add(uv_over_y)?;
+    let v_top_dst = u_top_dst.checked_add(side / 4)?;
+    let uv_x_end = uv_x_offset.checked_add(uv_crop_width)?;
+    let uv_right_x = uv_width.checked_add(uv_x_offset)?;
+    let uv_right_x_end = uv_right_x.checked_add(uv_crop_width)?;
+    let u_bottom = u_top.checked_add(uv_crop_height)?;
+    let v_bottom = v_top.checked_add(uv_crop_height)?;
+    let dst_uv_x_end = uv_over_x.checked_add(uv_crop_width)?;
+    let dst_uv_right_x = (side / 2).checked_add(uv_over_x)?;
+    let dst_uv_right_x_end = dst_uv_right_x.checked_add(uv_crop_width)?;
+    let u_bottom_dst = u_top_dst.checked_add(uv_crop_height)?;
+    let v_bottom_dst = v_top_dst.checked_add(uv_crop_height)?;
+    Some(CopyPlan {
         y_src: Rect::new(
             clamped.y0,
             clamped.x0,
-            clamped.y0 + uv_crop_height * 4,
-            clamped.x0 + uv_crop_width * 2,
+            clamped.y0.checked_add(y_span_height)?,
+            clamped.x0.checked_add(y_span_width)?,
         ),
-        u_left_src: Rect::new(
-            u_top,
-            uv_x_offset,
-            u_top + uv_crop_height,
-            uv_x_offset + uv_crop_width,
-        ),
-        u_right_src: Rect::new(
-            u_top,
-            uv_width + uv_x_offset,
-            u_top + uv_crop_height,
-            uv_width + uv_x_offset + uv_crop_width,
-        ),
-        v_left_src: Rect::new(
-            v_top,
-            uv_x_offset,
-            v_top + uv_crop_height,
-            uv_x_offset + uv_crop_width,
-        ),
-        v_right_src: Rect::new(
-            v_top,
-            uv_width + uv_x_offset,
-            v_top + uv_crop_height,
-            uv_width + uv_x_offset + uv_crop_width,
-        ),
+        u_left_src: Rect::new(u_top, uv_x_offset, u_bottom, uv_x_end),
+        u_right_src: Rect::new(u_top, uv_right_x, u_bottom, uv_right_x_end),
+        v_left_src: Rect::new(v_top, uv_x_offset, v_bottom, uv_x_end),
+        v_right_src: Rect::new(v_top, uv_right_x, v_bottom, uv_right_x_end),
         y_dst: Rect::new(
             over_y,
             over_x,
-            over_y + uv_crop_height * 4,
-            over_x + uv_crop_width * 2,
+            over_y.checked_add(y_span_height)?,
+            over_x.checked_add(y_span_width)?,
         ),
-        u_left_dst: Rect::new(
-            u_top_dst,
-            uv_over_x,
-            u_top_dst + uv_crop_height,
-            uv_over_x + uv_crop_width,
-        ),
-        u_right_dst: Rect::new(
-            u_top_dst,
-            side / 2 + uv_over_x,
-            u_top_dst + uv_crop_height,
-            side / 2 + uv_over_x + uv_crop_width,
-        ),
-        v_left_dst: Rect::new(
-            v_top_dst,
-            uv_over_x,
-            v_top_dst + uv_crop_height,
-            uv_over_x + uv_crop_width,
-        ),
-        v_right_dst: Rect::new(
-            v_top_dst,
-            side / 2 + uv_over_x,
-            v_top_dst + uv_crop_height,
-            side / 2 + uv_over_x + uv_crop_width,
-        ),
-    }
+        u_left_dst: Rect::new(u_top_dst, uv_over_x, u_bottom_dst, dst_uv_x_end),
+        u_right_dst: Rect::new(u_top_dst, dst_uv_right_x, u_bottom_dst, dst_uv_right_x_end),
+        v_left_dst: Rect::new(v_top_dst, uv_over_x, v_bottom_dst, dst_uv_x_end),
+        v_right_dst: Rect::new(v_top_dst, dst_uv_right_x, v_bottom_dst, dst_uv_right_x_end),
+    })
 }
 
 fn copy_rect(source: &Source<'_>, src: &Rect, target: &mut Target<'_>, dst: &Rect) -> bool {
@@ -171,10 +147,10 @@ fn copy_rect(source: &Source<'_>, src: &Rect, target: &mut Target<'_>, dst: &Rec
     if src.y1 <= src.y0 {
         return true;
     }
-    let Some(width) = src.width() else {
+    let (Some(width), Some(span)) = (src.width(), src.y1.checked_sub(src.y0)) else {
         return false;
     };
-    for row in 0..src.y1 - src.y0 {
+    for row in 0..span {
         let (Some(from), Some(to)) = (
             src.first_byte(source.cols, row),
             dst.first_byte(target.cols, row),
@@ -182,8 +158,10 @@ fn copy_rect(source: &Source<'_>, src: &Rect, target: &mut Target<'_>, dst: &Rec
             return false;
         };
         let (Some(src_bytes), Some(dst_bytes)) = (
-            source.data.get(from..from + width),
-            target.data.get_mut(to..to + width),
+            from.checked_add(width)
+                .and_then(|end| source.data.get(from..end)),
+            to.checked_add(width)
+                .and_then(|end| target.data.get_mut(to..end)),
         ) else {
             return false;
         };
@@ -203,8 +181,9 @@ pub fn crop_pad_i420(frame: Plane<'_>, region: Region) -> Result<Image, RegionEr
     if rows % 3 != 0 {
         return Err(RegionError::FrameShape);
     }
-    let height = rows / 3 * 2;
-    let canvas_size = (i64::from(region.y2) - i64::from(region.y1))
+    let height = (rows / 3).saturating_mul(2);
+    let canvas_size = i64::from(region.y2)
+        .saturating_sub(i64::from(region.y1))
         .div_euclid(4)
         .saturating_mul(4);
     if canvas_size < 4 {
@@ -232,13 +211,15 @@ pub fn crop_pad_i420(frame: Plane<'_>, region: Region) -> Result<Image, RegionEr
     if clamped.y0 >= clamped.y1 || clamped.x0 >= clamped.x1 {
         return Err(RegionError::OutsideFrame);
     }
-    if (clamped.x1 - clamped.x0) / 2 * 2 > side64 {
+    if (clamped.x1.saturating_sub(clamped.x0) / 2).saturating_mul(2) > side64 {
         return Err(RegionError::WiderThanCanvas);
     }
 
     let over_x = i64::from(region.x1).min(0).abs();
     let over_y = i64::from(region.y1).min(0).abs();
-    let plan = copy_plan(&clamped, height, cols, side64, over_x, over_y);
+    let Some(plan) = copy_plan(&clamped, height, cols, side64, over_x, over_y) else {
+        return Err(RegionError::WiderThanCanvas);
+    };
 
     let mut canvas = vec![128u8; shape.pixels()];
     let y_area_end = side.checked_mul(side).ok_or(RegionError::CanvasTooSmall)?;
@@ -254,7 +235,7 @@ pub fn crop_pad_i420(frame: Plane<'_>, region: Region) -> Result<Image, RegionEr
     };
     let mut target = Target {
         data: canvas.as_mut_slice(),
-        rows: side64 + side64 / 2,
+        rows: i64::try_from(canvas_rows).unwrap_or(i64::MAX),
         cols: side64,
     };
     for (src_rect, dst_rect) in [

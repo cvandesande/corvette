@@ -30,13 +30,13 @@ fn records() -> Vec<Record> {
         let count: usize = f[6].parse().expect("a count");
         let mut contours = Vec::with_capacity(count);
         for group in 0..count {
-            let at = 7 + 5 * group;
+            let at = group.saturating_mul(5).saturating_add(7);
             contours.push(Contour {
                 x: f[at].parse().expect("an x"),
-                y: f[at + 1].parse().expect("a y"),
-                width: f[at + 2].parse().expect("a contour width"),
-                height: f[at + 3].parse().expect("a contour height"),
-                twice_area: f[at + 4].parse().expect("a twice area"),
+                y: f[at.saturating_add(1)].parse().expect("a y"),
+                width: f[at.saturating_add(2)].parse().expect("a contour width"),
+                height: f[at.saturating_add(3)].parse().expect("a contour height"),
+                twice_area: f[at.saturating_add(4)].parse().expect("a twice area"),
             });
         }
         all.push(Record {
@@ -48,18 +48,18 @@ fn records() -> Vec<Record> {
             runs,
             contours,
         });
-        index += 1;
+        index = index.saturating_add(1);
     }
     all
 }
 
 fn decode(record: &Record) -> Vec<u8> {
-    let mut picture = Vec::with_capacity(record.width * record.height);
+    let mut picture = Vec::with_capacity(record.width.saturating_mul(record.height));
     let mut foreground = false;
     for run in record.runs.split(',') {
         let length: usize = run.parse().expect("a run length");
         picture.resize(
-            picture.len() + length,
+            picture.len().saturating_add(length),
             if foreground { record.level } else { 0 },
         );
         foreground = !foreground;
@@ -71,10 +71,10 @@ fn contours_at(rows: &[&str], level: u8) -> Vec<Contour> {
     let width = rows[0].chars().count();
     let picture: Vec<u8> = rows
         .iter()
-        .flat_map(|row| row.chars().map(|c| u8::from(c == '#') * level))
+        .flat_map(|row| row.chars().map(|c| if c == '#' { level } else { 0 }))
         .collect();
     let shape = Shape::new(width, rows.len()).expect("a shape");
-    external_contours(Plane::new(&picture, shape).expect("a plane"))
+    external_contours(Plane::new(&picture, shape).expect("a plane")).expect("contours")
 }
 
 fn contours(rows: &[&str]) -> Vec<Contour> {
@@ -121,7 +121,7 @@ fn the_contours_match_the_reference_for_every_record() {
         let picture = decode(record);
         let shape = Shape::new(record.width, record.height).expect("a shape");
         let plane = Plane::new(&picture, shape).expect("a plane");
-        let found = external_contours(plane);
+        let found = external_contours(plane).expect("contours");
         assert_eq!(
             found.len(),
             record.contours.len(),
@@ -253,7 +253,10 @@ fn an_empty_picture_has_no_contours_and_a_full_picture_is_one() {
         let picture = vec![0u8; width * height];
         let shape = Shape::new(width, height).expect("a shape");
         let plane = Plane::new(&picture, shape).expect("a plane");
-        assert!(external_contours(plane).is_empty(), "{width} by {height}");
+        assert!(
+            external_contours(plane).expect("contours").is_empty(),
+            "{width} by {height}"
+        );
     }
     assert_eq!(contours(&["#####"; 5]), [contour(0, 0, 5, 5, 32)]);
     assert_eq!(contours(&["#######"]), [contour(0, 0, 7, 1, 0)]);
