@@ -1,9 +1,10 @@
 # Live configuration reload
 
-Status: design for the human gate; unbuilt. It amends two contract statements for the
-detection settings named below: "Every configuration change takes effect at the next
+Status: stage one approved at the human gate on 2026-12-15 (three keys, apply route as
+the only trigger); unbuilt; GitHub issue 46 tracks it. It amends two contract statements
+for the detection settings named below: "Every configuration change takes effect at the next
 service restart" (decided 2026-11-20, `api-contracts.md:2405`) and "takes effect only as
-a whole" (`:2428`). A dedicated GitHub issue opens when the gate accepts the scope.
+a whole" (`:2428`).
 
 ## The problem
 
