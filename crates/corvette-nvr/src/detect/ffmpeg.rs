@@ -59,7 +59,7 @@ impl FrameSpec {
         if fps == 0 {
             return Err(SpecError::Rate);
         }
-        let half = u64::from(width) * u64::from(height) / 2;
+        let half = u64::from(width).saturating_mul(u64::from(height)) / 2;
         let Some(bytes) = half
             .checked_mul(3)
             .and_then(|bytes| usize::try_from(bytes).ok())

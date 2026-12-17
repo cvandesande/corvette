@@ -81,28 +81,36 @@ const INITIAL_STATE: [u32; 8] = [
 ];
 
 fn compress(state: &mut [u32; 8], block: &[u8]) {
-    let mut schedule = [0u32; 64];
-    for (idx, word) in schedule.iter_mut().take(16).enumerate() {
-        let base = idx * 4;
-        *word = u32::from_be_bytes([
-            block[base],
-            block[base + 1],
-            block[base + 2],
-            block[base + 3],
-        ]);
+    let mut schedule: Vec<u32> = Vec::with_capacity(64);
+    for chunk in block.as_chunks::<4>().0 {
+        schedule.push(u32::from_be_bytes(*chunk));
     }
-    for idx in 16..64 {
-        let old = schedule[idx - 15];
-        let last = schedule[idx - 2];
-        let spread = old.rotate_right(7) ^ old.rotate_right(18) ^ (old >> 3);
-        let gather = last.rotate_right(17) ^ last.rotate_right(19) ^ (last >> 10);
-        schedule[idx] = schedule[idx - 16]
-            .wrapping_add(spread)
-            .wrapping_add(schedule[idx - 7])
-            .wrapping_add(gather);
+    for _round in 0..24 {
+        let (_settled, tail) = schedule.split_at(schedule.len().saturating_sub(16));
+        let (w1615, tail) = tail.split_at(3);
+        let (_gap, tail) = tail.split_at(6);
+        let (w76, tail) = tail.split_at(2);
+        let (_gap, tail) = tail.split_at(3);
+        let (w21, _done) = tail.split_at(2);
+        let mut pair = [0_u32; 2];
+        for (slot, (((&w16, &w15), &w7), &w2)) in pair.iter_mut().zip(
+            w1615
+                .iter()
+                .zip(w1615.iter().skip(1))
+                .zip(w76.iter())
+                .zip(w21.iter()),
+        ) {
+            let spread = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+            let gather = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+            *slot = w16
+                .wrapping_add(spread)
+                .wrapping_add(w7)
+                .wrapping_add(gather);
+        }
+        schedule.extend_from_slice(&pair);
     }
     let mut work = *state;
-    for idx in 0..64 {
+    for (&round_key, &word) in K.iter().zip(&schedule) {
         let choose = (work[4] & work[5]) ^ (!work[4] & work[6]);
         let majority = (work[0] & work[1]) ^ (work[0] & work[2]) ^ (work[1] & work[2]);
         let carry = work[7]
@@ -110,8 +118,8 @@ fn compress(state: &mut [u32; 8], block: &[u8]) {
                 work[4].rotate_right(6) ^ work[4].rotate_right(11) ^ work[4].rotate_right(25),
             )
             .wrapping_add(choose)
-            .wrapping_add(K[idx])
-            .wrapping_add(schedule[idx]);
+            .wrapping_add(round_key)
+            .wrapping_add(word);
         let turn = (work[0].rotate_right(2) ^ work[0].rotate_right(13) ^ work[0].rotate_right(22))
             .wrapping_add(majority);
         work[7] = work[6];
@@ -132,7 +140,7 @@ fn compress(state: &mut [u32; 8], block: &[u8]) {
 #[must_use]
 pub fn revision(bytes: &[u8]) -> String {
     let bit_length = (bytes.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(bytes.len() + 72);
+    let mut padded = Vec::with_capacity(bytes.len().saturating_add(72));
     padded.extend_from_slice(bytes);
     padded.push(0x80);
     while padded.len() % 64 != 56 {
@@ -146,7 +154,7 @@ pub fn revision(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(71);
     out.push_str("sha256:");
     for value in state {
-        let _ = write!(out, "{value:08x}");
+        write!(out, "{value:08x}").ok();
     }
     out
 }

@@ -35,6 +35,7 @@ const CAMERAS_PREFIX: &str = "/corvette/api/v1/cameras/";
 const OBJECTS_SUFFIX: &str = "/objects";
 const ENABLED_SUFFIX: &str = "/enabled";
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const HEAD_READ_WINDOW: usize = 1024;
 /// Toggles a state-topic listener may miss before it resynchronises from `enabled_snapshot`.
 const ENABLED_BROADCAST_QUEUE: usize = 64;
 
@@ -200,22 +201,25 @@ enum BodyRead {
 /// Reads the request head and any body bytes already buffered with it; the body prefix follows the terminator.
 async fn read_head(stream: &mut UnixStream) -> Result<(Vec<u8>, Vec<u8>), HeadRead> {
     let mut buffer = Vec::new();
-    let mut chunk = [0_u8; 1024];
+    let mut chunk: Vec<u8> = Vec::new();
     loop {
         if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-            let prefix = buffer.split_off(end + 4);
+            let prefix = buffer.split_off(end.saturating_add(4));
             buffer.truncate(end);
             return Ok((buffer, prefix));
         }
         // Reads are sized to the room left, so a terminator past the limit is never seen.
-        let remaining = MAX_HEAD_BYTES - buffer.len();
+        let remaining = MAX_HEAD_BYTES.saturating_sub(buffer.len());
         if remaining == 0 {
             return Err(HeadRead::TooLarge);
         }
-        let room = remaining.min(chunk.len());
-        match stream.read(&mut chunk[..room]).await {
+        chunk.resize(remaining.min(HEAD_READ_WINDOW), 0);
+        match stream.read(&mut chunk).await {
             Ok(0) => return Err(HeadRead::Closed),
-            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+            Ok(read) => {
+                chunk.truncate(read);
+                buffer.extend_from_slice(&chunk);
+            }
             Err(err) => {
                 crate::detect::log_event("service", "head-read-error", err);
                 return Err(HeadRead::Closed);
@@ -333,7 +337,7 @@ async fn read_body(
     read_timeout: Duration,
 ) -> BodyRead {
     let mut body: Vec<u8> = prefix.iter().copied().take(length).collect();
-    let missing = length - body.len();
+    let missing = length.saturating_sub(body.len());
     if missing == 0 {
         return BodyRead::Complete(body);
     }
@@ -362,7 +366,7 @@ fn parse_request_line(head: &[u8]) -> Option<(&str, &str)> {
     let line = head
         .windows(2)
         .position(|window| window == b"\r\n")
-        .map_or(head, |end| &head[..end]);
+        .map_or(head, |end| head.split_at(end).0);
     let line = std::str::from_utf8(line).ok()?;
     let mut parts = line.split(' ');
     let method = parts.next().filter(|part| !part.is_empty())?;
@@ -372,7 +376,8 @@ fn parse_request_line(head: &[u8]) -> Option<(&str, &str)> {
         return None;
     }
     let version = version.as_bytes();
-    if version.len() != 8 || version[..7] != *b"HTTP/1." || !version[7].is_ascii_digit() {
+    if !matches!(version, [b'H', b'T', b'T', b'P', b'/', b'1', b'.', digit] if digit.is_ascii_digit())
+    {
         return None;
     }
     Some((method, target))

@@ -135,7 +135,8 @@ pub async fn run(
         serve_until_first_end(first_stop, &mut api_task, &mut bridge_task, &mut done_rx).await;
 
     let mut clean = ended_first.is_none();
-    let _ = api_stop.send(true);
+    // A dropped receiver already ended that task: the stop answer is dropped on purpose.
+    api_stop.send(true).ok();
     if api_task.await.is_err() {
         announce_drain_panic("api server");
         clean = false;
@@ -176,7 +177,8 @@ async fn drain_detection(
     if hold_ms > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
     }
-    let _ = detect_stop.send(true);
+    // The detection role may already be gone after a panic: the stop answer is dropped on purpose.
+    detect_stop.send(true).ok();
     if let Some(code) = done_rx.recv().await {
         return code == ExitCode::SUCCESS;
     }
@@ -333,7 +335,8 @@ fn spawn_detection(
             detect_stop_rx,
             Some(detect_ready_tx),
         );
-        let _ = done_tx.blocking_send(code);
+        // Nobody collects the exit code when the reader is gone: dropped on purpose.
+        done_tx.blocking_send(code).ok();
     });
     (done_rx, detect_ready_rx)
 }
@@ -574,7 +577,7 @@ enabled = false
     async fn the_ready_line_follows_every_step_end_line() {
         let dir =
             std::env::temp_dir().join(format!("corvette-nvr-startup-run-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).expect("temp dir created");
         let camera_file = crate::detect::Config::from_toml(MINIMAL_CAMERA_FILE)
             .expect("the minimal camera file parses");
@@ -716,7 +719,7 @@ enabled = false
     fn toggle_cameras(tag: &str) -> (ToggleCameras, Arc<ServiceState>) {
         let dir =
             std::env::temp_dir().join(format!("corvette-nvr-forward-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).expect("temp dir created");
         std::fs::write(dir.join("labels.txt"), "0 person\n").expect("labels written");
         let ffmpeg = dir.join("stub-ffmpeg");

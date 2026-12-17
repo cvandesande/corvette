@@ -119,7 +119,7 @@ async fn main() -> ExitCode {
         Err(err) => {
             corvette_log::error(Component::Nvr, format_args!("failed to start: {err}"));
             if let Ok(socket_path) = std::env::var(SOCKET_PATH_ENV) {
-                let _ = std::fs::remove_file(socket_path);
+                std::fs::remove_file(socket_path).ok();
             }
             ExitCode::FAILURE
         }
@@ -184,7 +184,7 @@ fn enabled_state(mut args: Vec<OsString>, index_path: &Path) -> Vec<OsString> {
 fn enabled_state_path(args: &[OsString], index_path: &Path) -> PathBuf {
     args.iter()
         .position(|arg| arg == "--enabled-state")
-        .and_then(|position| args.get(position + 1))
+        .and_then(|position| args.get(position.saturating_add(1)))
         .map_or_else(|| state_path_from(index_path), PathBuf::from)
 }
 
@@ -414,7 +414,7 @@ fn watch_stop_signals(stop: watch::Sender<bool>) -> std::io::Result<()> {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
         }
-        let _ = stop.send(true);
+        stop.send(true).ok();
         tokio::select! {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}

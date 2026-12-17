@@ -8,6 +8,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use crate::detect::clock::FrameClock;
 use crate::detect::ffmpeg::FrameSpec;
 
+const READ_WINDOW: usize = 1 << 16;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
     pub index: u64,
@@ -53,6 +55,7 @@ pub struct FrameReader<R> {
     clock: FrameClock,
     frame_bytes: usize,
     buffer: Vec<u8>,
+    window: Vec<u8>,
     filled: usize,
     next_index: u64,
 }
@@ -66,6 +69,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             clock,
             frame_bytes,
             buffer: vec![0; frame_bytes],
+            window: Vec::new(),
             filled: 0,
             next_index: 0,
         }
@@ -75,7 +79,9 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     /// Returns [`ReadError::Io`] when the stream fails, [`ReadError::Truncated`] when it ends inside a frame.
     pub async fn next_frame(&mut self) -> Result<Option<Frame>, ReadError> {
         while self.filled < self.buffer.len() {
-            let read = self.reader.read(&mut self.buffer[self.filled..]).await?;
+            let room = self.buffer.len().saturating_sub(self.filled);
+            self.window.resize(room.min(READ_WINDOW), 0);
+            let read = self.reader.read(&mut self.window).await?;
             if read == 0 {
                 if self.filled == 0 {
                     return Ok(None);
@@ -85,7 +91,11 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                     want: self.buffer.len(),
                 });
             }
-            self.filled += read;
+            self.window.truncate(read);
+            for (slot, byte) in self.buffer.iter_mut().skip(self.filled).zip(&self.window) {
+                *slot = *byte;
+            }
+            self.filled = self.filled.saturating_add(read);
         }
         let data = std::mem::replace(&mut self.buffer, vec![0; self.frame_bytes]);
         self.filled = 0;
@@ -97,5 +107,23 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             data,
         };
         Ok(Some(frame))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detect::ffmpeg::Decode;
+    use tokio::io::{AsyncWriteExt, duplex};
+    #[tokio::test]
+    async fn a_frame_spanning_two_window_reads_arrives_intact() {
+        let spec = FrameSpec::new(8, 8, 10, Decode::Cpu).expect("valid spec");
+        let (mut writer, reader) = duplex(64);
+        let bytes = (0u8..192).collect::<Vec<u8>>();
+        tokio::spawn(async move { writer.write_all(&bytes).await.expect("write all") });
+        let mut reader = FrameReader::new(reader, spec, FrameClock::replay(Duration::ZERO, spec));
+        let f = reader.next_frame().await.expect("read").expect("frame");
+        assert_eq!((f.data.first(), f.data.last()), (Some(&0), Some(&95)));
+        assert_eq!((f.index, f.time), (0, Duration::ZERO));
     }
 }

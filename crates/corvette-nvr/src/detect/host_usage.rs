@@ -94,11 +94,11 @@ fn parse_cpu_max_permille(text: &str) -> Option<CpuMax> {
     let mut words = text.split_whitespace();
     let quota = words.next()?;
     let period = words.next()?.parse::<u64>().ok()?;
-    if quota == "max" || period == 0 {
+    if quota == "max" {
         return Some(CpuMax::Unlimited);
     }
     let quota = quota.parse::<u64>().ok()?;
-    let permille = quota.saturating_mul(1000) / period;
+    let permille = quota.saturating_mul(1000).checked_div(period)?;
     Some(CpuMax::Quota(u32::try_from(permille).unwrap_or(u32::MAX)))
 }
 
@@ -160,6 +160,15 @@ mod tests {
             Some(500_000_000)
         );
         assert_eq!(parse_working_set_bytes("800000000\n", "anon 100\n"), None);
+    }
+
+    #[test]
+    fn hostile_cpu_quota_lines_answer_nothing() {
+        assert!(parse_cpu_max_permille("100000 0\n").is_none());
+        assert!(parse_cpu_max_permille("abc 100000\n").is_none());
+        assert!(parse_cpu_max_permille("-5 100000\n").is_none());
+        assert!(parse_cpu_max_permille("100000\n").is_none());
+        assert!(parse_cpu_max_permille("").is_none());
     }
 
     #[test]

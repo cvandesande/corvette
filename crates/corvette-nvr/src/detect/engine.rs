@@ -63,7 +63,7 @@ impl Labels {
             if line.trim().is_empty() {
                 continue;
             }
-            let line_number = number + 1;
+            let line_number = number.saturating_add(1);
             let (index_text, name) = line.split_once(' ').unwrap_or((line, ""));
             let Ok(found) = index_text.parse::<u32>() else {
                 return Err(LabelError::NotANumber {
@@ -83,7 +83,7 @@ impl Labels {
                 return Err(LabelError::MissingName { line: line_number });
             }
             names.push(name.to_owned());
-            expected += 1;
+            expected = expected.saturating_add(1);
         }
         Ok(Self { names })
     }
@@ -185,7 +185,7 @@ impl WorkerClient {
     /// `Io` on socket failure or timeout, any error spends the client; `Worker` on an error reply.
     pub fn infer(&mut self, tensor: &[u8; TENSOR_BYTES]) -> Result<Vec<Row>, EngineError> {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         let frame = Request::InferRequest {
             id,
             deadline_ms: self.request_deadline_ms,
@@ -224,7 +224,7 @@ impl WorkerClient {
 
     pub(crate) fn health(&mut self) -> Result<WorkerHealth, EngineError> {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         let frame = Request::HealthRequest {
             id,
             deadline_ms: self.request_deadline_ms,

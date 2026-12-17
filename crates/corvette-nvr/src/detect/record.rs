@@ -66,14 +66,14 @@ fn write_line<W: Write>(writer: &mut W, what: &str, line: &str) -> Result<(), Re
 fn header_line(header: &RecordHeader) -> Result<String, RecordError> {
     let detect_fps = number(header.detect_fps, "detect_fps")?;
     let mut line = String::new();
-    let _ = writeln!(
+    writeln!(
         line,
         "{{\"schema\":1,\"camera\":{camera},\"segment\":{segment},\"frame_width\":{width},\"frame_height\":{height},\"detect_fps\":{detect_fps}}}",
         camera = json_string(&header.camera),
         segment = json_string(&header.segment),
         width = header.frame_width,
         height = header.frame_height,
-    );
+    ).ok();
     Ok(line)
 }
 
@@ -82,10 +82,11 @@ fn frame_line(frame: &FrameObjects) -> Result<String, RecordError> {
     let objects = object_entries(frame)?;
     let ended = json_array(&frame.ended);
     let mut line = String::new();
-    let _ = writeln!(
+    writeln!(
         line,
         "{{\"frame_time\":{frame_time},\"objects\":[{objects}],\"ended\":[{ended}]}}"
-    );
+    )
+    .ok();
     Ok(line)
 }
 
@@ -116,13 +117,13 @@ fn object_line(object: &TrackedObject) -> Result<String, RecordError> {
         "moving"
     };
     let mut line = String::new();
-    let _ = write!(
+    write!(
         line,
         "{{\"id\":{id},\"label\":{label},\"score\":{score},\"confirmed\":{confirmed},\"box\":[{box_text}],\"first_seen\":{first_seen},\"last_seen\":{last_seen},\"zones_now\":[{zones_now}],\"zones_entered\":[{zones_entered}],\"state\":\"{state}\"}}",
         id = json_string(&object.id),
         label = json_string(&object.label),
         confirmed = object.confirmed,
-    );
+    ).ok();
     Ok(line)
 }
 
@@ -136,7 +137,7 @@ fn json_array(values: &[String]) -> String {
 
 #[must_use]
 pub fn json_string(value: &str) -> String {
-    let mut quoted = String::with_capacity(value.len() + 2);
+    let mut quoted = String::with_capacity(value.len().saturating_add(2));
     quoted.push('"');
     for character in value.chars() {
         match character {
@@ -146,7 +147,7 @@ pub fn json_string(value: &str) -> String {
             '\r' => quoted.push_str("\\r"),
             '\t' => quoted.push_str("\\t"),
             control @ '\0'..='\u{1f}' => {
-                let _ = write!(quoted, "\\u{:04x}", u32::from(control));
+                write!(quoted, "\\u{:04x}", u32::from(control)).ok();
             }
             plain => quoted.push(plain),
         }

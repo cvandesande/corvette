@@ -14,12 +14,13 @@ use tokio::sync::watch;
 
 const READ_TIMEOUT: Duration = Duration::from_millis(200);
 const STATUS: &str = "/corvette/api/v1/detection/status";
+const VALIDATE: &str = "/corvette/api/v1/detection/config/validate";
 
 fn socket_path(test: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("corvette-service-{test}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp directory");
     let socket = dir.join("s.sock");
-    let _ = std::fs::remove_file(&socket);
+    std::fs::remove_file(&socket).ok();
     socket
 }
 
@@ -569,6 +570,20 @@ async fn garbage_request_line_answers_bad_request() {
 }
 
 #[tokio::test]
+async fn a_request_version_that_is_not_http_one_digit_answers_bad_request() {
+    let socket = start("bad_version", Vec::new());
+    for line in [
+        "GET {STATUS} HTTP/1\r\n\r\n",
+        "GET {STATUS} HTTP/1.X\r\n\r\n",
+        "GET {STATUS} HTTP/2.0\r\n\r\n",
+        "GET {STATUS} HTTP/1.0extra\r\n\r\n",
+    ] {
+        let response = request(&socket, line.replace("{STATUS}", STATUS).as_bytes()).await;
+        assert_eq!(status_code(&response), 400, "for {line}");
+    }
+}
+
+#[tokio::test]
 async fn request_head_over_the_cap_answers_too_large() {
     let socket = start("too_large", Vec::new());
     let pad = "x".repeat(8192);
@@ -614,4 +629,43 @@ async fn every_response_carries_the_four_headers() {
     for bytes in requests {
         assert_common_headers(&request(&socket, &bytes).await);
     }
+}
+
+#[tokio::test]
+async fn a_declared_body_that_never_arrives_answers_the_missing_body_error() {
+    let socket = start("lying_length", Vec::new());
+    let head = format!("POST {VALIDATE} HTTP/1.1\r\nContent-Length: 50\r\n\r\n");
+    let response = request(&socket, head.as_bytes()).await;
+    assert_eq!(status_code(&response), 400);
+    assert!(
+        body(&response).contains("\"detail\":\"the body is missing\""),
+        "{}",
+        body(&response)
+    );
+}
+
+#[tokio::test]
+async fn a_body_shorter_than_declared_closes_without_an_answer() {
+    let socket = start("short_body", Vec::new());
+    let mut stream = UnixStream::connect(&socket).await.expect("connect");
+    let head = format!("POST {VALIDATE} HTTP/1.1\r\nContent-Length: 50\r\n\r\nshort");
+    stream.write_all(head.as_bytes()).await.expect("write head");
+    stream.shutdown().await.expect("half close");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.expect("eof");
+    assert!(response.is_empty(), "expected no answer: {response:?}");
+}
+
+#[tokio::test]
+async fn a_head_cut_off_mid_stream_closes_without_an_answer() {
+    let socket = start("cut_head", Vec::new());
+    let mut stream = UnixStream::connect(&socket).await.expect("connect");
+    let partial = format!("POST {STATUS} HTT");
+    stream
+        .write_all(partial.as_bytes())
+        .await
+        .expect("write partial");
+    drop(stream);
+    let response = request(&socket, &get(STATUS)).await;
+    assert_eq!(status_code(&response), 200);
 }

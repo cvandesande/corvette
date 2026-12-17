@@ -87,7 +87,9 @@ impl WorkerLink {
                 Ok(client)
             }
             Err(error) => {
-                self.retry_at = now + self.backoff.after_run(Duration::ZERO);
+                self.retry_at = now
+                    .checked_add(self.backoff.after_run(Duration::ZERO))
+                    .unwrap_or(now);
                 Err(error)
             }
         }
@@ -102,8 +104,10 @@ impl WorkerLink {
         let ran_for = self
             .connected_at
             .take()
-            .map_or(Duration::ZERO, |at| now - at);
-        self.retry_at = now + self.backoff.after_run(ran_for);
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        self.retry_at = now
+            .checked_add(self.backoff.after_run(ran_for))
+            .unwrap_or(now);
     }
 
     #[must_use]

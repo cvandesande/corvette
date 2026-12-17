@@ -31,7 +31,7 @@ struct SocketDir(PathBuf);
 
 impl Drop for SocketDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        std::fs::remove_dir_all(&self.0).ok();
     }
 }
 
@@ -285,9 +285,10 @@ fn count_newlines(stream: &UnixStream) -> usize {
         match stream.try_read(&mut chunk) {
             Ok(0) => return lines,
             Ok(read) => {
-                lines += chunk[..read]
-                    .iter()
-                    .fold(0, |count, byte| count + usize::from(*byte == b'\n'));
+                let found = chunk[..read].iter().fold(0_usize, |count, byte| {
+                    count.saturating_add(usize::from(*byte == b'\n'))
+                });
+                lines = lines.saturating_add(found);
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => return lines,
             Err(error) => panic!("reading the live subscriber failed: {error}"),
@@ -371,7 +372,7 @@ impl Infer for Engine {
 fn flat_frame(spec: &FrameSpec, index: u64) -> Frame {
     Frame {
         index,
-        time: Duration::from_millis(100 * (index + 1)),
+        time: Duration::from_millis(index.saturating_add(1).saturating_mul(100)),
         data: vec![0x80; spec.frame_bytes()],
     }
 }
@@ -451,7 +452,9 @@ async fn serve_front_state(handle: &CameraHandle) -> (PathBuf, PathBuf, [SocketD
     let (status_path, status_dir) = temp_socket("none-status");
     let status_listener = UnixListener::bind(&status_path).unwrap();
     tokio::spawn(async move {
-        let _ = serve(status_listener, Arc::new(service_state), None, None).await;
+        serve(status_listener, Arc::new(service_state), None, None)
+            .await
+            .ok();
     });
     tokio::time::sleep(TICK).await;
     (status_path, events_path, [status_dir, events_dir])
@@ -595,7 +598,7 @@ impl TrackAccept for RetryAccept {
         let injected_failure = {
             let mut left = self.failures.lock().unwrap();
             if *left > 0 {
-                *left -= 1;
+                *left = left.saturating_sub(1);
                 true
             } else {
                 false

@@ -28,7 +28,7 @@ fn read_request_frame(stream: &mut UnixStream) -> Vec<u8> {
         .read_exact(&mut header_bytes)
         .expect("request header");
     let header = parse_header(&header_bytes).expect("header decodes");
-    let mut frame = vec![0u8; HEADER_LEN + header.body_len];
+    let mut frame = vec![0u8; HEADER_LEN.saturating_add(header.body_len)];
     frame[..HEADER_LEN].copy_from_slice(&header_bytes);
     stream
         .read_exact(&mut frame[HEADER_LEN..])
@@ -102,7 +102,9 @@ fn wait_for_connect_attempt(
     tensor: &[u8; TENSOR_BYTES],
     started: Instant,
 ) -> Duration {
-    let stop = Instant::now() + Duration::from_millis(400);
+    let stop = Instant::now()
+        .checked_add(Duration::from_millis(400))
+        .expect("deadline within the clock");
     loop {
         match link.infer(tensor) {
             Err(EngineError::Io(text)) if text.contains("until its retry") => {

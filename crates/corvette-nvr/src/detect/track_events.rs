@@ -97,7 +97,7 @@ impl Subscriber {
             return;
         }
         if droppable && state.lines.len() >= TRACK_EVENTS_QUEUE_LINES {
-            state.dropped += 1;
+            state.dropped = state.dropped.saturating_add(1);
             let oldest = state.lines.iter().position(|line| line.droppable);
             let Some(oldest) = oldest else {
                 let dropped = state.dropped;
@@ -393,8 +393,12 @@ async fn publish(
         sequence = sequence.saturating_add(1);
         sequence
     };
-    let mut alive =
-        tokio::time::interval_at(tokio::time::Instant::now() + ALIVE_INTERVAL, ALIVE_INTERVAL);
+    let started = tokio::time::Instant::now();
+    // A first tick past the clock's end means tick at once: the honest degenerate.
+    let mut alive = tokio::time::interval_at(
+        started.checked_add(ALIVE_INTERVAL).unwrap_or(started),
+        ALIVE_INTERVAL,
+    );
     // Each processed frame re-sends health; a gap in those sends is the only sign of a wedged runner.
     let mut last_processed: Option<Instant> = None;
     loop {

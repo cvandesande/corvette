@@ -87,7 +87,7 @@ async fn shutdown_signal() {
         }
         Err(_) => {
             // No SIGTERM on this platform: stop on Ctrl-C alone.
-            let _ = tokio::signal::ctrl_c().await;
+            tokio::signal::ctrl_c().await.ok();
         }
     }
 }

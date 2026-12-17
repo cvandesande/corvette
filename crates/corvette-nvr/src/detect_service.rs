@@ -64,6 +64,7 @@ const PROBE_IO_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_REQUEST: &str = "GET /corvette/api/v1/detection/status HTTP/1.1\r\nHost: corvette-detect\r\nConnection: close\r\n\r\n";
 // A peer that streams without a newline cannot grow the probe past this read cap.
 const MAX_PROBE_ANSWER: usize = 8192;
+const PROBE_READ_WINDOW: usize = 1024;
 
 #[derive(Debug)]
 pub enum Invocation {
@@ -159,15 +160,15 @@ pub fn parse(
     let mut slots = FlagSlots::default();
     let mut saw_probe = false;
     let mut index = 0;
-    while index < args.len() {
-        let flag = text(&args[index]);
+    while let Some(arg) = args.get(index) {
+        let flag = text(arg);
         match flag.as_str() {
             "--probe" => {
                 if saw_probe {
                     return Err("flag --probe given twice".to_string());
                 }
                 saw_probe = true;
-                index += 1;
+                index = index.saturating_add(1);
                 continue;
             }
             "--dial-only" => {
@@ -175,7 +176,7 @@ pub fn parse(
                     return Err("flag --dial-only given twice".to_string());
                 }
                 slots.dial_only = true;
-                index += 1;
+                index = index.saturating_add(1);
                 continue;
             }
             "--restream-address" => {
@@ -223,10 +224,14 @@ pub fn parse(
                     "--enabled-state" => &mut slots.enabled_state,
                     other => return Err(format!("unknown argument {other}")),
                 };
-                set_path(slot, &name[2..], argument(args, index, &flag)?)?;
+                set_path(
+                    slot,
+                    name.trim_start_matches('-'),
+                    argument(args, index, &flag)?,
+                )?;
             }
         }
-        index += 2;
+        index = index.saturating_add(2);
     }
     if saw_probe {
         if let Some(name) = slots.extra_with_probe() {
@@ -401,7 +406,7 @@ fn require_absolute(path: PathBuf, source: &str) -> Result<PathBuf, String> {
 }
 
 fn argument<'a>(args: &'a [OsString], at: usize, flag: &str) -> Result<&'a OsStr, String> {
-    args.get(at + 1)
+    args.get(at.saturating_add(1))
         .map(OsString::as_os_str)
         .ok_or_else(|| format!("flag {flag} needs a value"))
 }
@@ -470,7 +475,7 @@ fn prepare(
     let options = match parse(args, env_socket, env_ipc_socket) {
         Err(message) => return Err(usage_error(&message)),
         Ok(Invocation::Help) => {
-            let _ = std::io::stdout().write_all(USAGE.as_bytes());
+            std::io::stdout().write_all(USAGE.as_bytes()).ok();
             return Err(ExitCode::SUCCESS);
         }
         Ok(Invocation::Probe { socket }) => return Err(run_probe(&socket)),
@@ -587,7 +592,8 @@ fn serve_with_stop(
             feed: Arc::clone(&feed),
             stopped: Arc::clone(&stopped),
         };
-        let _ = ready.send(handle);
+        // The handle reaches only a caller that still waits; dropping it when none waits is intended.
+        ready.send(handle).ok();
     }
     let listener = match bind_all(&runtime, options, &state, &toggles, &feed) {
         Ok(listener) => listener,
@@ -785,14 +791,21 @@ fn probe_status(path: &Path) -> Result<(), String> {
 }
 
 fn read_status_line(stream: &mut UnixStream) -> Result<String, String> {
-    let mut answer = vec![0u8; MAX_PROBE_ANSWER];
-    let mut filled = 0;
-    while filled < answer.len() {
-        match stream.read(&mut answer[filled..]) {
+    let mut collected: Vec<u8> = Vec::new();
+    let mut window: Vec<u8> = Vec::new();
+    loop {
+        let room = MAX_PROBE_ANSWER.saturating_sub(collected.len());
+        if room == 0 {
+            break;
+        }
+        window.resize(room.min(PROBE_READ_WINDOW), 0);
+        match stream.read(&mut window) {
             Ok(0) => break,
             Ok(read) => {
-                filled += read;
-                if answer[..filled].contains(&b'\n') {
+                window.truncate(read);
+                let saw_newline = window.contains(&b'\n');
+                collected.extend_from_slice(&window);
+                if saw_newline {
                     break;
                 }
             }
@@ -802,10 +815,10 @@ fn read_status_line(stream: &mut UnixStream) -> Result<String, String> {
             Err(error) => return Err(format!("status answer could not be read: {error}")),
         }
     }
-    if filled == 0 {
+    if collected.is_empty() {
         return Err("the answer was empty".to_string());
     }
-    let head = String::from_utf8_lossy(&answer[..filled]);
+    let head = String::from_utf8_lossy(&collected);
     let first_line = head.lines().next().map_or_else(String::new, str::to_owned);
     Ok(first_line)
 }
@@ -1127,8 +1140,8 @@ fn log_event(unit: &str, event: &str, detail: impl std::fmt::Display) {
 }
 
 fn usage_error(message: &str) -> ExitCode {
-    let _ = writeln!(std::io::stderr(), "corvette-detect-service: {message}");
-    let _ = std::io::stderr().write_all(USAGE.as_bytes());
+    writeln!(std::io::stderr(), "corvette-detect-service: {message}").ok();
+    std::io::stderr().write_all(USAGE.as_bytes()).ok();
     ExitCode::from(EXIT_USAGE)
 }
 

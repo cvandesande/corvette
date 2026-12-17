@@ -9,7 +9,8 @@ fn main() {
     let path = std::env::args_os()
         .nth(1)
         .unwrap_or_else(|| std::ffi::OsString::from("worker.sock"));
-    let _ = std::fs::remove_file(&path);
+    // Best-effort unlink of a stale stub socket: dropped on purpose.
+    std::fs::remove_file(&path).ok();
     let Ok(listener) = UnixListener::bind(&path) else {
         std::process::exit(1);
     };
