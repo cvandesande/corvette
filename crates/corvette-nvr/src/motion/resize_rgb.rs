@@ -6,6 +6,8 @@ const COEF_SCALE: f32 = 2048.0; // OpenCV's fixed-point coefficient grid, 1 << 1
 struct Tap {
     start: usize,
     next: usize,
+    left: (usize, usize),
+    right: (usize, usize),
     w0: i32,
     w1: i32,
 }
@@ -28,14 +30,16 @@ pub fn resize_linear_rgb(src: &[u8], from: Shape, to: Shape) -> Option<Vec<u8>> 
     if from == to {
         return Some(src.to_vec());
     }
-    if from.width() == 2 * to.width() && from.height() == 2 * to.height() {
+    if from.width() == to.width().saturating_mul(2)
+        && from.height() == to.height().saturating_mul(2)
+    {
         return box_average(src, from, to); // the exact-2 geometry takes OpenCV's area path
     }
     let columns = axis_taps(from.width(), to.width())?;
     let rows = axis_taps(from.height(), to.height())?;
-    let row_bytes = from.width() * 3;
+    let row_bytes = from.width().saturating_mul(3);
     let mut out = vec![0u8; out_len];
-    for (out_row, tap) in out.chunks_mut(to.width() * 3).zip(&rows) {
+    for (out_row, tap) in out.chunks_mut(to.width().saturating_mul(3)).zip(&rows) {
         let above = horizontal_row(src, tap.start, row_bytes, &columns)?;
         let below = if tap.next == tap.start {
             above.clone()
@@ -45,7 +49,13 @@ pub fn resize_linear_rgb(src: &[u8], from: Shape, to: Shape) -> Option<Vec<u8>> 
         for ((a, b), byte) in above.iter().zip(&below).zip(out_row) {
             // The `>> 4` per horizontal half and the `>> 16` per vertical weight before the
             // final `+ 2` shift are OpenCV's fixed-point cast to uchar, not single-rounding.
-            let value = ((tap.w0 * (a >> 4)) >> 16) + ((tap.w1 * (b >> 4)) >> 16) + 2;
+            let value: i32 = [
+                [tap.w0, a >> 4].into_iter().product::<i32>() >> 16,
+                [tap.w1, b >> 4].into_iter().product::<i32>() >> 16,
+                2,
+            ]
+            .into_iter()
+            .sum();
             *byte = u8::try_from((value >> 2).clamp(0, 255)).unwrap_or(0); // clamp keeps 0..=255
         }
     }
@@ -63,8 +73,8 @@ fn axis_taps(src_side: usize, dst_side: usize) -> Option<Vec<Tap>> {
             (0usize, 0.0f32)
         } else {
             let s = usize::try_from(whole_value(fx.floor())?).ok()?;
-            if s >= src_side - 1 {
-                (src_side - 1, 0.0)
+            if s >= src_side.saturating_sub(1) {
+                (src_side.saturating_sub(1), 0.0)
             } else {
                 (s, fx - f32::from(u16::try_from(s).ok()?))
             }
@@ -74,9 +84,14 @@ fn axis_taps(src_side: usize, dst_side: usize) -> Option<Vec<Tap>> {
         )?)
         .ok()?;
         let w1 = i32::try_from(whole_value((frac * COEF_SCALE).round_ties_even())?).ok()?;
+        let next = start.saturating_add(1).min(src_side.saturating_sub(1));
+        let left_start = start.saturating_mul(3);
+        let right_start = next.saturating_mul(3);
         taps.push(Tap {
             start,
-            next: (start + 1).min(src_side - 1),
+            next,
+            left: (left_start, left_start.saturating_add(3)),
+            right: (right_start, right_start.saturating_add(3)),
             w0,
             w1,
         });
@@ -112,7 +127,8 @@ fn round_to_f32(value: f64) -> f32 {
     if exponent == 0 {
         return f32::from_bits(u32::try_from(sign << 31).unwrap_or(0));
     }
-    let target = exponent + 127 - 1023; // values below 2^-97 are outside this module's domain
+    // values below 2^-97 are outside this module's domain
+    let target = exponent.saturating_add(127).saturating_sub(1023);
     let kept = fraction >> 29;
     let dropped = fraction & 0x1FFF_FFFF;
     let half = 1 << 28;
@@ -120,9 +136,9 @@ fn round_to_f32(value: f64) -> f32 {
     let (target, kept) = if !round_up {
         (target, kept)
     } else if kept == 0x7F_FFFF {
-        (target + 1, 0)
+        (target.saturating_add(1), 0)
     } else {
-        (target, kept + 1)
+        (target, kept.saturating_add(1))
     };
     f32::from_bits(u32::try_from((sign << 31) | (target << 23) | kept).unwrap_or(0))
 }
@@ -132,10 +148,15 @@ fn horizontal_row(src: &[u8], row: usize, row_bytes: usize, taps: &[Tap]) -> Opt
     let line = src.get(base..base.checked_add(row_bytes)?)?;
     let mut out = vec![0i32; taps.len().checked_mul(3)?];
     for (tap, cell) in taps.iter().zip(out.chunks_mut(3)) {
-        let left = line.get(tap.start * 3..tap.start * 3 + 3)?;
-        let right = line.get(tap.next * 3..tap.next * 3 + 3)?;
+        let left = line.get(tap.left.0..tap.left.1)?;
+        let right = line.get(tap.right.0..tap.right.1)?;
         for ((l, r), slot) in left.iter().zip(right).zip(cell) {
-            *slot = i32::from(*l) * tap.w0 + i32::from(*r) * tap.w1;
+            *slot = [
+                [i32::from(*l), tap.w0].into_iter().product::<i32>(),
+                [i32::from(*r), tap.w1].into_iter().product::<i32>(),
+            ]
+            .into_iter()
+            .sum::<i32>();
         }
     }
     Some(out)
@@ -154,7 +175,11 @@ fn box_average(src: &[u8], from: Shape, to: Shape) -> Option<Vec<u8>> {
                     .zip(b)
                     .zip(c.iter().zip(d))
                     .map(|((a, b), (c, d))| {
-                        let sum = u32::from(*a) + u32::from(*b) + u32::from(*c) + u32::from(*d) + 2;
+                        let sum = u32::from(*a)
+                            .saturating_add(u32::from(*b))
+                            .saturating_add(u32::from(*c))
+                            .saturating_add(u32::from(*d))
+                            .saturating_add(2);
                         u8::try_from(sum >> 2).unwrap_or(0) // the sum of four bytes plus 2 fits a byte after >>2
                     }),
             );

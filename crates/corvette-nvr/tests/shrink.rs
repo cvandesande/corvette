@@ -18,16 +18,16 @@ fn whole(text: &str) -> usize {
 }
 
 fn bit_at(hex: &str, i: usize) -> bool {
-    let nibble = u8::from_str_radix(&hex[(i / 4)..=(i / 4)], 16).unwrap();
-    (nibble >> (3 - i % 4)) & 1 == 1
+    let nibble = u8::from_str_radix(hex.get(i / 4..=i / 4).expect("a hex nibble"), 16).unwrap();
+    (nibble >> 3_usize.saturating_sub(i % 4)) & 1 == 1
 }
 
 fn read_cases() -> (Vec<(String, usize)>, Vec<Case>) {
     let mut lines = FIXTURE.lines();
     let header: Vec<&str> = lines.next().unwrap().split(' ').collect();
     let mut counts = Vec::new();
-    for pair in header[1..].chunks_exact(2) {
-        counts.push((pair[0].to_string(), whole(pair[1])));
+    for [kind, count] in header[1..].as_chunks::<2>().0 {
+        counts.push((kind.to_string(), whole(count)));
     }
     let mut cases = Vec::new();
     for line in lines {
@@ -53,8 +53,10 @@ fn input_picture(case: &Case) -> Image {
             .map(|string| {
                 let values: Vec<f64> = string.split(',').map(|v| v.parse().unwrap()).collect();
                 values
-                    .chunks_exact(2)
-                    .map(|pair| (pair[0], pair[1]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[x, y]| (*x, *y))
                     .collect()
             })
             .collect();
@@ -74,9 +76,9 @@ fn shrink(
     to_width: usize,
     to_height: usize,
 ) -> Vec<u8> {
-    let mut data = vec![0u8; width * height];
+    let mut data = vec![0u8; width.saturating_mul(height)];
     for &(x, y) in kept {
-        data[y * width + x] = 255;
+        data[y.saturating_mul(width).saturating_add(x)] = 255;
     }
     shrink_bytes(data, width, height, to_width, to_height)
 }

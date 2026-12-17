@@ -11,8 +11,8 @@ fn parts(line: &str) -> Vec<&str> {
 
 fn frame(p: &[&str]) -> Shape {
     Shape::new(
-        p[1].parse().expect("a frame width"),
-        p[2].parse().expect("a frame height"),
+        p.get(1).expect("a frame width").parse().expect("a width"),
+        p.get(2).expect("a frame height").parse().expect("a height"),
     )
     .expect("a frame shape")
 }
@@ -32,18 +32,18 @@ fn margin_of(word: &str) -> Margin {
 fn bounds(p: &[&str], at: usize) -> Bounds {
     Bounds {
         x1: p[at].parse().expect("a float bound"),
-        y1: p[at + 1].parse().expect("a float bound"),
-        x2: p[at + 2].parse().expect("a float bound"),
-        y2: p[at + 3].parse().expect("a float bound"),
+        y1: p[at.saturating_add(1)].parse().expect("a float bound"),
+        x2: p[at.saturating_add(2)].parse().expect("a float bound"),
+        y2: p[at.saturating_add(3)].parse().expect("a float bound"),
     }
 }
 
 fn square(p: &[&str], at: usize) -> Region {
     Region {
         x1: p[at].parse().expect("an edge"),
-        y1: p[at + 1].parse().expect("an edge"),
-        x2: p[at + 2].parse().expect("an edge"),
-        y2: p[at + 3].parse().expect("an edge"),
+        y1: p[at.saturating_add(1)].parse().expect("an edge"),
+        x2: p[at.saturating_add(2)].parse().expect("an edge"),
+        y2: p[at.saturating_add(3)].parse().expect("an edge"),
     }
 }
 

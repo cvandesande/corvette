@@ -30,7 +30,7 @@ pub fn min_region_size(model: Shape) -> usize {
     if largest.is_multiple_of(4) {
         return largest;
     }
-    largest.div_ceil(4) * 4
+    largest.div_ceil(4).saturating_mul(4)
 }
 
 /// Returns `None` when a frame side, the floor or a box coordinate has magnitude above `1 << 20`.
@@ -58,7 +58,7 @@ pub fn calculate_region(
     {
         return None;
     }
-    let longest = i32::try_from((xmax - xmin).max(ymax - ymin)).ok()?;
+    let longest = i32::try_from(xmax.checked_sub(xmin)?.max(ymax.checked_sub(ymin)?)).ok()?;
     let product = f64::from(longest) * margin.multiplier();
     let quartered = product / 4.0;
     let floored = quartered.floor();
@@ -68,23 +68,23 @@ pub fn calculate_region(
     } else {
         i64::from(truncated(sized)?).max(model_size)
     };
-    let mut x_offset = (xmax + xmin - size) / 2;
+    let mut x_offset = xmax.checked_add(xmin)?.checked_sub(size)? / 2;
     if x_offset < 0 {
         x_offset = 0;
-    } else if x_offset > frame_width - size {
-        x_offset = (frame_width - size).max(0);
+    } else if x_offset > frame_width.checked_sub(size)? {
+        x_offset = frame_width.checked_sub(size)?.max(0);
     }
-    let mut y_offset = (ymax + ymin - size) / 2;
+    let mut y_offset = ymax.checked_add(ymin)?.checked_sub(size)? / 2;
     if y_offset < 0 {
         y_offset = 0;
-    } else if y_offset > frame_height - size {
-        y_offset = (frame_height - size).max(0);
+    } else if y_offset > frame_height.checked_sub(size)? {
+        y_offset = frame_height.checked_sub(size)?.max(0);
     }
     Some(Region {
         x1: i32::try_from(x_offset).ok()?,
         y1: i32::try_from(y_offset).ok()?,
-        x2: i32::try_from(x_offset + size).ok()?,
-        y2: i32::try_from(y_offset + size).ok()?,
+        x2: i32::try_from(x_offset.checked_add(size)?).ok()?,
+        y2: i32::try_from(y_offset.checked_add(size)?).ok()?,
     })
 }
 
@@ -141,8 +141,8 @@ pub fn calculate_region_f64(
     let mut x_offset = i64::from(truncated_signed(x_raw)?);
     if x_offset < 0 {
         x_offset = 0;
-    } else if x_offset > frame_width - i64::from(size) {
-        x_offset = (frame_width - i64::from(size)).max(0);
+    } else if x_offset > frame_width.checked_sub(i64::from(size))? {
+        x_offset = frame_width.checked_sub(i64::from(size))?.max(0);
     }
     let y_half = y_extent / 2.0;
     let y_mid = y_half + bounds.y1;
@@ -150,14 +150,14 @@ pub fn calculate_region_f64(
     let mut y_offset = i64::from(truncated_signed(y_raw)?);
     if y_offset < 0 {
         y_offset = 0;
-    } else if y_offset > frame_height - i64::from(size) {
-        y_offset = (frame_height - i64::from(size)).max(0);
+    } else if y_offset > frame_height.checked_sub(i64::from(size))? {
+        y_offset = frame_height.checked_sub(i64::from(size))?.max(0);
     }
     Some(Region {
         x1: i32::try_from(x_offset).ok()?,
         y1: i32::try_from(y_offset).ok()?,
-        x2: i32::try_from(x_offset + i64::from(size)).ok()?,
-        y2: i32::try_from(y_offset + i64::from(size)).ok()?,
+        x2: i32::try_from(x_offset.checked_add(i64::from(size))?).ok()?,
+        y2: i32::try_from(y_offset.checked_add(i64::from(size))?).ok()?,
     })
 }
 
@@ -212,8 +212,8 @@ pub(crate) fn truncated(value: f64) -> Option<i32> {
     }
     let mut low: i64 = 0;
     let mut high: i64 = 2_147_483_648;
-    while high - low > 1 {
-        let middle = low + (high - low) / 2;
+    while high.checked_sub(low)? > 1 {
+        let middle = low.checked_add(high.checked_sub(low)? / 2)?;
         let candidate = f64::from(i32::try_from(middle).ok()?);
         if candidate <= value {
             low = middle;

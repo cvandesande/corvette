@@ -19,8 +19,8 @@ fn parts(line: &str) -> Vec<&str> {
 
 fn frame(p: &[&str]) -> Shape {
     Shape::new(
-        p[1].parse().expect("a frame width"),
-        p[2].parse().expect("a frame height"),
+        p.get(1).expect("a frame width").parse().expect("a width"),
+        p.get(2).expect("a frame height").parse().expect("a height"),
     )
     .expect("a frame shape")
 }
@@ -47,7 +47,7 @@ fn square_flat(values: impl Iterator<Item = &'static str>) -> Region {
 }
 
 fn square(p: &[&'static str], at: usize) -> Region {
-    square_flat(p[at..at + 4].iter().copied())
+    square_flat(p[at..at.saturating_add(4)].iter().copied())
 }
 
 fn edge(text: &str) -> i32 {
@@ -60,7 +60,7 @@ fn count(text: &str) -> i64 {
 
 const fn bump(condition: bool, counter: &mut usize) {
     if condition {
-        *counter += 1;
+        *counter = counter.saturating_add(1);
     }
 }
 

@@ -1,6 +1,7 @@
 use crate::motion::decision::trunc_to_whole;
 use crate::motion::plane::Image;
 use crate::motion::shape::Shape;
+use std::num::NonZeroI64;
 
 const SHIFT: u32 = 16;
 
@@ -53,9 +54,14 @@ struct Clipped {
 
 fn fill_one(points: &[Point], width: i64, height: i64, out: &mut [u8]) -> Option<()> {
     let mut edges: Vec<Edge> = Vec::with_capacity(points.len());
-    for index in 0..points.len() {
-        let p0 = points[index];
-        let p1 = points[(index + 1) % points.len()];
+    let sides = points.iter().zip(
+        points
+            .iter()
+            .cycle()
+            .skip(1)
+            .take(points.len().saturating_add(1)),
+    );
+    for (&p0, &p1) in sides {
         let (t0, t1) = if inside(p0, width, height) && inside(p1, width, height) {
             draw_line(p0, p1, width, out);
             (p0, p1)
@@ -76,19 +82,19 @@ fn fill_one(points: &[Point], width: i64, height: i64, out: &mut [u8]) -> Option
         } else {
             (t0.1, t1.1)
         };
-        let dx = ((t1.0 - t0.0) << SHIFT) / (py1 - py0);
+        let dx = ((t1.0.saturating_sub(t0.0)) << SHIFT).checked_div(py1.saturating_sub(py0))?;
         edges.push(if p0.1 < p1.1 {
             Edge {
                 y0: p0.1,
                 y1: p1.1,
-                x: (t0.0 << SHIFT) + (p0.1 - py0) * dx,
+                x: (t0.0 << SHIFT).saturating_add(p0.1.saturating_sub(py0).saturating_mul(dx)),
                 dx,
             }
         } else {
             Edge {
                 y0: p1.1,
                 y1: p0.1,
-                x: (t1.0 << SHIFT) + (p1.1 - py1) * dx,
+                x: (t1.0 << SHIFT).saturating_add(p1.1.saturating_sub(py1).saturating_mul(dx)),
                 dx,
             }
         });
@@ -97,24 +103,37 @@ fn fill_one(points: &[Point], width: i64, height: i64, out: &mut [u8]) -> Option
         return Some(());
     }
     let first = edges.iter().map(|edge| edge.y0).min().unwrap_or(0);
-    let last = edges.iter().map(|edge| edge.y1).max().unwrap_or(0) - 1;
+    let last = edges
+        .iter()
+        .map(|edge| edge.y1)
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
     let mut xs: Vec<i64> = Vec::with_capacity(edges.len());
-    for y in first..=last.min(height - 1) {
+    for y in (first..height).filter(|&y| y <= last) {
         xs.clear();
         for edge in &edges {
             if edge.y0 <= y && y < edge.y1 {
-                xs.push(edge.x + (y - edge.y0) * edge.dx);
+                xs.push(
+                    edge.x
+                        .saturating_add(y.saturating_sub(edge.y0).saturating_mul(edge.dx)),
+                );
             }
         }
         xs.sort_unstable();
-        for pair in xs.chunks_exact(2) {
-            let left = -((-pair[0]) >> SHIFT);
-            let right = pair[1] >> SHIFT;
-            if right < 0 || left > width - 1 {
+        for [low, high] in xs.as_chunks::<2>().0 {
+            let left = (low.saturating_neg() >> SHIFT).saturating_neg();
+            let right = *high >> SHIFT;
+            if right < 0 || left >= width {
                 continue;
             }
-            let lo = usize::try_from(y * width + left.max(0)).unwrap_or(usize::MAX);
-            let hi = usize::try_from(y * width + right.min(width - 1)).unwrap_or(usize::MAX);
+            let lo = usize::try_from(y.saturating_mul(width).saturating_add(left.max(0)))
+                .unwrap_or(usize::MAX);
+            let hi = usize::try_from(
+                y.saturating_mul(width)
+                    .saturating_add(right.min(width.saturating_sub(1))),
+            )
+            .unwrap_or(usize::MAX);
             if let Some(run) = out.get_mut(lo..=hi) {
                 run.fill(0);
             }
@@ -128,8 +147,8 @@ fn inside(point: Point, width: i64, height: i64) -> bool {
 }
 
 fn clip(p0: Point, p1: Point, width: i64, height: i64) -> Option<Clipped> {
-    let right = width - 1;
-    let bottom = height - 1;
+    let right = width.saturating_sub(1);
+    let bottom = height.saturating_sub(1);
     let (mut x1, mut y1) = p0;
     let (mut x2, mut y2) = p1;
     let mut c1 = out_code(x1, y1, right, bottom);
@@ -137,26 +156,42 @@ fn clip(p0: Point, p1: Point, width: i64, height: i64) -> Option<Clipped> {
     if c1 & c2 == 0 && c1 | c2 != 0 {
         if c1 & 0xC != 0 {
             let stop = if c1 < 8 { 0 } else { bottom };
-            x1 += trunc_div((stop - y1) * (x2 - x1), y2 - y1)?;
+            x1 = x1.saturating_add(trunc_div(
+                stop.saturating_sub(y1)
+                    .saturating_mul(x2.saturating_sub(x1)),
+                y2.saturating_sub(y1),
+            )?);
             y1 = stop;
             c1 = side_code(x1, right);
         }
         if c2 & 0xC != 0 {
             let stop = if c2 < 8 { 0 } else { bottom };
-            x2 += trunc_div((stop - y2) * (x2 - x1), y2 - y1)?;
+            x2 = x2.saturating_add(trunc_div(
+                stop.saturating_sub(y2)
+                    .saturating_mul(x2.saturating_sub(x1)),
+                y2.saturating_sub(y1),
+            )?);
             y2 = stop;
             c2 = side_code(x2, right);
         }
         if c1 & c2 == 0 && c1 | c2 != 0 {
             if c1 != 0 {
                 let stop = if c1 == 1 { 0 } else { right };
-                y1 += trunc_div((stop - x1) * (y2 - y1), x2 - x1)?;
+                y1 = y1.saturating_add(trunc_div(
+                    stop.saturating_sub(x1)
+                        .saturating_mul(y2.saturating_sub(y1)),
+                    x2.saturating_sub(x1),
+                )?);
                 x1 = stop;
                 c1 = 0;
             }
             if c2 != 0 {
                 let stop = if c2 == 1 { 0 } else { right };
-                y2 += trunc_div((stop - x2) * (y2 - y1), x2 - x1)?;
+                y2 = y2.saturating_add(trunc_div(
+                    stop.saturating_sub(x2)
+                        .saturating_mul(y2.saturating_sub(y1)),
+                    x2.saturating_sub(x1),
+                )?);
                 x2 = stop;
                 c2 = 0;
             }
@@ -170,20 +205,23 @@ fn clip(p0: Point, p1: Point, width: i64, height: i64) -> Option<Clipped> {
 }
 
 fn out_code(x: i64, y: i64, right: i64, bottom: i64) -> i64 {
-    i64::from(x < 0) + 2 * i64::from(x > right) + 4 * i64::from(y < 0) + 8 * i64::from(y > bottom)
+    i64::from(x < 0)
+        | (i64::from(x > right) << 1)
+        | (i64::from(y < 0) << 2)
+        | (i64::from(y > bottom) << 3)
 }
 
 fn side_code(x: i64, right: i64) -> i64 {
-    i64::from(x < 0) + 2 * i64::from(x > right)
+    i64::from(x < 0) | (i64::from(x > right) << 1)
 }
 
-fn trunc_div(numerator: i64, denominator: i64) -> Option<i64> {
-    (denominator != 0).then(|| numerator / denominator)
+const fn trunc_div(numerator: i64, denominator: i64) -> Option<i64> {
+    numerator.checked_div(denominator)
 }
 
 fn draw_line(from: Point, to: Point, width: i64, out: &mut [u8]) {
     for (x, y) in line_pixels(from, to) {
-        let at = usize::try_from(y * width + x).unwrap_or(usize::MAX);
+        let at = usize::try_from(y.saturating_mul(width).saturating_add(x)).unwrap_or(usize::MAX);
         if let Some(byte) = out.get_mut(at) {
             *byte = 0;
         }
@@ -196,31 +234,44 @@ fn line_pixels(from: Point, to: Point) -> Vec<Point> {
     } else {
         (from.0, from.1, to.0, to.1)
     };
-    let dx = x2 - x1;
-    let dy = (y2 - y1).abs();
-    let step = if y2 >= y1 { 1 } else { -1 };
-    if dx == 0 {
-        return (0..=dy).map(|k| (x1, y1 + step * k)).collect();
-    }
-    if dy == 0 {
-        return (0..=dx).map(|k| (x1 + k, y1)).collect();
-    }
+    let dx = x2.saturating_sub(x1);
+    let dy = y2.saturating_sub(y1).abs();
+    let step: i64 = if y2 >= y1 { 1 } else { -1 };
+    let Some(x_denom) = NonZeroI64::new(dx.saturating_mul(2)) else {
+        return (0..=dy)
+            .map(|k| (x1, y1.saturating_add(step.saturating_mul(k))))
+            .collect();
+    };
+    let Some(y_denom) = NonZeroI64::new(dy.saturating_mul(2)) else {
+        return (0..=dx).map(|k| (x1.saturating_add(k), y1)).collect();
+    };
     if dx >= dy {
         (0..=dx)
-            .map(|k| (x1 + k, y1 + step * round_up(2 * k * dy - dx, 2 * dx)))
+            .map(|k| {
+                let y = y1.saturating_add(step.saturating_mul(round_up(
+                    k.saturating_mul(dy).saturating_mul(2).saturating_sub(dx),
+                    x_denom,
+                )));
+                (x1.saturating_add(k), y)
+            })
             .collect()
     } else {
         (0..=dy)
-            .map(|k| (x1 + round_up(2 * k * dx - dy, 2 * dy), y1 + step * k))
+            .map(|k| {
+                let x = x1.saturating_add(round_up(
+                    k.saturating_mul(dx).saturating_mul(2).saturating_sub(dy),
+                    y_denom,
+                ));
+                (x, y1.saturating_add(step.saturating_mul(k)))
+            })
             .collect()
     }
 }
 
-const fn round_up(numerator: i64, denominator: i64) -> i64 {
-    let whole = numerator / denominator;
-    if numerator % denominator > 0 {
-        whole + 1
-    } else {
-        whole
-    }
+const fn round_up(numerator: i64, denominator: NonZeroI64) -> i64 {
+    // The shift by one turns the floor into a ceiling; the Euclidean split equals the truncating split plus a positive remainder when the denominator is positive, as every caller's 2·dx or 2·dy is.
+    numerator
+        .saturating_sub(1)
+        .div_euclid(denominator.get())
+        .saturating_add(1)
 }

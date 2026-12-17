@@ -4,14 +4,18 @@ use corvette_nvr::motion::{Shape, resize_linear_rgb};
 
 const FIXTURE: &str = include_str!("fixtures/resize_rgb_cases.txt");
 
+fn mul_mod64(a: u64, b: u64, add: u64) -> u64 {
+    let wide = [u128::from(a), u128::from(b)].into_iter().product::<u128>();
+    let sum = [wide, u128::from(add)].into_iter().sum::<u128>();
+    u64::try_from(sum & u128::from(u64::MAX)).expect("masked to a u64")
+}
+
 // The generator rule of tools/goldens/motion_resize_rgb.py, reimplemented for the tests.
 fn seeded_rgb(width: usize, height: usize, seed: u64) -> Vec<u8> {
-    let mut bytes = vec![0u8; width * height * 3];
+    let mut bytes = vec![0u8; width.saturating_mul(height).saturating_mul(3)];
     let mut state = seed;
     for slot in &mut bytes {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
+        state = mul_mod64(state, 6_364_136_223_846_793_005, 1_442_695_040_888_963_407);
         *slot = u8::try_from((state >> 33) & 0xFF).expect("a masked byte");
     }
     bytes
@@ -20,15 +24,18 @@ fn seeded_rgb(width: usize, height: usize, seed: u64) -> Vec<u8> {
 fn fnv6a_hex(bytes: &[u8]) -> String {
     let mut hash = 14_695_981_039_346_656_037u64;
     for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(1_099_511_628_211);
+        hash = mul_mod64(hash ^ u64::from(*byte), 1_099_511_628_211, 0);
     }
     format!("{hash:016x}")
 }
 
 fn unhex(hex: &str) -> Vec<u8> {
-    (0..hex.len() / 2)
-        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("hex"))
+    hex.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let digits = std::str::from_utf8(pair).expect("hex ascii");
+            u8::from_str_radix(digits, 16).expect("hex")
+        })
         .collect()
 }
 
@@ -54,7 +61,12 @@ fn cases(class: &str) -> Vec<Case> {
             let dh = f[4].parse::<usize>().expect("destination height");
             let seed = f[6].parse::<u64>().expect("seed");
             let src = match f[5] {
-                "flat" => vec![u8::try_from(seed).expect("flat byte"); sw * sh * 3],
+                "flat" => {
+                    vec![
+                        u8::try_from(seed).expect("flat byte");
+                        sw.saturating_mul(sh).saturating_mul(3)
+                    ]
+                }
                 "seed" => seeded_rgb(sw, sh, seed),
                 other => panic!("unknown kind {other}"),
             };

@@ -26,20 +26,22 @@ fn records() -> Vec<Record> {
                     .map(|token| token.parse().expect("a fraction"))
                     .collect();
                 let polygon = values
-                    .chunks_exact(2)
-                    .map(|pair| (pair[0], pair[1]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[x, y]| (*x, *y))
                     .collect();
                 polygons.push(polygon);
             }
         }
-        let mut covered = Vec::with_capacity(width * height);
+        let mut covered = Vec::with_capacity(width.saturating_mul(height));
         for digit in fields[7].chars() {
             let nibble = digit.to_digit(16).expect("a hex digit");
             for bit in (0..4).rev() {
                 covered.push(nibble & (1 << bit) != 0);
             }
         }
-        covered.truncate(width * height);
+        covered.truncate(width.saturating_mul(height));
         all.push(Record {
             kind: fields[1].to_string(),
             index: fields[2].parse().expect("an index"),
